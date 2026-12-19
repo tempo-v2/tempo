@@ -9,12 +9,13 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
-async function coverageView(values, { app = false } = {}) {
+async function coverageView(values, { app = false, nestedEditor = false } = {}) {
   const directory = fileURLToPath(new URL(app ? "./src/" : ".", import.meta.url));
   const source = app ? await readFile(new URL("./src/main.jsx", import.meta.url), "utf8") : "";
   const entry = app ? source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
     "\nexport { App, Notifications };"
-    : 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";';
+    : 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";' +
+      (nestedEditor ? 'export { renderComparisonEditor } from "./src/edit_opening.jsx";' : "");
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: entry, resolveDir: directory, loader: "jsx" },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
@@ -48,7 +49,8 @@ async function coverageView(values, { app = false } = {}) {
   } });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  const { App, Gaps, Notifications } = module.exports;
+  const { App, Gaps, Notifications, renderComparisonEditor } = module.exports;
+  const renderEditor = nestedEditor ? (target, handlers) => renderComparisonEditor(target, { ...handlers, sounds: { play() {} } }) : undefined;
   const root = createRoot(document.querySelector("main"));
   const onDurableDenial = { current: null };
   const button = title => [...document.querySelectorAll("button")].find(row => row.textContent.trim() === title);
@@ -60,7 +62,7 @@ async function coverageView(values, { app = false } = {}) {
     document, window, button, click,
     setHidden(value) { hidden = value; },
     render: props => act(async () => root.render(createElement(Notifications, null,
-      app ? createElement(App, props) : createElement(Gaps, { ...props, onDurableDenial })))),
+      app ? createElement(App, props) : createElement(Gaps, { ...props, onDurableDenial, ...(renderEditor ? { renderEditor } : {}) })))),
     async unmount() {
       await act(async () => root.unmount());
       for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...(app ? ["sessionStorage"] : []), ...Object.keys(boardGlobals)]) {
@@ -2550,6 +2552,88 @@ for (const [linked, pasted, legacy] of [[false, false, false], [false, true, fal
     assert.equal(JSON.parse(values.get(draftKey)).index, 1);
     assert.deepEqual(inspected, [1]);
   } finally {
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+for (const allowed of [true, false]) test(`scoped Coverage waits for the independently addressed nested editor after peer acceptance (${allowed ? "authorized" : "unavailable"})`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
+  const view = await coverageView(values, { nestedEditor: true });
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const target = { card: "saved-example", version: "v1" };
+  const edited = { kind: "editable", dataset: "B", id: "opened-line", name: "Saved comparison", ply: 2, start_at: 0,
+    repertoire_id: "italian", color: "white", revision: 3, route: { ...route, moves: ["e2e4", "e7e5", "g1f3"] } };
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const reopen = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
+  let editorReads = 0;
+  let analysisReads = 0;
+  const inspected = [];
+  const input = () => document.querySelector(".opening-line-editor .analysis-pgn textarea");
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/openings/repertoires?dataset=B&learner_color=white") return coverageRead("/api/openings/repertoires?dataset=B");
+    if (path === "/api/openings/similar-moves") {
+      analysisReads++;
+      const body = JSON.parse(request.body);
+      if (!body.nearby) return review("ranked");
+      return Response.json({ status: "ranked", coverage: { kind: "gap" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 2,
+        target, example: { fen: gapPosition.fen, position_id: "other" } }] });
+    }
+    if (path.startsWith("/api/openings/edit?")) {
+      editorReads++;
+      return editorReads === 1 ? Response.json(edited) : reopen.promise;
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Similar positions");
+    await settleAnalysis();
+    await click("Nf3 · Distance 2");
+    await click("Edit similar reply");
+    await settleAnalysis();
+    assert.equal(editorReads, 1);
+    await act(async () => [...document.querySelectorAll(".opening-line-editor button")].find(node => node.textContent.trim() === "Paste PGN").click());
+    const nestedPgn = "2. Bb5 Nc6";
+    await act(async () => { input().value = nestedPgn; input().dispatchEvent(new window.Event("input", { bubbles: true })); });
+    assert.equal(input().value, nestedPgn);
+    const readsBeforeReceipt = analysisReads;
+    await act(async () => {
+      values.set(draftKey + ".saved", JSON.stringify({ command: "accepted-peer", report: "test-report", gap: 0, previous: 0 }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey + ".saved" });
+      window.dispatchEvent(event);
+    });
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(document.querySelector(".priority-analysis-workspace"), null);
+    assert.equal(input(), null, "the independently addressed editor waits for fresh authorization after receipt");
+    assert.equal(editorReads, 2);
+    assert.equal(analysisReads, readsBeforeReceipt, "no stale outer analysis starts while the nested owner reauthorizes");
+    assert.deepEqual(inspected, []);
+    await act(async () => reopen.resolve(Response.json(allowed ? edited : { kind: "unavailable" })));
+    if (allowed) assert.equal(input()?.value || input()?.defaultValue, nestedPgn);
+    else {
+      assert.equal(input(), null);
+      assert.doesNotMatch(document.body.textContent, /Saved comparison|Bb5 Nc6/);
+      assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    }
+    await click("Back to comparison");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.deepEqual(inspected, [1]);
+  } finally {
+    reopen.resolve(Response.json(edited));
     refresh.resolve(Response.json({ id: "test-report" }));
     await view.unmount();
   }

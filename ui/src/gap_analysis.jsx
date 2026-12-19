@@ -14,9 +14,13 @@ const reasons = {
   none: "No reply meets the recommendation rules. Choose a move to continue.",
 };
 
+export function hasRetainedGapEditor(cache, key) {
+  return Boolean(cache.get(key)?.comparisonDraft?.current?.nearby?.editor);
+}
+
 export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveDisabled, markDisabled,
   onSettings, onConfirm, onMark, markRefresh, onWithheld, onBoardEdit = () => {}, allRepertoires = false,
-  pastedPgn, onPastedPgn, actions, draftCache, draftKey, onExternal, renderEditor }) {
+  pastedPgn, onPastedPgn, actions, draftCache, draftKey, onExternal, renderEditor, nestedOnly = false, onEditingChange }) {
   const root = route.moves.length;
   const retained = draftCache?.get(draftKey);
   const comparisonDraft = useRef(retained?.comparisonDraft ?? { current: null });
@@ -41,7 +45,7 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   const shown = useMemo(() => ({ fen: route.fen, moves: moves.slice(0, ply) }), [route.fen, moves, ply]);
   const game = useMemo(() => position(shown), [shown]);
   const analysis = useWorkspaceAnalysis({ game, route: shown, book: book ? { id: book, color } : null,
-    dataset, active: !editing, allRepertoires, allRatedMoves: true });
+    dataset, active: !editing && !nestedOnly, allRepertoires, allRatedMoves: true });
   const withheld = analysis.data.sources.similar.value.kind === "withheld";
   useEffect(() => { if (withheld) onWithheld(); }, [withheld]);
   const importRequest = useRef(null);
@@ -141,12 +145,16 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   const single = extended && branches.length <= 1 && moves.length === root + 1 ? history[root]?.san : selected && analysis.data.legal.get(selected)?.san;
   const confirmLabel = single && !pgn.trim() ? `Confirm ${single} and next` : "Confirm and next";
   if (withheld) return null;
+  const workspaceTools = <WorkspaceTools game={game} analysis={analysis} practiceColor={color} dataset={dataset}
+    book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} renderEditor={renderEditor}
+    onEditing={value => { setEditing(value); onEditingChange?.(value); }} retainedComparison={comparisonDraft.current}
+    onExternal={onExternal} selectedMove={selected} gapMode={Boolean(selected)} editorOnly={nestedOnly} />;
+  if (nestedOnly) return workspaceTools;
   return <AnalysisWorkspace className="priority-analysis-workspace" label="Review gap"
     board={<div inert={editing || undefined}><WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} threatActive={!editing} ply={ply}
       seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || !canExplore ? undefined : select} analysis={analysis} /></div>}
-    tools={<WorkspaceTools game={game} analysis={analysis} practiceColor={color} dataset={dataset}
-      book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} renderEditor={renderEditor} onEditing={setEditing} retainedComparison={comparisonDraft.current} onExternal={onExternal} selectedMove={selected} gapMode={Boolean(selected)} />}>
+    tools={workspaceTools}>
     <div className="priority-gap-actions" inert={editing || undefined}>
       <div className="priority-gap-reply" role="status">
         {extended ? <strong>{moves.length - root} added plies · {history.slice(root).map(moveLabel).join(" ")}</strong> :

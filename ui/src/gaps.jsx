@@ -8,7 +8,7 @@ import {
   matchesVariantReceipt, sameAddress, VariantEditor, VariantPicker, VariantReplacements, useVariantChoices, useVariantSave,
 } from "./opening_variants.jsx";
 import { analysisBranchesPgn } from "./analysis_pgn.js";
-import { GapAnalysisWorkspace } from "./gap_analysis.jsx";
+import { GapAnalysisWorkspace, hasRetainedGapEditor } from "./gap_analysis.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -389,6 +389,7 @@ function DatasetGaps({
   const [selectedGap, setSelectedGap] = useState(null);
   const [checkedGap, setCheckedGap] = useState(null);
   const [staleDraft, setStaleDraft] = useState(null);
+  const [gapEditor, setGapEditor] = useState(null);
   const [inspectionRetry, setInspectionRetry] = useState(0);
   const inspectionEpoch = useRef(0);
   const [fastReport, setFastReport] = useState(null);
@@ -479,7 +480,10 @@ function DatasetGaps({
     : acknowledgedGap(draft, requestedReport, gapIndex);
   const receiptPgn = linkedReport ? gapDraft.read(dataset, receiptAddress)?.pgn ?? "" : draft.pgn;
   const receiptDraftIdentity = receiptWaiting ? (linkedReport ? draftIdentity(receiptPgn) : currentDraftIdentity(draft)) : null;
-  const receiptDraftKey = receiptWaiting && report ? JSON.stringify([dataset, report.id, disclosureBasis, gapIndex]) : null;
+  const activeDraftKey = report ? JSON.stringify([dataset, report.id, disclosureBasis, gapIndex]) : null;
+  const receiptDraftKey = receiptWaiting ? activeDraftKey : null;
+  const nestedCache = activeDraftKey && [analysisDrafts, comparisonOnlyDrafts].find(cache => hasRetainedGapEditor(cache, activeDraftKey));
+  const nestedEditorOpen = Boolean(activeDraftKey && (gapEditor?.key === activeDraftKey ? gapEditor.open : nestedCache));
   const receiptBranchPgn = receiptDraftKey ? cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen) : null;
   const candidateGap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
@@ -489,6 +493,7 @@ function DatasetGaps({
     (!receiptWaiting || staleDraft.receipt === receiptWaiting.command) ? staleDraft : null;
   const closedRank = draft.closedReport === requestedReport && draft.closedGaps?.includes(gapIndex);
   const gap = !closedRank && !receiptWaiting && (!needsInspection || checkedGap === currentEvidence) ? candidateGap : null;
+  const nestedRecovery = Boolean(!gap && candidateGap && nestedEditorOpen && nestedCache);
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
@@ -646,7 +651,7 @@ function DatasetGaps({
           const pendingVariant = report.scan.variant ? variantSave.readPending(dataset, address) : null;
           const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn ?? pendingVariant?.draft.pgn : currentDraft().pgn;
           const branchPgn = branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
-          if (pgn?.trim() || branchPgn || pendingVariant) {
+          if (pgn?.trim() || branchPgn || pendingVariant || [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, key))) {
             setStaleDraft({ evidence: currentEvidence, pgn: pgn?.trim() ? pgn : "", branchPgn, key });
           } else {
             closeRank(report, gapIndex);
@@ -891,7 +896,7 @@ function DatasetGaps({
     return { pgn, identity: draftIdentity(pgn) };
   }
   useEffect(() => {
-    if (!report || !receiptWaiting || document.hidden) return;
+    if (!report || !receiptWaiting || document.hidden || nestedEditorOpen) return;
     const receipt = receiptWaiting;
     const generation = reportGeneration.current;
     let cancelled = false;
@@ -906,7 +911,8 @@ function DatasetGaps({
       const latest = currentDraft();
       if (cancelled || !mounted.current || document.hidden || generation !== reportGeneration.current ||
           evidenceScope(latest, observedReport()?.basis) !== currentEvidence ||
-          currentReceipt(report, gapIndex)?.command !== receipt.command) return;
+          currentReceipt(report, gapIndex)?.command !== receipt.command ||
+          [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, receiptDraftKey))) return;
       if (receiptInput(report, gapIndex, latest).identity !== identity ||
           cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen) !== branchPgn) {
         refreshJournal();
@@ -925,7 +931,7 @@ function DatasetGaps({
     }
     void continueAcceptedSave();
     return () => { cancelled = true; };
-  }, [receiptWaiting?.command, receiptDraftIdentity, receiptBranchPgn, report?.id, gapIndex, disclosureBasis]);
+  }, [receiptWaiting?.command, receiptDraftIdentity, receiptBranchPgn, report?.id, gapIndex, disclosureBasis, nestedEditorOpen]);
 
   useEffect(() => {
     if (!waitingNext || !preparedReport || waitingNext !== report?.id || currentDraft().index !== null) return;
@@ -1382,7 +1388,7 @@ function DatasetGaps({
   const gapAddress = { kind: "gap", report: requestedReport, gap: gapIndex };
   const gapInput = sameAddress(gapDraft.input?.address, gapAddress) ? gapDraft.input : null;
   const variantDraftDirty = Boolean(gapInput?.pgn.trim());
-  const boardDraftDirty = Boolean(retainedStaleDraft || receiptWaiting) || variantDraftDirty || Boolean(draft.pgn?.trim());
+  const boardDraftDirty = Boolean(retainedStaleDraft || receiptWaiting || nestedEditorOpen) || variantDraftDirty || Boolean(draft.pgn?.trim());
   const markBoard = onOutside && gap && report.scan.route?.fen === standardStart ? gapPosition(report, gap) : null;
   const markMove = markBoard?.history({ verbose: true }).at(-1);
   const markAction = markMove && markBoard.moveNumber() <= 10 && <button type="button" onClick={() => {
@@ -1405,14 +1411,21 @@ function DatasetGaps({
       <span>Gap {gapIndex + 1} of {report.total} · {report.variant_name ?? reportBook?.example_line ?? "Repertoire"}</span>
       <button type="button" disabled={blockedSelection || boardDraftDirty || (skipRank === null && gapIndex + 1 >= report.total)} onClick={() => navigate(1)}>Skip</button>
     </nav>}
-    {activeReview && retainedStaleDraft && <section>
+    {activeReview && nestedRecovery && <GapAnalysisWorkspace key={currentEvidence}
+      route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...candidateGap.moves] }}
+      draftCache={nestedCache} draftKey={activeDraftKey} color={report.scan.color} dataset={dataset}
+      book={report.scan.repertoire} saveDisabled nestedOnly onSettings={onSettings} renderEditor={renderEditor}
+      onEditingChange={open => setGapEditor({ key: activeDraftKey, open })}
+      onWithheld={() => withholdReport(report.id, withheldReportMessage, disclosureBasis)} />}
+    {activeReview && retainedStaleDraft && !nestedRecovery && <section>
       <p role="status">This gap is no longer open. Your unsaved draft is retained.</p>
       {retainedStaleDraft.pgn && <><p>Pasted draft</p>
         <pre className="retained-gap-draft" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.pgn}</pre></>}
       {retainedStaleDraft.branchPgn && <><p>Draft branches</p>
         <pre className="retained-gap-branches" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.branchPgn}</pre></>}
       <button type="button" disabled={locked || sameAddress(variantSave.pending?.draft.address, gapAddress)} onClick={() => {
-        if (variantSave.readPending(dataset, gapAddress)) return;
+        if (variantSave.readPending(dataset, gapAddress) ||
+            [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, activeDraftKey))) return;
         if (retainedStaleDraft.receipt) {
           const latest = currentDraft();
           if (currentReceipt(report, gapIndex)?.command !== retainedStaleDraft.receipt ||
@@ -1432,8 +1445,8 @@ function DatasetGaps({
         }
       }}>Discard draft and continue</button>
     </section>}
-    {activeReview && !gap && !error && !retainedStaleDraft && <p role="status">Opening the next gap…</p>}
-    {activeReview && !gap && error && !retainedStaleDraft && <button type="button" disabled={locked} onClick={() => {
+    {activeReview && !gap && !nestedRecovery && !error && !retainedStaleDraft && <p role="status">Opening the next gap…</p>}
+    {activeReview && !gap && !nestedRecovery && error && !retainedStaleDraft && <button type="button" disabled={locked} onClick={() => {
       setError("");
       setInspectionRetry(value => value + 1);
     }}>Retry gap check</button>}
@@ -1521,7 +1534,7 @@ function DatasetGaps({
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
           ? <GapAnalysisWorkspace key={currentEvidence}
             route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
-            draftCache={analysisDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
+            draftCache={analysisDrafts} draftKey={activeDraftKey} onEditingChange={open => setGapEditor({ key: activeDraftKey, open })}
             color={report.scan.color} dataset={dataset} book={report.scan.repertoire} owner={report.scan.variant}
             actions={markAction} saveDisabled={blocked || variantSaveBlocked} onSettings={onSettings} renderEditor={renderEditor}
             pastedPgn={gapInput?.pgn ?? ""}
@@ -1558,7 +1571,7 @@ function DatasetGaps({
               });
             }} />
           : <><GapAnalysisWorkspace key={currentEvidence} route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
-            draftCache={comparisonOnlyDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
+            draftCache={comparisonOnlyDrafts} draftKey={activeDraftKey} onEditingChange={open => setGapEditor({ key: activeDraftKey, open })}
             color={report.scan.color} dataset={dataset} book={report.scan.repertoire} saveDisabled
             onSettings={onSettings} renderEditor={renderEditor} onWithheld={() => withholdVariantReport(gapAddress, withheldReportMessage)} />
             <p role="status">Select this variant to edit the gap.</p></>}
@@ -1575,7 +1588,7 @@ function DatasetGaps({
       {gap && !report.scan.variant && <section><h3 className="analysis-result-accessible" ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p className="analysis-result-accessible">{lead(report,gap).text}</p>
         {!saved && <GapAnalysisWorkspace key={currentEvidence}
           route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
-          draftCache={analysisDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
+          draftCache={analysisDrafts} draftKey={activeDraftKey} onEditingChange={open => setGapEditor({ key: activeDraftKey, open })}
           color={report.scan.color} dataset={dataset} book={report.scan.repertoire} owner={report.scan.repertoire}
           actions={markAction} saveDisabled={blocked || hasReplacements} onSettings={onSettings} renderEditor={renderEditor}
           pastedPgn={draft.pgn ?? ""} onPastedPgn={pgn => { clearPreview(); update({ pgn, stagedReply: null }); }}
