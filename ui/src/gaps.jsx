@@ -470,16 +470,21 @@ function DatasetGaps({
     localStorage.setItem(storage, JSON.stringify({ ...fields, ...patch }));
     refreshJournal();
   }
-  function update(patch) {
+  function update(patch, expectedIdentity = null, retainDetached = expectedIdentity === null) {
     const source = reportOf(draft);
     const index = gapOf(draft);
-    const basis = observedReport()?.basis;
+    const basis = disclosureBasis;
     return withDraftLock(storage, () => {
       const latest = currentDraft();
       if (!mounted.current || document.hidden || reportOf(latest) !== source || gapOf(latest) !== index ||
           observedReport()?.basis !== basis) {
-        if (mounted.current && patch.pgn?.trim()) setDetachedEdit({ pgn: patch.pgn, basis });
+        if (mounted.current && retainDetached && patch.pgn?.trim()) setDetachedEdit({ pgn: patch.pgn, basis });
         refreshJournal();
+        return false;
+      }
+      if (expectedIdentity !== null && (latest.pending || latest.applyCommand || currentDraftIdentity(latest) !== expectedIdentity)) {
+        refreshJournal();
+        setError("The draft changed. Review the current draft and preview again.");
         return false;
       }
       updateLocked(patch);
@@ -1417,7 +1422,8 @@ function DatasetGaps({
   async function applyCorrection(correction) {
     if (!isCurrent(correction.draft, correction.choices)) return;
     const next = { ...correction.draft, pgn: correction.pgn };
-    if (!await update({ pgn: next.pgn, replacements: correction.nextChoices })) return;
+    if (!await update({ pgn: next.pgn, replacements: correction.nextChoices },
+      draftIdentity(correction.draft.pgn, correction.draft.anchor, correction.choices))) return;
     await previewDraft(next, correction.nextChoices);
   }
   function correct(conflict, reply) {
@@ -1435,7 +1441,7 @@ function DatasetGaps({
   async function removeChoice(position) {
     const next = { ...replacements };
     delete next[position];
-    if (!await update({ replacements: next })) return;
+    if (!await update({ replacements: next }, draftIdentity(edit.pgn, edit.anchor, replacements))) return;
     await previewDraft(edit, next);
   }
   async function showMoreGaps() {
@@ -1717,7 +1723,7 @@ function DatasetGaps({
             const candidate = { report: report.id, gap: gapIndex, pgn, anchor: "recorded_lead_in" };
             clearPreview();
             void run(async () => {
-              if (!await update({ pgn, stagedReply: { report: report.id, gap: gapIndex }, replacements: noReplacements })) return;
+              if (!await update({ pgn, stagedReply: { report: report.id, gap: gapIndex }, replacements: noReplacements }, currentDraftIdentity(draft), true)) return;
               return readDraftPreview("coverage/preview", candidate, candidate, noReplacements, async result => {
                 if (result.batched && !result.command) throw new Error("Continuation preview was incomplete.");
                 if (result.batched || result.conflicts?.length || result.responses?.some(reply => reply.status === "conflict")) {
@@ -1730,7 +1736,7 @@ function DatasetGaps({
             });
           }} />}
         {stagedFor(report, gapIndex, draft) && !staged && <button type="button" disabled={locked}
-          onClick={() => { clearPreview(); update({stagedReply:null,replacements:noReplacements}); }}>
+          onClick={() => { clearPreview(); update({stagedReply:null,replacements:noReplacements}, currentDraftIdentity(draft)); }}>
           Use pasted line’s own lead-in
         </button>}
         {(edit.pgn || pendingSave || hasReplacements || currentPreview) && <div className="controls">
@@ -1791,7 +1797,7 @@ function DatasetGaps({
             }} />
         </section>}
         {!currentPreview && hasReplacements && <div className="controls">
-          <button disabled={locked} onClick={() => { clearPreview(); update({ replacements: noReplacements }); }}>Clear staged repertoire changes</button>
+          <button disabled={locked} onClick={() => { clearPreview(); update({ replacements: noReplacements }, currentDraftIdentity(draft)); }}>Clear staged repertoire changes</button>
         </div>}
         {replacement && <section className={confirming ? "gap-confirmation" : undefined} aria-label="Saved line changes">
           <h4>{confirming ? "Confirm changes to your saved repertoire" : "Affected saved lines"}</h4>

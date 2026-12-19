@@ -3019,3 +3019,108 @@ for (const mode of ["active", "stale", "accepted", "legacy settled"]) test(`scop
     await view.unmount();
   }
 });
+
+for (const [action, race] of [["correction", true], ["remove choice", true], ["Confirm", true], ["clear choices", true], ["own lead-in", true], ["correction", false], ["remove choice", false]]) test(`scoped Coverage ${race ? "rejects stale" : "applies current"} ${action} under draft lock`, async t => {
+  const pgn = action === "Confirm" ? "" : "1. e4 e5 2. Nc3";
+  const choices = ["remove choice", "clear choices", "own lead-in"].includes(action) ? { old: "b1c3" } : {};
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn, replacements: choices,
+    ...(action === "own lead-in" ? { stagedReply: { report: "test-report", gap: 0 } } : {}) };
+  const peerDraft = { ...draft, pgn: "1. e4 e5 2. Bb5", replacements: { peer: "f1b5" } };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  let armed = false;
+  let peerEdited = false;
+  const view = await coverageView(values, { lockRequest: async (key, options, callback) => {
+    if (key === draftKey + ".draft" && armed) {
+      armed = false;
+      peerEdited = true;
+      values.set(draftKey, JSON.stringify(peerDraft));
+    }
+    return (callback ?? options)({});
+  } });
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const previews = [];
+  const corrections = [];
+  const saves = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") {
+      previews.push(JSON.parse(request.body));
+      return Response.json({ command: "preview", new_replies: 1, responses: [],
+        conflicts: action === "correction" ? [{ position: "conflict", number: 2, turn: "white", saved: { reply: "Nf3", movement: "g1f3", line: "1. e4 e5 2. Nf3" },
+          proposed: [{ reply: "Nc3", movement: "b1c3", line: pgn }] }] : [],
+        staged: action === "remove choice" ? [{ position: "old", old: "Nf3", new: "Nc3", valid: true }] : [] });
+    }
+    if (path === "/api/coverage/correct") {
+      corrections.push(JSON.parse(request.body));
+      return Response.json({ pgn: "1. e4 e5 2. Nc3", trims: [] });
+    }
+    if (path === "/api/coverage/save") {
+      saves.push(JSON.parse(request.body));
+      return Response.json({ command: "preview", lines: ["would-save"] });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    if (action === "correction" || action === "remove choice") await click("Preview");
+    if (action === "Confirm") {
+      await click("Show all legal moves");
+      await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+    }
+    const previewCount = previews.length;
+    armed = race;
+    const button = { correction: "Use new reply in both · Nc3", "remove choice": "Remove change", Confirm: "Confirm Nf3 and next",
+      "clear choices": "Clear staged repertoire changes", "own lead-in": "Use pasted line’s own lead-in" }[action];
+    await click(button);
+    assert.equal(peerEdited, race);
+    if (race) {
+      assert.deepEqual(JSON.parse(values.get(draftKey)), peerDraft);
+      assert.match(document.body.textContent, /The draft changed\. Review the current draft/);
+      assert.equal(previews.length, previewCount, "a rejected stale mutation cannot preview a derived draft");
+    } else {
+      const expectedChoices = action === "correction" ? { conflict: "b1c3" } : {};
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, expectedChoices);
+      assert.equal(previews.length, previewCount + 1);
+      assert.deepEqual(previews.at(-1).replacements, expectedChoices);
+      assert.doesNotMatch(document.body.textContent, /The draft changed/);
+    }
+    assert.equal(corrections.length, action === "correction" ? 1 : 0);
+    assert.equal(saves.length, 0);
+  } finally { await view.unmount(); }
+});
+
+test("scoped Coverage accepts successive queued direct text edits", async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })]]);
+  let queue = Promise.resolve();
+  const view = await coverageView(values, { lockRequest: (key, options, callback) => {
+    const action = callback ?? options;
+    if (key !== draftKey + ".draft") return Promise.resolve(action({}));
+    const result = queue.then(() => action({}));
+    queue = result.catch(() => {});
+    return result;
+  } });
+  const { window, document, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await click("Paste PGN");
+    const input = document.querySelector(".analysis-pgn textarea");
+    await act(async () => {
+      input.value = "1. e4 e5 2. Nf3";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      input.value = "1. e4 e5 2. Nf3 Nc6";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      await queue;
+    });
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "1. e4 e5 2. Nf3 Nc6");
+    assert.doesNotMatch(document.body.textContent, /The draft changed/);
+  } finally { await view.unmount(); }
+});
