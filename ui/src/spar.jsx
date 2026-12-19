@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChessBoard, position } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
-import { useRepertoirePages } from "./repertoire_pages.js";
 import { commandAttempt, readView, disposableAttempt, visibleRead } from "./api.js";
 
 const blank = color => ({ id: crypto.randomUUID(), color, repertoire: "", name: "", moves: [], revision: 0 });
@@ -16,6 +15,48 @@ function settleJournal(key, command) {
 function PositionAnalysis({ game, route, dataset }) {
   const analysis = useWorkspaceAnalysis({ game, route, dataset, active: true });
   return <WorkspaceTools game={game} analysis={analysis} dataset={dataset} comparison={false}/>;
+}
+
+function RepertoireChoices({dataset, color, value, onChange, disclosureBasis}) {
+  const [cursor, setCursor] = useState(null);
+  const [revision, refresh] = useState(0);
+  const [result, setResult] = useState(null);
+  const key = JSON.stringify([dataset, color, cursor, revision, disclosureBasis]);
+  const current = result?.key === key ? result : null;
+  useEffect(() => {
+    if (!dataset) return;
+    const hide = () => { if (document.hidden) setResult(null); };
+    document.addEventListener("visibilitychange", hide);
+    const stop = visibleRead(async signal => {
+      try {
+        const reply = await disposableAttempt("openings/browse", {
+          dataset, moves:[], choice_color:color, ...cursor,
+        }, signal, 2000);
+        if (signal.aborted) return;
+        if (reply.kind === "changed" && cursor) { setCursor(null); return; }
+        if (reply.kind !== "page") throw new Error();
+        setResult({key, reply});
+      } catch {
+        if (!signal.aborted) setResult({key, error:true});
+      }
+    }, undefined, {refreshOnReturn:true});
+    return () => { stop(); document.removeEventListener("visibilitychange", hide); };
+  }, [key]);
+  const page = current?.reply && (!disclosureBasis || current.reply.disclosure_basis === disclosureBasis)
+    ? current.reply : null;
+  const books = page?.books.map(book => book.repertoire) ?? [];
+  return <>
+    <label>Repertoire <select value={value} onChange={e=>onChange(e.target.value)}>
+      <option value="">Choose repertoire</option>
+      {value && !books.some(book=>book.id===value) && <option value={value}>Selected repertoire</option>}
+      {books.map(book=><option key={book.id} value={book.id}>{book.example_line}</option>)}
+    </select></label>
+    {page?.more_books && <button onClick={()=>setCursor({
+      after:{id:books.at(-1).id,color}, disclosure_basis:page.disclosure_basis,
+    })}>More repertoires</button>}
+    {cursor && <button onClick={()=>setCursor(null)}>First repertoires</button>}
+    {current?.error && <button onClick={()=>refresh(n=>n+1)}>Retry repertoires</button>}
+  </>;
 }
 
 function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refresh }) {
@@ -44,7 +85,7 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
           return;
         }
         setPage({key, book});
-        onBasis(book.spar_basis);
+        onBasis(book.spar_basis, reply.disclosure_basis);
       } catch {
         if (!signal.aborted) setPage({key,error:"Route unavailable. Refresh to continue."});
       }
@@ -78,6 +119,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const [picker, setPicker] = useState(false);
   const [routeMoves, setRouteMoves] = useState([]);
   const [routeBasis, setRouteBasis] = useState(null);
+  const [disclosureBasis, setDisclosureBasis] = useState(null);
   const [routeRefresh, setRouteRefresh] = useState(0);
   function chooseRouteMoves(moves) {
     setRouteBasis(null);
@@ -125,8 +167,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const board = position(route, ply ?? route.moves.length);
   const learnerTurn = game && !game.result && board.turn() === game.line.color[0];
   const canMove = learnerTurn && !busy && !pending && ply === null;
-  const { rows: repertoires, more: moreRepertoires, busy: repertoireBusy, error: repertoireError, load: loadRepertoires } =
-    useRepertoirePages(0, Boolean(draft && dataset), color, dataset);
+
 
   useEffect(() => {
     mounted.current = true;
@@ -363,13 +404,11 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
       <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
       {draft && <div>
         <label>Name <input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
-        <label>Repertoire <select value={draft.repertoire} onChange={e=>{setDraft({...draft,repertoire:e.target.value}); if(picker)chooseRouteMoves([]);}}>
-          <option value="">Choose repertoire</option>{repertoires.map(r=><option key={r.id} value={r.id}>{r.example_line}</option>)}
-        </select></label>
-        {(moreRepertoires || repertoireError) && <button disabled={repertoireBusy} onClick={()=>loadRepertoires(moreRepertoires)}>Load repertoires</button>}
+        <RepertoireChoices key={JSON.stringify([dataset,draft.color])} dataset={dataset} color={draft.color}
+          value={draft.repertoire} disclosureBasis={picker ? disclosureBasis : null} onChange={repertoire=>{setDraft({...draft,repertoire}); if(picker)chooseRouteMoves([]);}}/>
         {picker ? <>
           <RoutePicker dataset={dataset} draft={draft} moves={routeMoves} onMoves={chooseRouteMoves}
-            onBasis={setRouteBasis} refresh={routeRefresh} onManual={()=>{setPicker(false);setText("");setRouteBasis(null);}}/>
+            onBasis={(basis,disclosure)=>{ setRouteBasis(basis); if(disclosure)setDisclosureBasis(disclosure); }} refresh={routeRefresh} onManual={()=>{setPicker(false);setText("");setRouteBasis(null);}}/>
           <button disabled={!routeBasis || !draft.name.trim() || !routeMoves.length || busy || Boolean(pending)}
             onClick={()=>send({kind:"save_line",route_basis:routeBasis,line:{...draft,moves:routeMoves}})}>Save as Spar line</button>
         </> : <>

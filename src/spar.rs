@@ -784,7 +784,28 @@ mod tests {
                 crate::tactic_capture::bind_solution(&tx, &puzzle)?;
                 crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
                 tx.commit()?;
-                assert!(!crate::study_disclosure::withheld_opening_positions(&db)?.is_empty());
+                let secret = "protected reply sentinel";
+                db.execute("UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id=?2 AND color=?3",
+                    (secret, &book, color))?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&db)?;
+                assert!(!withheld.is_empty());
+                for query in [
+                    json!({"dataset":dataset,"choice_color":color,"moves":[]}),
+                    json!({"dataset":dataset,"book":{"id":book,"color":color},"moves":["e2e4"]}),
+                ] {
+                    let page = |positions: &[String]| -> Result<Value> {
+                        Ok(serde_json::to_value(crate::opening_browser::read(&db,
+                            serde_json::from_value(query.clone())?, positions, &|| false)?)?)
+                    };
+                    assert!(page(&[])?.to_string().contains(secret));
+                    let protected = page(&withheld)?;
+                    assert!(!protected.to_string().contains(secret));
+                    if query.get("book").is_some() {
+                        assert_eq!(protected["books"][0]["matched"], 1);
+                        assert_eq!(protected["books"][0]["next"], json!([]));
+                        assert_eq!(protected["replies_withheld"], true);
+                    }
+                }
                 let mut stale = save.clone();
                 stale.request = "stale-protected".into();
                 if let Action::SaveLine { line } = &mut stale.action { line.id = "protected".into(); }

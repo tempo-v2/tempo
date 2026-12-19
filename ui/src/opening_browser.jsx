@@ -295,10 +295,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
   const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
   const catalogCache = useRef({ dataset, choices: new Map() });
-  if (catalogCache.current.dataset !== dataset) catalogCache.current = { dataset, choices: new Map() };
+  const basis = current?.disclosure_basis;
+  if (catalogCache.current.dataset !== dataset || catalogCache.current.basis !== basis) {
+    catalogCache.current = { dataset, basis, choices: new Map() };
+  }
   const catalogChoices = catalogCache.current.choices;
   if (dataset && activeDataset === dataset && selected && !catalogChoices.has(repertoireKey(selected))) {
-    catalogChoices.set(repertoireKey(selected), selected);
+    catalogChoices.set(repertoireKey(selected), address(selected));
   }
   for (const group of groups) catalogChoices.set(repertoireKey(group.repertoire), group.repertoire);
   const selectedName = selected ? catalogChoices.get(repertoireKey(selected))?.example_line : null;
@@ -346,7 +349,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   useEffect(() => {
     if (!dataset) return;
     const retainedSession = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, dataset })); }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, selected: address(retainedSession.selected), dataset })); }
     catch { /* The current session is still usable without browser storage. */ }
   }, [session, dataset]);
 
@@ -500,7 +503,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
-        {onSparLine && dataset && selected && chosen?.spar_basis && !replyWithheld &&
+        {onSparLine && dataset && selected && chosen?.spar_basis &&
           shown.length > 0 && shown.length <= 64 && matched >= shown.length &&
           shown.every((move,index)=>move===queryMoves[index]) &&
           <button type="button" onClick={()=>onSparLine({dataset,repertoire:selected.id,color:selected.color,moves:shown})}>Save as Spar line</button>}

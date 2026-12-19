@@ -24,6 +24,7 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
   const calls = [];
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
+  let protectedChoices = false;
   let remountCase = false;
   let heldMove = null;
   let heldFinish = null;
@@ -47,6 +48,11 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
       const body = options.body && JSON.parse(options.body);
       calls.push({path:url.pathname,body});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
+      if (url.pathname === "/api/openings/browse") {
+        assert.equal(body.choice_color, "white");
+        return Response.json({kind:"page", disclosure_basis:protectedChoices ? "blind" : "open",
+          books:[{repertoire:{id:"fixture", color:"white", example_line:protectedChoices ? "Repertoire" : "public name sentinel"}}]});
+      }
       if (url.pathname === "/api/spar/report") {
         await report.promise;
         return Response.json({game:"saved",revision:2,learner:{status:"unknown"},opponent:{status:"unknown"},
@@ -141,6 +147,16 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
   });
   try {
     await act(async()=>root.render(createElement(mod.exports.Spar)));
+    await click("Choose repertoire line");
+    assert.ok(document.body.textContent.includes("public name sentinel"));
+    Object.defineProperty(document, "hidden", {value:true, configurable:true});
+    await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(!document.body.textContent.includes("public name sentinel"));
+    protectedChoices = true;
+    Object.defineProperty(document, "hidden", {value:false, configurable:true});
+    await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(!document.body.textContent.includes("public name sentinel"));
+    await click("Cancel");
     await click("King pawn · Resume");
     const board = document.querySelector('[aria-label="Interactive chessboard"]');
     assert.ok(board);

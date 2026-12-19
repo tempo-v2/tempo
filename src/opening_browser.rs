@@ -9,6 +9,7 @@ use crate::{catalog, chess, db, optional_read::Unavailable};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     dataset: String,
+    choice_color: Option<String>,
     moves: Vec<String>,
     book: Option<Address>,
     after: Option<Address>,
@@ -250,6 +251,13 @@ fn lines(
     Ok((result, Some(LineCursor { path: tail_path, id: tail_id, revision: 0 })))
 }
 
+fn disclosed_label(mut repertoire: catalog::Repertoire, withheld: &[String]) -> catalog::Repertoire {
+    if !withheld.is_empty() {
+        repertoire.example_line = "Repertoire".into();
+    }
+    repertoire
+}
+
 pub(crate) fn read(
     tx: &Connection,
     input: Input,
@@ -277,6 +285,26 @@ pub(crate) fn read(
         && input.disclosure_basis.as_deref() != Some(disclosure_basis.as_str())
     {
         return Ok(View::Changed);
+    }
+    if let Some(color) = &input.choice_color {
+        use pgn_reader::shakmaty::Color;
+        ensure!(input.book.is_none() && input.line_after.is_none() && input.moves.is_empty(),
+            "Invalid repertoire choices");
+        let side = match color.as_str() {
+            "white" => Color::White,
+            "black" => Color::Black,
+            _ => anyhow::bail!("Invalid practice color"),
+        };
+        let after = input.after.map_or_else(String::new, |address| address.id);
+        let choices = catalog::repertoire_page(tx, catalog::RepertoireSelection::LearnerColor {
+            after, color: side,
+        })?;
+        let more_books = choices.len() == 50;
+        let books = choices.into_iter().map(|repertoire| Book {
+            repertoire: disclosed_label(repertoire, withheld), matched: None,
+            next: Vec::new(), lines: Vec::new(), more_lines: None, spar_basis: None,
+        }).collect();
+        return Ok(View::Page { books, more_books, replies_withheld: false, disclosure_basis });
     }
     let start = chess::position("")?;
     let mut route = chess::Route {
@@ -359,7 +387,7 @@ pub(crate) fn read(
             }
         }
         books.push(Book {
-            repertoire,
+            repertoire: disclosed_label(repertoire, withheld),
             matched,
             next,
             lines: examples,

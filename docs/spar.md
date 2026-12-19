@@ -8,7 +8,8 @@ moves and an opaque basis for the current addressed authoring revision and
 Study disclosure snapshot. Application composition rechecks this basis,
 disclosure and exact prefix membership in the Save line transaction before
 Spar writes its line and receipt. The picker and Browse shortcut share the
-same naming and confirmation screen. A changed basis requires a fresh lookup;
+same naming and confirmation screen. A disclosed prefix may end immediately
+before a withheld reply. A changed basis requires a fresh lookup;
 the name and requested prefix remain in the editor, and an unavailable prefix
 is hidden until verified. A previously accepted receipt replays independently
 of current disclosure. Manual authoring remains available for user-supplied
@@ -91,7 +92,12 @@ membership, Learning transition or puzzle publishing is part of Spar.
 ## UI operation scope
 
 The Spar page reads application context, the addressed Spar list and
-replay, and Openings choices while the line editor is visible. The route picker requests only the current addressed prefix through Openings Browse, aborts superseded lookups and clears the disclosed board on visibility loss, then rechecks on return. Durable
+replay, and Openings choices while the line editor is visible. Openings Browse
+returns up to 50 choices for the selected color and binds pagination to the
+current disclosure basis. While Study protects a position, the repertoire
+selector shows a generic label because an authored name can contain the
+answer. The picker requests the current prefix, aborts superseded lookups,
+clears the board and labels on visibility loss, and rechecks them on return. Durable
 learner actions use a dataset-scoped session journal and exact request
 recovery. Opponent delivery is separate from user acceptance. After a
 delivery failure the page rereads the game before retry. Finish remains
