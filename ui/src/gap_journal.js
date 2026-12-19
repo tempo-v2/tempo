@@ -7,7 +7,7 @@ export const journalChanged = predecessor + ".changed";
 export const acknowledgementKey = (storage, kind) => storage + (kind === "save" ? ".saved" : ".applied");
 
 export function withDraftLock(storage, action) {
-  return navigator.locks.request(storage + ".draft", action);
+  return navigator.locks.request(storage + ".draft", { mode: "exclusive" }, action);
 }
 
 export async function claimCommand(storage, kind, command) {
