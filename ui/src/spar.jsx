@@ -221,7 +221,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const [pending, setPending] = useState(null);
   const [recoveryGame, setRecoveryGame] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [opponentBusy, setOpponentBusy] = useState(false);
+  const [opponentStatus, setOpponentStatus] = useState(null);
   const [error, setError] = useState("");
   const [report, setReport] = useState(null);
   const [reportBusy, setReportBusy] = useState(false);
@@ -229,8 +229,6 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const [lineAfter, setLineAfter] = useState("");
   const [gameAfter, setGameAfter] = useState("");
   const timer = useRef(null);
-  const attemptedOpponent = useRef(null);
-  const opponentDelivery = useRef(null);
   const reportDelivery = useRef(null);
   const evidenceDelivery = useRef(null);
   const resumeDelivery = useRef(null);
@@ -258,7 +256,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     return () => {
       mounted.current = false;
       abort.abort();
-      for (const delivery of [listDelivery, resumeDelivery, reportDelivery, opponentDelivery, evidenceDelivery]) delivery.current?.abort();
+      for (const delivery of [listDelivery, resumeDelivery, reportDelivery, evidenceDelivery]) delivery.current?.abort();
     };
   }, []);
   async function refresh() {
@@ -362,53 +360,71 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     }
   }
 
-  async function requestOpponent() {
-    if (opponentDelivery.current || !game || game.result || learnerTurn || document.hidden) return;
+  useEffect(() => {
+    setOpponentStatus(null);
+    if (!dataset || !game || game.result || learnerTurn || pending || busy) return;
     const id = game.id, revision = game.revision;
-    const abort = new AbortController();
-    opponentDelivery.current = abort;
-    setOpponentBusy(true); setError("");
     const command = { kind:"opponent", dataset, request:crypto.randomUUID(), game:id, revision };
-    try {
-      const result = await commandAttempt("spar", command, 12000, abort.signal);
-      if (result?.kind === "opponent_unavailable") {
-        if (view.current.game === id) setError("Maia is busy or unavailable. Retry when ready.");
-        return;
+    let needsReload = false;
+    let delay = 1000;
+    const current = signal => !signal.aborted && !inFlight.current &&
+      view.current.dataset === dataset && view.current.game === id && view.current.revision === revision;
+    const pause = signal => new Promise(resolve => {
+      const timer = setTimeout(finish, delay);
+      function finish() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
       }
-      if (result?.request !== command.request || result.dataset !== dataset || result.id !== id) {
-        throw new Error(result?.kind === "rejected" ? result.error : "Unknown Maia outcome");
-      } else adopt(result);
-    } catch (e) {
-      if (!abort.signal.aborted && view.current.game === id) {
-        setError(e.message);
-        // A delivery timeout may follow an accepted move. Fetch the current
-        // revision before any retry can be admitted.
-        try { adopt(await latest(id, abort.signal),false,true); }
-        catch {
-          if (!abort.signal.aborted && view.current.game === id && view.current.revision === revision) {
-            closeForRecovery(id, "Maia outcome unknown. Refresh the saved game to continue.");
+      signal.addEventListener("abort", finish, {once:true});
+      delay = Math.min(delay * 2, 10000);
+    });
+    return visibleRead(async signal => {
+      while (current(signal) && !document.hidden) {
+        if (needsReload) {
+          // An interrupted delivery may already have committed. Reconcile the
+          // addressed game before another inference, even after phone sleep.
+          try {
+            const next = await latest(id, signal);
+            if (!current(signal)) return;
+            if (next.revision !== revision || next.result || position(next.route).turn() === next.line.color[0]) {
+              adopt(next, false, true);
+              return;
+            }
+            needsReload = false;
+            setOpponentStatus("retrying");
+            await pause(signal);
+          } catch {
+            if (current(signal)) closeForRecovery(id, "Maia outcome unknown. Refresh the saved game to continue.");
+            return;
           }
         }
+        if (!current(signal) || document.hidden) return;
+        setOpponentStatus("waiting"); setError("");
+        needsReload = true;
+        try {
+          const result = await commandAttempt("spar", command, 12000, signal);
+          if (!current(signal)) return;
+          if (result?.kind === "opponent_unavailable") {
+            needsReload = false;
+          } else {
+            if (result?.request !== command.request || result.dataset !== dataset || result.id !== id) {
+              throw new Error(result?.kind === "rejected" ? result.error : "Unknown Maia outcome");
+            }
+            adopt(result);
+            return;
+          }
+        } catch (e) {
+          if (!current(signal)) return;
+          setError(e.message);
+          // Reconcile immediately on uncertain delivery, before waiting to retry.
+          continue;
+        }
+        setOpponentStatus("retrying");
+        await pause(signal);
       }
-    } finally {
-      if (opponentDelivery.current === abort) {
-        opponentDelivery.current = null;
-        if (mounted.current) setOpponentBusy(false);
-      }
-    }
-  }
-  useEffect(() => {
-    const key = game && game.id + ":" + game.revision;
-    if (game && !game.result && !learnerTurn && !pending && !busy && attemptedOpponent.current !== key) {
-      attemptedOpponent.current = key;
-      void requestOpponent();
-    }
-  }, [game?.id, game?.revision, pending, busy, learnerTurn]);
-  useEffect(() => () => {
-    opponentDelivery.current?.abort();
-    opponentDelivery.current = null;
-    setOpponentBusy(false);
-  }, [game?.id]);
+    }, undefined, {refreshOnReturn:true});
+  }, [dataset, game?.id, game?.revision, game?.result, pending, busy, learnerTurn]);
 
   async function resume(id) {
     if (inFlight.current || pending) return;
@@ -419,7 +435,6 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
       setError("");
       const next = await latest(id, abort.signal);
       if (abort.signal.aborted) return;
-      attemptedOpponent.current = null;
       adopt(next, true, true);
     } catch (e) {
       if (!abort.signal.aborted) setError(e.message);
@@ -509,10 +524,9 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     </>}
     {game && <>
       <h2>{game.line.name}</h2>
-      <p>{game.result ?? (learnerTurn ? "Your move" : opponentBusy ? "Waiting for Maia…" : "Maia's move")} · {game.free ? "Free play" : "Named line"}</p>
+      <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")} · {game.free ? "Free play" : "Named line"}</p>
       <ChessBoard game={board} identity={game.id} orientation={game.line.color} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/>
       {!game.result && <>
-        {!learnerTurn && !opponentBusy && !busy && !pending && <button onClick={requestOpponent}>Retry Maia</button>}
         {learnerTurn && game.draw_claim && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"claim_draw",game:game.id,revision:game.revision})}>Claim draw</button>}
         <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"finish",game:game.id,revision:game.revision,resign:false})}>End early for review</button>
         <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"finish",game:game.id,revision:game.revision,resign:true})}>Resign</button>

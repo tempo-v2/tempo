@@ -104,7 +104,15 @@ prefix, aborts superseded lookups, clears the board on visibility loss, and
 rechecks it on return. A withheld continuation remains protected. Durable
 learner actions use a dataset-scoped session journal and exact request
 recovery. Opponent delivery is separate from user acceptance. After a
-delivery failure the page rereads the game before retry. Finish remains
+delivery failure the page rereads the game before retry. For a visible active
+opponent turn, the browser retries automatically after 1, 2, 4, 8 and then
+10 seconds per unavailable outcome. It retains one exact command identity
+for each continuous retry loop scoped to the dataset/game/revision, and at
+most one delivery and one retry timer. A
+hidden page pauses new work; interrupted delivery is reconciled on return.
+A changed revision, completed game, pending learner command, or leaving the
+game cancels the loop. If an uncertain outcome cannot be reconciled, the
+stale board closes until the saved game is refreshed. Finish remains
 available during model work. The game ID/revision fence applies to late
 responses. The replay analysis panel mounts only after a game is complete
 or ended early and the user opens a position. No analysis result or source
