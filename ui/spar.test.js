@@ -49,8 +49,10 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
       calls.push({path:url.pathname,body});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
       if (url.pathname === "/api/openings/browse") {
-        if (body.book) return Response.json({kind:"page", disclosure_basis:"open",
-          books:[{matched:0, next:[], spar_basis:"source"}]});
+        if (body.book) {
+          assert.equal(body.projection, "prefix");
+          return Response.json({kind:"prefix", disclosure_basis:"open", matched:body.moves.length, next:body.moves.length ? [] : ["e2e4"], spar_basis:"source"});
+        }
         assert.equal(body.choice_color, "white");
         return Response.json({kind:"page", disclosure_basis:protectedChoices ? "blind" : "open",
           books:[{repertoire:{id:"fixture", color:"white", example_line:protectedChoices ? "Repertoire" : "public name sentinel"}}]});
@@ -154,7 +156,9 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
     const choices = document.querySelector('option[value="fixture"]').parentNode;
     Object.defineProperty(choices, "value", {value:"fixture", configurable:true});
     await act(async()=>choices.dispatchEvent(new window.Event("change",{bubbles:true})));
-    assert.ok(calls.some(call=>call.body?.book?.id==="fixture"));
+    await click("e4");
+    assert.ok(calls.some(call=>call.body?.projection==="prefix" && call.body.book.id==="fixture" && call.body.moves.join(" ")==="e2e4"));
+    assert.ok(document.body.textContent.includes("e4"));
     await click("Cancel");
     await click("Choose repertoire line");
     Object.defineProperty(document, "hidden", {value:true, configurable:true});

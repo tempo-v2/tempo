@@ -76,10 +76,10 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
       onBasis(null);
       try {
         const reply = await disposableAttempt("openings/browse", {
-          dataset, moves, book: {id:draft.repertoire,color:draft.color}
+          dataset, projection:"prefix", moves, book: {id:draft.repertoire,color:draft.color}
         }, signal, 2000);
         if (signal.aborted) return;
-        const book = reply.kind === "page" && reply.books?.[0];
+        const book = reply.kind === "prefix" && reply;
         if (!book || book.matched !== moves.length || !book.spar_basis) {
           setPage({key, error:"Saved route changed or is unavailable. Go back or refresh."});
           return;

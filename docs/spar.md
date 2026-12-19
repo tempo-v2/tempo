@@ -5,7 +5,9 @@ by the user and associated with a repertoire of the selected learner color.
 A named line can be entered manually or saved from a disclosed standard-start
 repertoire prefix. Both sources use Save line. Openings supplies legal next
 moves and an opaque basis for the current addressed authoring revision and
-Study disclosure snapshot. Application composition rechecks this basis,
+Study disclosure snapshot. The picker requests the prefix projection, which reads
+indexed membership and legal continuations without loading example routes or labels.
+Application composition rechecks this basis,
 disclosure and exact prefix membership in the Save line transaction before
 Spar writes its line and receipt. The picker and Browse shortcut share the
 same naming and confirmation screen. A disclosed prefix may end immediately
