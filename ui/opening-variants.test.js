@@ -140,6 +140,10 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.equal(observing.pending, null);
     assert.match(observing.notice, /Saved/);
     assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, expected], [true, expected]]);
+    const acceptedJournal = JSON.parse(values.get("tempo-lean-variant-save-v1:dataset-1.accepted"));
+    const { draftDigest, ...acceptedReceipt } = acceptedJournal;
+    assert.match(draftDigest, /^[0-9a-f]{64}$/);
+    assert.deepEqual(acceptedReceipt, expected);
     assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);
 

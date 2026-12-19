@@ -110,7 +110,8 @@ export function useVariantSave(onSaved) {
       if (command && command !== observed.current) {
         observed.current = command;
         setFailure(null);
-        callback.current(next.saved);
+        const { draftDigest: _draftDigest, ...outcome } = next.saved;
+        callback.current(outcome);
       }
     }
     const syncStorage = event => {
