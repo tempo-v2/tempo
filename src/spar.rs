@@ -806,6 +806,29 @@ mod tests {
                         assert_eq!(protected["replies_withheld"], true);
                     }
                 }
+                let picker = serde_json::from_value(json!({
+                    "dataset": dataset, "projection": "prefix",
+                    "book": {"id": book, "color": color}, "moves": ["e2e4"],
+                }))?;
+                let current = serde_json::to_value(crate::opening_browser::read(
+                    &db, picker, &withheld, &|| false,
+                )?)?;
+                let mut extension = save.clone();
+                extension.route_basis = Some(current["spar_basis"].as_str().unwrap().into());
+                extension.request = "current-protected-extension".into();
+                if let Action::SaveLine { line } = &mut extension.action {
+                    line.id = "protected-extension".into();
+                }
+                let mut endpoint = extension.clone();
+                endpoint.request = "current-public-endpoint".into();
+                if let Action::SaveLine { line } = &mut endpoint.action {
+                    line.id = "public-endpoint".into();
+                    line.moves.truncate(1);
+                }
+                assert_eq!(apply(&mut db, endpoint, None)?["moves"], json!(["e2e4"]));
+                assert!(apply(&mut db, extension.clone(), None).is_err(), "withheld extension accepted");
+                assert!(receipt(&db, &extension)?.is_none());
+                assert!(line(&db, "protected-extension").is_err());
                 let mut stale = save.clone();
                 stale.request = "stale-protected".into();
                 if let Action::SaveLine { line } = &mut stale.action { line.id = "protected".into(); }
