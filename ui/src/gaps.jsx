@@ -7,6 +7,7 @@ import { play, position } from "./board.jsx";
 import {
   matchesVariantReceipt, sameAddress, VariantEditor, VariantPicker, VariantReplacements, useVariantChoices, useVariantSave,
 } from "./opening_variants.jsx";
+import { analysisBranchesPgn } from "./analysis_pgn.js";
 import { GapAnalysisWorkspace } from "./gap_analysis.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
@@ -360,6 +361,7 @@ function DatasetGaps({
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
   const [checkedGap, setCheckedGap] = useState(null);
+  const [staleDraft, setStaleDraft] = useState(null);
   const [inspectionRetry, setInspectionRetry] = useState(0);
   const [fastReport, setFastReport] = useState(null);
   const [preparedReport, setPreparedReport] = useState(null);
@@ -441,6 +443,7 @@ function DatasetGaps({
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
   const needsInspection = Boolean(candidateGap && (report?.stale || fastReport === requestedReport) && !pendingSave &&
     !settledGap(draft, requestedReport, gapIndex));
+  const retainedStaleDraft = staleDraft?.evidence === currentEvidence && report ? staleDraft : null;
   const gap = !needsInspection || checkedGap === currentEvidence ? candidateGap : null;
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
@@ -577,7 +580,7 @@ function DatasetGaps({
     });
   }, [dataset, reload, requestedReport, reportView, gapIndex, needsGapPage, disclosureBasis]);
   useEffect(() => {
-    if (!needsInspection || checkedGap === currentEvidence) return;
+    if (!needsInspection || checkedGap === currentEvidence || retainedStaleDraft) return;
     return visibleRead(async signal => {
       const generation = reportGeneration.current;
       const owns = () => !signal.aborted && generation === reportGeneration.current &&
@@ -592,8 +595,17 @@ function DatasetGaps({
         if (result.status === "withheld" || result.disclosure_basis !== disclosureBasis) {
           rejectReport(result.status === "withheld" ? withheldReportMessage : changedReportMessage);
         } else if (result.status === "stale") {
-          closeRank(report, gapIndex);
-          navigate(navigationDirection.current, report, gapIndex, candidateGap);
+          const address = { kind: "gap", report: requestedReport, gap: gapIndex };
+          const key = JSON.stringify([dataset, requestedReport, disclosureBasis, gapIndex]);
+          const branches = analysisDrafts.get(key)?.branches;
+          const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn : currentDraft().pgn;
+          const retained = pgn?.trim() ? pgn : branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
+          if (retained) {
+            setStaleDraft({ evidence: currentEvidence, pgn: retained, key });
+          } else {
+            closeRank(report, gapIndex);
+            navigate(navigationDirection.current, report, gapIndex, candidateGap);
+          }
         } else if (result.status === "ready") {
           setCheckedGap(currentEvidence);
         } else throw new Error("The selected gap is unavailable.");
@@ -601,7 +613,7 @@ function DatasetGaps({
         if (owns()) setError(failure.message);
       }
     });
-  }, [dataset, currentEvidence, needsInspection, checkedGap, inspectionRetry]);
+  }, [dataset, currentEvidence, needsInspection, checkedGap, inspectionRetry, retainedStaleDraft]);
   const reportId = report?.id;
   useEffect(() => {
     if (!reportId || report.scan.variant) return;
@@ -1105,6 +1117,7 @@ function DatasetGaps({
     setAppendState(null);
     setSelectedGap(null);
     setCheckedGap(null);
+    setStaleDraft(null);
     setFastReport(null);
     setPreparedReport(null);
     setRefreshingScan(false);
@@ -1279,7 +1292,7 @@ function DatasetGaps({
   const gapAddress = { kind: "gap", report: requestedReport, gap: gapIndex };
   const gapInput = sameAddress(gapDraft.input?.address, gapAddress) ? gapDraft.input : null;
   const variantDraftDirty = Boolean(gapInput?.pgn.trim());
-  const boardDraftDirty = variantDraftDirty || Boolean(draft.pgn?.trim());
+  const boardDraftDirty = Boolean(retainedStaleDraft) || variantDraftDirty || Boolean(draft.pgn?.trim());
   const markBoard = onOutside && gap && report.scan.route?.fen === standardStart ? gapPosition(report, gap) : null;
   const markMove = markBoard?.history({ verbose: true }).at(-1);
   const markAction = markMove && markBoard.moveNumber() <= 10 && <button type="button" onClick={() => {
@@ -1301,8 +1314,19 @@ function DatasetGaps({
       <span>Gap {gapIndex + 1} of {report.total} · {report.variant_name ?? reportBook?.example_line ?? "Repertoire"}</span>
       <button type="button" disabled={blockedSelection || boardDraftDirty || (!preparedNavigation && gapIndex + 1 >= report.total)} onClick={() => navigate(1)}>Skip</button>
     </nav>}
-    {activeReview && !gap && !error && <p role="status">Opening the next gap…</p>}
-    {activeReview && !gap && error && <button type="button" disabled={locked} onClick={() => {
+    {activeReview && retainedStaleDraft && <section>
+      <p role="status">This gap is no longer open. Your unsaved draft is retained.</p>
+      <p>Retained draft</p>
+      <pre className="retained-gap-draft">{retainedStaleDraft.pgn}</pre>
+      <button type="button" disabled={locked} onClick={() => {
+        analysisDrafts.delete(retainedStaleDraft.key);
+        setStaleDraft(null);
+        closeRank(report, gapIndex);
+        navigate(navigationDirection.current, report, gapIndex, candidateGap);
+      }}>Discard draft and continue</button>
+    </section>}
+    {activeReview && !gap && !error && !retainedStaleDraft && <p role="status">Opening the next gap…</p>}
+    {activeReview && !gap && error && !retainedStaleDraft && <button type="button" disabled={locked} onClick={() => {
       setError("");
       setInspectionRetry(value => value + 1);
     }}>Retry gap check</button>}

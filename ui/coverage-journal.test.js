@@ -2042,3 +2042,55 @@ for (const linked of [false, true]) test(`scoped Coverage (${linked ? "linked va
     await view.unmount();
   }
 });
+
+for (const linked of [false, true]) test(`scoped Coverage preserves a ${linked ? "linked variant" : "base"} draft when its retained gap closes`, async t => {
+  const pgn = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : { pgn }) })]]);
+  const view = await coverageView(values);
+  const { document, window } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const gaps = [gapPosition, { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+    moves: ["e2e4", "c7c5"], probability: .2 }];
+  let stale = !linked;
+  const inspected = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const value = page(gaps, gaps.length);
+      return Response.json({ ...value, stale, scan: { ...value.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal,
+        status: ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/coverage/variants/italian/white?dataset=B" && linked) return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    if (linked) {
+      await view.click("Paste PGN");
+      const input = document.querySelector(".analysis-pgn textarea");
+      assert.ok(input);
+      await act(async () => { input.value = pgn; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      stale = true;
+      for (const hidden of [true, false]) await act(async () => {
+        view.setHidden(hidden);
+        document.dispatchEvent(new window.Event("visibilitychange"));
+      });
+      await settleAnalysis();
+    }
+    assert.deepEqual(inspected, [0]);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, pgn);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.match(document.body.textContent, /unsaved draft is retained/);
+    await view.click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally { await view.unmount(); }
+});
