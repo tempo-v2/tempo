@@ -43,7 +43,8 @@ read executors and serialized response budget. HTTP command bodies are
 bounded to 16 KiB. Evidence and report requests are bounded to 2 KiB.
 Full routes are bounded by Chess's 1024-ply route limit. At the limit the
 game remains replayable and can be ended early. Retained games, lines,
-receipts and evidence migrate additively at schema 105.
+receipts and evidence migrate additively at schema 105. Schema 106 adds review
+generations and observations without rewriting any retained record.
 
 Maia's already-owned dynamic route operation admits one physical request,
 has an eight-second whole-operation deadline, a 16 KiB response limit,
@@ -86,7 +87,7 @@ ply, canonical position, played move and algorithm version. The UI starts
 at most one optional evidence request after a committed learner move. A
 busy lane drops disposable work and the report can check missing positions.
 The report caps scanning at 128 plies and declares partial results or
-unavailable status. Broader tactics and Stockfish qualification are skipped.
+unavailable status. Legacy exact mate-in-one and repertoire comparison reports remain available independently of the richer review described below.
 The existing Games publication path can create Study work, so Spar retains
 its own games and evidence. No archive import, Study attempt, Queue
 membership, Learning transition or puzzle publishing is part of Spar.
@@ -109,3 +110,116 @@ or ended early and the user opens a position. No analysis result or source
 panel is present during play. Disposable list/replay/report/model deliveries
 are aborted on scope departure. Physical model admission is retained
 until the subprocess exits.
+
+
+## Rich review
+
+A finished or ended-early game can request an explicit review start. The
+separate status read returns saved coverage and highlights from addressed
+observations. The legacy repertoire comparison and exact mate-in-one report
+remain independent. The review job can be offered one already committed ply
+during play; its results are hidden until the game settles. It admits one physical background job, with no queued active-ply work and one
+finished-game wait slot bounded to six seconds. Application composition offers
+work only after the original Spar command acceptance has returned its receipt. The browser can reopen a
+retained finished game, read its last generation and retry a partial generation.
+An exact retry names the generation to prevent duplicate starts. A process
+restart interrupts a pending generation and the next explicit start continues
+from the saved observations. Active-game observations fence against the exact
+committed position and move; finished review writes also fence game revision,
+generation, process and dataset. A completed observation survives a failed
+recheck of an optional section. No review job scans the archive at startup.
+
+The zero-based first eligible evaluation ply is max(8, first unscripted ply).
+Ply 8 is White's fifth move; a named line of length 9 ends immediately before
+Black's fifth move (ply 9). A deviation at ply 11 sets the cutoff to ply 11.
+An earlier deviation leaves the fifth-move cutoff in place. Short games may
+have no eligible moves. Exact short-mate and ordinary material checks still
+inspect learner positions before the evaluation cutoff.
+
+Stockfish's companion compares every legal root from one common completed
+MultiPV frame, using one thread, 16 MiB hash and the existing quick profile,
+depth 6–12. The input is the exact reversible history since the last
+irreversible move and the committed position. The companion verifies the
+history reaches that position. Its existing 1 KiB request and 64 KiB response
+bounds apply, and an oversized history returns unavailable. The root frame
+must include the played move, every legal root exactly once, a compatible
+engine identity/depth and a legal best-root move. Quick evidence may contain
+only the root. The optional illustrative continuation for up to six significant
+moments uses a separate exact depth-14 restricted search with the same engine
+identity; its depth and coverage are distinct from the original comparison. Scores are
+White-relative on the wire and compared from the mover's perspective. A
+100 CP local loss or worse typed mate outcome qualifies as a turning point;
+this starts above Tempo's existing 30 CP equivalence band and selects sizeable
+local losses. A change in distance to the same forced mate is not treated as a
+centipawn loss. A conversion label requires an adjacent Maia loss and a learner
+move within 30 CP of the locally best score with at least 150 CP advantage,
+under the same engine identity and completed depth. This is local evaluation
+evidence, with no claim about the cause of the mistake. Adjacent same-mover
+losses within two plies collapse to a highlighted episode. The report selects
+at most six highlights and keeps the full game replayable.
+
+Chess detects exact shortest mate-in-one and mate-in-two roots using the
+existing all-defense puzzle proof. Confirmed material findings reuse the
+ordinary clean capture, fork, pin, skewer and discovery candidates and the
+shared Games material selection and final legal safety checks. The relevant
+material proof receives all legal roots scored independently at exact depth
+14 using the same history and engine identity. Each root result checkpoints
+the addressed material frame. A change of engine identity discards the
+incomplete frame. The report confirms a material miss only when the
+complete restricted comparison and applicable legal proof settle. It retains
+the engine identity, full frame, proved route, forced plies, accepted endings and roots, payoff gain and clean flag, motif arrows, and detector and qualification revisions.
+The separate exchange-history qualification family is unsupported here and
+reported as such. Exact mate proof takes precedence over material. One
+highlight can contain evaluation and tactical proof; the mate-in-one record
+and new shortest-mate evidence share the same replay address.
+
+The initial scan inspects up to 128 game plies. Its 180-second deadline starts
+before slot admission. It admits one engine request at a time and waits
+100 ms between requests. Each
+quick engine search has a 1.5-second deadline; each restricted root search
+has a five-second deadline. The three-candidate-per-generation qualification
+budget prioritizes the least recently attempted candidates, then the largest observed losses, and does not claim
+complete material coverage when work remains. Proof deadlines begin before dispatch. The single admitted job owns one proof thread at a time, checks the absolute deadline at thread entry, and retains its slot through the thread’s return. The existing Stockfish companion retains physical search
+admission through cleanup. Manual analysis can preempt report dispatch
+through the existing explicit reservation. The client waits for cancellation acknowledgment until its request deadline. After that deadline the companion still owns its physical search permit until cleanup finishes; an intervening foreground request can receive Busy.
+Each observation or terminal marker uses an addressed background writer
+transaction, the normal two-second admission bound and 250 ms transaction
+work deadline. Each read, queue admission, and write uses the earlier of its
+local limit and the remaining job budget. The last three seconds are reserved
+for recording terminal status. If finalization expires, the pending generation
+reads as interrupted once physical work exits. An unavailable dependency or
+interrupted run permits retry. Settled coverage of the first 128 plies of a
+longer game reports capped. The UI displays this limit and omits the retry
+action. A cold mount reads the saved review before considering admission.
+
+Review has no game archive intake, publication, Queue or Learning operation.
+Reads are limited to the dataset, addressed Spar game, existing run and
+bounded observation rows. Writes are limited to the addressed generation and
+one observation at a time. Stockfish and Chess proof work occur outside the
+write transaction. The report status and replay remain available if the
+companion or material proof is unavailable.
+
+
+Native sample on Mac15,12 (arm64, eight logical CPUs, 24 GiB memory) using
+Stockfish 19: the 18-root Black-to-move promotion sample completed at depth 10
+in 484 ms, and its full depth-14 restricted-root comparison took 6,629 ms.
+The 12-root White-to-move capture sample completed at depth 12 in 408 ms,
+and full restricted comparison took 4,089 ms. The played promotion was
+best-scored under both frames. The missed rook capture lost 454 CP in the quick
+frame and 442 CP in the stronger restricted comparison. Both classifications
+agreed at the initial 100 CP threshold in these two samples. This small
+sample cannot establish the shallow scan's false-negative rate.
+
+In a second native load sample on the same host, both candidate worker
+and native Maia fixture tests executed on disposable profiles. The two
+complete quick frames (18 roots at depth 10, 12 at depth 12) took 480 and
+477 ms; individual depth-14 restricted-root comparisons for all those
+roots took 7.800 and 4.746 s. The native Spar opponent command took 0.207 s
+with that engine workload, versus 0.126 s in its earlier standalone sample.
+The registered schema-105 predecessor was probed only through its read-only
+Study GET: 12 baseline requests all returned 200 (median 1.9 ms, max 36.7 ms);
+24 while the disposable Stockfish and Maia tests ran all returned 200
+(median 2.1 ms, max 6.9 ms). The ordinary local boundary suite was also active.
+This is a host observation, not a guarantee or a live acceptance/grade test.
+The separate disposable mounted Study regression compares actual issuance and
+durable grade effects while the Spar and report lanes are held.

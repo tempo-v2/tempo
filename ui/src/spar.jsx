@@ -110,6 +110,114 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
   </>;
 }
 
+function scoreLabel(score) {
+  if (!score) return "Unavailable";
+  if (score.kind === "mate") return `Mate for ${score.winner} in ${score.moves}`;
+  return `${score.white > 0 ? "+" : ""}${(score.white / 100).toFixed(2)}`;
+}
+
+function GameReview({ dataset, game, onReplay, exactMates }) {
+  const [review, setReview] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const retry = useRef(null);
+  useEffect(() => visibleRead(async signal => {
+    const address = {dataset, game:game.id};
+    const pause = () => new Promise(resolve=>{
+      const timer=setTimeout(finish,1000);
+      function finish(){clearTimeout(timer);signal.removeEventListener("abort",finish);resolve();}
+      signal.addEventListener("abort",finish,{once:true});
+    });
+    try {
+      const load = async () => {
+        const value = await readView("spar/review?"+new URLSearchParams(address),signal,3000);
+        if(signal.aborted || value.game!==game.id || value.revision!==game.revision)return null;
+        return value;
+      };
+      if (attempt===0) {
+        const saved=await load().catch(()=>null);
+        if(signal.aborted)return;
+        if(saved) {
+          setReview(saved);
+          if(!["not_started","pending"].includes(saved.status))return;
+        }
+      }
+      let admission;
+      for (let attempt=0; attempt<4 && !signal.aborted; attempt++) {
+        const reply = await commandAttempt("spar/review", {...address,
+          ...(retry.current > 0 && {retry_generation:retry.current})},5000,signal).catch(()=>({status:"unavailable"}));
+        if(signal.aborted)return;
+        admission=reply.status;
+        if(Number.isInteger(reply.generation))setReview(previous=>({...previous,status:reply.status,generation:reply.generation}));
+        retry.current=null;
+        do {
+          const value=await load();
+          if(!value)return;
+          setReview({...value,admission});
+          if(value.status==="pending"){await pause();continue;}
+          if(admission==="busy" && value.status==="not_started"){await pause();break;}
+          return;
+        } while(!signal.aborted);
+      }
+    } catch {
+      if(!signal.aborted)setReview(previous=>({...previous,status:"failed"}));
+    }
+  }, undefined, {refreshOnReturn:true}), [dataset,game.id,game.revision,attempt]);
+  const status = review?.status;
+  const moments = review?.moments ?? [];
+  const grouped = new Map(moments.map(moment=>[moment.ply,moment]));
+  const additionalMates=[];
+  for (const mate of exactMates ?? []) {
+    const proof={status:"complete",distance:1,missed:true,routes:mate.solutions.map(move=>[move])};
+    if (grouped.has(mate.ply)) grouped.set(mate.ply,{...grouped.get(mate.ply),mate:proof});
+    else if(grouped.size<6)grouped.set(mate.ply,{ply:mate.ply,learner:true,played:mate.played,mate:proof});
+    else additionalMates.push(mate);
+  }
+  const san = (ply, movement) => {
+    const board = position(game.route,ply);
+    return board.moves({verbose:true}).find(move=>move.lan===movement)?.san ?? movement;
+  };
+  return <section aria-label="Game review">
+    <h3>Key moments</h3>
+    {!review || status==="pending" ? <p role="status">Preparing report… {review?.processed ?? 0} / {review?.total ?? game.route.moves.length}</p> : null}
+    {review?.evaluation && <>
+      <p>Stockfish · {review.evaluation.checked} / {review.evaluation.eligible} eligible moves checked
+        {review.evaluation.eligible===0 ? " · No eligible moves" : ` · ${review.evaluation.status}`}</p>
+      <p>Short mates · {review.short_mates.checked} / {review.short_mates.eligible} learner moves checked · {review.short_mates.status}</p>
+      <p>Captures, forks, pins, skewers and discoveries · {review.material_tactics.checked} / {review.material_tactics.eligible} learner moves checked · {review.material_tactics.status}</p>
+      {review.material_tactics.pending_roots_expected>0 && <p>Pending restricted roots · {review.material_tactics.pending_roots_checked} / {review.material_tactics.pending_roots_expected}</p>}
+      <p>Exchange qualification unavailable.</p>
+      {Object.entries(review.evaluation.failures??{}).map(([reason,count])=><p key={reason}>{count} evaluation {reason.replaceAll("_"," ")}</p>)}
+      {Object.entries(review.material_tactics.failures??{}).map(([reason,count])=><p key={reason}>{count} tactics {reason.replaceAll("_"," ")}</p>)}
+    </>}
+    {status && !["pending","complete","capped"].includes(status) && <>
+      <p role="status">{review.admission==="busy" ? "Analysis is busy." : "Analysis is incomplete."}</p>
+      <button onClick={()=>{retry.current=review.generation??null;setAttempt(n=>n+1);}}>Retry analysis</button>
+    </>}
+    {status==="capped" && <p>Scan limit reached · first {review.total} of {review.game_plies} plies reviewed.</p>}
+    {status==="complete" && !grouped.size && <p>No qualifying moments in this scan.</p>}
+    {["Your missed opportunities","Maia’s mistakes","Opportunities you converted"].map((label,index)=>{
+      const rows = [...grouped.values()].filter(moment=>index===2 ? moment.converted : !moment.converted && moment.learner===(index===0)).sort((a,b)=>a.ply-b.ply);
+      return rows.length ? <div key={label}><h4>{label}</h4>{rows.map(moment=><article key={moment.ply}>
+        <p>{Math.floor(moment.ply/2)+1}{moment.ply%2 ? "…" : "."} {san(moment.ply,moment.played)}
+          {moment.mate?.missed && ` · Missed mate in ${moment.mate.distance}`}{moment.material?.finding && ` · ${moment.material.finding.motif}`}</p>
+        {(moment.evaluation?.significant || moment.converted) && <p>{moment.converted ? "Best-scored move" : "Stronger alternative"} {san(moment.ply,moment.evaluation.best.first_move)} · {scoreLabel(moment.evaluation.played.score)} → {scoreLabel(moment.evaluation.best.score)}
+          {" · "}{moment.evaluation.engine} depth {moment.evaluation.depth}, all legal roots</p>}
+        {moment.evaluation?.significant && !moment.evaluation?.continuation_depth && <p>Restricted continuation unavailable. {moment.evaluation.continuation?.length===1 ? "Quick evaluation supplies the first move only." : "Quick evaluation line available."}</p>}
+        {moment.evaluation?.continuation_depth && <p>Illustrative continuation · depth {moment.evaluation.continuation_depth}, restricted alternative</p>}
+        {moment.material?.finding && <p>Qualified alternatives {moment.material.finding.answers.map(move=>san(moment.ply,move)).join(", ")}
+          {" · "}{moment.material.engine} depth {moment.material.finding.qualification_depth}, restricted-root comparison</p>}
+        {moment.mate?.missed && <p>Qualified alternatives {moment.mate.routes.map(route=>san(moment.ply,route[0])).join(", ")}</p>}
+        <button onClick={()=>onReplay(moment.ply)}>Review position</button>
+        {(moment.material?.finding?.moves || moment.mate?.routes?.[0] || moment.evaluation?.illustration || moment.evaluation?.continuation)?.length>0 &&
+          <button onClick={()=>onReplay(moment.ply,moment.material?.finding?.moves ?? moment.mate?.routes?.[0] ?? moment.evaluation?.illustration ?? moment.evaluation?.continuation)}>Review continuation</button>}
+      </article>)}</div>:null;
+    })}
+    {additionalMates.length>0&&<details><summary>{additionalMates.length} more exact mate-in-one misses</summary>
+      {additionalMates.map(mate=><p key={mate.ply}>Move {Math.floor(mate.ply/2)+1} · {san(mate.ply,mate.played)} <button onClick={()=>onReplay(mate.ply)}>Review position</button></p>)}
+    </details>}
+  </section>;
+}
+
 export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const [dataset, setDataset] = useState(null);
   const [color, setColor] = useState("white");
@@ -138,6 +246,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const [selected, setSelected] = useState("");
   const [game, setGame] = useState(null);
   const [ply, setPly] = useState(null);
+  const [reviewRoute, setReviewRoute] = useState(null);
   const [pending, setPending] = useState(null);
   const [recoveryGame, setRecoveryGame] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -163,7 +272,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const journal = dataset && "tempo-spar-command:" + dataset;
   const visibleLines = catalog.lines.filter(line=>line.color===color);
   const selectedLine = visibleLines.find(line=>line.id===selected);
-  const route = game?.route ?? { fen: "", moves: [] };
+  const route = reviewRoute ?? game?.route ?? { fen: "", moves: [] };
   const board = position(route, ply ?? route.moves.length);
   const learnerTurn = game && !game.result && board.turn() === game.line.color[0];
   const canMove = learnerTurn && !busy && !pending && ply === null;
@@ -220,11 +329,11 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
         ? {id:next.id,revision:next.revision} : null;
     }
     setGame(prior => allowNew || (prior?.id === next.id && prior.revision <= next.revision) ? next : prior);
-    if (allowNew) { setPly(null); setRecoveryGame(null); }
+    if (allowNew) { setPly(null); setReviewRoute(null); setRecoveryGame(null); }
   }
   function closeForRecovery(id, message) {
     if (!mounted.current) return;
-    setGame(null); setPly(null); setRecoveryGame(id); setError(message);
+    setGame(null); setPly(null); setReviewRoute(null); setRecoveryGame(id); setError(message);
   }
   async function latest(id, signal) {
     const next = await readView(query(dataset, color, { game:id }), signal);
@@ -383,7 +492,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   function finding(label, value) {
     if (!value) return null;
     const status = {unknown:"Unknown",no_departure:"No identified departure",departure:"Different from saved learner reply",no_saved_continuation:"No saved continuation"}[value.status] ?? value.status;
-    return <p>{label} · {status} {value.ply !== undefined && <button onClick={()=>{ setPly(value.ply); setAnalysisOpen(true); }}>Review ply {value.ply+1}</button>}</p>;
+    return <p>{label} · {status} {value.ply !== undefined && <button onClick={()=>{ setReviewRoute(null); setPly(value.ply); setAnalysisOpen(true); }}>Review ply {value.ply+1}</button>}</p>;
   }
   return <section>
     <h1>Spar</h1>
@@ -440,23 +549,28 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
       </>}
       {game.result && <>
         <h3>Replay</h3>
+        {reviewRoute && <button onClick={()=>{setReviewRoute(null);setPly(null);}}>Return to game replay</button>}
         <button onClick={()=>setPly(Math.max(0,(ply??route.moves.length)-1))}>Previous</button>
         <span> {ply??route.moves.length} / {route.moves.length} </span>
         <button onClick={()=>setPly(Math.min(route.moves.length,(ply??route.moves.length)+1))}>Next</button>
         <button onClick={()=>setAnalysisOpen(value=>!value)}>{analysisOpen?"Close analysis":"Analyze position"}</button>
         {analysisOpen && <PositionAnalysis dataset={dataset} game={board} route={{...route,moves:route.moves.slice(0,ply??route.moves.length)}}/>}
-        <p>Named-line departure {game.departure===null ? "None" : <button onClick={()=>{setPly(game.departure);setAnalysisOpen(true);}}>Review ply {game.departure+1}</button>}</p>
+        <p>Named-line departure {game.departure===null ? "None" : <button onClick={()=>{setReviewRoute(null);setPly(game.departure);setAnalysisOpen(true);}}>Review ply {game.departure+1}</button>}</p>
         {reportBusy && <p role="status">Preparing report…</p>}
         {report?.failed && <><p>Report unavailable.</p><button onClick={prepareReport}>Retry report</button></>}
+        <GameReview key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}
+          onReplay={(ply,continuation)=>{
+            setReviewRoute(continuation?{...game.route,moves:[...game.route.moves.slice(0,ply),...continuation]}:null);
+            setPly(ply);setAnalysisOpen(true);
+          }}/>
         {report && !report.failed && <>
           {finding("Learner repertoire",report.learner)}
           {finding("Opponent continuation",report.opponent)}
           <p>Mate-in-one check · {report.tactics.status === "complete" ? "Complete" : "Partial"}</p>
-          {report.tactics.missed.map(f=><p key={f.ply}>Missed mate in one <button onClick={()=>{setPly(f.ply);setAnalysisOpen(true);}}>Review ply {f.ply+1}</button></p>)}
-          <p>Other tactic checks skipped.</p>
+
         </>}
       </>}
-      <button disabled={busy || Boolean(pending)} onClick={()=>{setGame(null);setPly(null);void refresh();}}>Saved games</button>
+      <button disabled={busy || Boolean(pending)} onClick={()=>{setGame(null);setPly(null);setReviewRoute(null);void refresh();}}>Saved games</button>
     </>}
   </section>;
 }

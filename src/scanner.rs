@@ -470,17 +470,7 @@ fn scan_simple_material(
 ) -> Result<()> {
     for_positions(decisions, deadline, emit, |decision| {
         let board = &decision.board;
-        let captures = board.legal_moves().into_iter()
-            .filter(|&movement| {
-                chess::clean_piece_capture(board, movement)
-                    && !board.clone().play(movement).expect("legal capture").is_stalemate()
-            })
-            .map(chess::uci).collect::<Vec<_>>();
-        let forks = chess::forks::roots(board, deadline)?;
-        let mut lines = Vec::new();
-        for family in [Family::Pin, Family::Skewer, Family::Discovery] {
-            lines.extend(line_tactics::roots(board, family, deadline)?);
-        }
+        let chess::MaterialCandidates { captures, forks, lines } = chess::material_candidates(board, deadline)?;
         let exchange = history.as_mut()
             .map(|history| exchange_candidates(decision, &captures, history, deadline))
             .transpose()?.flatten();
