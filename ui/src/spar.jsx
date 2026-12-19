@@ -134,6 +134,7 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
           ...(retry.current !== null && {retry_generation:retry.current})},5000,signal);
         if(signal.aborted)return;
         admission=reply.status;
+        if(Number.isInteger(reply.generation))setReview(previous=>({...previous,status:reply.status,generation:reply.generation}));
         retry.current=null;
         do {
           const value=await readView("spar/review?"+new URLSearchParams(address),signal,3000);
@@ -145,7 +146,7 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
         } while(!signal.aborted);
       }
     } catch {
-      if(!signal.aborted)setReview({status:"failed"});
+      if(!signal.aborted)setReview(previous=>({...previous,status:"failed"}));
     }
   }, undefined, {refreshOnReturn:true}), [dataset,game.id,game.revision,attempt]);
   const status = review?.status;
@@ -187,13 +188,14 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
           {moment.mate?.missed && ` · Missed mate in ${moment.mate.distance}`}{moment.material?.finding && ` · ${moment.material.finding.motif}`}</p>
         {(moment.evaluation?.significant || moment.converted) && <p>{moment.converted ? "Best-scored move" : "Stronger alternative"} {san(moment.ply,moment.evaluation.best.first_move)} · {scoreLabel(moment.evaluation.played.score)} → {scoreLabel(moment.evaluation.best.score)}
           {" · "}{moment.evaluation.engine} depth {moment.evaluation.depth}, all legal roots</p>}
+        {moment.evaluation?.significant && !moment.evaluation?.continuation_depth && <p>Restricted continuation unavailable. {moment.evaluation.continuation?.length===1 ? "Quick evaluation supplies the first move only." : "Quick evaluation line available."}</p>}
         {moment.evaluation?.continuation_depth && <p>Illustrative continuation · depth {moment.evaluation.continuation_depth}, restricted alternative</p>}
         {moment.material?.finding && <p>Qualified alternatives {moment.material.finding.answers.map(move=>san(moment.ply,move)).join(", ")}
           {" · "}{moment.material.engine} depth {moment.material.finding.qualification_depth}, restricted-root comparison</p>}
         {moment.mate?.missed && <p>Qualified alternatives {moment.mate.routes.map(route=>san(moment.ply,route[0])).join(", ")}</p>}
         <button onClick={()=>onReplay(moment.ply)}>Review position</button>
-        {(moment.material?.finding?.moves || moment.mate?.routes?.[0] || moment.evaluation?.continuation)?.length>0 &&
-          <button onClick={()=>onReplay(moment.ply,moment.material?.finding?.moves ?? moment.mate?.routes?.[0] ?? moment.evaluation.continuation)}>Review continuation</button>}
+        {(moment.material?.finding?.moves || moment.mate?.routes?.[0] || moment.evaluation?.illustration || moment.evaluation?.continuation)?.length>0 &&
+          <button onClick={()=>onReplay(moment.ply,moment.material?.finding?.moves ?? moment.mate?.routes?.[0] ?? moment.evaluation?.illustration ?? moment.evaluation?.continuation)}>Review continuation</button>}
       </article>)}</div>:null;
     })}
     {additionalMates.length>0&&<details><summary>{additionalMates.length} more exact mate-in-one misses</summary>

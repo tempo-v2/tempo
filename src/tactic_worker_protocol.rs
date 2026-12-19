@@ -183,6 +183,14 @@ pub async fn read<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[cfg(test)]
+pub async fn read_test_engine_request(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<EngineRequest> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut frame = Vec::new();
+    BufReader::new(stream.take(ENGINE_REQUEST_BYTES as u64 + 1)).read_until(b'\n', &mut frame).await?;
+    Ok(serde_json::from_slice(&frame)?)
+}
+
 pub async fn read_frame(
     stream: &mut (impl AsyncRead + Unpin),
     bytes: &mut Vec<u8>,

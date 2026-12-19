@@ -456,8 +456,8 @@ pub(crate) async fn spar_roots(
         _=preempt.changed()=>Err(wire::QuickRootsReply::Busy {}),
         result=timeout_at(deadline,exchange(&mut stream,&request))=>result.unwrap_or(Err(wire::QuickRootsReply::TimedOut {})),
     };
-    // On preemption hold local admission until the companion closes its
-    // reply side. Its physical engine permit survives every cancellation.
+    // Wait for acknowledgment up to the request deadline. The companion owns
+    // the physical permit independently through cleanup after a client timeout.
     if reply.is_err() { stop_progressive(BufReader::new(stream),deadline).await; }
     reply.unwrap_or_else(|failure|match failure {
         wire::QuickRootsReply::Busy{}=>Reply::Busy{},
@@ -672,6 +672,33 @@ mod tests {
         drop(automatic);
         assert!(request.await?);
         assert!(!*endpoint.explicit.borrow());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_request_preempts_spar_roots_and_waits_for_peer_cleanup() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("engine");
+        let peer = tokio::net::UnixListener::bind(&path)?;
+        let endpoint = Endpoint::at(path, dir.path().metadata()?.uid());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let client_endpoint = endpoint.clone();
+        let background = tokio::spawn(async move {
+            spar_roots(Some(&client_endpoint),String::new(),wire::PositionHistory {start:String::new(),moves:vec![]},None,deadline).await
+        });
+        let (mut stream,_) = peer.accept().await?;
+        let request:wire::EngineRequest = wire::read_test_engine_request(&mut stream).await?;
+        ensure!(matches!(request.mode,wire::EngineMode::SparRoots{..}));
+        let explicit = reserve_explicit(Some(&endpoint),deadline);
+        tokio::pin!(explicit);
+        assert!(poll_pending(explicit.as_mut()).await);
+        let mut byte = [0;1];
+        assert_eq!(tokio::time::timeout_at(deadline, stream.read(&mut byte)).await??,0);
+        assert!(poll_pending(explicit.as_mut()).await);
+        drop(stream);
+        assert!(explicit.await.is_ok());
+        assert!(matches!(background.await?,wire::SparRootsReply::Busy{}));
         Ok(())
     }
 

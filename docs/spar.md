@@ -167,7 +167,7 @@ material proof receives all legal roots scored independently at exact depth
 the addressed material frame. A change of engine identity discards the
 incomplete frame. The report confirms a material miss only when the
 complete restricted comparison and applicable legal proof settle. It retains
-the engine identity, full frame, proved route, alternative roots, and motif.
+the engine identity, full frame, proved route, forced plies, accepted endings and roots, payoff gain and clean flag, motif arrows, and detector and qualification revisions.
 The separate exchange-history qualification family is unsupported here and
 reported as such. Exact mate proof takes precedence over material. One
 highlight can contain evaluation and tactical proof; the mate-in-one record
@@ -177,12 +177,10 @@ The initial scan inspects up to 128 game plies, with a 180-second job deadline,
 one admitted engine request at a time and 100 ms between requests. Each
 quick engine search has a 1.5-second deadline; each restricted root search
 has a five-second deadline. The three-candidate-per-generation qualification
-budget favors started frames and large observed losses, and does not claim
-complete material coverage when work remains. Pure proof deadlines begin
-before blocking worker submission; the job retains its physical slot until
-the proof returns. The existing Stockfish companion retains physical search
+budget prioritizes the least recently attempted candidates, then the largest observed losses, and does not claim
+complete material coverage when work remains. Proof deadlines begin before dispatch. The single admitted job owns one proof thread at a time, checks the absolute deadline at thread entry, and retains its slot through the thread’s return. The existing Stockfish companion retains physical search
 admission through cleanup. Manual analysis can preempt report dispatch
-through the existing explicit reservation and cancellation acknowledgment.
+through the existing explicit reservation. The client waits for cancellation acknowledgment until its request deadline. After that deadline the companion still owns its physical search permit until cleanup finishes; an intervening foreground request can receive Busy.
 Each observation or terminal marker uses an addressed background writer
 transaction, the normal two-second admission bound and 250 ms transaction
 work deadline. A final in-flight cleanup or bounded writer admission can

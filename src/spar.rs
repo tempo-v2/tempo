@@ -147,14 +147,31 @@ enum Action {
 /// Derive an optional review address from an authoritative accepted game
 /// receipt. Line commands and rejected/pending deliveries have no review work.
 pub(crate) fn committed_review(command:&Command, receipt:&Value)->Option<review::Start> {
-    if matches!(&command.action,Action::SaveLine{..}|Action::DeleteLine{..}) ||
-        receipt["request"].as_str()!=Some(command.request.as_str()) ||
-        receipt["dataset"].as_str()!=Some(command.dataset.as_str()) {
+    #[derive(Deserialize)]
+    struct Accepted<'a> {
+        request: &'a str,
+        dataset: &'a str,
+        id: &'a str,
+        result: Option<&'a str>,
+    }
+    if matches!(&command.action, Action::SaveLine { .. } | Action::DeleteLine { .. }) {
         return None;
     }
-    let game:Game=serde_json::from_value(receipt.clone()).ok()?;
-    let ply=if game.result.is_some(){None}else{Some(game.route.moves.len().checked_sub(1)?)};
-    Some(review::Start{dataset:command.dataset.clone(),game:game.id,ply,retry_generation:None})
+    let accepted = Accepted::deserialize(receipt).ok()?;
+    if accepted.request != command.request || accepted.dataset != command.dataset {
+        return None;
+    }
+    let ply = if accepted.result.is_some() {
+        None
+    } else {
+        Some(receipt.pointer("/route/moves")?.as_array()?.len().checked_sub(1)?)
+    };
+    Some(review::Start {
+        dataset: command.dataset.clone(),
+        game: accepted.id.to_owned(),
+        ply,
+        retry_generation: None,
+    })
 }
 
 fn timing(value: Value) -> Value {

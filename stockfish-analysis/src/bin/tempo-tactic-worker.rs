@@ -1935,6 +1935,31 @@ done
             EngineRequest { fen: solver.into(), mode: EngineMode::LineReviewRoots }).await?;
         assert_eq!(explicit["depth"], 8);
         timeout(Duration::from_secs(2), running_analysis).await???;
+        fs::remove_file(&started)?;
+        let (mut report_client, server) = tokio::io::duplex(wire::ENGINE_REQUEST_BYTES);
+        let report_engine = analysis.clone();
+        let report_slot = analysis_admission.clone();
+        let report = tokio::spawn(async move {
+            serve_engine(server, &report_engine, &report_slot, EngineService::Analysis, Instant::now()).await
+        });
+        let mut frame = serde_json::to_vec(&EngineRequest {
+            fen: start.into(),
+            mode: EngineMode::SparRoots {
+                history: wire::PositionHistory { start: start.into(), moves: vec![] },
+                root: Some("e2e4".into()), remaining_ms: 5000,
+            },
+        })?;
+        frame.push(b'\n');
+        report_client.write_all(&frame).await?;
+        wait_for_search(&started).await?;
+        assert_eq!(analysis_admission.available_permits(), 0);
+        report_client.shutdown().await?;
+        let ack = timeout(Duration::from_secs(2), wire::read::<Value>(&mut report_client)).await??;
+        assert_eq!(ack["status"], "unavailable");
+        assert_eq!(analysis_admission.available_permits(), 1);
+        let recovered = exchange(&analysis, &analysis_admission, EngineService::Analysis, scored()).await?;
+        assert_eq!(recovered["depth"], 20);
+        report.await??;
         let _ = stop.send(());
         assert_eq!(timeout(Duration::from_secs(2), running_background).await??, Err(Error::Cancelled));
         assert_eq!(background_admission.available_permits(), 1);

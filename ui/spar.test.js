@@ -22,6 +22,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   const report = Promise.withResolvers();
   const calls = [];
   let reviewGeneration=0;
+  let loseSecondStatus=true;
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
   let savedLine;
@@ -68,9 +69,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
         if (body) {
           if (body.ply!==undefined) return Response.json({status:"pending"});
           if (body.retry_generation!==undefined) assert.equal(body.retry_generation,reviewGeneration);
+          if(reviewGeneration===2 && body.retry_generation===2)return Response.json({status:"complete",generation:2});
           if (!reviewGeneration || body.retry_generation!==undefined) reviewGeneration++;
           return Response.json({status:"pending",generation:reviewGeneration});
         }
+        if(reviewGeneration===2 && loseSecondStatus){loseSecondStatus=false;throw Error("status delivery failed");}
         return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:reviewGeneration===1?"partial":"complete",
           processed:game.route.moves.length,total:game.route.moves.length,
           evaluation:{status:"complete",checked:0,eligible:0,failures:{}},
@@ -232,6 +235,8 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.ok(document.body.textContent.includes("No eligible moves"));
     await click("Retry analysis");
     assert.equal(reviewGeneration,2);
+    await click("Retry analysis");
+    assert.equal(calls.filter(call=>call.body?.retry_generation===2).length,1);
     assert.ok(document.body.textContent.includes("No qualifying moments"));
     assert.equal(calls.filter(call=>call.body?.kind==="move").length,1);
     assert.equal(storage.size,0);

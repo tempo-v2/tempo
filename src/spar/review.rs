@@ -1,5 +1,5 @@
 //! Optional, report-only analysis of immutable Spar decisions.
-use super::{Game, game};
+
 use crate::{
     chess, db, opening_engine,
     optional_read::{self, Reader},
@@ -17,6 +17,22 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
+
+#[derive(Serialize, Deserialize)]
+struct Game {
+    id: String,
+    revision: i64,
+    route: chess::Route,
+    line: Setup,
+    departure: Option<usize>,
+    result: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Setup {
+    color: String,
+    moves: Vec<String>,
+}
 
 const PROFILE: &str = "spar-review-history-all-roots-v1";
 const MAX_PLIES: usize = 128;
@@ -78,6 +94,7 @@ enum Evaluation {
         roots: Vec<Root>,
         continuation: Vec<String>,
         continuation_depth: Option<u8>,
+        illustration: Option<Vec<String>>,
         significant: bool,
         loss_cp: Option<i64>,
     },
@@ -108,6 +125,8 @@ enum Material {
         roots: Vec<Root>,
         expected: usize,
         reason: Option<String>,
+        #[serde(default)]
+        last_attempt: i64,
     },
     Complete {
         engine: String,
@@ -127,6 +146,12 @@ struct MaterialFinding {
     played_cp: Option<i64>,
     qualification_depth: u8,
     detector_revision: String,
+    qualification_revision: String,
+    forced_plies: usize,
+    endings: Vec<String>,
+    gain: i16,
+    clean: bool,
+    arrows: Vec<[String; 2]>,
 }
 impl Material {
     fn settled(&self) -> bool {
@@ -251,6 +276,7 @@ fn compare(
         roots,
         continuation,
         continuation_depth: None,
+        illustration: None,
         significant,
         loss_cp,
     }
@@ -277,6 +303,31 @@ fn history(game: &Game, ply: usize) -> Result<wire::PositionHistory> {
         Ok(())
     })?;
     Ok(wire::PositionHistory { start, moves })
+}
+
+async fn bounded_proof<T: Send + 'static>(
+    deadline: Instant,
+    prove: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, "Proof deadline elapsed");
+    let (sender, result) = tokio::sync::oneshot::channel();
+    // The single admitted report owns at most one physical proof thread.
+    // A saturated shared blocking pool cannot queue or delay this work.
+    let worker = std::thread::Builder::new()
+        .name("spar-review-proof".into())
+        .spawn(move || {
+            let outcome = if Instant::now() < deadline {
+                Some(prove())
+            } else {
+                None
+            };
+            let _ = sender.send(outcome);
+        })?;
+    let outcome = result.await;
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("Proof thread failed"))?;
+    outcome?.ok_or_else(|| anyhow::anyhow!("Proof deadline elapsed"))
 }
 
 async fn observe(
@@ -307,7 +358,7 @@ async fn observe(
         let proof_deadline = (tokio::time::Instant::now() + Duration::from_millis(300))
             .min(deadline)
             .into_std();
-        tokio::task::spawn_blocking(move || {
+        bounded_proof(proof_deadline, move || {
             let mate = chess::mates::prove(&board, proof_deadline)
                 .map(|proof| match proof {
                     Some(proof) => Mate::Complete {
@@ -347,6 +398,7 @@ async fn observe(
                         engine: None,
                         roots: vec![],
                         expected: chess::legal(&board).len(),
+                        last_attempt: 0,
                         reason: None,
                     },
                     Err(_) => Material::Unavailable {
@@ -356,7 +408,15 @@ async fn observe(
             };
             (mate, material)
         })
-        .await?
+        .await
+        .unwrap_or_else(|_| {
+            (
+                Mate::Unavailable,
+                Material::Unavailable {
+                    reason: "proof_unavailable".into(),
+                },
+            )
+        })
     } else {
         (Mate::Ineligible, Material::Ineligible)
     };
@@ -380,7 +440,7 @@ async fn illustrate(
     let Evaluation::Complete {
         engine,
         best,
-        continuation,
+        illustration,
         continuation_depth,
         significant: true,
         ..
@@ -420,7 +480,7 @@ async fn illustrate(
             )
             .is_ok()
         {
-            *continuation = lines[0].variation.clone();
+            *illustration = Some(lines[0].variation.clone());
             *continuation_depth = Some(depth);
         }
     }
@@ -513,6 +573,12 @@ fn material_finding(
                 });
             finding = Some(MaterialFinding {
                 motif: choice.motif.label().into(),
+                qualification_revision: "restricted-material-depth14-v1".into(),
+                forced_plies: choice.payoff.forced_plies,
+                endings: choice.payoff.endings,
+                gain: choice.payoff.gain,
+                clean: choice.payoff.clean,
+                arrows: choice.arrows,
                 moves: choice.payoff.movements,
                 answers,
                 best_cp,
@@ -599,12 +665,17 @@ async fn qualify_material(
             }
             SparRootsReply::Busy {} => reason = Some("busy".into()),
             SparRootsReply::TimedOut {} => reason = Some("timed_out".into()),
-            _ => reason = Some("incomplete_or_unavailable".into()),
+            SparRootsReply::Malformed {} => reason = Some("malformed".into()),
+            SparRootsReply::Invalid {} => reason = Some("invalid".into()),
+            SparRootsReply::Incomplete {} => reason = Some("incomplete".into()),
+            SparRootsReply::Unavailable {} => reason = Some("unavailable".into()),
+            _ => reason = Some("incompatible_frame".into()),
         }
         observation.material = Material::Pending {
             engine: engine.clone(),
             roots: roots.clone(),
             expected,
+            last_attempt: generation,
             reason: reason.clone(),
         };
         save(
@@ -628,10 +699,11 @@ async fn qualify_material(
     let proof_deadline = (tokio::time::Instant::now() + Duration::from_millis(500))
         .min(deadline)
         .into_std();
-    let proof = tokio::task::spawn_blocking(move || {
+    let proof = bounded_proof(proof_deadline, move || {
         material_finding(&board, &played, identity, roots, proof_deadline)
     })
-    .await?;
+    .await
+    .and_then(|result| result);
     observation.material = match proof {
         Ok(material) => material,
         Err(_) => {
@@ -642,6 +714,7 @@ async fn qualify_material(
                 engine,
                 roots,
                 expected,
+                last_attempt: generation,
                 reason: Some("proof_unavailable".into()),
             }
         }
@@ -663,7 +736,14 @@ fn address(db: &Connection, input: &Address) -> Result<Game> {
         !input.game.is_empty() && input.game.len() <= 128,
         "Invalid game address"
     );
-    game(db, &input.game)
+    let payload: String = db.query_row(
+        "SELECT json_object('id',id,'revision',revision,'route',payload->'route',
+         'line',json_object('color',payload->>'$.line.color','moves',payload->'$.line.moves'),
+         'departure',payload->'departure','result',payload->'result') FROM spar_games WHERE id=?1",
+        [&input.game],
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::from_str(&payload)?)
 }
 
 fn observations(db: &Connection, game: &Game) -> Result<Vec<Observation>> {
@@ -1023,24 +1103,34 @@ async fn start_admitted(
         if game.result.is_none() {
             return Err(crate::ApiError(anyhow::anyhow!("Game still active")));
         }
-        if let Some((_, _, status)) = &prior {
-            if status != "pending" && retry != prior.as_ref().map(|row| row.0) {
-                return Ok(axum::Json(json!({"status":status})));
-            }
-        }
     }
     let revision = game.revision;
     let generation = if ply.is_none() {
         let query = address.clone();
-        Some(writer.submit(true, move |db| writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+        let admitted = writer.submit(true, move |db| writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
             let game = self::address(tx, &query)?;
             ensure!(game.revision == revision && game.result.is_some(), "Stale game");
-            let next = run_state(tx, &game)?.map_or(1, |row| row.0 + 1);
+            let current = run_state(tx, &game)?;
+            if let Some((generation, _, status)) = &current {
+                if current != prior || status == "complete" ||
+                    (retry != Some(*generation) && !(retry.is_none() && status == "pending")) {
+                    return Ok(Err((status.clone(), *generation)));
+                }
+            } else if retry.is_some() || prior.is_some() {
+                return Ok(Err(("not_started".into(), 0)));
+            }
+            let next = current.map_or(1, |row| row.0 + 1);
             tx.execute("INSERT INTO spar_review_runs VALUES (?1,?2,?3,?4,?5,'pending')
                 ON CONFLICT(game,profile) DO UPDATE SET revision=excluded.revision,generation=excluded.generation,process=excluded.process,status='pending'",
                 (&game.id, PROFILE, revision, next, PROCESS.as_str()))?;
-            Ok(next)
-        })).map_err(crate::ApiError)?.wait().await.map_err(crate::ApiError)?)
+            Ok(Ok(next))
+        })).map_err(crate::ApiError)?.wait().await.map_err(crate::ApiError)?;
+        match admitted {
+            Ok(generation) => Some(generation),
+            Err((status, generation)) => {
+                return Ok(axum::Json(json!({"status":status,"generation":generation})));
+            }
+        }
     } else {
         None
     };
@@ -1101,21 +1191,23 @@ async fn start_admitted(
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         if let Some(generation) = generation {
-            // Prefer already started frames, then large observed losses. A
+            // Prefer least recently tried frames, then large observed losses. A
             // generation offers at most three candidate positions and retains
             // every completed restricted root across retries.
             observed.sort_by_key(|item| {
-                std::cmp::Reverse((
-                    matches!(&item.material,Material::Pending{roots,..} if !roots.is_empty()),
-                    matches!(
-                        item.evaluation,
-                        Evaluation::Complete {
-                            significant: true,
-                            ..
-                        }
-                    ),
-                    std::cmp::Reverse(item.ply),
-                ))
+                let last_attempt = match item.material {
+                    Material::Pending { last_attempt, .. } => last_attempt,
+                    _ => i64::MAX,
+                };
+                let loss = match &item.evaluation {
+                    Evaluation::Complete {
+                        significant: true,
+                        loss_cp,
+                        ..
+                    } => loss_cp.unwrap_or(i64::MAX),
+                    _ => 0,
+                };
+                (last_attempt, std::cmp::Reverse(loss), item.ply)
             });
             for item in observed
                 .iter()
@@ -1216,19 +1308,14 @@ pub(crate) async fn status(path: PathBuf, input: Address) -> crate::ViewResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spar::Line;
+
     fn fixture(color: &str, setup: usize, departure: Option<usize>) -> Game {
         Game {
             id: "fixture".into(),
             revision: 0,
-            line: Line {
-                id: "line".into(),
-                name: "Line".into(),
-                repertoire: "book".into(),
+            line: Setup {
                 color: color.into(),
                 moves: vec!["e2e4".into(); setup],
-                revision: 1,
-                repertoire_basis: None,
             },
             route: chess::Route {
                 fen: String::new(),
@@ -1236,15 +1323,35 @@ mod tests {
             },
             result: Some("ended".into()),
             departure,
-            free: true,
-            started_at: 0,
-            finished_at: Some(1),
-            timing: vec![],
-            model_moves: vec![],
-            draw_claim: false,
-            repertoire_basis: None,
         }
     }
+    #[test]
+    fn proof_completes_with_a_saturated_shared_pool_and_respects_expiry() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let (release, held) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(2));
+            });
+            ready.await?;
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let value = bounded_proof(deadline, || 42).await?;
+            assert_eq!(value, 42);
+            assert!(Instant::now() < deadline);
+            assert!(!occupied.is_finished());
+            let expired = bounded_proof(Instant::now(), || panic!("expired proof ran")).await;
+            assert!(expired.is_err());
+            release.send(())?;
+            occupied.await?;
+            Ok(())
+        })
+    }
+
     #[test]
     fn cutoff_is_zero_based_for_both_sides_and_setup_parities() {
         for color in ["white", "black"] {
@@ -1320,7 +1427,22 @@ mod tests {
         .to_vec();
         game.line.moves = game.route.moves[..2].to_vec();
         game.revision = 10;
-        super::super::persist(&db, &game)?;
+        let mut payload = json!(&game);
+        payload["line"]["id"] = json!("line");
+        payload["line"]["name"] = json!("Line");
+        payload["line"]["repertoire"] = json!("book");
+        payload["model_moves"] = json!([]);
+        payload["timing"] = json!([]);
+        payload["draw_claim"] = json!(false);
+        payload["free"] = json!(true);
+        payload["started_at"] = json!(0);
+        assert!(serde_json::from_value::<super::super::Game>(payload.clone()).is_ok());
+        payload["model_moves"] = json!("malformed optional evidence");
+        assert!(serde_json::from_value::<super::super::Game>(payload.clone()).is_err());
+        db.execute(
+            "INSERT INTO spar_games VALUES (?1,?2,?3)",
+            (&game.id, game.revision, payload.to_string()),
+        )?;
         db.execute(
             "INSERT INTO spar_reports VALUES(?1,?2,'legacy')",
             (&game.id, game.revision),
@@ -1335,6 +1457,39 @@ mod tests {
             )?)
         };
         let before = effects(&db)?;
+        let mut receipt = payload;
+        receipt["dataset"] = json!(dataset);
+        receipt["request"] = json!("finish");
+        let command = serde_json::from_value(json!({"dataset":dataset,"request":"finish",
+            "kind":"finish","game":game.id,"revision":game.revision,"resign":false}))?;
+        assert_eq!(
+            super::super::committed_review(&command, &receipt)
+                .unwrap()
+                .game,
+            game.id
+        );
+        db.set_prepared_statement_cache_capacity(0);
+        db.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match ctx.action {
+                AuthAction::Read { table_name, .. }
+                    if !matches!(
+                        table_name,
+                        "metadata" | "spar_games" | "spar_review_observations" | "spar_review_runs"
+                    ) =>
+                {
+                    Authorization::Deny
+                }
+                AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name }
+                    if !matches!(table_name, "spar_review_observations" | "spar_review_runs") =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }
+        }));
         let input = Address {
             dataset: dataset.clone(),
             game: game.id.clone(),
@@ -1377,13 +1532,54 @@ mod tests {
         assert_eq!(effects(&db)?, before);
         let generation = view["generation"].as_i64().unwrap();
         drop(db);
+        let socket = wire::engine_path(&path);
+        std::fs::create_dir_all(socket.parent().unwrap())?;
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        use std::os::unix::fs::MetadataExt;
+        let endpoint = opening_engine::Endpoint::new(&path, std::fs::metadata(&path)?.uid());
+        let peer = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await?;
+                let request: wire::EngineRequest =
+                    wire::read_test_engine_request(&mut stream).await?;
+                let wire::EngineMode::SparRoots { root, .. } = request.mode else {
+                    anyhow::bail!("unexpected mode")
+                };
+                let board = chess::position(&request.fen)?;
+                let depth = if root.is_some() {
+                    wire::FORK_COMPARISON_DEPTH
+                } else {
+                    wire::QUICK_MIN_DEPTH
+                };
+                let moves = root.map_or_else(|| chess::legal(&board), |movement| vec![movement]);
+                let lines = moves
+                    .into_iter()
+                    .map(|movement| wire::ReplyLine {
+                        first_move: movement.clone(),
+                        score: Score::Centipawns { white: 0 },
+                        variation: vec![movement],
+                    })
+                    .collect();
+                wire::send(
+                    &mut stream,
+                    &SparRootsReply::Evaluated {
+                        engine: "test-peer".into(),
+                        depth,
+                        lines,
+                    },
+                )
+                .await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        });
         let retry = start(
             path.clone(),
             writer.clone(),
-            None,
+            Some(endpoint),
             Start {
-                dataset,
-                game: game.id,
+                dataset: dataset.clone(),
+                game: game.id.clone(),
                 ply: None,
                 retry_generation: Some(generation),
             },
@@ -1398,7 +1594,163 @@ mod tests {
             }
         })
         .await?;
+        peer.abort();
+        let db = db::Database::read(&path)?;
+        assert_eq!(report(&db, &input)?["evaluation"]["checked"], 1);
+        let current = generation + 1;
+        let request = |expected| Start {
+            dataset: dataset.clone(),
+            game: game.id.clone(),
+            ply: None,
+            retry_generation: Some(expected),
+        };
+        writer.submit(true,{let game=game.id.clone(); move |db| {
+            db.execute("UPDATE spar_review_runs SET status='pending',process='prior-process' WHERE game=?1",[game])?;
+            Ok(())
+        }})?.wait().await?;
+        let stale = start(path.clone(), writer.clone(), None, request(generation))
+            .await
+            .map_err(|e| e.0)?
+            .0;
+        assert_eq!(stale["generation"], current);
+        assert_eq!(report(&db, &input)?["status"], "interrupted");
+        writer
+            .submit(true, {
+                let game = game.id.clone();
+                move |db| {
+                    db.execute(
+                        "UPDATE spar_review_runs SET status='complete' WHERE game=?1",
+                        [game],
+                    )?;
+                    Ok(())
+                }
+            })?
+            .wait()
+            .await?;
+        let complete = start(path.clone(), writer.clone(), None, request(current))
+            .await
+            .map_err(|e| e.0)?
+            .0;
+        assert_eq!(complete["status"], "complete");
+        assert_eq!(complete["generation"], current);
         assert_eq!(effects(&db::Database::read(&path)?)?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_material_checkpoint_resumes_through_worker_and_report() -> Result<()> {
+        let _lock = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("checkpoint.sqlite");
+        let db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let mut game = fixture("white", 0, None);
+        game.route.fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1".into();
+        game.route.moves = vec!["e1e2".into()];
+        let input = Address {
+            dataset: dataset.clone(),
+            game: game.id.clone(),
+        };
+        db.execute(
+            "INSERT INTO spar_games VALUES (?1,?2,?3)",
+            (&game.id, game.revision, json!(game).to_string()),
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let socket = wire::engine_path(&path);
+        std::fs::create_dir_all(socket.parent().unwrap())?;
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        use std::os::unix::fs::MetadataExt;
+        let endpoint = opening_engine::Endpoint::new(&path, path.metadata()?.uid());
+        let requested = Arc::new(Mutex::new(Vec::new()));
+        let requests = requested.clone();
+        let peer = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await?;
+                let request: wire::EngineRequest =
+                    wire::read_test_engine_request(&mut stream).await?;
+                let wire::EngineMode::SparRoots {
+                    root: Some(movement),
+                    ..
+                } = request.mode
+                else {
+                    anyhow::bail!("expected restricted root");
+                };
+                let busy = {
+                    let mut list = requests.lock().unwrap();
+                    list.push(movement.clone());
+                    list.len() == 2
+                };
+                let reply = if busy {
+                    SparRootsReply::Busy {}
+                } else {
+                    SparRootsReply::Evaluated {
+                        engine: "test-peer".into(),
+                        depth: wire::FORK_COMPARISON_DEPTH,
+                        lines: vec![wire::ReplyLine {
+                            score: Score::Centipawns {
+                                white: if movement == "a1a5" { 400 } else { 0 },
+                            },
+                            first_move: movement.clone(),
+                            variation: vec![movement],
+                        }],
+                    }
+                };
+                wire::send(&mut stream, &reply).await?;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        });
+        let request = |retry_generation| Start {
+            dataset: dataset.clone(),
+            game: game.id.clone(),
+            ply: None,
+            retry_generation,
+        };
+        let mut retry = None;
+        for expected in ["partial", "complete"] {
+            let accepted = start(
+                path.clone(),
+                writer.clone(),
+                Some(endpoint.clone()),
+                request(retry),
+            )
+            .await
+            .map_err(|e| e.0)?
+            .0;
+            assert_eq!(accepted["status"], "pending");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while SLOT.available_permits() == 0 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await?;
+            let view = report(&db::Database::read(&path)?, &input)?;
+            assert_eq!(view["status"], expected, "{view}");
+            retry = view["generation"].as_i64();
+            if expected == "partial" {
+                assert_eq!(view["material_tactics"]["pending_roots_checked"], 1);
+                assert_eq!(view["material_tactics"]["failures"]["busy"], 1);
+            } else {
+                let finding = &view["moments"][0]["material"]["finding"];
+                assert_eq!(finding["forced_plies"], 1);
+                assert_eq!(finding["clean"], true);
+                assert_eq!(
+                    finding["qualification_revision"],
+                    "restricted-material-depth14-v1"
+                );
+                assert_eq!(finding["answers"], json!(["a1a5"]));
+            }
+        }
+        peer.abort();
+        let requests = requested.lock().unwrap();
+        assert_eq!(requests[1], requests[2]);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|movement| *movement == &requests[0])
+                .count(),
+            1
+        );
         Ok(())
     }
 
