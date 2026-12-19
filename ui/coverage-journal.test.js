@@ -1860,6 +1860,7 @@ for (const { variant, destination } of [
       assert.equal(values.get(pendingKey), pending);
       if (destination === "same report") {
         await view.click(variant ? "Retry same variant save" : "Retry same save");
+        for (let i = 0; i < 100 && values.has(pendingKey); i++) await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
         assert.deepEqual(attempts, [attempts[0], attempts[0]]);
         assert.equal(values.has(pendingKey), false);
         const receiptKey = variant ? pendingKey + ".accepted" : draftKey + ".saved";
