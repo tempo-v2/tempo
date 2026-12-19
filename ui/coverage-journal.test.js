@@ -80,6 +80,9 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   values.set(journal + ":B", draft);
   const view = await coverageView(values);
   const { document, window, button, click } = view;
+  const priorScroll = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
   let dataset = "B";
   const mutations = [];
   const scans = [];
@@ -89,6 +92,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let boardReportWithheld = false;
   let heldScanReport;
   let heldVariantSave;
+  let linkedRefreshCount = 0;
   const variantPreviewReads = [];
   const variantSaveWrites = [];
   let boardPageUnavailable = false;
@@ -170,11 +174,14 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json(boardReportWithheld ? { id: "b-report", dataset, withheld: true } : report("b-report"));
     }
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
-    if (path === "/api/coverage/b-linked/gaps") {
-      const result = report("b-linked");
+    if (path === "/api/coverage/b-linked/gaps" || /^\/api\/coverage\/b-linked-fresh-\d+\/gaps$/.test(path)) {
+      const result = report(path.split("/")[3]);
       return Response.json({ ...result, total: 1, gaps: [gap], variant_name: "Linked repertoire",
         scan: { ...result.scan, variant: "linked" } });
     }
+    if (/^\/api\/coverage\/b-linked-fresh-\d+\/gap\?dataset=B&ordinal=0$/.test(path)) return Response.json({
+      id: path.split("/")[3], dataset, ordinal: 0, disclosure_basis: "current-basis", status: "ready",
+    });
     if (path === "/api/coverage/b-scanned/gaps") return heldScanReport;
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
@@ -187,7 +194,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
       scans.push(JSON.parse(request.body));
-      return Response.json({ id: heldScanReport ? "b-scanned" : wrongScanReport ? "new-report" : "b-report" });
+      return Response.json({ id: heldScanReport ? "b-scanned" : wrongScanReport ? "new-report" : scans.at(-1).variant ? `b-linked-fresh-${++linkedRefreshCount}` : "b-report" });
     }
     if (path === "/api/coverage/preview") {
       previewReads.push(JSON.parse(request.body));
@@ -529,6 +536,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(variantSaveWrites.at(-1)?.draft.pgn, thirdVariantInput);
     assert.equal(button("Scan from board position").disabled, false, "the exact receipt clears the unchanged saved draft");
 
+    assert.equal(JSON.parse(values.get(journal + ":B")).report, "b-linked-fresh-1", "the completed old scan adopts its refreshed report");
     const fourthVariantInput = "1. e4 e5 2. c3";
     await act(async () => enterVariant(fourthVariantInput));
     await click("Preview");
@@ -548,6 +556,8 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(button("Scan from board position").disabled, false,
       "an exact receipt accepted while hidden clears only the unchanged saved text on return");
 
+    assert.equal(JSON.parse(values.get(journal + ":B")).report, "b-linked-fresh-2", "the hidden accepted save advances after return");
+    const retainedLinkedDraft = values.get(journal + ":B");
     const retainedVariantInput = "1. e4 e5 2. Bb5";
     await act(async () => enterVariant(retainedVariantInput));
     assert.equal(button("Scan from board position").disabled, true);
@@ -556,7 +566,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     const otherReportScans = scans.length;
     await click("Scan from board position");
     assert.equal(scans.length, otherReportScans + 1, "another report's scan stays independent of the retained variant text");
-    await publishDraft(linkedDraft);
+    await publishDraft(retainedLinkedDraft);
     assert.equal(button("Scan from board position").disabled, true);
     await click("Preview");
     assert.equal(variantPreviewReads.at(-1)?.pgn, retainedVariantInput, "the other report cannot clear the original draft");
@@ -1925,6 +1935,110 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
       }
     }
   } finally {
+    await view.unmount();
+  }
+});
+
+for (const linked of [false, true]) test(`scoped Coverage (${linked ? "linked variant" : "base"}) advances through retained gaps while the scan refresh is held`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, through: 10,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  const priorScroll = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
+  const gaps = [gapPosition,
+    { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 },
+    { fen: "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d5"], probability: .1 },
+    { fen: "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "e7e6"], probability: .1 }];
+  const scopedPage = (rows, id = "test-report") => {
+    const result = page(rows, rows.length);
+    return { ...result, id, scan: { ...result.scan, ...(linked ? { variant: "linked" } : {}) },
+      ...(linked ? { variant_name: "Linked repertoire" } : {}) };
+  };
+  const address = save => linked ? save.draft.address : save.draft;
+  const inspections = [];
+  const scans = [];
+  const saves = [];
+  let refreshed = false;
+  const wait = async (predicate, label) => {
+    for (let i = 0; i < 150; i++) {
+      if (predicate()) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(label + " : " + document.body.textContent);
+  };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(scopedPage(gaps));
+    if (path === "/api/coverage/new-report/gaps") return Response.json(scopedPage([gaps[1], gaps[3]], "new-report"));
+    if (path === "/api/coverage/new-report/studied") return Response.json({ id: "new-report", studied: 0 });
+    if (path.includes("/gap?") && path.startsWith("/api/coverage/")) {
+      const url = new URL(path, "http://localhost");
+      const ordinal = Number(url.searchParams.get("ordinal"));
+      const id = url.pathname.split("/")[3];
+      inspections.push([id, ordinal]);
+      return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis",
+        status: id === "test-report" && ordinal === 1 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (linked && path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (linked && path === "/api/coverage/variants/preview") {
+      const body = JSON.parse(request.body);
+      return Response.json({ command: `${body.address.report}-${body.address.gap}`, address: body.address,
+        dataset: "B", draft: `digest-${body.address.gap}`, destination: "base", variant_name: "Linked repertoire" });
+    }
+    if (linked && path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      saves.push(body);
+      return Response.json({ command: body.command, address: body.draft.address, dataset: "B",
+        draft: `digest-${body.draft.address.gap}`, destination: "base" });
+    }
+    if (path === "/api/coverage/preview") {
+      const body = JSON.parse(request.body);
+      return Response.json({ command: `${body.report}-${body.gap}`, responses: [], conflicts: [], new_replies: 1 });
+    }
+    if (path === "/api/coverage/save") {
+      const body = JSON.parse(request.body);
+      saves.push(body);
+      return Response.json({ command: body.command, lines: ["accepted"] });
+    }
+    if (path === "/api/coverage") {
+      const input = JSON.parse(request.body);
+      return new Promise(resolve => scans.push({ input, finish: () => resolve(Response.json({ id: "new-report" })) }));
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    async function playAndSave(san) {
+      await click("Show all legal moves");
+      await act(async () => document.querySelector(`.analysis-move-row[data-san="${san}"]`).click());
+      await click(`Confirm ${san} and next`);
+    }
+    await playAndSave("Nf3");
+    await wait(() => document.body.textContent.includes("Gap 3 of 4") && button("Show all legal moves"), "next valid gap before scan is released");
+    assert.deepEqual(inspections, [["test-report", 1], ["test-report", 2]]);
+    assert.equal(scans.length, 1);
+    await playAndSave("exd5");
+    await wait(() => document.body.textContent.includes("Gap 4 of 4") && button("Show all legal moves"), "another gap while refresh is held");
+    assert.equal(scans.length, 2);
+    assert.deepEqual(saves.map(save => address(save).gap), [0, 2]);
+    assert.deepEqual(scans[1].input, { ...scopedPage(gaps).scan, dataset: "B" });
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="d4"]').click());
+    assert.match(document.body.textContent, /1 added plies.*d4/);
+    await act(async () => { scans[0].finish(); scans[1].finish(); refreshed = true; });
+    await wait(() => refreshed && !document.body.textContent.includes("Refreshing the repertoire scan"), "background result");
+    assert.match(document.body.textContent, /Gap 4 of 4/);
+    assert.match(document.body.textContent, /1 added plies.*d4/);
+    // Confirm the active draft first; the refreshed order becomes effective at navigation.
+    await click("Confirm d4 and next");
+    await wait(() => document.body.textContent.includes("Gap 1 of 2"), "next candidate from refreshed report");
+    assert.deepEqual(saves.map(save => [address(save).report, address(save).gap]), [["test-report", 0], ["test-report", 2], ["test-report", 3]]);
+    assert.ok(inspections.some(([id, ordinal]) => id === "new-report" && ordinal === 0));
+  } finally {
+    for (const scan of scans) scan.finish();
     await view.unmount();
   }
 });

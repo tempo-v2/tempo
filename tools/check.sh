@@ -515,6 +515,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::retained_generation_zero_answer_is_bounded_and_rebuilds_before_next
     check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
+    check_boundary coverage::tests::scoped_gap_saves_revalidate_retained_base_and_variant_reports
     check_boundary coverage::priority::tests::retired_priority_generation_rejects_fresh_use_and_replays_an_accepted_save
     check_boundary coverage::priority::tests::priority_save_settles_changed_destinations_and_recovers_exact_receipts
     check_boundary coverage::priority::tests::ranked_list_and_inspection_withhold_evidence_from_any_contributing_route

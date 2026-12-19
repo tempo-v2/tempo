@@ -75,6 +75,15 @@ in the background; a newly published order is used at the next navigation
 without replacing the active board or draft. If a requested next page has been
 replaced, navigation continues from the newly authorized order.
 
+Scan a repertoire uses the same continuation behavior within the chosen base
+or linked repertoire, starting line and horizon. Each old candidate must pass
+an addressed check of the current repertoire's route and missing reply before
+it can be edited or saved. Coverage and probabilities from the earlier scan
+remain available while Maia refreshes in the background. A refreshed report
+is adopted at navigation; any unsaved draft stays on its original address.
+The stale forecast cannot be applied to opening order or used to start a new
+batch save. Exact accepted receipts remain recoverable.
+
 Coverage reads the dataset, mark revision and one page of 30 marks with one
 lookahead in the same snapshot as Study's withheld positions. An optional
 Browse handoff contains one exact edge and is capped at 2 KiB. The read checks

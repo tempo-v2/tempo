@@ -2080,6 +2080,12 @@ impl CoverageGaps {
         crate::coverage::gaps(self.database, id, page, crate::study_disclosure::withheld_opening_positions).await
     }
 }
+operation_state!(InspectCoverageGap { database: PathBuf });
+impl InspectCoverageGap {
+    pub(super) async fn call(self, id: String, address: crate::coverage::InspectGap) -> ViewResult {
+        crate::coverage::inspect_gap(self.database, id, address, crate::study_disclosure::withheld_opening_positions).await
+    }
+}
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
 owned_operation!(ApplyCoverage { database: PathBuf, writer: writer::Writer }, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
 pub(super) struct StartCoverage {

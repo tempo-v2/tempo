@@ -90,6 +90,7 @@ struct Edit {
     dataset: String,
     repertoire: String,
     revision: i64,
+    revalidated_scope: bool,
     priority_line_revision: Option<i64>,
     priority_basis: Option<coverage::priority::AuthoringBasis>,
     command: String,
@@ -152,7 +153,7 @@ fn build_save(
         + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &edit.command)?;
-    ensure!(!priority || !batched, catalog::OverBudget);
+    ensure!(!(priority || edit.revalidated_scope) || !batched, catalog::OverBudget);
     if priority {
         edit.priority_line_revision = Some(opening_replacement::revision(c, &edit.repertoire)?);
         edit.priority_basis = Some(coverage::priority::AuthoringBasis::capture(c)?);
@@ -174,7 +175,7 @@ fn build_with_disclosure(
         draft.pgn.len() <= 128 * 1024,
         "Paste one PGN up to 128 KiB."
     );
-    let (scan, revision, gap) = if let Some(repertoire) = &draft.priority_repertoire {
+    let (scan, mut revision, gap) = if let Some(repertoire) = &draft.priority_repertoire {
         if let Some(disclosure) = disclosure.as_deref_mut() {
             match coverage::priority::authoring_proof(c, &draft.report, draft.gap, &disclosure.withheld)? {
                 Some(proof) => disclosure.exposed.extend(proof),
@@ -189,6 +190,12 @@ fn build_with_disclosure(
         scan.variant.is_none(),
         "Use the destination shown by the variant editor."
     );
+    let mut revalidated_scope = false;
+    if draft.priority_repertoire.is_none() && disclosure.is_some() {
+        let current = coverage::revalidate_scoped_gap(c, &draft.report, &scan, revision, &gap, None, stopped)?;
+        revalidated_scope = current != revision;
+        revision = current;
+    }
     let target = chess::position_id(&chess::position(&gap.fen)?);
     let anchor = draft.anchor.or(draft.priority_repertoire.as_ref().map(|_| DraftAnchor::RecordedLeadIn));
     let lead = (anchor.is_some() || disclosure.is_some())
@@ -355,6 +362,7 @@ fn build_with_disclosure(
         dataset: crate::db::dataset(c)?,
         repertoire: scan.repertoire,
         revision,
+        revalidated_scope,
         priority_line_revision: None,
         priority_basis: None,
         command,
@@ -2437,6 +2445,7 @@ mod tests {
             has_conflicts: false,
             preview: Value::Null,
             anchor: String::new(),
+            revalidated_scope: false,
             priority_line_revision: None,
                 priority_basis: None,
             recorded_moves: None,
@@ -2521,6 +2530,7 @@ mod tests {
                 has_conflicts: false,
                 preview: Value::Null,
                 anchor: String::new(),
+                revalidated_scope: false,
                 priority_line_revision: None,
                 priority_basis: None,
                 recorded_moves: None,
@@ -2604,6 +2614,7 @@ mod tests {
                 has_conflicts: false,
                 preview: Value::Null,
                 anchor: String::new(),
+                revalidated_scope: false,
                 priority_line_revision: None,
                 priority_basis: None,
                 recorded_moves: None,
