@@ -205,3 +205,17 @@ best-scored under both frames. The missed rook capture lost 454 CP in the quick
 frame and 442 CP in the stronger restricted comparison. Both classifications
 agreed at the initial 100 CP threshold in these two samples. This small
 sample cannot establish the shallow scan's false-negative rate.
+
+In a second native load sample on the same host, both candidate worker
+and native Maia fixture tests executed on disposable profiles. The two
+complete quick frames (18 roots at depth 10, 12 at depth 12) took 480 and
+477 ms; individual depth-14 restricted-root comparisons for all those
+roots took 7.800 and 4.746 s. The native Spar opponent command took 0.207 s
+with that engine workload, versus 0.126 s in its earlier standalone sample.
+The registered schema-105 predecessor was probed only through its read-only
+Study GET: 12 baseline requests all returned 200 (median 1.9 ms, max 36.7 ms);
+24 while the disposable Stockfish and Maia tests ran all returned 200
+(median 2.1 ms, max 6.9 ms). The ordinary local boundary suite was also active.
+This is a host observation, not a guarantee or a live acceptance/grade test.
+The separate disposable mounted Study regression compares actual issuance and
+durable grade effects while the Spar and report lanes are held.

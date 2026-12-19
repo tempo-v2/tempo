@@ -170,7 +170,7 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
       <p>Stockfish · {review.evaluation.checked} / {review.evaluation.eligible} eligible moves checked
         {review.evaluation.eligible===0 ? " · No eligible moves" : ` · ${review.evaluation.status}`}</p>
       <p>Short mates · {review.short_mates.checked} / {review.short_mates.eligible} learner moves checked · {review.short_mates.status}</p>
-      <p>Material tactics · {review.material_tactics.checked} / {review.material_tactics.eligible} learner moves checked · {review.material_tactics.status}</p>
+      <p>Captures, forks, pins, skewers and discoveries · {review.material_tactics.checked} / {review.material_tactics.eligible} learner moves checked · {review.material_tactics.status}</p>
       {review.material_tactics.pending_roots_expected>0 && <p>Pending restricted roots · {review.material_tactics.pending_roots_checked} / {review.material_tactics.pending_roots_expected}</p>}
       <p>Exchange qualification unavailable.</p>
       {Object.entries(review.evaluation.failures??{}).map(([reason,count])=><p key={reason}>{count} evaluation {reason.replaceAll("_"," ")}</p>)}
