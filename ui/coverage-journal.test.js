@@ -2182,7 +2182,7 @@ for (const direction of ["Previous gap", "Skip"]) test(`scoped Coverage ${direct
   }
 });
 
-test("scoped Coverage closes a stale retained Previous candidate at refreshed rank zero", async t => {
+for (const held of ["page", "inspection"]) test(`scoped Coverage closes a stale retained Previous candidate at refreshed rank zero (held ${held})`, async t => {
   const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 39, through: 10 })]]);
   const view = await coverageView(values);
   const { document, window, click, button } = view;
@@ -2193,6 +2193,7 @@ test("scoped Coverage closes a stale retained Previous candidate at refreshed ra
   secondPage[8] = firstRefreshed;
   const scan = Promise.withResolvers();
   const previousPage = Promise.withResolvers();
+  const previousInspection = Promise.withResolvers();
   let previousRead = false;
   let refreshedPages = 0;
   const inspected = [];
@@ -2201,7 +2202,7 @@ test("scoped Coverage closes a stale retained Previous candidate at refreshed ra
     if (path === "/api/coverage/test-report/gaps?offset=30") {
       if (JSON.parse(values.get(draftKey)).index === 38) {
         previousRead = true;
-        return previousPage.promise;
+        if (held === "page") return previousPage.promise;
       }
       return Response.json(page(secondPage, 50));
     }
@@ -2214,6 +2215,7 @@ test("scoped Coverage closes a stale retained Previous candidate at refreshed ra
       const id = url.pathname.split("/")[3];
       const ordinal = Number(url.searchParams.get("ordinal"));
       inspected.push([id, ordinal]);
+      if (held === "inspection" && ordinal === 38) return previousInspection.promise;
       return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis", status: ordinal === 38 ? "stale" : "ready" });
     }
     if (path === "/api/openings/similar-moves") return review("ranked");
@@ -2238,10 +2240,13 @@ test("scoped Coverage closes a stale retained Previous candidate at refreshed ra
     await waitFor(() => JSON.parse(values.get(draftKey)).index === 40 && button("Show all legal moves"));
     await click("Previous gap");
     await waitFor(() => previousRead);
+    if (held === "inspection") await waitFor(() => inspected.some(([id, rank]) => id === "test-report" && rank === 38));
     assert.equal(JSON.parse(values.get(draftKey)).index, 38);
     await act(async () => scan.resolve(Response.json({ id: "new-report" })));
     assert.equal(refreshedPages, 1);
-    await act(async () => previousPage.resolve(Response.json(page(secondPage, 50))));
+    if (held === "page") await act(async () => previousPage.resolve(Response.json(page(secondPage, 50))));
+    else await act(async () => previousInspection.resolve(Response.json({ id: "test-report", ordinal: 38, dataset: "B", disclosure_basis: "test-basis", status: "stale" })));
+    assert.deepEqual(inspected.filter(([id, rank]) => id === "test-report" && rank === 38), [["test-report", 38]]);
     assert.deepEqual(inspected.at(-1), ["test-report", 38]);
     assert.equal(JSON.parse(values.get(draftKey)).report, "new-report");
     assert.equal(JSON.parse(values.get(draftKey)).index, null);
@@ -2250,6 +2255,7 @@ test("scoped Coverage closes a stale retained Previous candidate at refreshed ra
   } finally {
     scan.resolve(Response.json({ id: "new-report" }));
     previousPage.resolve(Response.json(page(secondPage, 50)));
+    previousInspection.resolve(Response.json({ id: "test-report", ordinal: 38, dataset: "B", disclosure_basis: "test-basis", status: "stale" }));
     await view.unmount();
   }
 });

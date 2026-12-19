@@ -374,7 +374,12 @@ function DatasetGaps({
   const [staleDraft, setStaleDraft] = useState(null);
   const [inspectionRetry, setInspectionRetry] = useState(0);
   const [fastReport, setFastReport] = useState(null);
-  const [preparedReport, setPreparedReport] = useState(null);
+  const [preparedReport, renderPreparedReport] = useState(null);
+  const preparedReportRef = useRef(null);
+  function setPreparedReport(replacement) {
+    preparedReportRef.current = replacement;
+    renderPreparedReport(replacement);
+  }
   const [refreshingScan, setRefreshingScan] = useState(false);
   const [waitingNext, setWaitingNext] = useState(null);
   const navigationDirection = useRef(1);
@@ -785,9 +790,9 @@ function DatasetGaps({
     update({ closedReport: source.id, closedGaps: [...closed] });
   }
 
-  function availableReplacement(source) {
-    return preparedReport && source && preparedReport.source === source.id && preparedReport.page.disclosure_basis === source.disclosure_basis
-      ? preparedReport : null;
+  function availableReplacement(source, replacement = preparedReportRef.current) {
+    return replacement && source && replacement.source === source.id && replacement.page.disclosure_basis === source.disclosure_basis
+      ? replacement : null;
   }
 
   function adoptPrepared(replacement, index, stale = false, direction = 1) {
@@ -1315,7 +1320,7 @@ function DatasetGaps({
   const throughMove = <label>Through my move <input disabled={locked} type="number" min="1" max="100"
     value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
   const activeReview = Boolean(report && Number.isSafeInteger(gapIndex) && !saved);
-  const preparedNavigation = availableReplacement(report);
+  const preparedNavigation = availableReplacement(report, preparedReport);
   const previousRank = replacementRank(preparedNavigation, candidateGap, -1) ?? gapIndex;
   const skipRank = replacementRank(preparedNavigation, candidateGap, 1);
   return <section className={activeReview ? "scoped-gap-review" : undefined}>
