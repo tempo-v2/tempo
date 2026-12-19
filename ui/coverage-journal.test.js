@@ -2259,3 +2259,85 @@ for (const held of ["page", "inspection"]) test(`scoped Coverage closes a stale 
     await view.unmount();
   }
 });
+
+for (const linked of [false, true]) for (const stage of linked ? ["preview", "save", "editor-preview", "editor-compare"] : ["preview", "save"]) test(`scoped Coverage invalidates checked ${linked ? "linked" : "base"} proof on stale ${stage}`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, through: 10,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  let filled = false;
+  const inspected = [];
+  let saves = 0;
+  let discards = 0;
+  const stale = () => {
+    filled = true;
+    return Response.json({ code: "stale_gap", error: "The repertoire changed. Rescan and preview again." }, { status: 409 });
+  };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const value = page([gapPosition, second], 2);
+      return Response.json({ ...value, stale: true, scan: { ...value.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal,
+        status: filled && ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/coverage/variants/italian/white?dataset=B" && linked) return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview" || path === "/api/coverage/variants/preview") {
+      if (stage === "preview" || stage === "editor-preview") return stale();
+      const draft = JSON.parse(request.body);
+      return Response.json(linked ? { command: "linked-command", address: draft.address, dataset: "B", draft: "digest", destination: "base", variant_name: "Linked repertoire", comparison: stage === "editor-compare" }
+        : { command: "base-command", responses: [], conflicts: [], new_replies: 1 });
+    }
+    if (path === "/api/coverage/variants/compare") return stale();
+    if (path === "/api/coverage/save" || path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      if (body.discard) {
+        discards++;
+        return Response.json({ discarded: true, command: body.discard.command, dataset: "B", draft: "digest", address: body.discard.draft.address });
+      }
+      saves++;
+      return stale();
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0]);
+    if (stage.startsWith("editor-")) {
+      const editor = [...document.querySelectorAll("fieldset")].find(field => field.querySelector("legend")?.textContent === "Fill this gap");
+      const textarea = editor.querySelector("textarea");
+      await act(async () => { textarea.value = "1. e4 e5 2. Nf3"; textarea.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      await act(async () => [...editor.querySelectorAll("button")].find(item => item.textContent === "Preview").click());
+      if (stage === "editor-compare") await click("Compare with Stockfish");
+    } else {
+      await click("Show all legal moves");
+      await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+      await click("Confirm Nf3 and next");
+    }
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 0]);
+    assert.equal(saves, stage === "save" ? 1 : 0);
+    assert.match(document.querySelector(".retained-gap-draft")?.textContent ?? "", /Nf3/);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    if (linked && stage === "save") {
+      assert.equal(button("Discard draft and continue")?.disabled, true);
+      assert.equal(button("Retry same variant save")?.disabled, false);
+      await click("Discard pending variant save");
+      assert.equal(discards, 1);
+      assert.equal(button("Retry same variant save"), undefined);
+    }
+    assert.equal(button("Discard draft and continue")?.disabled, false);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally { await view.unmount(); }
+});

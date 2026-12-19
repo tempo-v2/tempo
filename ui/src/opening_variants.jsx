@@ -184,6 +184,7 @@ export function useVariantSave(onSaved) {
         if (command && !discard && error.code === "opening_answer_withheld") {
           return { status: "withheld", message: error.message };
         }
+        if (command && !discard && error.code === "stale_gap") return { status: "stale" };
       }
     } finally {
       sending.current.delete(dataset);
@@ -321,7 +322,7 @@ function evaluation(score) {
 
 export function VariantEditor({
   override, gap, initial = "", editedPgn, onEditPgn, editedPly, onEditPly, disabled, dataset, save, saveBlocked,
-  baseName, variantName, onWithheld,
+  baseName, variantName, onWithheld, onStale,
 }) {
   const [localPgn, setLocalPgn] = useState(initial);
   const pgn = editedPgn ?? localPgn;
@@ -397,6 +398,7 @@ export function VariantEditor({
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error.code === "opening_answer_withheld") onWithheld?.(draft.address, error.message);
+        else if (error.code === "stale_gap" && previewRequest.current === controller) onStale?.(draft.address);
         setError(error.message);
       }
     } finally {
@@ -425,6 +427,9 @@ export function VariantEditor({
         if (error.code === "opening_answer_withheld") {
           setPreview(null);
           onWithheld?.(draft.address, error.message);
+        } else if (error.code === "stale_gap" && comparisonRequest.current === controller) {
+          setPreview(null);
+          onStale?.(draft.address);
         }
         setComparison({ error: error.message, dataset });
       }

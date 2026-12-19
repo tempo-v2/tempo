@@ -373,6 +373,7 @@ function DatasetGaps({
   const [checkedGap, setCheckedGap] = useState(null);
   const [staleDraft, setStaleDraft] = useState(null);
   const [inspectionRetry, setInspectionRetry] = useState(0);
+  const inspectionEpoch = useRef(0);
   const [fastReport, setFastReport] = useState(null);
   const [preparedReport, renderPreparedReport] = useState(null);
   const preparedReportRef = useRef(null);
@@ -599,7 +600,8 @@ function DatasetGaps({
     if (!needsInspection || checkedGap === currentEvidence || retainedStaleDraft) return;
     return visibleRead(async signal => {
       const generation = reportGeneration.current;
-      const owns = () => !signal.aborted && generation === reportGeneration.current &&
+      const epoch = inspectionEpoch.current;
+      const owns = () => !signal.aborted && generation === reportGeneration.current && epoch === inspectionEpoch.current &&
         evidenceScope(currentDraft(), observedReport()?.basis) === currentEvidence;
       try {
         const query = new URLSearchParams({ dataset, ordinal: gapIndex });
@@ -614,9 +616,10 @@ function DatasetGaps({
           const address = { kind: "gap", report: requestedReport, gap: gapIndex };
           const key = JSON.stringify([dataset, requestedReport, disclosureBasis, gapIndex]);
           const branches = analysisDrafts.get(key)?.branches;
-          const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn : currentDraft().pgn;
+          const pendingVariant = sameAddress(variantSave.pending?.draft.address, address) ? variantSave.pending : null;
+          const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn ?? pendingVariant?.draft.pgn : currentDraft().pgn;
           const branchPgn = branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
-          if (pgn?.trim() || branchPgn) {
+          if (pgn?.trim() || branchPgn || pendingVariant) {
             setStaleDraft({ evidence: currentEvidence, pgn: pgn?.trim() ? pgn : "", branchPgn, key });
           } else {
             closeRank(report, gapIndex);
@@ -904,9 +907,8 @@ function DatasetGaps({
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
       if(stale || e.code==="opening_reply_conflict" || e.code==="replacement_over_budget" || e.code==="replacement_preview_unavailable" ||
           (command.atomic && e.code === "content_over_budget")) {
-        if (await settleCommand(storage, "save", command)) {
+        if (await settleCommand(storage, "save", command) && (!stale || invalidateGapProof(dataset, command.draft))) {
           clearPreview();
-          if (stale) setReport(old => old?.id === command.draft.report ? {...old, stale:true} : old);
           setError(e.message);
         }
         return;
@@ -1192,10 +1194,21 @@ function DatasetGaps({
     if (scope === owner?.variant) rejectReport(message, source);
     else resetVariantEvidence(scope, source);
   }
+  function invalidateGapProof(profile, address) {
+    const current = currentDraft();
+    if (!mounted.current || profile !== dataset || reportOf(current) !== address.report || gapOf(current) !== address.gap) return;
+    inspectionEpoch.current++;
+    setCheckedGap(null);
+    setInspectionRetry(value => value + 1);
+    setReport(old => old?.id === address.report ? { ...old, stale: true } : old);
+    return true;
+  }
   async function submitVariant(payload, submit = variantSave.save) {
     const result = await submit(payload);
     if (result?.status === "withheld") {
       onDurableDenial.current?.(payload.expected.dataset, payload.draft.address, result.message);
+    } else if (result?.status === "stale" && payload.draft.address.kind === "gap") {
+      invalidateGapProof(payload.expected.dataset, payload.draft.address);
     }
   }
   function isCurrent(candidate, choices) {
@@ -1220,6 +1233,9 @@ function DatasetGaps({
     } catch (error) {
       if (previewOwner.current === request && error.code === "opening_answer_withheld") {
         withholdReport(candidate.report, error.message, disclosureBasis);
+      } else if (error.code === "stale_gap") {
+        if (previewOwner.current !== request || !request.owns()) return;
+        invalidateGapProof(dataset, candidate);
       }
       throw error;
     } finally {
@@ -1336,7 +1352,7 @@ function DatasetGaps({
         <pre className="retained-gap-draft" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.pgn}</pre></>}
       {retainedStaleDraft.branchPgn && <><p>Draft branches</p>
         <pre className="retained-gap-branches" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.branchPgn}</pre></>}
-      <button type="button" disabled={locked} onClick={() => {
+      <button type="button" disabled={locked || sameAddress(variantSave.pending?.draft.address, gapAddress)} onClick={() => {
         analysisDrafts.delete(retainedStaleDraft.key);
         setStaleDraft(null);
         closeRank(report, gapIndex);
@@ -1458,6 +1474,10 @@ function DatasetGaps({
                 } catch (error) {
                   if (controller.signal.aborted || previewOwner.current !== delivery) return;
                   if (error.code === "opening_answer_withheld") withholdVariantReport(gapAddress, error.message);
+                  else if (error.code === "stale_gap") {
+                    if (!owns()) return;
+                    invalidateGapProof(dataset, gapAddress);
+                  }
                   throw error;
                 } finally { if (previewOwner.current === delivery) previewOwner.current = null; }
                 const expected = { dataset, address: result.address, command: result.command, draft: result.draft, destination: result.destination };
@@ -1475,7 +1495,8 @@ function DatasetGaps({
               initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={blocked} saveBlocked={variantSaveBlocked}
               editedPgn={gapInput?.pgn} onEditPgn={pgn => gapDraft.update({ dataset, address: gapAddress, pgn })}
               baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
-              dataset={dataset} onWithheld={withholdVariantReport} save={payload => submitVariant(payload, gapDraft.submit)} />
+              dataset={dataset} onWithheld={withholdVariantReport} onStale={address => invalidateGapProof(dataset, address)}
+              save={payload => submitVariant(payload, gapDraft.submit)} />
           </details>}
       </section>}
       {gap && !report.scan.variant && <section><h3 className="analysis-result-accessible" ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p className="analysis-result-accessible">{lead(report,gap).text}</p>
