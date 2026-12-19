@@ -946,10 +946,9 @@ function DatasetGaps({
     async function continueAcceptedSave() {
       const initial = currentDraft();
       const { pgn, identity, branchPgn } = gapDraftSnapshot(report, gapIndex, receiptDraftKey, initial);
-      const [digest, branchDigest] = receipt.draftDigest && (pgn.trim() || branchPgn) ? await Promise.all([
-        pgn.trim() ? draftDigest(identity) : null,
-        branchPgn ? draftDigest(draftIdentity(branchPgn, linkedReport ? null : "recorded_lead_in", noReplacements)) : null,
-      ]) : [null, null];
+      const digest = receipt.draftDigest && pgn.trim() ? draftDigest(identity) : null;
+      const branchDigest = receipt.draftDigest && branchPgn
+        ? draftDigest(draftIdentity(branchPgn, linkedReport ? null : "recorded_lead_in", noReplacements)) : null;
       await withDraftLock(storage, () => {
         const latest = currentDraft();
         if (cancelled || !mounted.current || document.hidden || generation !== reportGeneration.current ||
@@ -1040,10 +1039,9 @@ function DatasetGaps({
       throw new Error("Save acknowledgement was incomplete. Retry the same save.");
     const savedReport = report?.id === command.draft.report ? report : null;
     const previous = !savedReport || savedReport.model_superseded ? null : savedReport.authored;
-    const fingerprint = await digest;
     await withDraftLock(storage, () => settleCommand(storage, "save", command, {
       report: command.draft.report, gap: command.draft.gap, replacement: Boolean(command.replacements), previous,
-      draftDigest: fingerprint,
+      draftDigest: digest,
     }));
   }
   function observeSaveProgress(command, showProgress) {

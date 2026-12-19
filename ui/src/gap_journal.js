@@ -1,3 +1,6 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+
 export const predecessor = "tempo-lean-gap-draft-v1";
 export const storageFor = dataset => predecessor + ":" + encodeURIComponent(dataset);
 export function stored(key) {
@@ -49,10 +52,13 @@ export function draftIdentity(pgn, anchor, replacements) {
     Object.entries(replacements ?? {}).sort(([left], [right]) => left.localeCompare(right))]);
 }
 
-export async function draftDigest(identity) {
+export function draftDigest(identity) {
+  // Cover the 128 KiB authoring PGN and its encoded draft metadata, with a finite local budget.
+  const maximumBytes = 256 * 1024;
+  if (identity.length > maximumBytes) return null;
   try {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
-    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+    const bytes = new TextEncoder().encode(identity);
+    return bytes.length <= maximumBytes ? bytesToHex(sha256(bytes)) : null;
   } catch {
     return null;
   }

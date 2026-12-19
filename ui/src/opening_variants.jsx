@@ -166,7 +166,7 @@ export function useVariantSave(onSaved) {
       if (!discarded && !matchesVariantReceipt(reply, command)) throw new Error("Retry this save to confirm the result.");
       try {
         const acceptance = !discarded ? addressedOutcome(reply, command.draft) : null;
-        const acceptedDraft = acceptance && digest ? { command: acceptance.command, digest: await digest } : null;
+        const acceptedDraft = acceptance && digest ? { command: acceptance.command, digest } : null;
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
           if (acceptedDraft) {

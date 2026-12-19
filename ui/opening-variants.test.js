@@ -996,3 +996,10 @@ test("a stalled variant delivery releases the journal lock and a late receipt ca
     }
   }
 });
+
+test("draft fingerprint computes known SHA-256 synchronously within its byte budget", async () => {
+  const { draftDigest } = await componentModule('export { draftDigest } from "./src/gap_journal.js";');
+  assert.equal(draftDigest("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  assert.equal(draftDigest("a".repeat(256 * 1024 + 1)), null);
+  assert.equal(draftDigest("é".repeat(128 * 1024 + 1)), null);
+});

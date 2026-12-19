@@ -2789,3 +2789,65 @@ test("scoped Coverage retains delayed typed text when a peer advances first", as
     await view.unmount();
   }
 });
+
+for (const linked of [false, true]) test(`scoped Coverage ${linked ? "linked" : "base"} settles accepted Save while WebCrypto is stalled`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const stalled = Promise.withResolvers();
+  let hashCalls = 0;
+  t.mock.method(crypto.subtle, "digest", () => { hashCalls++; return stalled.promise; });
+  const refresh = Promise.withResolvers();
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const inspected = [];
+  const saves = [];
+  const pendingKey = linked ? "tempo-lean-variant-save-v1:B" : draftKey + ".save";
+  const acceptedKey = linked ? pendingKey + ".accepted" : draftKey + ".saved";
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const result = page([gapPosition, second], 2);
+      return Response.json({ ...result, scan: { ...result.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (linked && path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") return Response.json({ command: "accepted", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/variants/preview") {
+      const draft = JSON.parse(request.body);
+      return Response.json({ command: "accepted", address: draft.address, dataset: "B", draft: "digest", destination: "variant" });
+    }
+    if (path === "/api/coverage/save" || path === "/api/coverage/variants/save") {
+      const command = JSON.parse(request.body);
+      saves.push(command);
+      return Response.json(linked ? { command: "accepted", address: command.draft.address, dataset: "B", draft: "digest", destination: "variant" }
+        : { command: "accepted", lines: ["accepted-line"] });
+    }
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+    await click("Confirm Nf3 and next");
+    await settleAnalysis();
+    assert.equal(saves.length, 1);
+    assert.equal(values.has(pendingKey), false, "a stalled optional fingerprint must not hold the accepted command");
+    assert.equal(JSON.parse(values.get(acceptedKey)).command, "accepted");
+    const digest = linked ? JSON.parse(values.get(acceptedKey + ".draft")).digest : JSON.parse(values.get(acceptedKey)).draftDigest;
+    assert.match(digest, /^[0-9a-f]{64}$/);
+    assert.equal(hashCalls, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.deepEqual(inspected, [1]);
+  } finally {
+    await view.unmount();
+    refresh.resolve(Response.json({ id: "test-report" }));
+  }
+});
