@@ -529,12 +529,12 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       heldVariantSave = null;
     });
     assert.equal(JSON.parse(values.get(linkedAcceptedKey)).command, submitted.command);
+    await settleAnalysis();
     assert.equal(button("Scan from board position").disabled, true, "the exact receipt for an older draft cannot clear newer text");
-    await click("Preview");
-    assert.equal(variantPreviewReads.at(-1)?.pgn, thirdVariantInput);
-    await click("Save to Linked repertoire");
-    assert.equal(variantSaveWrites.at(-1)?.draft.pgn, thirdVariantInput);
-    assert.equal(button("Scan from board position").disabled, false, "the exact receipt clears the unchanged saved draft");
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, thirdVariantInput);
+    assert.equal(variantSaveWrites.at(-1)?.draft.pgn, secondVariantInput, "the closed gap cannot publish the newer text automatically");
+    await click("Discard draft and continue");
+    assert.equal(button("Scan from board position").disabled, false, "explicit resolution permits the accepted save to continue");
 
     assert.equal(JSON.parse(values.get(journal + ":B")).report, "b-linked-fresh-1", "the completed old scan adopts its refreshed report");
     const fourthVariantInput = "1. e4 e5 2. c3";
@@ -2490,9 +2490,11 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
   }
 });
 
-for (const pasted of [false, true]) test(`scoped Coverage preserves a newer base board branch after peer receipt (${pasted ? "accepted pasted text" : "board only"})`, async t => {
+for (const [linked, pasted, legacy] of [[false, false, false], [false, true, false], [true, false, false], [true, true, false], [true, true, true]]) test(`scoped Coverage preserves a newer ${linked ? "linked" : "base"} board branch after peer receipt (${legacy ? "legacy receipt" : pasted ? "accepted pasted text" : "board only"})`, async t => {
   const acceptedPgn = "1. e4 e5 2. Nf3";
-  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })]]);
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "",
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const receiptKey = linked ? "tempo-lean-variant-save-v1:B.accepted" : draftKey + ".saved";
   const view = await coverageView(values);
   const { document, window, click, button } = view;
   window.HTMLElement.prototype.scrollIntoView = () => {};
@@ -2500,7 +2502,11 @@ for (const pasted of [false, true]) test(`scoped Coverage preserves a newer base
   const inspected = [];
   const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
   t.mock.method(globalThis, "fetch", async path => {
-    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage/test-report/gaps") {
+      const result = page([gapPosition, second], 2);
+      return Response.json({ ...result, scan: { ...result.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (linked && path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
     if (path === "/api/coverage") return refresh.promise;
     if (path.includes("/gap?")) {
       const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
@@ -2522,20 +2528,21 @@ for (const pasted of [false, true]) test(`scoped Coverage preserves a newer base
       const input = document.querySelector(".analysis-pgn textarea");
       await act(async () => { input.value = acceptedPgn; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
     }
-    assert.equal(JSON.parse(values.get(draftKey)).pgn, pasted ? acceptedPgn : "");
+    if (!linked) assert.equal(JSON.parse(values.get(draftKey)).pgn, pasted ? acceptedPgn : "");
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([acceptedPgn, null, []])));
     const draftDigest = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
     await act(async () => {
-      values.set(draftKey + ".saved", JSON.stringify({ command: "peer-accepted", report: "test-report", gap: 0, previous: 0, draftDigest }));
+      values.set(receiptKey, JSON.stringify(linked ? { command: "peer-accepted", address: { kind: "gap", report: "test-report", gap: 0 }, dataset: "B", draft: "peer-draft", destination: "variant", ...(legacy ? {} : { draftDigest }) }
+        : { command: "peer-accepted", report: "test-report", gap: 0, previous: 0, draftDigest }));
       const event = new window.Event("storage");
-      Object.defineProperty(event, "key", { value: draftKey + ".saved" });
+      Object.defineProperty(event, "key", { value: receiptKey });
       window.dispatchEvent(event);
     });
     await settleAnalysis();
     assert.equal(JSON.parse(values.get(draftKey)).index, 0);
-    assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "peer-accepted");
+    assert.equal(JSON.parse(values.get(receiptKey)).command, "peer-accepted");
     assert.match(document.querySelector(".retained-gap-branches")?.textContent ?? "", /Bb5/);
-    assert.equal(document.querySelector(".retained-gap-draft"), null);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent ?? null, legacy ? acceptedPgn : null);
     assert.equal(button("Show all legal moves"), undefined);
     assert.deepEqual(inspected, []);
     await click("Discard draft and continue");

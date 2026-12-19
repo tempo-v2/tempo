@@ -3,6 +3,8 @@ import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Chess } from "chess.js";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 
+import { draftIdentity, draftDigest } from "./gap_journal.js";
+
 const pendingKey = "tempo-lean-variant-save-v1";
 const journalChanged = pendingKey + ".changed";
 const savedNotice = "Saved. Run a new scan to see the updated coverage.";
@@ -154,14 +156,17 @@ export function useVariantSave(onSaved) {
       if (!command) return;
       window.dispatchEvent(new window.Event(journalChanged));
       const { draft, command: id } = command;
+      const digest = draft.address.kind === "gap" ? draftDigest(draftIdentity(draft.pgn)) : null;
       const request = { draft, command: id, dataset };
       const reply = await commandAttempt("coverage/variants/save", discard ? { discard: request } : request, AUTHORING_ATTEMPT_MS);
       const discarded = matchesDiscard(reply, command);
       if (!discarded && !matchesVariantReceipt(reply, command)) throw new Error("Retry this save to confirm the result.");
       try {
+        const acceptance = !discarded ? addressedOutcome(reply, command.draft) : null;
+        if (acceptance && digest) acceptance.draftDigest = await digest;
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
-          if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(addressedOutcome(reply, command.draft)));
+          if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(acceptance));
           localStorage.removeItem(key);
           return true;
         });
@@ -198,10 +203,16 @@ export function useVariantSave(onSaved) {
     return sameAddress(pending?.draft.address, address) ? pending : null;
   }
 
+  function readAccepted(profile, address) {
+    if (profile !== active.current) return null;
+    const { saved, pending } = journalFor(profile);
+    return !pending && sameAddress(saved?.address, address) ? saved : null;
+  }
+
   const dataset = journal?.dataset;
   const pending = journal?.pending ?? null;
   const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
-  return { dataset, pending, readPending, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
+  return { dataset, pending, readPending, readAccepted, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
     discard: payload => save(payload, true), contextError, retryContext };
 }
 

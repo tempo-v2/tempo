@@ -32,3 +32,17 @@ export async function settleCommand(storage, kind, command, acknowledgement) {
     return true;
   });
 }
+
+export function draftIdentity(pgn, anchor, replacements) {
+  return JSON.stringify([pgn ?? "", anchor ?? null,
+    Object.entries(replacements ?? {}).sort(([left], [right]) => left.localeCompare(right))]);
+}
+
+export async function draftDigest(identity) {
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
