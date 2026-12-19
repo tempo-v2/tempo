@@ -2341,3 +2341,69 @@ for (const linked of [false, true]) for (const stage of linked ? ["preview", "sa
     assert.equal(JSON.parse(values.get(draftKey)).index, 1);
   } finally { await view.unmount(); }
 });
+
+test("scoped Coverage rechecks a peer variant journal before advancing on stale inspection", async t => {
+  const address = { kind: "gap", report: "test-report", gap: 0 };
+  const pgn = "1. e4 e5 2. Nf3";
+  const pending = { draft: { address, pgn }, command: "peer-command", expected: {
+    address, dataset: "B", command: "peer-command", draft: "peer-digest", destination: "variant",
+  } };
+  const journalKey = "tempo-lean-variant-save-v1:B";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, variant: "linked", variantDataset: "B" })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const inspection = Promise.withResolvers();
+  const inspected = [];
+  const discards = [];
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const result = page([gapPosition, second], 2);
+      return Response.json({ ...result, stale: true, scan: { ...result.scan, variant: "linked" } });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return ordinal === 0 ? inspection.promise : Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      discards.push(body.discard);
+      return Response.json({ discarded: true, command: pending.command, dataset: "B", draft: pending.expected.draft, address });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0]);
+    await act(async () => {
+      values.set(journalKey, JSON.stringify(pending));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: journalKey });
+      window.dispatchEvent(event);
+    });
+    assert.equal(button("Retry same variant save")?.disabled, false);
+    await act(async () => inspection.resolve(Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 0, status: "stale" })));
+    assert.deepEqual(inspected, [0]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, pgn);
+    assert.equal(values.get(journalKey), JSON.stringify(pending));
+    assert.equal(button("Discard draft and continue")?.disabled, true);
+    assert.equal(button("Retry same variant save")?.disabled, false);
+    await click("Discard pending variant save");
+    assert.deepEqual(discards, [{ draft: pending.draft, command: pending.command, dataset: "B" }]);
+    assert.equal(values.has(journalKey), false);
+    assert.equal(button("Discard draft and continue")?.disabled, false);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally {
+    inspection.resolve(Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 0, status: "stale" }));
+    await view.unmount();
+  }
+});

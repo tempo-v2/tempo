@@ -616,7 +616,7 @@ function DatasetGaps({
           const address = { kind: "gap", report: requestedReport, gap: gapIndex };
           const key = JSON.stringify([dataset, requestedReport, disclosureBasis, gapIndex]);
           const branches = analysisDrafts.get(key)?.branches;
-          const pendingVariant = sameAddress(variantSave.pending?.draft.address, address) ? variantSave.pending : null;
+          const pendingVariant = report.scan.variant ? variantSave.readPending(dataset, address) : null;
           const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn ?? pendingVariant?.draft.pgn : currentDraft().pgn;
           const branchPgn = branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
           if (pgn?.trim() || branchPgn || pendingVariant) {
@@ -1353,6 +1353,7 @@ function DatasetGaps({
       {retainedStaleDraft.branchPgn && <><p>Draft branches</p>
         <pre className="retained-gap-branches" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.branchPgn}</pre></>}
       <button type="button" disabled={locked || sameAddress(variantSave.pending?.draft.address, gapAddress)} onClick={() => {
+        if (variantSave.readPending(dataset, gapAddress)) return;
         analysisDrafts.delete(retainedStaleDraft.key);
         setStaleDraft(null);
         closeRank(report, gapIndex);

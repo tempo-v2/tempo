@@ -192,10 +192,16 @@ export function useVariantSave(onSaved) {
     }
   }
 
+  function readPending(profile, address) {
+    if (profile !== active.current) return null;
+    const pending = journalFor(profile).pending;
+    return sameAddress(pending?.draft.address, address) ? pending : null;
+  }
+
   const dataset = journal?.dataset;
   const pending = journal?.pending ?? null;
   const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
-  return { dataset, pending, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
+  return { dataset, pending, readPending, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
     discard: payload => save(payload, true), contextError, retryContext };
 }
 
