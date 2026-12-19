@@ -242,8 +242,12 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
   </AnalysisWorkspace>;
 }
 
+export function hasRetainedEditor(retainedComparison) {
+  return Boolean(retainedComparison?.current?.nearby?.editor);
+}
+
 export function WorkspaceTools({ game, analysis, next = [], dataset, book, practiceColor,
-  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode, onExternal, retainedComparison }) {
+  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode, onExternal, retainedComparison, editorOnly = false }) {
   const scope = comparison && dataset ? JSON.stringify([dataset, book?.id, book?.color ?? game.turn()]) : null;
   const draftKey = JSON.stringify([scope, game.fen()]);
   if (retainedComparison && retainedComparison.current?.key !== draftKey) retainedComparison.current = { key: draftKey, nearby: {} };
@@ -269,14 +273,14 @@ export function WorkspaceTools({ game, analysis, next = [], dataset, book, pract
     onEditing?.(false);
   }, [editorScope, editing, onEditing]);
   return <div>
-    {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} practiceColor={practiceColor} side={analysis.side} game={game} dataset={dataset}
+    {visible && !editing && !editorOnly && <OpeningAnalysis data={analysis.data} book={book} practiceColor={practiceColor} side={analysis.side} game={game} dataset={dataset}
       next={next} onMove={onMove} onSettings={onSettings}
       selectedMove={selectedMove} playedMove={playedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
     {comparison && dataset && <>
-      {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
+      {visible && !editing && !editorOnly && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions
       </button>}
-      {compare && <NearbyPositions key={draft ? draftKey : scope}
+      {compare && (!editorOnly || editing) && <NearbyPositions key={draft ? draftKey : scope}
         visible={visible} dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} onExternal={onExternal} retainedDraft={draft?.nearby} />}
     </>}
   </div>;
@@ -328,10 +332,13 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
     retainedDraft.comparison = { key: comparisonKey, positions: [{ pgn: {} }, { pgn: {} }] };
   }
   const onEdit = renderEditor && ((target, analysisDraft) => {
-    openEditor({ target: { ...target, dataset }, analysisDraft, draftRetention: retainedDraft ? { current: null } : undefined });
+    const next = { target: { ...target, dataset }, analysisDraft, draftRetention: retainedDraft ? { current: null } : undefined };
+    if (retainedDraft) retainedDraft.editor = next;
+    openEditor(next);
     onEditing(true);
   });
   function closeEditor() {
+    if (retainedDraft) retainedDraft.editor = null;
     openEditor(null);
     onEditing(false);
   }

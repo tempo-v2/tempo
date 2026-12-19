@@ -3,6 +3,8 @@ import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Chess } from "chess.js";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 
+import { draftIdentity, draftDigest } from "./gap_journal.js";
+
 const pendingKey = "tempo-lean-variant-save-v1";
 const journalChanged = pendingKey + ".changed";
 const savedNotice = "Saved. Run a new scan to see the updated coverage.";
@@ -50,11 +52,14 @@ function matchesDiscard(reply, payload) {
 function journalFor(dataset) {
   const key = pendingKey + ":" + encodeURIComponent(dataset);
   const acceptedKey = key + ".accepted";
+  const acceptedDraftKey = acceptedKey + ".draft";
   const accepted = stored(acceptedKey);
   const saved = accepted?.dataset === dataset ? accepted : null;
   const candidate = stored(key);
   const pending = candidate?.expected?.dataset === dataset && !matchesVariantReceipt(saved, candidate) ? candidate : null;
-  return { dataset, key, acceptedKey, saved, pending };
+  const metadata = stored(acceptedDraftKey);
+  const savedDraftDigest = metadata?.command === saved?.command ? metadata?.digest : null;
+  return { dataset, key, acceptedKey, acceptedDraftKey, saved, savedDraftDigest, pending };
 }
 
 export function useVariantSave(onSaved) {
@@ -113,8 +118,8 @@ export function useVariantSave(onSaved) {
     }
     const syncStorage = event => {
       if (!active.current) return;
-      const { key, acceptedKey } = journalFor(active.current);
-      if (event.key === key || event.key === acceptedKey || event.key === null) sync();
+      const { key, acceptedKey, acceptedDraftKey } = journalFor(active.current);
+      if (event.key === key || event.key === acceptedKey || event.key === acceptedDraftKey || event.key === null) sync();
     };
     window.addEventListener("storage", syncStorage);
     window.addEventListener(journalChanged, sync);
@@ -133,7 +138,7 @@ export function useVariantSave(onSaved) {
   async function save(payload, discard = false) {
     const dataset = payload.expected?.dataset;
     if (!dataset || dataset !== active.current || sending.current.has(dataset)) return;
-    const { key, acceptedKey } = journalFor(dataset);
+    const { key, acceptedKey, acceptedDraftKey } = journalFor(dataset);
     sending.current.add(dataset);
     setSavingDatasets(previous => new Set(previous).add(dataset));
     setFailure(null);
@@ -154,15 +159,26 @@ export function useVariantSave(onSaved) {
       if (!command) return;
       window.dispatchEvent(new window.Event(journalChanged));
       const { draft, command: id } = command;
+      const digest = draft.address.kind === "gap" ? draftDigest(draftIdentity(draft.pgn)) : null;
       const request = { draft, command: id, dataset };
       const reply = await commandAttempt("coverage/variants/save", discard ? { discard: request } : request, AUTHORING_ATTEMPT_MS);
       const discarded = matchesDiscard(reply, command);
       if (!discarded && !matchesVariantReceipt(reply, command)) throw new Error("Retry this save to confirm the result.");
       try {
+        const acceptance = !discarded ? addressedOutcome(reply, command.draft) : null;
+        const acceptedDraft = acceptance && digest ? { command: acceptance.command, digest } : null;
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
-          if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(addressedOutcome(reply, command.draft)));
+          if (!discarded) {
+            // Old optional metadata should relinquish its storage before publishing a new receipt.
+            try { localStorage.removeItem(acceptedDraftKey); } catch { /* Mandatory write still reports its own failure. */ }
+            localStorage.setItem(acceptedKey, JSON.stringify(acceptance));
+          }
           localStorage.removeItem(key);
+          if (acceptedDraft) {
+            // The optional fingerprint must use only space left after the accepted receipt.
+            try { localStorage.setItem(acceptedDraftKey, JSON.stringify(acceptedDraft)); } catch { /* Legacy receipt recovery retains unverifiable drafts. */ }
+          }
           return true;
         });
         if (settled && discarded && dataset === active.current) {
@@ -184,6 +200,7 @@ export function useVariantSave(onSaved) {
         if (command && !discard && error.code === "opening_answer_withheld") {
           return { status: "withheld", message: error.message };
         }
+        if (command && !discard && error.code === "stale_gap") return { status: "stale" };
       }
     } finally {
       sending.current.delete(dataset);
@@ -191,10 +208,22 @@ export function useVariantSave(onSaved) {
     }
   }
 
+  function readPending(profile, address) {
+    if (profile !== active.current) return null;
+    const pending = journalFor(profile).pending;
+    return sameAddress(pending?.draft.address, address) ? pending : null;
+  }
+
+  function readAccepted(profile, address) {
+    if (profile !== active.current) return null;
+    const { saved, savedDraftDigest, pending } = journalFor(profile);
+    return !pending && sameAddress(saved?.address, address) ? { ...saved, draftDigest: savedDraftDigest } : null;
+  }
+
   const dataset = journal?.dataset;
   const pending = journal?.pending ?? null;
   const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
-  return { dataset, pending, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
+  return { dataset, pending, readPending, readAccepted, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
     discard: payload => save(payload, true), contextError, retryContext };
 }
 
@@ -321,7 +350,7 @@ function evaluation(score) {
 
 export function VariantEditor({
   override, gap, initial = "", editedPgn, onEditPgn, editedPly, onEditPly, disabled, dataset, save, saveBlocked,
-  baseName, variantName, onWithheld,
+  baseName, variantName, onWithheld, onStale,
 }) {
   const [localPgn, setLocalPgn] = useState(initial);
   const pgn = editedPgn ?? localPgn;
@@ -397,6 +426,7 @@ export function VariantEditor({
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error.code === "opening_answer_withheld") onWithheld?.(draft.address, error.message);
+        else if (error.code === "stale_gap" && previewRequest.current === controller) onStale?.(draft.address);
         setError(error.message);
       }
     } finally {
@@ -425,6 +455,9 @@ export function VariantEditor({
         if (error.code === "opening_answer_withheld") {
           setPreview(null);
           onWithheld?.(draft.address, error.message);
+        } else if (error.code === "stale_gap" && comparisonRequest.current === controller && onStale) {
+          setPreview(null);
+          onStale(draft.address);
         }
         setComparison({ error: error.message, dataset });
       }

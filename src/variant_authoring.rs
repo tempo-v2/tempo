@@ -228,6 +228,7 @@ fn prepare_edit(
     );
     disclosure.route(route, stopped)?;
     let mut priority = None;
+    let mut scoped_gap = None;
     let (base, color, variant, start_at, replaces, base_lead) = match &draft.address {
         Address::Override {
             base,
@@ -244,10 +245,7 @@ fn prepare_edit(
         ),
         Address::Gap { report, gap } => {
             let (scan, revision, gap) = crate::coverage::selected(db, report, *gap)?;
-            ensure!(
-                crate::coverage::fresh(db, report, &scan, revision)?,
-                catalog::Stale
-            );
+            scoped_gap = Some((report, scan.clone(), revision, gap.clone()));
             let variant = scan.variant.clone().context("Choose a variant report.")?;
             let lead = crate::coverage::recorded_lead_in(&scan, &gap);
             disclosure.route(&lead, stopped)?;
@@ -319,6 +317,9 @@ fn prepare_edit(
     let mut shared = Vec::new();
     let mut proposed = BTreeMap::new();
     let book = base_lead.as_ref().map(|_| resolve(db, &base, &color, &variant, stopped)).transpose()?;
+    if let Some((report, scan, revision, gap)) = &scoped_gap {
+        crate::coverage::revalidate_scoped_gap(db, report, scan, *revision, gap, book.as_ref(), stopped)?;
+    }
     for mut route in routes {
         ensure!(!stopped(), "Variant preparation expired.");
         ensure!(route.moves.len() > start_at && route.moves.len() <= PLY_LIMIT

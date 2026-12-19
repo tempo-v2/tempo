@@ -64,15 +64,28 @@ test("variant gap preview names the destination and preserves the exact draft fo
   }
 });
 
-test("uncertain, incomplete and denied variant saves retain the command, and only addressed acceptance settles it", async t => {
+for (const metadataMode of ["normal", "denied", "combined quota"]) test("uncertain, incomplete and denied variant saves retain the command, and only addressed acceptance settles it" + (metadataMode === "normal" ? "" : ` despite ${metadataMode} draft fingerprint storage`), async t => {
   const { useVariantSave } = await componentModule();
   const { document, window } = parseHTML("<html><body><main></main><aside></aside></body></html>");
   const { localStorage, navigator } = Object.getOwnPropertyDescriptors(globalThis);
   const values = new Map();
+  if (metadataMode === "combined quota") values.set("tempo-lean-variant-save-v1:dataset-1.accepted.draft", JSON.stringify({ command: "old-command", digest: "old-digest" }));
+  let metadataAttempts = 0;
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+    getItem: key => values.get(key), setItem: (key, value) => {
+      if (key.endsWith(".accepted.draft")) {
+        metadataAttempts++;
+        if (metadataMode === "denied" || (metadataMode === "combined quota" && values.has(key.slice(0, -6)))) {
+          throw new Error("Draft fingerprint storage unavailable");
+        }
+      }
+      if (metadataMode === "combined quota" && key.endsWith(".accepted") && values.has(key + ".draft")) {
+        throw new Error("Accepted receipt no longer fits alongside optional fingerprint");
+      }
+      values.set(key, value);
+    },
     removeItem: key => {
-      if (key.includes("-v1:") && !key.endsWith(".accepted")) assert.ok(values.get(key + ".accepted"));
+      if (key.includes("-v1:") && !key.endsWith(".accepted") && !key.endsWith(".accepted.draft")) assert.ok(values.get(key + ".accepted"));
       values.delete(key);
     },
   } });
@@ -140,6 +153,17 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.equal(observing.pending, null);
     assert.match(observing.notice, /Saved/);
     assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, expected], [true, expected]]);
+    const acceptedJournal = JSON.parse(values.get("tempo-lean-variant-save-v1:dataset-1.accepted"));
+    const metadata = JSON.parse(values.get("tempo-lean-variant-save-v1:dataset-1.accepted.draft") ?? "null");
+    assert.equal(metadataAttempts, 1);
+    if (metadataMode !== "normal") {
+      assert.equal(metadata, null);
+      assert.equal(result.readAccepted(expected.dataset, expected.address).draftDigest, null);
+    } else {
+      assert.equal(metadata.command, expected.command);
+      assert.match(metadata.digest, /^[0-9a-f]{64}$/);
+    }
+    assert.deepEqual(acceptedJournal, expected);
     assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);
 
@@ -977,4 +1001,11 @@ test("a stalled variant delivery releases the journal lock and a late receipt ca
       else delete globalThis[key];
     }
   }
+});
+
+test("draft fingerprint computes known SHA-256 synchronously within its byte budget", async () => {
+  const { draftDigest } = await componentModule('export { draftDigest } from "./src/gap_journal.js";');
+  assert.equal(draftDigest("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  assert.equal(draftDigest("a".repeat(256 * 1024 + 1)), null);
+  assert.equal(draftDigest("é".repeat(128 * 1024 + 1)), null);
 });

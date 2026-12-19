@@ -551,6 +551,103 @@ pub fn selected(c: &Connection, id: &str, index: usize) -> Result<(Scan, i64, Ga
     Ok((scan, rev, gap))
 }
 
+/// A retained forecast proposes a candidate; current repertoire facts authorize
+/// its continuation. The forecast's probability and publication basis stay immutable.
+pub(crate) fn revalidate_scoped_gap(
+    db: &Connection,
+    id: &str,
+    scan: &Scan,
+    recorded_revision: i64,
+    gap: &Gap,
+    variant_book: Option<&crate::opening_variants::Book>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<i64> {
+    ensure!(!stopped(), optional_read::Unavailable);
+    let current = revision(db, &scan.repertoire)?;
+    // An older base forecast's model does not change an unchanged authored reply revision.
+    if (scan.variant.is_none() && current == recorded_revision)
+        || fresh(db, id, scan, recorded_revision)? {
+        return Ok(current);
+    }
+    let dataset = crate::db::dataset(db)?;
+    ensure!(report_proves_gap_routes(db, &dataset, id, scan, recorded_revision)?, catalog::Stale);
+    catalog::existing_repertoire(db, &scan.repertoire, &scan.color)?;
+    let lead = recorded_lead_in(scan, gap);
+    let target = chess::board_at(&lead, lead.moves.len())?;
+    use pgn_reader::shakmaty::Position;
+    ensure!(chess::position_id(&target) == chess::position_id(&chess::position(&gap.fen)?)
+        && chess::color_name(target.turn()) == scan.color
+        && chess::within_learner_horizon(&target, target.turn(), scan.through)
+        && !target.is_game_over(), catalog::Stale);
+    let position = chess::position_id(&target);
+    if let Some(book) = variant_book {
+        book.validate_forecast_gap(&lead, scan.route.moves.len(), &scan.color, gap.variant_owned, stopped)?;
+    } else {
+        ensure!(scan.variant.is_none(), catalog::Stale);
+        ensure!(catalog::current_opening_reply(db, &scan.repertoire, &position)?.is_none(), catalog::Stale);
+        chess::visit_route(&lead, |ply, board, movement| {
+            ensure!(!stopped(), optional_read::Unavailable);
+            if ply >= scan.route.moves.len() && chess::color_name(board.turn()) == scan.color {
+                ensure!(catalog::coverage_reply_move(db, &scan.repertoire, &scan.color, &chess::position_id(board))?
+                    .as_deref() == Some(chess::uci(movement).as_str()), catalog::Stale);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(current)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct InspectGap {
+    dataset: String,
+    ordinal: usize,
+}
+
+pub(crate) async fn inspect_gap(
+    database: std::path::PathBuf,
+    id: String,
+    address: InspectGap,
+    withheld: WithheldPositions,
+) -> ViewResult {
+    optional_read::read_until(optional_read::Reader::CoverageGapInspection, database, move |db, stopped| {
+        let tx = db.transaction()?;
+        crate::db::check_dataset(&tx, &address.dataset)?;
+        let (scan, revision, gap) = selected(&tx, &id, address.ordinal)?;
+        let protected = withheld(&tx)?;
+        let basis = crate::opening_disclosure::basis(&protected);
+        let check = || { ensure!(!stopped(), optional_read::Unavailable); Ok(()) };
+        if !protected.is_empty() {
+            let mut concealed = !report_proves_gap_routes(&tx, &address.dataset, &id, &scan, revision)?
+                || protected.contains(&chess::position_id(&chess::position(&gap.fen)?));
+            for suffix in gap.routes() {
+                if concealed { break; }
+                concealed = chess::route_crosses_positions(&lead_in(&scan, suffix), &protected, &check)?;
+            }
+            if concealed {
+                return Ok(json!({"status":"withheld","id":id,"dataset":address.dataset,
+                    "ordinal":address.ordinal,"disclosure_basis":basis}));
+            }
+        }
+        let result = (|| -> Result<()> {
+            let book = if let Some(variant) = scan.variant.as_ref() {
+                if fresh(&tx, &id, &scan, revision)? { None } else {
+                    ensure!(report_proves_gap_routes(&tx, &address.dataset, &id, &scan, revision)?, catalog::Stale);
+                    Some(crate::opening_variants::resolve_scoped_gap(&tx, &scan.repertoire, &scan.color, variant, stopped)?)
+                }
+            } else { None };
+            revalidate_scoped_gap(&tx, &id, &scan, revision, &gap, book.as_ref(), stopped)?;
+            Ok(())
+        })();
+        let status = match result {
+            Ok(()) => "ready",
+            Err(error) if error.is::<catalog::Stale>() => "stale",
+            Err(error) => return Err(error),
+        };
+        Ok(json!({"status":status,"id":id,"dataset":address.dataset,"ordinal":address.ordinal,
+            "disclosure_basis":basis}))
+    }).await.map(crate::json_view::json_view).map_err(ApiError)
+}
+
 pub fn recorded_lead_in(scan: &Scan, gap: &Gap) -> chess::Route {
     lead_in(scan, &gap.moves)
 }
@@ -844,6 +941,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_gap_saves_revalidate_retained_base_and_variant_reports() -> Result<()> {
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        for linked in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("scoped-gap.sqlite");
+            let db = Database::init(&path)?;
+            let dataset = crate::db::dataset(&db)?;
+            let route = |pgn| -> Result<chess::Route> { Ok(chess::parse_gap_pgn(pgn)?.main) };
+            let base = catalog::save_opening(&db, &catalog::OpeningInput {
+                name: "Base".into(), color: "white".into(), start_at: 0,
+                route: route("1. e4")?,
+            }, None)?;
+            let variant = linked.then(|| "linked".to_owned());
+            if linked {
+                db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'white','Linked')", [&base])?;
+            }
+            let scan = Scan { repertoire: base.clone(), color: "white".into(), variant: variant.clone(), dataset: None,
+                route: chess::Route { fen: STARTING_FEN.into(), moves: vec![] }, through: 10 };
+            let revision = revision(&db, &base)?;
+            let base_id = base_report_id(&dataset, revision, &scan)?;
+            let basis = variant.as_ref().map(|id| crate::opening_variants::basis(&db, &base, "white", id)).transpose()?;
+            let id = match &basis { Some(basis) => variant_report_id(&base_id, basis)?, None => base_id };
+            let gaps = ["1. e4 e5", "1. e4 c5", "1. e4 d5"].into_iter().map(|pgn| -> Result<Gap> {
+                let lead = route(pgn)?;
+                Ok(Gap { fen: chess::fen(&chess::board_at(&lead, lead.moves.len())?), variant_owned: false,
+                    moves: lead.moves, alternate_routes: vec![], probability: 0.5 })
+            }).collect::<Result<Vec<_>>>()?;
+            let forecast = Forecast { model: ForecastModel::Maia3, gaps, reach: HashMap::new(), paths: vec![],
+                ended: 0.0, conflict: 0.0, unresolved: 0.0 };
+            db.execute("INSERT INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
+                (&id, &base, revision, serde_json::to_string(&scan)?, serde_json::to_string(&forecast)?))?;
+            if let Some(basis) = &basis {
+                db.execute("INSERT INTO coverage_variant_report VALUES(?1,'linked',?2,?3)", (&id, basis.lines, basis.variant))?;
+            }
+            Projection::prepare(&forecast)?.insert(&db, &id)?;
+            let writer = crate::writer::Writer::start(db, None)?;
+            let app = Arc::new(crate::application::Runtime::new(path.clone(), writer.clone(), None));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let server = tokio::spawn(axum::serve(listener, crate::router(directory.path(), port, app)).into_future());
+            let result = async {
+                let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()?;
+                let inspect = async |ordinal: usize| -> Result<Value> {
+                    let reply = client.get(format!("http://127.0.0.1:{port}/api/coverage/{id}/gap"))
+                        .query(&[("dataset", dataset.clone()), ("ordinal", ordinal.to_string())]).send().await?;
+                    assert_eq!(reply.status(), StatusCode::OK);
+                    Ok(reply.json().await?)
+                };
+                let preview_and_save = async |ordinal: usize, pgn: &str| -> Result<(Value, Value)> {
+                    let draft = if linked { json!({"address":{"kind":"gap","report":id,"gap":ordinal},"pgn":pgn}) }
+                        else { json!({"report":id,"gap":ordinal,"pgn":pgn,"anchor":"recorded_lead_in"}) };
+                    let prefix = if linked { "variants/" } else { "" };
+                    let mut preview = draft.clone();
+                    preview["dataset"] = json!(dataset);
+                    let response = client.post(format!("http://127.0.0.1:{port}/api/coverage/{prefix}preview")).json(&preview).send().await?;
+                    let status = response.status();
+                    let prepared: Value = response.json().await?;
+                    assert_eq!(status, StatusCode::OK, "{linked}: {prepared}");
+                    let payload = json!({"dataset":dataset,"draft":draft,"command":prepared["command"],"atomic":true});
+                    let response = client.post(format!("http://127.0.0.1:{port}/api/coverage/{prefix}save")).json(&payload).send().await?;
+                    let status = response.status();
+                    let accepted: Value = response.json().await?;
+                    assert_eq!(status, StatusCode::OK, "{linked}: {accepted}");
+                    Ok((payload, accepted))
+                };
+                assert_eq!(inspect(0).await?["status"], "ready");
+                // Prepare a genuinely over-budget continuation against the fresh report,
+                // then change only a different gap before confirming that batch.
+                let reviewed_batch = if !linked {
+                    let alternatives = ["Nf6", "Na6", "Nh6", "a6", "a5", "b6", "b5", "d6", "d5",
+                        "e6", "e5", "f6", "f5", "g6", "g5", "h6", "h5", "Qc7", "Qb6", "Qa5"];
+                    let mut pgn = "1. e4 c5 2. Nc3 Nc6".to_owned();
+                    for movement in alternatives { pgn.push_str(&format!(" (2... {movement} 3. Nf3)")); }
+                    pgn.push_str(" 3. Nf3");
+                    let draft = json!({"report":id,"gap":1,"pgn":pgn,"anchor":"recorded_lead_in"});
+                    let mut preview = draft.clone();
+                    preview["dataset"] = json!(dataset);
+                    let response = client.post(format!("http://127.0.0.1:{port}/api/coverage/preview")).json(&preview).send().await?;
+                    let status = response.status();
+                    let prepared: Value = response.json().await?;
+                    assert_eq!(status, StatusCode::OK, "{prepared}");
+                    assert_eq!(prepared["batched"], true, "{prepared}");
+                    Some(json!({"dataset":dataset,"draft":draft,"command":prepared["command"]}))
+                } else { None };
+                let (first, receipt) = preview_and_save(0, "1. e4 e5 2. Nf3").await?;
+                assert_eq!(inspect(0).await?["status"], "stale");
+                assert_eq!(inspect(1).await?["status"], "ready");
+                if let Some(batch) = reviewed_batch {
+                    for _ in 0..2 {
+                        let response = client.post(format!("http://127.0.0.1:{port}/api/coverage/save"))
+                            .json(&batch).send().await?;
+                        let status = response.status();
+                        let body: Value = response.json().await?;
+                        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                        assert_eq!(body["code"], "stale_gap");
+                    }
+                    let read = Database::read(&path)?;
+                    let command = batch["command"].as_str().unwrap();
+                    let checkpoints: usize = read.query_row("SELECT count(*) FROM gap_batch WHERE command=?1", [command], |row| row.get(0))?;
+                    let receipts: usize = read.query_row("SELECT count(*) FROM gap_save_receipt WHERE command=?1", [command], |row| row.get(0))?;
+                    assert_eq!((checkpoints, receipts), (0, 0));
+                    assert_eq!(inspect(1).await?["status"], "ready");
+                }
+                // No new forecast was prepared. The old address still authorizes a current gap.
+                let (_, _) = preview_and_save(1, "1. e4 c5 2. Nc3").await?;
+                assert_eq!(inspect(1).await?["status"], "stale");
+                let prefix = if linked { "variants/" } else { "" };
+                let replay: Value = client.post(format!("http://127.0.0.1:{port}/api/coverage/{prefix}save"))
+                    .json(&first).send().await?.json().await?;
+                assert_eq!(replay, receipt);
+                if linked {
+                    // A retained private override may lose its base witness after publication.
+                    // The selected gap must never expose the unrelated override's move or FEN.
+                    let draft = json!({"address":{"kind":"gap","report":id,"gap":2},"pgn":"1. e4 d5 2. exd5"});
+                    let mut preview = draft.clone();
+                    preview["dataset"] = json!(dataset);
+                    let url = format!("http://127.0.0.1:{port}/api/coverage/variants/preview");
+                    let prepared: Value = client.post(&url).json(&preview).send().await?.error_for_status()?.json().await?;
+                    let hidden = route("1. d4 d5 2. c4")?;
+                    let hidden_fen = chess::fen(&chess::board_at(&hidden, 2)?);
+                    writer.foreground(move |db| crate::opening_variants::insert_line(db, "linked", &crate::opening_variants::Line {
+                        route: hidden, start_at: 2, replaces: true,
+                    })).await?;
+                    let checked = client.get(format!("http://127.0.0.1:{port}/api/coverage/{id}/gap"))
+                        .query(&[("dataset", dataset.clone()), ("ordinal", "2".to_owned())]).send().await?;
+                    let prepared_again = client.post(&url).json(&preview).send().await?;
+                    let unaccepted = json!({"dataset":dataset,"draft":draft,"command":prepared["command"]});
+                    let confirmed = client.post(format!("http://127.0.0.1:{port}/api/coverage/variants/save"))
+                        .json(&unaccepted).send().await?;
+                    for response in [checked, prepared_again, confirmed] {
+                        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        let body = response.text().await?;
+                        assert!(!body.contains(&hidden_fen) && !body.contains("c2c4"), "private variant diagnostic disclosed: {body}");
+                        let error: Value = serde_json::from_str(&body)?;
+                        assert_eq!(error["code"], "view_unavailable");
+                    }
+                }
+                let connection = Database::read(&path)?;
+                let reports: usize = connection.query_row("SELECT count(*) FROM coverage_report", [], |row| row.get(0))?;
+                assert_eq!(reports, 1);
+                Ok::<_, anyhow::Error>(())
+            }.await;
+            server.abort();
+            result?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn routed_coverage_withholds_retained_answers_and_preserves_unrelated_reports() -> Result<()> {
         use axum::http::StatusCode;
         use std::sync::Arc;
@@ -979,6 +1226,15 @@ mod tests {
             }
             assert_eq!(request(&single_page, None).await?.1["gaps"][0]["probability"], 1.0);
             assert_ne!(opening["disclosure_basis"], protected_basis);
+            for report in [&review, &crosses, &transposed, &legacy] {
+                let tail = format!("{report}/gap?dataset={dataset}&ordinal=0");
+                let checked = request(&tail, None).await?;
+                assert_eq!(checked.0, StatusCode::OK);
+                assert_eq!(checked.1["status"], "withheld");
+                assert_eq!(checked.1["disclosure_basis"], protected_basis);
+            }
+            let tail = format!("{unrelated}/gap?dataset={dataset}&ordinal=0");
+            assert_eq!(request(&tail, None).await?.1["status"], "ready");
             assert_eq!(request(&review_page, None).await?.1["gaps"][0]["moves"], json!([]),
                 "stopping at the position never names its reply");
             let (status, evidence) = inspect(&position).await?;

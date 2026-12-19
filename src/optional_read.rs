@@ -48,6 +48,7 @@ pub enum Reader {
     OpeningSettings,
     Coverage,
     CoverageGaps,
+    CoverageGapInspection,
     CoverageExclusions,
     CoverageStudied,
     CoverageApplyReceipt,

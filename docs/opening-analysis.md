@@ -75,6 +75,34 @@ in the background; a newly published order is used at the next navigation
 without replacing the active board or draft. If a requested next page has been
 replaced, navigation continues from the newly authorized order.
 
+Scan a repertoire uses the same continuation behavior within the chosen base
+or linked repertoire, starting line and horizon. Each old candidate must pass
+an addressed check of the current repertoire's route and missing reply before
+it can be edited or saved. Coverage and probabilities from the earlier scan
+remain available while Maia refreshes in the background. Navigation adopts
+a refreshed report when the active position's new rank is known. If it is
+outside the first refreshed page, Previous and Skip continue through the
+retained authorized order until its refreshed rank is known, the user returns
+to the list, or an accepted save advances. If the complete refreshed report
+confirms the position is absent, Skip starts at its first remaining candidate
+and Previous continues through the retained order. Any unsaved draft stays on
+its original address. If a base or linked repertoire save is accepted after
+more draft work at the same address, the receipt remains accepted and newer
+pasted PGN or explored board branches stay available to copy independently.
+Automatic advance and its follow-up scan resume after explicit discard of
+that retained draft. A recovered receipt without exact draft identity also
+preserves any nonempty draft. If a saved comparison editor is open, it remains
+an independent addressed editor and reauthorizes its own line while the
+closed outer gap board remains hidden. Continuation waits until that editor
+closes. Scoped tabs serialize draft writes and navigation. If another tab
+advances before a delayed editor write can be accepted, its typed PGN is
+available as a same-tab copy under the original disclosure basis.
+A stale forecast cannot be applied to opening order. A new reviewed batch
+save requires the forecast's authored repertoire revision to remain current.
+Forecast input or model supersession alone affects ranking, while unchanged
+authored reply revisions may still authorize the continuation. Exact accepted
+receipts and admitted batch checkpoints remain recoverable.
+
 Coverage reads the dataset, mark revision and one page of 30 marks with one
 lookahead in the same snapshot as Study's withheld positions. An optional
 Browse handoff contains one exact edge and is capped at 2 KiB. The read checks

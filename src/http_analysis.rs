@@ -16,6 +16,14 @@ pub(super) async fn coverage_gaps(
     app.call(id, page).await
 }
 
+pub(super) async fn inspect_coverage_gap(
+    State(app): State<application::InspectCoverageGap>,
+    Path(id): Path<String>,
+    axum::extract::Query(address): axum::extract::Query<crate::coverage::InspectGap>,
+) -> ViewResult {
+    app.call(id, address).await
+}
+
 pub(super) async fn coverage_studied(
     State(app): State<application::CoverageStudied>,
     Path(id): Path<String>,

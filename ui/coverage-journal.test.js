@@ -9,12 +9,14 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
-async function coverageView(values, { app = false } = {}) {
+async function coverageView(values, { app = false, nestedEditor = false, beforeStorageWrite = () => {},
+  lockRequest = async (_, options, callback) => (callback ?? options)({}) } = {}) {
   const directory = fileURLToPath(new URL(app ? "./src/" : ".", import.meta.url));
   const source = app ? await readFile(new URL("./src/main.jsx", import.meta.url), "utf8") : "";
   const entry = app ? source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
     "\nexport { App, Notifications };"
-    : 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";';
+    : 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";' +
+      (nestedEditor ? 'export { renderComparisonEditor } from "./src/edit_opening.jsx";' : "");
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: entry, resolveDir: directory, loader: "jsx" },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
@@ -35,7 +37,7 @@ async function coverageView(values, { app = false } = {}) {
   Object.assign(globalThis, boardGlobals);
   const storage = contents => ({
     getItem: key => contents.get(key) ?? null,
-    setItem: (key, value) => contents.set(key, value),
+    setItem: (key, value) => { beforeStorageWrite(key, value); contents.set(key, value); },
     removeItem: key => contents.delete(key),
   });
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage(values) });
@@ -44,11 +46,12 @@ async function coverageView(values, { app = false } = {}) {
     Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: storage(session) });
   }
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
-    locks: { request: async (_, options, callback) => (callback ?? options)({}) },
+    locks: { request: lockRequest },
   } });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  const { App, Gaps, Notifications } = module.exports;
+  const { App, Gaps, Notifications, renderComparisonEditor } = module.exports;
+  const renderEditor = nestedEditor ? (target, handlers) => renderComparisonEditor(target, { ...handlers, sounds: { play() {} } }) : undefined;
   const root = createRoot(document.querySelector("main"));
   const onDurableDenial = { current: null };
   const button = title => [...document.querySelectorAll("button")].find(row => row.textContent.trim() === title);
@@ -60,7 +63,7 @@ async function coverageView(values, { app = false } = {}) {
     document, window, button, click,
     setHidden(value) { hidden = value; },
     render: props => act(async () => root.render(createElement(Notifications, null,
-      app ? createElement(App, props) : createElement(Gaps, { ...props, onDurableDenial })))),
+      app ? createElement(App, props) : createElement(Gaps, { ...props, onDurableDenial, ...(renderEditor ? { renderEditor } : {}) })))),
     async unmount() {
       await act(async () => root.unmount());
       for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...(app ? ["sessionStorage"] : []), ...Object.keys(boardGlobals)]) {
@@ -80,6 +83,9 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   values.set(journal + ":B", draft);
   const view = await coverageView(values);
   const { document, window, button, click } = view;
+  const priorScroll = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
   let dataset = "B";
   const mutations = [];
   const scans = [];
@@ -89,6 +95,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let boardReportWithheld = false;
   let heldScanReport;
   let heldVariantSave;
+  let linkedRefreshCount = 0;
   const variantPreviewReads = [];
   const variantSaveWrites = [];
   let boardPageUnavailable = false;
@@ -170,11 +177,14 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json(boardReportWithheld ? { id: "b-report", dataset, withheld: true } : report("b-report"));
     }
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
-    if (path === "/api/coverage/b-linked/gaps") {
-      const result = report("b-linked");
+    if (path === "/api/coverage/b-linked/gaps" || /^\/api\/coverage\/b-linked-fresh-\d+\/gaps$/.test(path)) {
+      const result = report(path.split("/")[3]);
       return Response.json({ ...result, total: 1, gaps: [gap], variant_name: "Linked repertoire",
         scan: { ...result.scan, variant: "linked" } });
     }
+    if (/^\/api\/coverage\/b-linked-fresh-\d+\/gap\?dataset=B&ordinal=0$/.test(path)) return Response.json({
+      id: path.split("/")[3], dataset, ordinal: 0, disclosure_basis: "current-basis", status: "ready",
+    });
     if (path === "/api/coverage/b-scanned/gaps") return heldScanReport;
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
@@ -187,7 +197,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
       scans.push(JSON.parse(request.body));
-      return Response.json({ id: heldScanReport ? "b-scanned" : wrongScanReport ? "new-report" : "b-report" });
+      return Response.json({ id: heldScanReport ? "b-scanned" : wrongScanReport ? "new-report" : scans.at(-1).variant ? `b-linked-fresh-${++linkedRefreshCount}` : "b-report" });
     }
     if (path === "/api/coverage/preview") {
       previewReads.push(JSON.parse(request.body));
@@ -522,13 +532,14 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       heldVariantSave = null;
     });
     assert.equal(JSON.parse(values.get(linkedAcceptedKey)).command, submitted.command);
+    await settleAnalysis();
     assert.equal(button("Scan from board position").disabled, true, "the exact receipt for an older draft cannot clear newer text");
-    await click("Preview");
-    assert.equal(variantPreviewReads.at(-1)?.pgn, thirdVariantInput);
-    await click("Save to Linked repertoire");
-    assert.equal(variantSaveWrites.at(-1)?.draft.pgn, thirdVariantInput);
-    assert.equal(button("Scan from board position").disabled, false, "the exact receipt clears the unchanged saved draft");
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, thirdVariantInput);
+    assert.equal(variantSaveWrites.at(-1)?.draft.pgn, secondVariantInput, "the closed gap cannot publish the newer text automatically");
+    await click("Discard draft and continue");
+    assert.equal(button("Scan from board position").disabled, false, "explicit resolution permits the accepted save to continue");
 
+    assert.equal(JSON.parse(values.get(journal + ":B")).report, "b-linked-fresh-1", "the completed old scan adopts its refreshed report");
     const fourthVariantInput = "1. e4 e5 2. c3";
     await act(async () => enterVariant(fourthVariantInput));
     await click("Preview");
@@ -548,6 +559,8 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(button("Scan from board position").disabled, false,
       "an exact receipt accepted while hidden clears only the unchanged saved text on return");
 
+    assert.equal(JSON.parse(values.get(journal + ":B")).report, "b-linked-fresh-2", "the hidden accepted save advances after return");
+    const retainedLinkedDraft = values.get(journal + ":B");
     const retainedVariantInput = "1. e4 e5 2. Bb5";
     await act(async () => enterVariant(retainedVariantInput));
     assert.equal(button("Scan from board position").disabled, true);
@@ -556,7 +569,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     const otherReportScans = scans.length;
     await click("Scan from board position");
     assert.equal(scans.length, otherReportScans + 1, "another report's scan stays independent of the retained variant text");
-    await publishDraft(linkedDraft);
+    await publishDraft(retainedLinkedDraft);
     assert.equal(button("Scan from board position").disabled, true);
     await click("Preview");
     assert.equal(variantPreviewReads.at(-1)?.pgn, retainedVariantInput, "the other report cannot clear the original draft");
@@ -935,9 +948,10 @@ for (const allowed of [false, true]) {
 for (const discoverViaAppend of [false, true]) {
   test("mounted Coverage conceals a scan after withholding from " + (discoverViaAppend ? "an append" : "the same report"), async t => {
     const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
-    const values = new Map([[draftKey, draft]]);
+    const clean = JSON.stringify({ ...JSON.parse(draft), pgn: "" });
+    const values = new Map([[draftKey, clean]]);
     const view = await coverageView(values);
-    const { document, click } = view;
+    const { document, window, click } = view;
     const scanPage = Promise.withResolvers();
     const withheld = () => Response.json({
       dataset: "B", id: "test-report", withheld: true, disclosure_basis: "changed-basis",
@@ -959,6 +973,12 @@ for (const discoverViaAppend of [false, true]) {
       assert.match(document.body.textContent, /Your white reply/);
       await click("Scan repertoire");
       assert.equal(reads, 2);
+      await act(async () => {
+        values.set(draftKey, draft);
+        const event = new window.Event("storage");
+        Object.defineProperty(event, "key", { value: draftKey });
+        window.dispatchEvent(event);
+      });
       if (discoverViaAppend) {
         await click("Show more gaps");
         assert.doesNotMatch(document.body.textContent, /Your white reply|1\. e4 e5/);
@@ -1027,6 +1047,10 @@ for (const order of [null, "denial first", "reload first"]) {
         assert.equal(values.get(draftKey), draft);
       }
       await click("Retry same save");
+      // The accepted command's digest can finish after its HTTP response under load.
+      for (let i = 0; i < 100 && values.has(draftKey + ".save"); i++) {
+        await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+      }
       assert.deepEqual(saves, Array(order ? 3 : 2).fill(saves[0]));
       assert.equal(values.has(draftKey + ".save"), false);
       assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "preview");
@@ -1140,13 +1164,14 @@ for (const crossesLeadIn of [true, false]) {
   });
 }
 
-for (const scanWithheld of [true, false]) {
-  test("mounted Coverage honors " + (scanWithheld ? "withheld scan" : "a changed scan basis") + " after another tab changes the draft", async t => {
-    const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" };
+for (const scanWithheld of [true, false]) for (const phase of ["POST", "page"]) {
+  test("mounted Coverage honors " + (scanWithheld ? "withheld scan" : "a changed scan basis") + ` after another tab changes the draft during ${phase}`, async t => {
+    const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "" };
     const values = new Map([[draftKey, JSON.stringify(draft)]]);
     const view = await coverageView(values);
     const { document, window, click } = view;
     const scanPage = Promise.withResolvers();
+    const scanPost = Promise.withResolvers();
     let reads = 0;
     let scanSignal;
     t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -1155,13 +1180,13 @@ for (const scanWithheld of [true, false]) {
         scanSignal = request.signal;
         return scanPage.promise;
       }
-      if (path === "/api/coverage") return Response.json({ id: "test-report" });
+      if (path === "/api/coverage") return phase === "POST" ? scanPost.promise : Response.json({ id: "test-report" });
       return coverageRead(path);
     });
     try {
       await view.render();
       await click("Scan repertoire");
-      assert.equal(reads, 2);
+      assert.equal(reads, phase === "POST" ? 1 : 2);
       const edited = JSON.stringify({ ...draft, pgn: "1. e4 e5 2. Bc4" });
       await act(async () => {
         values.set(draftKey, edited);
@@ -1169,6 +1194,8 @@ for (const scanWithheld of [true, false]) {
         Object.defineProperty(event, "key", { value: draftKey });
         window.dispatchEvent(event);
       });
+      if (phase === "POST") await act(async () => scanPost.resolve(Response.json({ id: "test-report" })));
+      assert.equal(reads, 2, "the scan result must still be observed for disclosure");
       assert.equal(scanSignal.aborted, false, "changing PGN keeps the report address current");
       assert.match(document.body.textContent, /Your white reply/);
       await act(async () => scanPage.resolve(Response.json(scanWithheld ? {
@@ -1179,6 +1206,8 @@ for (const scanWithheld of [true, false]) {
       assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
       assert.equal(values.get(draftKey), edited);
     } finally {
+      scanPost.resolve(Response.json({ id: "test-report" }));
+      scanPage.resolve(Response.json(page([], 0)));
       await view.unmount();
     }
   });
@@ -1342,6 +1371,7 @@ for (const action of ["gap preview", "override compare", "gap save", "another va
         assert.equal(pending.draft.pgn, edited);
         studyActive = true;
         await click("Retry same variant save");
+        for (let i = 0; i < 100 && values.has(pendingKey); i++) await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
         assert.deepEqual(saveBodies, [saveBodies[0], saveBodies[0]]);
         assert.equal(values.has(pendingKey), false);
         assert.equal(JSON.parse(values.get(pendingKey + ".accepted")).command, pending.command);
@@ -1842,6 +1872,7 @@ for (const { variant, destination } of [
       assert.equal(values.get(pendingKey), pending);
       if (destination === "same report") {
         await view.click(variant ? "Retry same variant save" : "Retry same save");
+        for (let i = 0; i < 100 && values.has(pendingKey); i++) await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
         assert.deepEqual(attempts, [attempts[0], attempts[0]]);
         assert.equal(values.has(pendingKey), false);
         const receiptKey = variant ? pendingKey + ".accepted" : draftKey + ".saved";
@@ -1853,7 +1884,7 @@ for (const { variant, destination } of [
   });
 }
 
-for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-extend"]) test(`Coverage quick Confirm ${outcome}`, async t => {
+for (const outcome of ["batch", "stale-batch", "interrupted-batch", "atomic", "recalculated-over-budget", "import-extend"]) test(`Coverage quick Confirm ${outcome}`, async t => {
   const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
   const view = await coverageView(values);
   const { document, window, click, button } = view;
@@ -1862,8 +1893,10 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
   t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
   const saves = [];
   const previews = [];
+  const reviewedBatch = ["batch", "stale-batch", "interrupted-batch"].includes(outcome);
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path.startsWith("/api/coverage/test-report/gap?")) return Response.json({ id: "test-report", ordinal: 0, dataset: "B", disclosure_basis: "test-basis", status: "ready" });
     if (path === "/api/openings/similar-moves") return review("ranked");
     if (path === "/api/openings/pgn" && outcome === "import-extend") return Response.json({
       main: { fen: route.fen, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"] },
@@ -1871,11 +1904,13 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
     });
     if (path === "/api/coverage/preview") {
       previews.push(JSON.parse(request.body));
-      return Response.json({ command: "preview", new_replies: outcome === "batch" ? 129 : 1, responses: [], conflicts: [], batched: outcome === "batch" });
+      return Response.json({ command: "preview", new_replies: reviewedBatch ? 129 : 1, responses: [], conflicts: [], batched: reviewedBatch });
     }
     if (path === "/api/coverage/save") {
       saves.push(JSON.parse(request.body));
       if (outcome === "recalculated-over-budget") return Response.json({ code: "content_over_budget", error: "This continuation exceeds the quick-save budget." }, { status: 413 });
+      if (outcome === "stale-batch") return Response.json({ code: "stale_gap", error: "The repertoire changed. Rescan and preview again." }, { status: 409 });
+      if (outcome === "interrupted-batch" && saves.length === 1) return Response.json({ code: "writer_unavailable", error: "Retry the same save." }, { status: 503 });
       return Response.json({ command: "preview", lines: ["accepted-line"] });
     }
     if (path === "/api/coverage") return Response.json({ id: "test-report" });
@@ -1906,7 +1941,7 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
       await click("Confirm Nf3 and next");
     }
     assert.equal(previews.length, 1);
-    if (outcome === "batch") {
+    if (reviewedBatch) {
       assert.equal(saves.length, 0);
       assert.equal(values.has(draftKey + ".save"), false);
       assert.match(document.body.textContent, /requires a reviewed batch save/);
@@ -1914,6 +1949,18 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
       await click("Save to repertoire");
       assert.equal(saves.length, 1);
       assert.equal(saves[0].atomic, undefined, "explicit reviewed batch saves use the normal batch contract");
+      if (outcome === "stale-batch") {
+        assert.match(document.body.textContent, /Rescan and preview again/);
+        assert.equal(values.has(draftKey + ".save"), false);
+        assert.equal(values.has(draftKey + ".saved"), false);
+        assert.equal(button("Retry same save"), undefined);
+        assert.match(JSON.parse(values.get(draftKey)).pgn, /Nf3/);
+      } else if (outcome === "interrupted-batch") {
+        assert.equal(values.has(draftKey + ".save"), true);
+        await click("Retry same save");
+        assert.deepEqual(saves, [saves[0], saves[0]]);
+        assert.equal(values.has(draftKey + ".save"), false);
+      }
     } else {
       assert.equal(saves.length, 1);
       assert.equal(saves[0].atomic, true, "quick Confirm must enforce the atomic write limit at save time");
@@ -1927,4 +1974,1153 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
   } finally {
     await view.unmount();
   }
+});
+
+for (const linked of [false, true]) test(`scoped Coverage (${linked ? "linked variant" : "base"}) advances through retained gaps while the scan refresh is held`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, through: 10,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  const priorScroll = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
+  const gaps = [gapPosition,
+    { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 },
+    { fen: "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d5"], probability: .1 },
+    { fen: "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "e7e6"], probability: .1 }];
+  const scopedPage = (rows, id = "test-report") => {
+    const result = page(rows, rows.length);
+    return { ...result, id, scan: { ...result.scan, ...(linked ? { variant: "linked" } : {}) },
+      ...(linked ? { variant_name: "Linked repertoire" } : {}) };
+  };
+  const address = save => linked ? save.draft.address : save.draft;
+  const inspections = [];
+  const scans = [];
+  const saves = [];
+  let refreshed = false;
+  const wait = async (predicate, label) => {
+    for (let i = 0; i < 150; i++) {
+      if (predicate()) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(label + " : " + document.body.textContent);
+  };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(scopedPage(gaps));
+    if (path === "/api/coverage/new-report/gaps") return Response.json(scopedPage([gaps[1], gaps[3]], "new-report"));
+    if (path === "/api/coverage/new-report/studied") return Response.json({ id: "new-report", studied: 0 });
+    if (path.includes("/gap?") && path.startsWith("/api/coverage/")) {
+      const url = new URL(path, "http://localhost");
+      const ordinal = Number(url.searchParams.get("ordinal"));
+      const id = url.pathname.split("/")[3];
+      inspections.push([id, ordinal]);
+      return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis",
+        status: id === "test-report" && ordinal === 1 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (linked && path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (linked && path === "/api/coverage/variants/preview") {
+      const body = JSON.parse(request.body);
+      return Response.json({ command: `${body.address.report}-${body.address.gap}`, address: body.address,
+        dataset: "B", draft: `digest-${body.address.gap}`, destination: "base", variant_name: "Linked repertoire" });
+    }
+    if (linked && path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      saves.push(body);
+      return Response.json({ command: body.command, address: body.draft.address, dataset: "B",
+        draft: `digest-${body.draft.address.gap}`, destination: "base" });
+    }
+    if (path === "/api/coverage/preview") {
+      const body = JSON.parse(request.body);
+      return Response.json({ command: `${body.report}-${body.gap}`, responses: [], conflicts: [], new_replies: 1 });
+    }
+    if (path === "/api/coverage/save") {
+      const body = JSON.parse(request.body);
+      saves.push(body);
+      return Response.json({ command: body.command, lines: ["accepted"] });
+    }
+    if (path === "/api/coverage") {
+      const input = JSON.parse(request.body);
+      return new Promise(resolve => scans.push({ input, finish: () => resolve(Response.json({ id: "new-report" })) }));
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    async function playAndSave(san) {
+      await click("Show all legal moves");
+      await act(async () => document.querySelector(`.analysis-move-row[data-san="${san}"]`).click());
+      await click(`Confirm ${san} and next`);
+    }
+    await playAndSave("Nf3");
+    await wait(() => document.body.textContent.includes("Gap 3 of 4") && button("Show all legal moves"), "next valid gap before scan is released");
+    assert.deepEqual(inspections, [["test-report", 1], ["test-report", 2]]);
+    assert.equal(scans.length, 1);
+    await playAndSave("exd5");
+    await wait(() => document.body.textContent.includes("Gap 4 of 4") && button("Show all legal moves"), "another gap while refresh is held");
+    assert.equal(scans.length, 2);
+    assert.deepEqual(saves.map(save => address(save).gap), [0, 2]);
+    assert.deepEqual(scans[1].input, { ...scopedPage(gaps).scan, dataset: "B" });
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="d4"]').click());
+    assert.match(document.body.textContent, /1 added plies.*d4/);
+    await act(async () => { scans[0].finish(); scans[1].finish(); refreshed = true; });
+    await wait(() => refreshed && !document.body.textContent.includes("Refreshing the repertoire scan"), "background result");
+    assert.match(document.body.textContent, /Gap 4 of 4/);
+    assert.match(document.body.textContent, /1 added plies.*d4/);
+    // Confirm the active draft first; the refreshed order becomes effective at navigation.
+    await click("Confirm d4 and next");
+    await wait(() => document.body.textContent.includes("Gap 1 of 2"), "next candidate from refreshed report");
+    assert.deepEqual(saves.map(save => [address(save).report, address(save).gap]), [["test-report", 0], ["test-report", 2], ["test-report", 3]]);
+    assert.ok(inspections.some(([id, ordinal]) => id === "new-report" && ordinal === 0));
+  } finally {
+    for (const scan of scans) scan.finish();
+    await view.unmount();
+  }
+});
+
+for (const linked of [false, true]) test(`scoped Coverage preserves a ${linked ? "linked variant" : "base"} draft when its retained gap closes`, async t => {
+  const pgn = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : { pgn }) })]]);
+  const view = await coverageView(values);
+  const { document, window } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const gaps = [gapPosition, { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+    moves: ["e2e4", "c7c5"], probability: .2 }];
+  let stale = !linked;
+  const inspected = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const value = page(gaps, gaps.length);
+      return Response.json({ ...value, stale, scan: { ...value.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal,
+        status: ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/coverage/variants/italian/white?dataset=B" && linked) return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    if (linked) {
+      await view.click("Show all legal moves");
+      await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+      await view.click("Return to gap");
+      await view.click("Paste PGN");
+      const input = document.querySelector(".analysis-pgn textarea");
+      assert.ok(input);
+      await act(async () => { input.value = pgn; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      stale = true;
+      for (const hidden of [true, false]) await act(async () => {
+        view.setHidden(hidden);
+        document.dispatchEvent(new window.Event("visibilitychange"));
+      });
+      await settleAnalysis();
+    }
+    assert.deepEqual(inspected, [0]);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, pgn);
+    if (linked) assert.match(document.querySelector(".retained-gap-branches")?.textContent ?? "", /Nf3/);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.match(document.body.textContent, /unsaved draft is retained/);
+    await view.click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally { await view.unmount(); }
+});
+
+for (const direction of ["Previous gap", "Skip"]) test(`scoped Coverage ${direction} keeps the authorized off-page order after refresh`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 39, through: 10 })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const offPage = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const secondPage = Array(20).fill(offPage);
+  secondPage[8] = { fen: "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d5"], probability: .3 };
+  secondPage[10] = { fen: "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "e7e6"], probability: .3 };
+  secondPage[11] = { fen: "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d6"], probability: .3 };
+  const scan = Promise.withResolvers();
+  const inspected = [];
+  let refreshedPages = 0;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page(Array(30).fill(gapPosition), 50));
+    if (path === "/api/coverage/test-report/gaps?offset=30") return Response.json(page(secondPage, 50));
+    if (path === "/api/coverage/new-report/gaps") {
+      refreshedPages++;
+      return Response.json({ ...page(Array(30).fill(gapPosition), 50), id: "new-report" });
+    }
+    if (path.includes("/gap?")) {
+      const url = new URL(path, "http://localhost");
+      const id = url.pathname.split("/")[3];
+      const ordinal = Number(url.searchParams.get("ordinal"));
+      inspected.push([id, ordinal]);
+      return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis", status: "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") return Response.json({ command: "saved-off-page", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/save") return Response.json({ command: "saved-off-page", lines: ["saved-line"] });
+    if (path === "/api/coverage") return scan.promise;
+    return coverageRead(path);
+  });
+  const waitFor = async index => {
+    for (let i = 0; i < 100; i++) {
+      if (JSON.parse(values.get(draftKey)).index === index && button("Show all legal moves")) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(`Gap rank ${index} unavailable: ${document.body.textContent}`);
+  };
+  try {
+    await view.render();
+    await waitFor(39);
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Nc3"]').click());
+    await click("Confirm Nc3 and next");
+    await waitFor(40);
+    // Before publication, the saved rank 39 is passed in either direction.
+    await click(direction);
+    await waitFor(direction === "Previous gap" ? 38 : 41);
+    await click(direction === "Previous gap" ? "Skip" : "Previous gap");
+    await waitFor(40);
+    assert.equal(refreshedPages, 0);
+    await act(async () => scan.resolve(Response.json({ id: "new-report" })));
+    assert.equal(refreshedPages, 1);
+    assert.equal(button(direction)?.disabled, false);
+    await click(direction);
+    const next = direction === "Previous gap" ? 38 : 41;
+    await waitFor(next);
+    assert.equal(JSON.parse(values.get(draftKey)).report, "test-report");
+    assert.deepEqual(inspected.at(-1), ["test-report", next]);
+  } finally {
+    scan.resolve(Response.json({ id: "new-report" }));
+    await view.unmount();
+  }
+});
+
+for (const held of ["page", "inspection"]) test(`scoped Coverage closes a stale retained Previous candidate at refreshed rank zero (held ${held})`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 39, through: 10 })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const offPage = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const firstRefreshed = { fen: "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d5"], probability: .3 };
+  const secondPage = Array(20).fill(offPage);
+  secondPage[8] = firstRefreshed;
+  const scan = Promise.withResolvers();
+  const previousPage = Promise.withResolvers();
+  const previousInspection = Promise.withResolvers();
+  let previousRead = false;
+  let refreshedPages = 0;
+  const inspected = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page(Array(30).fill(gapPosition), 50));
+    if (path === "/api/coverage/test-report/gaps?offset=30") {
+      if (JSON.parse(values.get(draftKey)).index === 38) {
+        previousRead = true;
+        if (held === "page") return previousPage.promise;
+      }
+      return Response.json(page(secondPage, 50));
+    }
+    if (path === "/api/coverage/new-report/gaps") {
+      refreshedPages++;
+      return Response.json({ ...page([firstRefreshed, ...Array(29).fill(gapPosition)], 50), id: "new-report" });
+    }
+    if (path.includes("/gap?")) {
+      const url = new URL(path, "http://localhost");
+      const id = url.pathname.split("/")[3];
+      const ordinal = Number(url.searchParams.get("ordinal"));
+      inspected.push([id, ordinal]);
+      if (held === "inspection" && ordinal === 38) return previousInspection.promise;
+      return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis", status: ordinal === 38 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") return Response.json({ command: "saved-off-page", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/save") return Response.json({ command: "saved-off-page", lines: ["saved-line"] });
+    if (path === "/api/coverage") return scan.promise;
+    return coverageRead(path);
+  });
+  const waitFor = async predicate => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(document.body.textContent);
+  };
+  try {
+    await view.render();
+    await waitFor(() => Boolean(button("Show all legal moves")));
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Nc3"]').click());
+    await click("Confirm Nc3 and next");
+    await waitFor(() => JSON.parse(values.get(draftKey)).index === 40 && button("Show all legal moves"));
+    await click("Previous gap");
+    await waitFor(() => previousRead);
+    if (held === "inspection") await waitFor(() => inspected.some(([id, rank]) => id === "test-report" && rank === 38));
+    assert.equal(JSON.parse(values.get(draftKey)).index, 38);
+    await act(async () => scan.resolve(Response.json({ id: "new-report" })));
+    assert.equal(refreshedPages, 1);
+    if (held === "page") await act(async () => previousPage.resolve(Response.json(page(secondPage, 50))));
+    else await act(async () => previousInspection.resolve(Response.json({ id: "test-report", ordinal: 38, dataset: "B", disclosure_basis: "test-basis", status: "stale" })));
+    assert.deepEqual(inspected.filter(([id, rank]) => id === "test-report" && rank === 38), [["test-report", 38]]);
+    assert.deepEqual(inspected.at(-1), ["test-report", 38]);
+    assert.equal(JSON.parse(values.get(draftKey)).report, "new-report");
+    assert.equal(JSON.parse(values.get(draftKey)).index, null);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.equal(button("Work on next gap")?.disabled, false);
+  } finally {
+    scan.resolve(Response.json({ id: "new-report" }));
+    previousPage.resolve(Response.json(page(secondPage, 50)));
+    previousInspection.resolve(Response.json({ id: "test-report", ordinal: 38, dataset: "B", disclosure_basis: "test-basis", status: "stale" }));
+    await view.unmount();
+  }
+});
+
+for (const linked of [false, true]) for (const stage of linked ? ["preview", "save", "editor-preview", "editor-compare"] : ["preview", "save"]) test(`scoped Coverage invalidates checked ${linked ? "linked" : "base"} proof on stale ${stage}`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, through: 10,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  let filled = false;
+  const inspected = [];
+  let saves = 0;
+  let discards = 0;
+  const stale = () => {
+    filled = true;
+    return Response.json({ code: "stale_gap", error: "The repertoire changed. Rescan and preview again." }, { status: 409 });
+  };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const value = page([gapPosition, second], 2);
+      return Response.json({ ...value, stale: true, scan: { ...value.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal,
+        status: filled && ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/coverage/variants/italian/white?dataset=B" && linked) return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview" || path === "/api/coverage/variants/preview") {
+      if (stage === "preview" || stage === "editor-preview") return stale();
+      const draft = JSON.parse(request.body);
+      return Response.json(linked ? { command: "linked-command", address: draft.address, dataset: "B", draft: "digest", destination: "base", variant_name: "Linked repertoire", comparison: stage === "editor-compare" }
+        : { command: "base-command", responses: [], conflicts: [], new_replies: 1 });
+    }
+    if (path === "/api/coverage/variants/compare") return stale();
+    if (path === "/api/coverage/save" || path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      if (body.discard) {
+        discards++;
+        return Response.json({ discarded: true, command: body.discard.command, dataset: "B", draft: "digest", address: body.discard.draft.address });
+      }
+      saves++;
+      return stale();
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0]);
+    if (stage.startsWith("editor-")) {
+      const editor = [...document.querySelectorAll("fieldset")].find(field => field.querySelector("legend")?.textContent === "Fill this gap");
+      const textarea = editor.querySelector("textarea");
+      await act(async () => { textarea.value = "1. e4 e5 2. Nf3"; textarea.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      await act(async () => [...editor.querySelectorAll("button")].find(item => item.textContent === "Preview").click());
+      if (stage === "editor-compare") await click("Compare with Stockfish");
+    } else {
+      await click("Show all legal moves");
+      await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+      await click("Confirm Nf3 and next");
+    }
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 0]);
+    assert.equal(saves, stage === "save" ? 1 : 0);
+    assert.match(document.querySelector(".retained-gap-draft")?.textContent ?? "", /Nf3/);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    if (linked && stage === "save") {
+      assert.equal(button("Discard draft and continue")?.disabled, true);
+      assert.equal(button("Retry same variant save")?.disabled, false);
+      await click("Discard pending variant save");
+      assert.equal(discards, 1);
+      assert.equal(button("Retry same variant save"), undefined);
+    }
+    assert.equal(button("Discard draft and continue")?.disabled, false);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally { await view.unmount(); }
+});
+
+test("scoped Coverage rechecks a peer variant journal before advancing on stale inspection", async t => {
+  const address = { kind: "gap", report: "test-report", gap: 0 };
+  const pgn = "1. e4 e5 2. Nf3";
+  const pending = { draft: { address, pgn }, command: "peer-command", expected: {
+    address, dataset: "B", command: "peer-command", draft: "peer-digest", destination: "variant",
+  } };
+  const journalKey = "tempo-lean-variant-save-v1:B";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, variant: "linked", variantDataset: "B" })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const inspection = Promise.withResolvers();
+  const inspected = [];
+  const discards = [];
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const result = page([gapPosition, second], 2);
+      return Response.json({ ...result, stale: true, scan: { ...result.scan, variant: "linked" } });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return ordinal === 0 ? inspection.promise : Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      discards.push(body.discard);
+      return Response.json({ discarded: true, command: pending.command, dataset: "B", draft: pending.expected.draft, address });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0]);
+    await act(async () => {
+      values.set(journalKey, JSON.stringify(pending));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: journalKey });
+      window.dispatchEvent(event);
+    });
+    assert.equal(button("Retry same variant save")?.disabled, false);
+    await act(async () => inspection.resolve(Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 0, status: "stale" })));
+    assert.deepEqual(inspected, [0]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, pgn);
+    assert.equal(values.get(journalKey), JSON.stringify(pending));
+    assert.equal(button("Discard draft and continue")?.disabled, true);
+    assert.equal(button("Retry same variant save")?.disabled, false);
+    await click("Discard pending variant save");
+    assert.deepEqual(discards, [{ draft: pending.draft, command: pending.command, dataset: "B" }]);
+    assert.equal(values.has(journalKey), false);
+    assert.equal(button("Discard draft and continue")?.disabled, false);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally {
+    inspection.resolve(Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 0, status: "stale" }));
+    await view.unmount();
+  }
+});
+
+for (const recovery of ["held receipt", "denied fingerprint", "reloaded receipt", "legacy acknowledgement"]) test(`scoped Coverage preserves a newer same-address base draft after ${recovery}`, async t => {
+  const heldReceipt = ["held receipt", "denied fingerprint"].includes(recovery);
+  const original = "1. e4 e5 2. Nf3";
+  const newer = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: heldReceipt ? original : newer })]]);
+  if (!heldReceipt) {
+    const receipt = { command: "accepted-old", report: "test-report", gap: 0, previous: 0 };
+    if (recovery === "reloaded receipt") {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([original, null, []])));
+      receipt.draftDigest = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+    values.set(draftKey + ".saved", JSON.stringify(receipt));
+  }
+  let deniedWrites = 0;
+  const view = await coverageView(values, { beforeStorageWrite: (key, value) => {
+    if (recovery === "denied fingerprint" && key === draftKey + ".saved" && Object.hasOwn(JSON.parse(value), "draftDigest")) {
+      deniedWrites++;
+      throw new Error("Optional fingerprint exceeds remaining storage");
+    }
+  } });
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const save = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
+  const saves = [];
+  const inspected = [];
+  let refreshes = 0;
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage/preview") return Response.json({ command: "accepted-old", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/save") {
+      saves.push(JSON.parse(request.body));
+      return save.promise;
+    }
+    if (path === "/api/coverage") { refreshes++; return refresh.promise; }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    if (heldReceipt) {
+      await click("Preview");
+      await click("Save to repertoire");
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].draft.pgn, original);
+      await act(async () => {
+        values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), pgn: newer }));
+        const event = new window.Event("storage");
+        Object.defineProperty(event, "key", { value: draftKey });
+        window.dispatchEvent(event);
+      });
+      await act(async () => save.resolve(Response.json({ command: "accepted-old", lines: ["accepted-line"] })));
+      await settleAnalysis();
+      assert.equal(values.has(draftKey + ".save"), false);
+      const receipt = JSON.parse(values.get(draftKey + ".saved"));
+      if (recovery === "denied fingerprint") {
+        assert.equal(deniedWrites, 1);
+        assert.equal(Object.hasOwn(receipt, "draftDigest"), false);
+        assert.deepEqual(receipt, { command: "accepted-old", report: "test-report", gap: 0, replacement: false, previous: 0 });
+      } else assert.match(receipt.draftDigest, /^[0-9a-f]{64}$/);
+    }
+    assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "accepted-old");
+    assert.doesNotMatch(values.get(draftKey + ".saved"), /Nf3|Bb5/);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.deepEqual(inspected, []);
+    assert.equal(refreshes, 0);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+    assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "accepted-old");
+    assert.deepEqual(inspected, [1]);
+    assert.equal(refreshes, 1);
+  } finally {
+    save.resolve(Response.json({ command: "accepted-old", lines: ["accepted-line"] }));
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+for (const [linked, pasted, legacy] of [[false, false, false], [false, true, false], [true, false, false], [true, true, false], [true, true, true]]) test(`scoped Coverage preserves a newer ${linked ? "linked" : "base"} board branch after peer receipt (${legacy ? "legacy receipt" : pasted ? "accepted pasted text" : "board only"})`, async t => {
+  const acceptedPgn = "1. e4 e5 2. Nf3";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "",
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const receiptKey = linked ? "tempo-lean-variant-save-v1:B.accepted" : draftKey + ".saved";
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const refresh = Promise.withResolvers();
+  const inspected = [];
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const result = page([gapPosition, second], 2);
+      return Response.json({ ...result, scan: { ...result.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (linked && path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Bb5"]').click());
+    assert.match(document.body.textContent, /1 added plies/);
+    if (pasted) {
+      await click("Return to gap");
+      await click("Paste PGN");
+      const input = document.querySelector(".analysis-pgn textarea");
+      await act(async () => { input.value = acceptedPgn; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+    }
+    if (!linked) assert.equal(JSON.parse(values.get(draftKey)).pgn, pasted ? acceptedPgn : "");
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([acceptedPgn, null, []])));
+    const draftDigest = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    await act(async () => {
+      if (linked && !legacy) values.set(receiptKey + ".draft", JSON.stringify({ command: "peer-accepted", digest: draftDigest }));
+      values.set(receiptKey, JSON.stringify(linked ? { command: "peer-accepted", address: { kind: "gap", report: "test-report", gap: 0 }, dataset: "B", draft: "peer-draft", destination: "variant" }
+        : { command: "peer-accepted", report: "test-report", gap: 0, previous: 0, draftDigest }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: receiptKey });
+      window.dispatchEvent(event);
+    });
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(JSON.parse(values.get(receiptKey)).command, "peer-accepted");
+    assert.match(document.querySelector(".retained-gap-branches")?.textContent ?? "", /Bb5/);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent ?? null, legacy ? acceptedPgn : null);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.deepEqual(inspected, []);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.deepEqual(inspected, [1]);
+  } finally {
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+for (const allowed of [true, false]) test(`scoped Coverage waits for the independently addressed nested editor after peer acceptance (${allowed ? "authorized" : "unavailable"})`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
+  const view = await coverageView(values, { nestedEditor: true });
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const target = { card: "saved-example", version: "v1" };
+  const edited = { kind: "editable", dataset: "B", id: "opened-line", name: "Saved comparison", ply: 2, start_at: 0,
+    repertoire_id: "italian", color: "white", revision: 3, route: { ...route, moves: ["e2e4", "e7e5", "g1f3"] } };
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const reopen = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
+  let editorReads = 0;
+  let analysisReads = 0;
+  const inspected = [];
+  const input = () => document.querySelector(".opening-line-editor .analysis-pgn textarea");
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/openings/repertoires?dataset=B&learner_color=white") return coverageRead("/api/openings/repertoires?dataset=B");
+    if (path === "/api/openings/similar-moves") {
+      analysisReads++;
+      const body = JSON.parse(request.body);
+      if (!body.nearby) return review("ranked");
+      return Response.json({ status: "ranked", coverage: { kind: "gap" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 2,
+        target, example: { fen: gapPosition.fen, position_id: "other" } }] });
+    }
+    if (path.startsWith("/api/openings/edit?")) {
+      editorReads++;
+      return editorReads === 1 ? Response.json(edited) : reopen.promise;
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Similar positions");
+    await settleAnalysis();
+    await click("Nf3 · Distance 2");
+    await click("Edit similar reply");
+    await settleAnalysis();
+    assert.equal(editorReads, 1);
+    await act(async () => [...document.querySelectorAll(".opening-line-editor button")].find(node => node.textContent.trim() === "Paste PGN").click());
+    const nestedPgn = "2. Bb5 Nc6";
+    await act(async () => { input().value = nestedPgn; input().dispatchEvent(new window.Event("input", { bubbles: true })); });
+    assert.equal(input().value, nestedPgn);
+    const readsBeforeReceipt = analysisReads;
+    await act(async () => {
+      values.set(draftKey + ".saved", JSON.stringify({ command: "accepted-peer", report: "test-report", gap: 0, previous: 0 }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey + ".saved" });
+      window.dispatchEvent(event);
+    });
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(document.querySelector(".priority-analysis-workspace"), null);
+    assert.equal(input(), null, "the independently addressed editor waits for fresh authorization after receipt");
+    assert.equal(editorReads, 2);
+    assert.equal(analysisReads, readsBeforeReceipt, "no stale outer analysis starts while the nested owner reauthorizes");
+    assert.deepEqual(inspected, []);
+    await act(async () => reopen.resolve(Response.json(allowed ? edited : { kind: "unavailable" })));
+    if (allowed) assert.equal(input()?.value || input()?.defaultValue, nestedPgn);
+    else {
+      assert.equal(input(), null);
+      assert.doesNotMatch(document.body.textContent, /Saved comparison|Bb5 Nc6/);
+      assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    }
+    await click("Back to comparison");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.deepEqual(inspected, [1]);
+  } finally {
+    reopen.resolve(Response.json(edited));
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+test("scoped Coverage refreshes retained stale PGN before discarding a newer peer draft", async t => {
+  const original = "1. e4 e5 2. Nf3";
+  const newer = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: original })]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const inspected = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json({ ...page([gapPosition, second], 2), stale: true });
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0]);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, original);
+    await act(async () => {
+      values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), pgn: newer }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey });
+      window.dispatchEvent(event);
+    });
+    await click("Discard draft and continue");
+    assert.deepEqual(inspected, [0]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+  } finally { await view.unmount(); }
+});
+
+test("scoped Coverage serializes accepted advance with a committed peer draft edit", async t => {
+  const newer = "1. e4 e5 2. Bb5";
+  const receipt = { command: "accepted-peer", report: "test-report", gap: 0, previous: 0 };
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })],
+    [draftKey + ".saved", JSON.stringify(receipt)]]);
+  let peerEdited = false;
+  const peerEdit = () => {
+    peerEdited = true;
+    values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), pgn: newer }));
+  };
+  const view = await coverageView(values, {
+    lockRequest: async (key, options, callback) => {
+      if (key === draftKey + ".draft" && !peerEdited) peerEdit();
+      return (callback ?? options)({});
+    },
+    // Without a root lock the peer edit lands after the old continuation's check,
+    // while it is publishing the first of its two root draft writes.
+    beforeStorageWrite: (key, value) => {
+      if (!peerEdited && key === draftKey && JSON.parse(value).closedGaps?.includes(0)) peerEdit();
+    },
+  });
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const refresh = Promise.withResolvers();
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 1, status: "ready" });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.equal(peerEdited, true);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally {
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+test("scoped Coverage retains delayed typed text when a peer advances first", async t => {
+  const typed = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })]]);
+  const waiting = Promise.withResolvers();
+  let held = false;
+  const view = await coverageView(values, {
+    lockRequest: async (key, options, callback) => {
+      if (key === draftKey + ".draft" && !held) { held = true; await waiting.promise; }
+      return (callback ?? options)({});
+    },
+  });
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Paste PGN");
+    const input = document.querySelector(".analysis-pgn textarea");
+    await act(async () => { input.value = typed; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+    await act(async () => {
+      values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), index: 1, pgn: "" }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey });
+      window.dispatchEvent(event);
+      waiting.resolve();
+    });
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+    assert.match(document.body.textContent, /Another tab moved to a different gap/);
+    assert.match(document.body.textContent, /1\. e4 e5 2\. Bb5/);
+    await click("Discard retained edit");
+    assert.doesNotMatch(document.body.textContent, /Another tab moved to a different gap/);
+  } finally {
+    waiting.resolve();
+    await view.unmount();
+  }
+});
+
+for (const linked of [false, true]) test(`scoped Coverage ${linked ? "linked" : "base"} settles accepted Save while WebCrypto is stalled`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0,
+    ...(linked ? { variant: "linked", variantDataset: "B" } : {}) })]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const stalled = Promise.withResolvers();
+  let hashCalls = 0;
+  t.mock.method(crypto.subtle, "digest", () => { hashCalls++; return stalled.promise; });
+  const refresh = Promise.withResolvers();
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const inspected = [];
+  const saves = [];
+  const pendingKey = linked ? "tempo-lean-variant-save-v1:B" : draftKey + ".save";
+  const acceptedKey = linked ? pendingKey + ".accepted" : draftKey + ".saved";
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      const result = page([gapPosition, second], 2);
+      return Response.json({ ...result, scan: { ...result.scan, ...(linked ? { variant: "linked" } : {}) } });
+    }
+    if (linked && path === "/api/coverage/variants/italian/white?dataset=B") return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") return Response.json({ command: "accepted", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/variants/preview") {
+      const draft = JSON.parse(request.body);
+      return Response.json({ command: "accepted", address: draft.address, dataset: "B", draft: "digest", destination: "variant" });
+    }
+    if (path === "/api/coverage/save" || path === "/api/coverage/variants/save") {
+      const command = JSON.parse(request.body);
+      saves.push(command);
+      return Response.json(linked ? { command: "accepted", address: command.draft.address, dataset: "B", draft: "digest", destination: "variant" }
+        : { command: "accepted", lines: ["accepted-line"] });
+    }
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+    await click("Confirm Nf3 and next");
+    await settleAnalysis();
+    assert.equal(saves.length, 1);
+    assert.equal(values.has(pendingKey), false, "a stalled optional fingerprint must not hold the accepted command");
+    assert.equal(JSON.parse(values.get(acceptedKey)).command, "accepted");
+    const digest = linked ? JSON.parse(values.get(acceptedKey + ".draft")).digest : JSON.parse(values.get(acceptedKey)).draftDigest;
+    assert.match(digest, /^[0-9a-f]{64}$/);
+    assert.equal(hashCalls, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.deepEqual(inspected, [1]);
+  } finally {
+    await view.unmount();
+    refresh.resolve(Response.json({ id: "test-report" }));
+  }
+});
+
+for (const prior of ["withheld", "unavailable", "hydrating"]) test(`scoped Coverage protects an addressed draft from foreground scan while prior report is ${prior}`, async t => {
+  const pgn = "1. e4 e5 2. Nf3";
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  let holdDiscard = false;
+  const discardGate = Promise.withResolvers();
+  const view = await coverageView(values, { lockRequest: async (key, options, callback) => {
+    if (key === draftKey + ".draft" && holdDiscard) { holdDiscard = false; await discardGate.promise; }
+    return (callback ?? options)({});
+  } });
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const hydrating = Promise.withResolvers();
+  let recover = false;
+  const scans = [];
+  const withheld = { id: "test-report", dataset: "B", withheld: true, disclosure_basis: "concealed" };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      if (recover) return Response.json({ ...page([gapPosition], 1), stale: true });
+      if (prior === "withheld") return Response.json(withheld);
+      if (prior === "hydrating") return hydrating.promise;
+      return Response.json({ code: "view_unavailable", error: "Coverage unavailable" }, { status: 503 });
+    }
+    if (path.includes("/gap?")) return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 0, status: "ready" });
+    if (path === "/api/coverage/new-report/gaps") return Response.json({ ...page([], 0), id: "new-report" });
+    if (path === "/api/coverage/new-report/studied") return Response.json({ id: "new-report", studied: 0 });
+    if (path === "/api/coverage") {
+      scans.push(JSON.parse(request.body));
+      return Response.json({ id: "new-report" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  const waitFor = async predicate => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(document.body.textContent);
+  };
+  try {
+    await view.render();
+    await waitFor(() => Boolean(button("Discard unavailable gap draft")));
+    assert.equal(button("Scan repertoire")?.disabled, true);
+    assert.doesNotMatch(document.body.textContent, /1\. e4 e5 2\. Nf3/);
+    await act(async () => button("Scan repertoire").click());
+    assert.equal(scans.length, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, pgn);
+    if (prior === "unavailable") {
+      await waitFor(() => Boolean(button("Reload gaps")));
+      recover = true;
+      await click("Reload gaps");
+      await waitFor(() => Boolean(document.querySelector(".analysis-pgn textarea")));
+      assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, pgn);
+      assert.equal(button("Scan repertoire")?.disabled, true);
+      assert.equal(button("Retry scan")?.disabled, true);
+      const input = document.querySelector(".analysis-pgn textarea");
+      await act(async () => { input.value = ""; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      await click("Back to list");
+    } else {
+      if (prior === "withheld") {
+        holdDiscard = true;
+        await click("Discard unavailable gap draft");
+        const newer = "1. e4 e5 2. Bb5";
+        await act(async () => {
+          values.set(draftKey, JSON.stringify({ ...draft, pgn: newer }));
+          const event = new window.Event("storage");
+          Object.defineProperty(event, "key", { value: draftKey });
+          window.dispatchEvent(event);
+          discardGate.resolve();
+        });
+        assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+        assert.doesNotMatch(document.body.textContent, /Bb5/);
+        assert.equal(button("Scan repertoire")?.disabled, true);
+      }
+      await click("Discard unavailable gap draft");
+      assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+      assert.equal(document.querySelector(".retained-gap-draft"), null);
+    }
+    await click("Scan repertoire");
+    await waitFor(() => JSON.parse(values.get(draftKey)).report === "new-report");
+    assert.equal(scans.length, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+  } finally {
+    discardGate.resolve();
+    hydrating.resolve(Response.json(withheld));
+    await view.unmount();
+  }
+});
+
+for (const mode of ["active", "stale", "accepted", "legacy settled"]) test(`scoped Coverage protects replacement choices without pasted PGN (${mode})`, async t => {
+  const replacements = { "private-choice": "g1f3" };
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "", replacements,
+    ...(mode === "legacy settled" ? { savedReport: "test-report" } : {}) };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  if (mode === "accepted") values.set(draftKey + ".saved", JSON.stringify({ command: "accepted-old", report: "test-report", gap: 0, previous: 0 }));
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const refresh = Promise.withResolvers();
+  const inspected = [];
+  let scans = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json({ ...page([gapPosition, second], 2), stale: mode === "stale" });
+    if (path === "/api/coverage/new-report/gaps") return Response.json({ ...page([], 0), id: "new-report" });
+    if (path === "/api/coverage/new-report/studied") return Response.json({ id: "new-report", studied: 0 });
+    if (path === "/api/coverage") {
+      scans++;
+      return mode === "accepted" ? refresh.promise : Response.json({ id: "new-report" });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal,
+        status: mode === "stale" && ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, replacements);
+    assert.equal(button("Scan repertoire")?.disabled, true);
+    if (mode !== "legacy settled") {
+      assert.equal(button("Skip")?.disabled, true);
+      assert.equal(button("Back to list")?.disabled, true);
+    }
+    assert.equal(scans, 0);
+    if (mode === "active") {
+      await click("Clear staged repertoire changes");
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, {});
+      await click("Back to list");
+      await click("Scan repertoire");
+      assert.equal(scans, 1);
+    } else if (mode === "legacy settled") {
+      await click("Discard unavailable gap draft");
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, {});
+      assert.equal(JSON.parse(values.get(draftKey)).savedReport, "test-report");
+      await click("Scan repertoire");
+      assert.equal(scans, 1);
+    } else {
+      assert.match(document.body.textContent, /Staged repertoire changes are retained/);
+      assert.doesNotMatch(document.body.textContent, /private-choice|g1f3/);
+      await click("Discard draft and continue");
+      await settleAnalysis();
+      assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, {});
+    }
+  } finally {
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+for (const [action, race] of [["correction", true], ["remove choice", true], ["Confirm", true], ["clear choices", true], ["own lead-in", true], ["correction", false], ["remove choice", false]]) test(`scoped Coverage ${race ? "rejects stale" : "applies current"} ${action} under draft lock`, async t => {
+  const pgn = action === "Confirm" ? "" : "1. e4 e5 2. Nc3";
+  const choices = ["remove choice", "clear choices", "own lead-in"].includes(action) ? { old: "b1c3" } : {};
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn, replacements: choices,
+    ...(action === "own lead-in" ? { stagedReply: { report: "test-report", gap: 0 } } : {}) };
+  const peerDraft = { ...draft, pgn: "1. e4 e5 2. Bb5", replacements: { peer: "f1b5" } };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  let armed = false;
+  let peerEdited = false;
+  const view = await coverageView(values, { lockRequest: async (key, options, callback) => {
+    if (key === draftKey + ".draft" && armed) {
+      armed = false;
+      peerEdited = true;
+      values.set(draftKey, JSON.stringify(peerDraft));
+    }
+    return (callback ?? options)({});
+  } });
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const previews = [];
+  const corrections = [];
+  const saves = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") {
+      previews.push(JSON.parse(request.body));
+      return Response.json({ command: "preview", new_replies: 1, responses: [],
+        conflicts: action === "correction" ? [{ position: "conflict", number: 2, turn: "white", saved: { reply: "Nf3", movement: "g1f3", line: "1. e4 e5 2. Nf3" },
+          proposed: [{ reply: "Nc3", movement: "b1c3", line: pgn }] }] : [],
+        staged: action === "remove choice" ? [{ position: "old", old: "Nf3", new: "Nc3", valid: true }] : [] });
+    }
+    if (path === "/api/coverage/correct") {
+      corrections.push(JSON.parse(request.body));
+      return Response.json({ pgn: "1. e4 e5 2. Nc3", trims: [] });
+    }
+    if (path === "/api/coverage/save") {
+      saves.push(JSON.parse(request.body));
+      return Response.json({ command: "preview", lines: ["would-save"] });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    if (action === "correction" || action === "remove choice") await click("Preview");
+    if (action === "Confirm") {
+      await click("Show all legal moves");
+      await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+    }
+    const previewCount = previews.length;
+    armed = race;
+    const button = { correction: "Use new reply in both · Nc3", "remove choice": "Remove change", Confirm: "Confirm Nf3 and next",
+      "clear choices": "Clear staged repertoire changes", "own lead-in": "Use pasted line’s own lead-in" }[action];
+    await click(button);
+    assert.equal(peerEdited, race);
+    if (race) {
+      assert.deepEqual(JSON.parse(values.get(draftKey)), peerDraft);
+      assert.match(document.body.textContent, /The draft changed\. Review the current draft/);
+      assert.equal(previews.length, previewCount, "a rejected stale mutation cannot preview a derived draft");
+    } else {
+      const expectedChoices = action === "correction" ? { conflict: "b1c3" } : {};
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, expectedChoices);
+      assert.equal(previews.length, previewCount + 1);
+      assert.deepEqual(previews.at(-1).replacements, expectedChoices);
+      assert.doesNotMatch(document.body.textContent, /The draft changed/);
+    }
+    assert.equal(corrections.length, action === "correction" ? 1 : 0);
+    assert.equal(saves.length, 0);
+  } finally { await view.unmount(); }
+});
+
+test("scoped Coverage accepts successive queued direct text edits", async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })]]);
+  let queue = Promise.resolve();
+  const view = await coverageView(values, { lockRequest: (key, options, callback) => {
+    const action = callback ?? options;
+    if (key !== draftKey + ".draft") return Promise.resolve(action({}));
+    const result = queue.then(() => action({}));
+    queue = result.catch(() => {});
+    return result;
+  } });
+  const { window, document, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await click("Paste PGN");
+    const input = document.querySelector(".analysis-pgn textarea");
+    await act(async () => {
+      input.value = "1. e4 e5 2. Nf3";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      input.value = "1. e4 e5 2. Nf3 Nc6";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      await queue;
+    });
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "1. e4 e5 2. Nf3 Nc6");
+    assert.doesNotMatch(document.body.textContent, /The draft changed/);
+  } finally { await view.unmount(); }
 });

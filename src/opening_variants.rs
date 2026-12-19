@@ -322,9 +322,36 @@ pub fn resolve(
     variant: &str,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Book> {
-    let local_lines = lines(db, variant)?;
-    let anchors = explicit_replies(color, &local_lines)?;
-    resolve_lines(db, base, color, &local_lines, &anchors, stopped, None)
+    // Resolution may encounter an unrelated saved replacement. The caller
+    // owns disclosure of the requested route, not those private diagnostics.
+    (|| -> Result<Book> {
+        let local_lines = lines(db, variant)?;
+        let anchors = explicit_replies(color, &local_lines)?;
+        resolve_lines(db, base, color, &local_lines, &anchors, stopped, None)
+    })().map_err(|_| crate::optional_read::Unavailable.into())
+}
+
+/// Resolve only the addressed linked repertoire, under the existing branch
+/// capture budget and the caller's disposable-read deadline.
+pub(crate) fn resolve_scoped_gap(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    variant: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Book> {
+    (|| -> Result<Book> {
+        basis(db, base, color, variant)?;
+        let local = lines(db, variant)?;
+        let budget = BranchCaptureBudget::new();
+        budget.scopes(1)?;
+        for line in &local {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            budget.plies(line.route.moves.len())?;
+        }
+        let anchors = explicit_replies(color, &local)?;
+        resolve_lines(db, base, color, &local, &anchors, stopped, Some(&budget))
+    })().map_err(|_| crate::optional_read::Unavailable.into())
 }
 
 pub(crate) fn has_local_coverage_address(db: &Connection, variant: &str, position: &str) -> Result<bool> {
@@ -419,21 +446,13 @@ impl BranchCaptureBudget {
 }
 
 #[derive(Debug)]
-struct UnreachableOverride {
-    movement: String,
-    fen: String,
-}
+struct UnreachableOverride;
 
 impl std::fmt::Display for UnreachableOverride {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            out,
-            "The variant replacement {} at {} has no reachable base reply. Remove it from the variant or restore the base line.",
-            self.movement, self.fen
-        )
+        out.write_str("A variant replacement has no reachable base reply. Review the variant or restore its base line.")
     }
 }
-
 impl std::error::Error for UnreachableOverride {}
 
 fn resolve_lines(
@@ -512,15 +531,8 @@ fn resolve_lines(
         complete,
         "Base repertoire exceeds the variant route budget."
     );
-    if let Some((_, reply)) = anchors
-        .iter()
-        .find(|(position, _)| !seen_replacements.contains(*position))
-    {
-        return Err(UnreachableOverride {
-            movement: reply.movement.clone(),
-            fen: reply.fen.clone(),
-        }
-        .into());
+    if anchors.keys().any(|position| !seen_replacements.contains(position)) {
+        return Err(UnreachableOverride.into());
     }
     let mut local = BTreeMap::new();
     for line in lines {
@@ -848,6 +860,32 @@ impl Book {
     /// shared or local position supported by an authored route.
     pub fn scope(&self, route: &chess::Route, color: &str) -> Result<Scope> {
         self.walk_scope(route, color, |_, _| Ok(()))
+    }
+
+    /// Validate the recorded learner decisions and the still-open destination
+    /// against this effective linked repertoire. The prefix before the scan
+    /// root establishes scope but is not part of the forecast decision path.
+    pub(crate) fn validate_forecast_gap(
+        &self,
+        lead: &chess::Route,
+        scan_start: usize,
+        color: &str,
+        variant_owned: bool,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let scope = self.scope(lead, color).map_err(|_| catalog::Stale)?;
+        ensure!(matches!(scope, Scope::Shared(_)) && !variant_owned
+            || matches!(scope, Scope::Variant(_)) && variant_owned, catalog::Stale);
+        let target = chess::position_id(&chess::board_at(lead, lead.moves.len())?);
+        ensure!(!self.replies.contains_key(&target) && !self.quarantined.contains(&target), catalog::Stale);
+        chess::visit_route(lead, |ply, board, movement| {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            if ply >= scan_start && chess::color_name(board.turn()) == color {
+                ensure!(self.replies.get(&chess::position_id(board))
+                    .is_some_and(|reply| reply.movement == chess::uci(movement)), catalog::Stale);
+            }
+            Ok(())
+        })
     }
 
     pub fn require_shared_replies(
