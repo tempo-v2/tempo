@@ -44,6 +44,32 @@ function settledGap(draft, report, index) {
     (draft.closedReport === report && draft.closedGaps?.includes(index));
 }
 
+function acknowledgedGap(draft, report, index) {
+  const receipt = draft.saveAcknowledgement;
+  return !draft.pending && Number.isSafeInteger(receipt?.gap) && receipt.report === report && receipt.gap === index &&
+    !(draft.closedReport === report && draft.closedGaps?.includes(index)) ? receipt : null;
+}
+
+function draftIdentity(pgn, anchor, replacements) {
+  return JSON.stringify([pgn ?? "", anchor ?? null,
+    Object.entries(replacements ?? {}).sort(([left], [right]) => left.localeCompare(right))]);
+}
+
+function currentDraftIdentity(draft) {
+  const anchor = draft.stagedReply?.report === draft.report && draft.stagedReply?.gap === draft.index
+    ? "recorded_lead_in" : null;
+  return draftIdentity(draft.pgn, anchor, draft.replacements);
+}
+
+async function draftDigest(identity) {
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
+}
+
 function nextRank(draft, report, index, direction = 1) {
   for (let rank = index + direction; rank >= 0 && rank < report.total; rank += direction) {
     if (!settledGap(draft, report.id, rank)) return rank;
@@ -455,13 +481,15 @@ function DatasetGaps({
   const gapIndex = gapOf(draft);
   const disclosureBasis = report?.disclosure_basis;
   const currentEvidence = evidenceScope(draft, disclosureBasis);
+  const receiptWaiting = acknowledgedGap(draft, requestedReport, gapIndex);
+  const receiptDraftIdentity = receiptWaiting ? currentDraftIdentity(draft) : null;
   const candidateGap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
   const needsInspection = Boolean(candidateGap && (report?.stale || fastReport === requestedReport) && !pendingSave &&
     !settledGap(draft, requestedReport, gapIndex));
   const retainedStaleDraft = staleDraft?.evidence === currentEvidence && report ? staleDraft : null;
   const closedRank = draft.closedReport === requestedReport && draft.closedGaps?.includes(gapIndex);
-  const gap = !closedRank && (!needsInspection || checkedGap === currentEvidence) ? candidateGap : null;
+  const gap = !closedRank && !receiptWaiting && (!needsInspection || checkedGap === currentEvidence) ? candidateGap : null;
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
@@ -853,12 +881,32 @@ function DatasetGaps({
   }
 
   useEffect(() => {
-    const receipt = draft.saveAcknowledgement;
-    if (report && !draft.pending && Number.isSafeInteger(receipt?.gap) && receipt.report === report.id &&
-        receipt.gap === gapIndex && !(draft.closedReport === report.id && draft.closedGaps?.includes(gapIndex))) {
+    if (!report || !receiptWaiting || document.hidden) return;
+    const receipt = receiptWaiting;
+    const generation = reportGeneration.current;
+    let cancelled = false;
+    async function continueAcceptedSave() {
+      const initial = currentDraft();
+      const identity = currentDraftIdentity(initial);
+      const digest = initial.pgn?.trim() && receipt.draftDigest ? await draftDigest(identity) : null;
+      const latest = currentDraft();
+      if (cancelled || !mounted.current || document.hidden || generation !== reportGeneration.current ||
+          evidenceScope(latest, observedReport()?.basis) !== currentEvidence ||
+          acknowledgedGap(latest, report.id, gapIndex)?.command !== receipt.command) return;
+      if (currentDraftIdentity(latest) !== identity) {
+        refreshJournal();
+        return;
+      }
+      if (latest.pgn?.trim() && (!digest || digest !== receipt.draftDigest)) {
+        const key = JSON.stringify([dataset, report.id, disclosureBasis, gapIndex]);
+        setStaleDraft({ evidence: currentEvidence, pgn: latest.pgn, key, receipt: receipt.command, identity });
+        return;
+      }
       advanceAfterSave(report, gapIndex, receipt.previous);
     }
-  }, [draft.saveAcknowledgement?.command, draft.pending, report?.id, gapIndex]);
+    void continueAcceptedSave();
+    return () => { cancelled = true; };
+  }, [receiptWaiting?.command, receiptDraftIdentity, report?.id, gapIndex, disclosureBasis]);
 
   useEffect(() => {
     const receipt = variantSave.receipt;
@@ -884,6 +932,7 @@ function DatasetGaps({
     }, { command: scoped.command });
   }
   async function sendSave(command, batched) {
+    const digest = draftDigest(draftIdentity(command.draft.pgn, command.draft.anchor, command.replacements));
     const showProgress = message => setCommandFeedback({ command: command.command, message });
     showProgress(batched ? "Saving continuation in batches…" : "Saving continuation…");
     if (!await claimCommand(storage, "save", command)) {
@@ -924,6 +973,7 @@ function DatasetGaps({
     const previous = !savedReport || savedReport.model_superseded ? null : savedReport.authored;
     await settleCommand(storage, "save", command, {
       report: command.draft.report, gap: command.draft.gap, replacement: Boolean(command.replacements), previous,
+      draftDigest: await digest,
     });
   }
   function observeSaveProgress(command, showProgress) {
@@ -1323,7 +1373,7 @@ function DatasetGaps({
   const gapAddress = { kind: "gap", report: requestedReport, gap: gapIndex };
   const gapInput = sameAddress(gapDraft.input?.address, gapAddress) ? gapDraft.input : null;
   const variantDraftDirty = Boolean(gapInput?.pgn.trim());
-  const boardDraftDirty = Boolean(retainedStaleDraft) || variantDraftDirty || Boolean(draft.pgn?.trim());
+  const boardDraftDirty = Boolean(retainedStaleDraft || receiptWaiting) || variantDraftDirty || Boolean(draft.pgn?.trim());
   const markBoard = onOutside && gap && report.scan.route?.fen === standardStart ? gapPosition(report, gap) : null;
   const markMove = markBoard?.history({ verbose: true }).at(-1);
   const markAction = markMove && markBoard.moveNumber() <= 10 && <button type="button" onClick={() => {
@@ -1335,7 +1385,7 @@ function DatasetGaps({
   }}>Review marking {markMove.san} outside repertoire</button>;
   const throughMove = <label>Through my move <input disabled={locked} type="number" min="1" max="100"
     value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
-  const activeReview = Boolean(report && Number.isSafeInteger(gapIndex) && !saved);
+  const activeReview = Boolean(report && Number.isSafeInteger(gapIndex) && (!saved || receiptWaiting));
   const preparedNavigation = availableReplacement(report, preparedReport);
   const previousRank = replacementRank(preparedNavigation, candidateGap, -1) ?? gapIndex;
   const skipRank = replacementRank(preparedNavigation, candidateGap, 1);
@@ -1354,10 +1404,22 @@ function DatasetGaps({
         <pre className="retained-gap-branches" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.branchPgn}</pre></>}
       <button type="button" disabled={locked || sameAddress(variantSave.pending?.draft.address, gapAddress)} onClick={() => {
         if (variantSave.readPending(dataset, gapAddress)) return;
-        analysisDrafts.delete(retainedStaleDraft.key);
-        setStaleDraft(null);
-        closeRank(report, gapIndex);
-        navigate(navigationDirection.current, report, gapIndex, candidateGap);
+        if (retainedStaleDraft.receipt) {
+          const latest = currentDraft();
+          if (acknowledgedGap(latest, report.id, gapIndex)?.command !== retainedStaleDraft.receipt ||
+              currentDraftIdentity(latest) !== retainedStaleDraft.identity) {
+            refreshJournal();
+            return;
+          }
+          analysisDrafts.delete(retainedStaleDraft.key);
+          setStaleDraft(null);
+          advanceAfterSave(report, gapIndex, receiptWaiting.previous);
+        } else {
+          analysisDrafts.delete(retainedStaleDraft.key);
+          setStaleDraft(null);
+          closeRank(report, gapIndex);
+          navigate(navigationDirection.current, report, gapIndex, candidateGap);
+        }
       }}>Discard draft and continue</button>
     </section>}
     {activeReview && !gap && !error && !retainedStaleDraft && <p role="status">Opening the next gap…</p>}

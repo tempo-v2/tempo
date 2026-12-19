@@ -2407,3 +2407,78 @@ test("scoped Coverage rechecks a peer variant journal before advancing on stale 
     await view.unmount();
   }
 });
+
+for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgement"]) test(`scoped Coverage preserves a newer same-address base draft after ${recovery}`, async t => {
+  const original = "1. e4 e5 2. Nf3";
+  const newer = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: recovery === "held receipt" ? original : newer })]]);
+  if (recovery !== "held receipt") {
+    const receipt = { command: "accepted-old", report: "test-report", gap: 0, previous: 0 };
+    if (recovery === "reloaded receipt") {
+      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([original, null, []])));
+      receipt.draftDigest = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+    values.set(draftKey + ".saved", JSON.stringify(receipt));
+  }
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const save = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
+  const saves = [];
+  const inspected = [];
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage/preview") return Response.json({ command: "accepted-old", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/save") {
+      saves.push(JSON.parse(request.body));
+      return save.promise;
+    }
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    if (recovery === "held receipt") {
+      await click("Preview");
+      await click("Save to repertoire");
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].draft.pgn, original);
+      await act(async () => {
+        values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), pgn: newer }));
+        const event = new window.Event("storage");
+        Object.defineProperty(event, "key", { value: draftKey });
+        window.dispatchEvent(event);
+      });
+      await act(async () => save.resolve(Response.json({ command: "accepted-old", lines: ["accepted-line"] })));
+      await settleAnalysis();
+      assert.equal(values.has(draftKey + ".save"), false);
+      assert.match(JSON.parse(values.get(draftKey + ".saved")).draftDigest, /^[0-9a-f]{64}$/);
+    }
+    assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "accepted-old");
+    assert.doesNotMatch(values.get(draftKey + ".saved"), /Nf3|Bb5/);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.deepEqual(inspected, []);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+    assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "accepted-old");
+    assert.deepEqual(inspected, [1]);
+  } finally {
+    save.resolve(Response.json({ command: "accepted-old", lines: ["accepted-line"] }));
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
