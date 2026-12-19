@@ -64,13 +64,20 @@ test("variant gap preview names the destination and preserves the exact draft fo
   }
 });
 
-test("uncertain, incomplete and denied variant saves retain the command, and only addressed acceptance settles it", async t => {
+for (const denyMetadata of [false, true]) test("uncertain, incomplete and denied variant saves retain the command, and only addressed acceptance settles it" + (denyMetadata ? " despite denied draft fingerprint storage" : ""), async t => {
   const { useVariantSave } = await componentModule();
   const { document, window } = parseHTML("<html><body><main></main><aside></aside></body></html>");
   const { localStorage, navigator } = Object.getOwnPropertyDescriptors(globalThis);
   const values = new Map();
+  let metadataAttempts = 0;
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+    getItem: key => values.get(key), setItem: (key, value) => {
+      if (key.endsWith(".accepted.draft")) {
+        metadataAttempts++;
+        if (denyMetadata) throw new Error("Draft fingerprint storage unavailable");
+      }
+      values.set(key, value);
+    },
     removeItem: key => {
       if (key.includes("-v1:") && !key.endsWith(".accepted")) assert.ok(values.get(key + ".accepted"));
       values.delete(key);
@@ -141,9 +148,15 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.match(observing.notice, /Saved/);
     assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, expected], [true, expected]]);
     const acceptedJournal = JSON.parse(values.get("tempo-lean-variant-save-v1:dataset-1.accepted"));
-    const metadata = JSON.parse(values.get("tempo-lean-variant-save-v1:dataset-1.accepted.draft"));
-    assert.equal(metadata.command, expected.command);
-    assert.match(metadata.digest, /^[0-9a-f]{64}$/);
+    const metadata = JSON.parse(values.get("tempo-lean-variant-save-v1:dataset-1.accepted.draft") ?? "null");
+    assert.equal(metadataAttempts, 1);
+    if (denyMetadata) {
+      assert.equal(metadata, null);
+      assert.equal(result.readAccepted(expected.dataset, expected.address).draftDigest, null);
+    } else {
+      assert.equal(metadata.command, expected.command);
+      assert.match(metadata.digest, /^[0-9a-f]{64}$/);
+    }
     assert.deepEqual(acceptedJournal, expected);
     assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);

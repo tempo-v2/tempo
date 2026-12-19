@@ -23,9 +23,16 @@ export async function settleCommand(storage, kind, command, acknowledgement) {
     const key = storage + "." + kind;
     if (JSON.stringify(stored(key)) !== JSON.stringify(command)) return false;
     if (acknowledgement) {
-      localStorage.setItem(acknowledgementKey(storage, kind), JSON.stringify({
-        command: command.command, ...acknowledgement,
-      }));
+      const key = acknowledgementKey(storage, kind);
+      const receipt = { command: command.command, ...acknowledgement };
+      try {
+        localStorage.setItem(key, JSON.stringify(receipt));
+      } catch (error) {
+        if (kind !== "save" || !Object.hasOwn(receipt, "draftDigest")) throw error;
+        // An optional fingerprint must not consume the room needed for the receipt.
+        const { draftDigest: _draftDigest, ...legacyReceipt } = receipt;
+        localStorage.setItem(key, JSON.stringify(legacyReceipt));
+      }
     }
     localStorage.removeItem(key);
     window.dispatchEvent(new window.Event(journalChanged));

@@ -9,7 +9,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
-async function coverageView(values, { app = false, nestedEditor = false } = {}) {
+async function coverageView(values, { app = false, nestedEditor = false, beforeStorageWrite = () => {} } = {}) {
   const directory = fileURLToPath(new URL(app ? "./src/" : ".", import.meta.url));
   const source = app ? await readFile(new URL("./src/main.jsx", import.meta.url), "utf8") : "";
   const entry = app ? source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
@@ -36,7 +36,7 @@ async function coverageView(values, { app = false, nestedEditor = false } = {}) 
   Object.assign(globalThis, boardGlobals);
   const storage = contents => ({
     getItem: key => contents.get(key) ?? null,
-    setItem: (key, value) => contents.set(key, value),
+    setItem: (key, value) => { beforeStorageWrite(key, value); contents.set(key, value); },
     removeItem: key => contents.delete(key),
   });
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage(values) });
@@ -2415,11 +2415,12 @@ test("scoped Coverage rechecks a peer variant journal before advancing on stale 
   }
 });
 
-for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgement"]) test(`scoped Coverage preserves a newer same-address base draft after ${recovery}`, async t => {
+for (const recovery of ["held receipt", "denied fingerprint", "reloaded receipt", "legacy acknowledgement"]) test(`scoped Coverage preserves a newer same-address base draft after ${recovery}`, async t => {
+  const heldReceipt = ["held receipt", "denied fingerprint"].includes(recovery);
   const original = "1. e4 e5 2. Nf3";
   const newer = "1. e4 e5 2. Bb5";
-  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: recovery === "held receipt" ? original : newer })]]);
-  if (recovery !== "held receipt") {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: heldReceipt ? original : newer })]]);
+  if (!heldReceipt) {
     const receipt = { command: "accepted-old", report: "test-report", gap: 0, previous: 0 };
     if (recovery === "reloaded receipt") {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([original, null, []])));
@@ -2427,7 +2428,13 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
     }
     values.set(draftKey + ".saved", JSON.stringify(receipt));
   }
-  const view = await coverageView(values);
+  let deniedWrites = 0;
+  const view = await coverageView(values, { beforeStorageWrite: (key, value) => {
+    if (recovery === "denied fingerprint" && key === draftKey + ".saved" && Object.hasOwn(JSON.parse(value), "draftDigest")) {
+      deniedWrites++;
+      throw new Error("Optional fingerprint exceeds remaining storage");
+    }
+  } });
   const { document, window, click, button } = view;
   window.HTMLElement.prototype.scrollIntoView = () => {};
   const save = Promise.withResolvers();
@@ -2455,7 +2462,7 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
   try {
     await view.render();
     await settleAnalysis();
-    if (recovery === "held receipt") {
+    if (heldReceipt) {
       await click("Preview");
       await click("Save to repertoire");
       assert.equal(saves.length, 1);
@@ -2469,7 +2476,12 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
       await act(async () => save.resolve(Response.json({ command: "accepted-old", lines: ["accepted-line"] })));
       await settleAnalysis();
       assert.equal(values.has(draftKey + ".save"), false);
-      assert.match(JSON.parse(values.get(draftKey + ".saved")).draftDigest, /^[0-9a-f]{64}$/);
+      const receipt = JSON.parse(values.get(draftKey + ".saved"));
+      if (recovery === "denied fingerprint") {
+        assert.equal(deniedWrites, 1);
+        assert.equal(Object.hasOwn(receipt, "draftDigest"), false);
+        assert.deepEqual(receipt, { command: "accepted-old", report: "test-report", gap: 0, replacement: false, previous: 0 });
+      } else assert.match(receipt.draftDigest, /^[0-9a-f]{64}$/);
     }
     assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "accepted-old");
     assert.doesNotMatch(values.get(draftKey + ".saved"), /Nf3|Bb5/);

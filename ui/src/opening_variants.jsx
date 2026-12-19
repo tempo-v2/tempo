@@ -169,7 +169,10 @@ export function useVariantSave(onSaved) {
         const acceptedDraft = acceptance && digest ? { command: acceptance.command, digest: await digest } : null;
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
-          if (acceptedDraft) localStorage.setItem(acceptedDraftKey, JSON.stringify(acceptedDraft));
+          if (acceptedDraft) {
+            // The optional fingerprint aids draft recovery; it cannot block an accepted receipt.
+            try { localStorage.setItem(acceptedDraftKey, JSON.stringify(acceptedDraft)); } catch { /* Legacy receipt recovery retains unverifiable drafts. */ }
+          }
           if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(acceptance));
           localStorage.removeItem(key);
           return true;
