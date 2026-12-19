@@ -61,6 +61,11 @@ function currentDraftIdentity(draft) {
   return draftIdentity(draft.pgn, anchor, draft.replacements);
 }
 
+function cachedBranchPgn(cache, key, fen) {
+  const branches = cache.get(key)?.branches;
+  return branches?.length ? analysisBranchesPgn(fen, branches) : "";
+}
+
 async function draftDigest(identity) {
   try {
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity));
@@ -483,6 +488,8 @@ function DatasetGaps({
   const currentEvidence = evidenceScope(draft, disclosureBasis);
   const receiptWaiting = acknowledgedGap(draft, requestedReport, gapIndex);
   const receiptDraftIdentity = receiptWaiting ? currentDraftIdentity(draft) : null;
+  const receiptDraftKey = receiptWaiting && report ? JSON.stringify([dataset, report.id, disclosureBasis, gapIndex]) : null;
+  const receiptBranchPgn = receiptDraftKey ? cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen) : null;
   const candidateGap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
   const needsInspection = Boolean(candidateGap && (report?.stale || fastReport === requestedReport) && !pendingSave &&
@@ -888,25 +895,34 @@ function DatasetGaps({
     async function continueAcceptedSave() {
       const initial = currentDraft();
       const identity = currentDraftIdentity(initial);
-      const digest = initial.pgn?.trim() && receipt.draftDigest ? await draftDigest(identity) : null;
+      const branchPgn = cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen);
+      const [digest, branchDigest] = receipt.draftDigest && (initial.pgn?.trim() || branchPgn) ? await Promise.all([
+        initial.pgn?.trim() ? draftDigest(identity) : null,
+        branchPgn ? draftDigest(draftIdentity(branchPgn, "recorded_lead_in", noReplacements)) : null,
+      ]) : [null, null];
       const latest = currentDraft();
       if (cancelled || !mounted.current || document.hidden || generation !== reportGeneration.current ||
           evidenceScope(latest, observedReport()?.basis) !== currentEvidence ||
           acknowledgedGap(latest, report.id, gapIndex)?.command !== receipt.command) return;
-      if (currentDraftIdentity(latest) !== identity) {
+      if (currentDraftIdentity(latest) !== identity ||
+          cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen) !== branchPgn) {
         refreshJournal();
         return;
       }
-      if (latest.pgn?.trim() && (!digest || digest !== receipt.draftDigest)) {
-        const key = JSON.stringify([dataset, report.id, disclosureBasis, gapIndex]);
-        setStaleDraft({ evidence: currentEvidence, pgn: latest.pgn, key, receipt: receipt.command, identity });
+      const pastedMatches = Boolean(digest && digest === receipt.draftDigest);
+      const branchesMatch = (branchPgn === latest.pgn && pastedMatches) || Boolean(branchDigest && branchDigest === receipt.draftDigest);
+      const retainedPgn = latest.pgn?.trim() && !pastedMatches ? latest.pgn : "";
+      const retainedBranches = branchPgn && !branchesMatch ? branchPgn : "";
+      if (retainedPgn || retainedBranches) {
+        setStaleDraft({ evidence: currentEvidence, pgn: retainedPgn, branchPgn: retainedBranches, key: receiptDraftKey,
+          receipt: receipt.command, identity, branchIdentity: branchPgn });
         return;
       }
       advanceAfterSave(report, gapIndex, receipt.previous);
     }
     void continueAcceptedSave();
     return () => { cancelled = true; };
-  }, [receiptWaiting?.command, receiptDraftIdentity, report?.id, gapIndex, disclosureBasis]);
+  }, [receiptWaiting?.command, receiptDraftIdentity, receiptBranchPgn, report?.id, gapIndex, disclosureBasis]);
 
   useEffect(() => {
     const receipt = variantSave.receipt;
@@ -1407,7 +1423,8 @@ function DatasetGaps({
         if (retainedStaleDraft.receipt) {
           const latest = currentDraft();
           if (acknowledgedGap(latest, report.id, gapIndex)?.command !== retainedStaleDraft.receipt ||
-              currentDraftIdentity(latest) !== retainedStaleDraft.identity) {
+              currentDraftIdentity(latest) !== retainedStaleDraft.identity ||
+              cachedBranchPgn(analysisDrafts, retainedStaleDraft.key, report.scan.route.fen) !== retainedStaleDraft.branchIdentity) {
             refreshJournal();
             return;
           }
