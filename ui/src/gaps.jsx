@@ -454,7 +454,8 @@ function DatasetGaps({
   const needsInspection = Boolean(candidateGap && (report?.stale || fastReport === requestedReport) && !pendingSave &&
     !settledGap(draft, requestedReport, gapIndex));
   const retainedStaleDraft = staleDraft?.evidence === currentEvidence && report ? staleDraft : null;
-  const gap = !needsInspection || checkedGap === currentEvidence ? candidateGap : null;
+  const closedRank = draft.closedReport === requestedReport && draft.closedGaps?.includes(gapIndex);
+  const gap = !closedRank && (!needsInspection || checkedGap === currentEvidence) ? candidateGap : null;
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
@@ -816,7 +817,6 @@ function DatasetGaps({
     const replacement = availableReplacement(source);
     const match = replacementRank(replacement, selected, direction);
     if (match !== null) {
-      if (direction < 0 && match === 0) return;
       const next = nextRank({ ...currentDraft(), closedReport: null, closedGaps: [] }, replacement.page, match, direction);
       adoptPrepared(replacement, next, false, direction);
       return;

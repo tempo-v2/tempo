@@ -2181,3 +2181,75 @@ for (const direction of ["Previous gap", "Skip"]) test(`scoped Coverage ${direct
     await view.unmount();
   }
 });
+
+test("scoped Coverage closes a stale retained Previous candidate at refreshed rank zero", async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 39, through: 10 })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const offPage = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const firstRefreshed = { fen: "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d5"], probability: .3 };
+  const secondPage = Array(20).fill(offPage);
+  secondPage[8] = firstRefreshed;
+  const scan = Promise.withResolvers();
+  const previousPage = Promise.withResolvers();
+  let previousRead = false;
+  let refreshedPages = 0;
+  const inspected = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page(Array(30).fill(gapPosition), 50));
+    if (path === "/api/coverage/test-report/gaps?offset=30") {
+      if (JSON.parse(values.get(draftKey)).index === 38) {
+        previousRead = true;
+        return previousPage.promise;
+      }
+      return Response.json(page(secondPage, 50));
+    }
+    if (path === "/api/coverage/new-report/gaps") {
+      refreshedPages++;
+      return Response.json({ ...page([firstRefreshed, ...Array(29).fill(gapPosition)], 50), id: "new-report" });
+    }
+    if (path.includes("/gap?")) {
+      const url = new URL(path, "http://localhost");
+      const id = url.pathname.split("/")[3];
+      const ordinal = Number(url.searchParams.get("ordinal"));
+      inspected.push([id, ordinal]);
+      return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis", status: ordinal === 38 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") return Response.json({ command: "saved-off-page", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/save") return Response.json({ command: "saved-off-page", lines: ["saved-line"] });
+    if (path === "/api/coverage") return scan.promise;
+    return coverageRead(path);
+  });
+  const waitFor = async predicate => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(document.body.textContent);
+  };
+  try {
+    await view.render();
+    await waitFor(() => Boolean(button("Show all legal moves")));
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Nc3"]').click());
+    await click("Confirm Nc3 and next");
+    await waitFor(() => JSON.parse(values.get(draftKey)).index === 40 && button("Show all legal moves"));
+    await click("Previous gap");
+    await waitFor(() => previousRead);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 38);
+    await act(async () => scan.resolve(Response.json({ id: "new-report" })));
+    assert.equal(refreshedPages, 1);
+    await act(async () => previousPage.resolve(Response.json(page(secondPage, 50))));
+    assert.deepEqual(inspected.at(-1), ["test-report", 38]);
+    assert.equal(JSON.parse(values.get(draftKey)).report, "new-report");
+    assert.equal(JSON.parse(values.get(draftKey)).index, null);
+    assert.equal(button("Show all legal moves"), undefined);
+    assert.equal(button("Work on next gap")?.disabled, false);
+  } finally {
+    scan.resolve(Response.json({ id: "new-report" }));
+    previousPage.resolve(Response.json(page(secondPage, 50)));
+    await view.unmount();
+  }
+});
