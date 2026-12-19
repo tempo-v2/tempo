@@ -6,6 +6,10 @@ export function stored(key) {
 export const journalChanged = predecessor + ".changed";
 export const acknowledgementKey = (storage, kind) => storage + (kind === "save" ? ".saved" : ".applied");
 
+export function withDraftLock(storage, action) {
+  return navigator.locks.request(storage + ".draft", action);
+}
+
 export async function claimCommand(storage, kind, command) {
   return navigator.locks.request(storage + "." + kind, () => {
     const key = storage + "." + kind;

@@ -9,7 +9,8 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
-async function coverageView(values, { app = false, nestedEditor = false, beforeStorageWrite = () => {} } = {}) {
+async function coverageView(values, { app = false, nestedEditor = false, beforeStorageWrite = () => {},
+  lockRequest = async (_, options, callback) => (callback ?? options)({}) } = {}) {
   const directory = fileURLToPath(new URL(app ? "./src/" : ".", import.meta.url));
   const source = app ? await readFile(new URL("./src/main.jsx", import.meta.url), "utf8") : "";
   const entry = app ? source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
@@ -45,7 +46,7 @@ async function coverageView(values, { app = false, nestedEditor = false, beforeS
     Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: storage(session) });
   }
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
-    locks: { request: async (_, options, callback) => (callback ?? options)({}) },
+    locks: { request: lockRequest },
   } });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -2694,4 +2695,96 @@ test("scoped Coverage refreshes retained stale PGN before discarding a newer pee
     assert.equal(JSON.parse(values.get(draftKey)).index, 1);
     assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
   } finally { await view.unmount(); }
+});
+
+test("scoped Coverage serializes accepted advance with a committed peer draft edit", async t => {
+  const newer = "1. e4 e5 2. Bb5";
+  const receipt = { command: "accepted-peer", report: "test-report", gap: 0, previous: 0 };
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })],
+    [draftKey + ".saved", JSON.stringify(receipt)]]);
+  let peerEdited = false;
+  const peerEdit = () => {
+    peerEdited = true;
+    values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), pgn: newer }));
+  };
+  const view = await coverageView(values, {
+    lockRequest: async (key, options, callback) => {
+      if (key === draftKey + ".draft" && !peerEdited) peerEdit();
+      return (callback ?? options)({});
+    },
+    // Without a root lock the peer edit lands after the old continuation's check,
+    // while it is publishing the first of its two root draft writes.
+    beforeStorageWrite: (key, value) => {
+      if (!peerEdited && key === draftKey && JSON.parse(value).closedGaps?.includes(0)) peerEdit();
+    },
+  });
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const refresh = Promise.withResolvers();
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/coverage") return refresh.promise;
+    if (path.includes("/gap?")) return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 1, status: "ready" });
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.equal(peerEdited, true);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+  } finally {
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
+
+test("scoped Coverage retains delayed typed text when a peer advances first", async t => {
+  const typed = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "" })]]);
+  const waiting = Promise.withResolvers();
+  let held = false;
+  const view = await coverageView(values, {
+    lockRequest: async (key, options, callback) => {
+      if (key === draftKey + ".draft" && !held) { held = true; await waiting.promise; }
+      return (callback ?? options)({});
+    },
+  });
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Paste PGN");
+    const input = document.querySelector(".analysis-pgn textarea");
+    await act(async () => { input.value = typed; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+    await act(async () => {
+      values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), index: 1, pgn: "" }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey });
+      window.dispatchEvent(event);
+      waiting.resolve();
+    });
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+    assert.match(document.body.textContent, /Another tab moved to a different gap/);
+    assert.match(document.body.textContent, /1\. e4 e5 2\. Bb5/);
+    await click("Discard retained edit");
+    assert.doesNotMatch(document.body.textContent, /Another tab moved to a different gap/);
+  } finally {
+    waiting.resolve();
+    await view.unmount();
+  }
 });
