@@ -86,11 +86,17 @@ retained authorized order until its refreshed rank is known, the user returns
 to the list, or an accepted save advances. If the complete refreshed report
 confirms the position is absent, Skip starts at its first remaining candidate
 and Previous continues through the retained order. Any unsaved draft stays on
-its original address. If a base save is accepted after a newer draft was
-entered at the same address, the receipt remains accepted and newer pasted
-PGN or explored board branches stay available to copy independently. Automatic advance and its follow-up scan resume only
-after explicit discard of that retained draft. A recovered receipt without an
-exact draft identity also preserves any nonempty draft.
+its original address. If a base or linked repertoire save is accepted after
+more draft work at the same address, the receipt remains accepted and newer
+pasted PGN or explored board branches stay available to copy independently.
+Automatic advance and its follow-up scan resume after explicit discard of
+that retained draft. A recovered receipt without exact draft identity also
+preserves any nonempty draft. If a saved comparison editor is open, it remains
+an independent addressed editor and reauthorizes its own line while the
+closed outer gap board remains hidden. Continuation waits until that editor
+closes. Scoped tabs serialize draft writes and navigation. If another tab
+advances before a delayed editor write can be accepted, its typed PGN is
+available as a same-tab copy under the original disclosure basis.
 A stale forecast cannot be applied to opening order. A new reviewed batch
 save requires the forecast's authored repertoire revision to remain current.
 Forecast input or model supersession alone affects ranking, while unchanged
