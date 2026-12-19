@@ -1762,6 +1762,105 @@ test("a confirmed save skips a later rank that the addressed owner identifies as
   assert.equal(screen.button(/^d4 d5$/), undefined);
 });
 
+test("a confirmed save skips a stale gap at the end of the loaded page", async t => {
+  const offsets = [];
+  let saved = false;
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      if (fixture.gaps.length === 2) fixture.gaps.push({ ...fixture.gaps[1], position: "third",
+        route: { ...fixture.gaps[1].route, moves: ["c2c4", "e7e5"] } });
+      const offset = url.searchParams.get("offset");
+      if (offset !== null) offsets.push(Number(offset));
+      return Response.json({ ...fixture, total: 3, stale: saved, refreshing: saved,
+        gaps: offset === null ? fixture.gaps.slice(0, 2) : fixture.gaps.slice(Number(offset)) });
+    },
+    inspect: index => index === 1 && saved ? Response.json({
+      status: "stale", dataset: "profile", generation: "current", ordinal: 1,
+      position: "queen", color: "white", disclosure_basis: "private-basis",
+    }) : undefined,
+    preview: () => Response.json(previewResult),
+    save: () => { saved = true; return Response.json(saveReceipt); },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => screen.inspected.includes(2), "next page after stale rank");
+  assert.deepEqual(offsets, [2]);
+  assert.deepEqual(screen.inspected, [0, 1, 2]);
+  assert.match(screen.document.body.textContent, /Gap 3 of 3/);
+});
+
+test("a confirmed save continues when a requested next page has been replaced", async t => {
+  let published = false;
+  let replacement;
+  const fetched = [];
+  const inspected = [];
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      if (url.searchParams.has("offset")) {
+        fetched.push(url.searchParams.get("generation"));
+        published = true;
+        return Response.json({ status: "changed", dataset: "profile" });
+      }
+      if (!published) return Response.json({ ...fixture, gaps: fixture.gaps.slice(0, 1) });
+      replacement = { ...fixture, generation: "replacement", total: 1, gaps: [fixture.gaps[1]] };
+      return Response.json(replacement);
+    },
+    scopedRequest: url => {
+      if (url.pathname === "/api/coverage/priority/gap" && url.searchParams.get("generation") === "replacement") {
+        inspected.push("queen");
+        return Response.json({ ...replacement.gaps[0], status: "ready", dataset: "profile",
+          generation: "replacement", ordinal: 0, disclosure_basis: replacement.disclosure_basis });
+      }
+    },
+    preview: () => Response.json(previewResult),
+    save: () => Response.json(saveReceipt),
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => inspected.length, "next gap from replacement generation");
+  assert.deepEqual(fetched, ["current"]);
+  assert.deepEqual(inspected, ["queen"]);
+  assert.match(screen.document.body.textContent, /Gap 1 of 1/);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+});
+
+for (const publishDuringSkip of [false, true]) test(`Skip ${publishDuringSkip ? "during" : "after"} publication advances past the same position in the new order`, async t => {
+  let published = false;
+  const inspected = [];
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      if (publishDuringSkip && url.searchParams.has("offset")) {
+        published = true;
+        return Response.json({ status: "changed", dataset: "profile" });
+      }
+      if (published) return Response.json({ ...fixture, generation: "replacement" });
+      return Response.json(publishDuringSkip ? { ...fixture, gaps: fixture.gaps.slice(0, 1) } : fixture);
+    },
+    scopedRequest: url => {
+      if (url.pathname === "/api/coverage/priority/gap" && url.searchParams.get("generation") === "replacement") {
+        const ordinal = Number(url.searchParams.get("ordinal"));
+        const row = screen.fixture.gaps[ordinal];
+        inspected.push(row.position);
+        return Response.json({ ...row, status: "ready", dataset: "profile", generation: "replacement", ordinal,
+          disclosure_basis: screen.fixture.disclosure_basis });
+      }
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.waitFor(/^Confirm Nf3 and next$/);
+  if (!publishDuringSkip) {
+    published = true;
+    await screen.until(() => screen.document.querySelector(".priority-gap-progress")?.textContent === "Gap 1", "replacement list with current board preserved");
+  }
+  await screen.click(/^Skip$/);
+  await screen.until(() => inspected.length, "next distinct position");
+  assert.deepEqual(inspected, ["queen"]);
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+});
+
 test("an obsolete addressed stale response cannot advance another selected gap", async t => {
   const previous = deferred();
   const screen = await mountPriorityGaps(t, {
@@ -1796,23 +1895,26 @@ test("priority confirmation reports conflicting learner branches even when there
   assert.equal(saves, 0);
 });
 
-test("Priority Confirm waits for a fresh ranked page and opens its highest gap after a reordered generation", async t => {
-  const fresh = deferred();
-  let delivered = false;
-  let freshReads = 0;
-  let replacement;
+test("Priority saves advance through the prepared order while refresh is held and preserve the next draft when it publishes", async t => {
+  const refresh = deferred();
+  const saves = [];
   const freshInspections = [];
+  let refreshRequests = 0;
+  let published = false;
+  let replacement;
   const screen = await mountPriorityGaps(t, {
     list: fixture => {
       if (fixture.gaps.length === 2) {
         fixture.gaps.push({ ...fixture.gaps[1], position: "third", route: { ...fixture.gaps[1].route, moves: ["c2c4", "e7e5"] } });
-        fixture.total = 3;
+        fixture.gaps.push({ ...fixture.gaps[1], position: "fourth", route: { ...fixture.gaps[1].route, moves: ["g1f3", "d7d5"] } });
+        fixture.total = 4;
       }
-      if (!delivered) return Response.json(fixture);
-      if (++freshReads === 1) return Response.json({ ...fixture, stale: true, refreshing: true });
-      replacement = { ...fixture, generation: "replacement", total: 2, gaps: [fixture.gaps[2], fixture.gaps[1]] };
-      return fresh.response;
+      if (!saves.length) return Response.json(fixture);
+      if (!published) return Response.json({ ...fixture, stale: true, refreshing: refreshRequests > 0 });
+      replacement = { ...fixture, generation: "replacement", total: 2, gaps: [fixture.gaps[3], fixture.gaps[2]] };
+      return Response.json(replacement);
     },
+    refreshPriorities: () => { refreshRequests++; return refresh.response; },
     scopedRequest: url => {
       if (url.pathname === "/api/coverage/priority/gap" && url.searchParams.get("generation") === "replacement") {
         const ordinal = Number(url.searchParams.get("ordinal"));
@@ -1822,28 +1924,40 @@ test("Priority Confirm waits for a fresh ranked page and opens its highest gap a
           position: row.position, color: row.color, route: row.route, disclosure_basis: replacement.disclosure_basis });
       }
     },
-    preview: () => Response.json(previewResult),
+    preview: draft => Response.json({ ...previewResult, command: `save-${draft.report}-${draft.gap}` }),
     save: request => {
-      assert.equal(JSON.parse(request.body).atomic, true);
-      delivered = true;
-      return Response.json(saveReceipt);
+      const command = JSON.parse(request.body);
+      assert.equal(command.atomic, true);
+      saves.push(command);
+      return Response.json({ ...saveReceipt, command: command.command });
     },
   });
   await screen.click(/^e4 c5$/);
   await screen.chooseOwner("b");
   await screen.click(/^Confirm Nf3 and next$/);
-  await screen.until(() => freshReads > 0, "stale page request after receipt");
-  assert.deepEqual(screen.inspected, [0], "old second rank cannot open while the fresh page is pending");
+  await screen.until(() => refreshRequests === 1, "held priority preparation");
+  await screen.until(() => screen.inspected.includes(1), "next addressed gap before preparation finishes");
+  await screen.until(() => screen.button(/^Confirm Nf3 and next$/)?.disabled === false, "second gap ready to save");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => screen.inspected.includes(2), "third addressed gap while preparation remains held");
+  assert.deepEqual(screen.inspected, [0, 1, 2]);
+  assert.deepEqual(saves.map(command => command.draft.gap), [0, 1]);
   assert.deepEqual(freshInspections, []);
-  assert.match(screen.document.body.textContent, /Refreshing priorities after your save/);
-  assert.equal(screen.button(/^Skip$/).disabled, true);
-  await screen.until(() => freshReads > 1, "fresh page after stale rankings");
-  assert.deepEqual(screen.inspected, [0], "stale refreshing rankings cannot advance the receipt");
-  await act(async () => fresh.resolve(replacement));
-  await screen.until(() => freshInspections.length > 0, "new generation addressed gap");
-  assert.deepEqual(freshInspections, ["third"]);
+  await screen.click(/^Show all legal moves$/);
+  await act(async () => screen.document.querySelector('.analysis-move-row[data-san="d3"]').click());
+  assert.match(screen.document.body.textContent, /1 added plies.*d3/);
+
+  published = true;
+  await act(async () => refresh.resolve({ status: "ready" }));
+  await screen.until(() => /Gap 3(?! of)/.test(screen.document.querySelector(".priority-gap-progress")?.textContent), "new generation adopted without opening another board");
+  assert.deepEqual(freshInspections, []);
+  assert.match(screen.document.body.textContent, /1 added plies.*d3/);
+  await screen.click(/^Confirm d3 and next$/);
+  await screen.until(() => freshInspections.length > 0, "highest new rank after the active draft saves");
+  assert.deepEqual(freshInspections, ["fourth"]);
+  assert.deepEqual(saves.map(command => [command.draft.report, command.draft.gap]), [["current", 0], ["current", 1], ["current", 2]]);
+  assert.match(saves[2].draft.pgn, /c4 1\.\.\. e5 2\. d3/);
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
-  assert.deepEqual(screen.inspected, [0]);
   assert.equal(screen.journal.has(priorityStorage + ".save"), false);
 });
 

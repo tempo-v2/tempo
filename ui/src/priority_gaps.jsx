@@ -91,7 +91,6 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
   const append = useRef(null);
   const initialPage = useRef(null);
   const receiptEpoch = useRef(0);
-  const acceptedEpoch = useRef(-1);
   const authorization = useRef(0);
   useEffect(() => {
     const sync = () => {
@@ -223,7 +222,6 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
         if (initialPage.current === request) initialPage.current = null;
         if (pageSignal.aborted || revision !== authorization.current || epoch !== receiptEpoch.current) return;
         adopt(page);
-        if (page.gaps && page.status === "ready" && !page.stale && !page.refreshing) acceptedEpoch.current = epoch;
         const adopted = authorization.current;
         if (admitted !== page.input_version && !page.refreshing &&
             (refresh || page.stale || page.status === "unavailable")) {
@@ -272,23 +270,28 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     setOwner(owners.find(option => option.id === row.destination)?.id
       ?? (owners.length === 1 ? owners[0].id : ""));
   }
-  useEffect(() => {
-    if (!active || !view?.gaps || view.generation === active.snapshot.generation ||
-        continuation || pending || saveBusy || document.hidden) return;
-    const visible = (_row, index) => visibleRow(view, index);
-    const same = view.gaps.findIndex((row, index) => visibleRow(view, index) &&
-      row.color === active.row.color && row.position === active.row.position);
-    const index = same < 0 ? view.gaps.findIndex(visible) : same;
-    if (index < 0) returnToList();
-    else open(view, index);
-  }, [view, active, continuation, pending, saveBusy]);
 
-  function next(current, direction = 1, settled = closed) {
+  function matchingRank(snapshot, skip) {
+    if (!skip || skip.disclosure_basis !== snapshot.disclosure_basis) return -1;
+    return snapshot.gaps.findIndex(row => row.color === skip.color && row.position === skip.position);
+  }
+
+  function next(current, direction = 1, settled = closed, skip = current.row && {
+    color: current.row.color, position: current.row.position, disclosure_basis: current.snapshot.disclosure_basis,
+  }) {
     const currentView = latest.current;
-    const snapshot = current === activeBoard.current ? rankedPage.current ?? currentView : current.snapshot;
-    if (document.hidden || append.current || !currentView?.gaps || !snapshot?.gaps ||
-        currentView.generation !== current.snapshot.generation ||
+    if (document.hidden || append.current || !currentView?.gaps ||
         currentView.disclosure_basis !== current.snapshot.disclosure_basis) return;
+    // A newly published order is adopted at navigation, never during editing.
+    if (currentView.generation !== current.snapshot.generation) {
+      if (direction > 0) {
+        const index = matchingRank(currentView, skip);
+        next({ snapshot: currentView, index }, direction, settled, skip);
+      }
+      return;
+    }
+    const snapshot = current === activeBoard.current ? rankedPage.current ?? currentView : current.snapshot;
+    if (!snapshot?.gaps) return;
     const start = snapshot.offset ?? 0;
     const end = start + snapshot.gaps.length;
     let index = current.index + direction;
@@ -299,15 +302,19 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       }
     }
     if (index >= 0 && index < snapshot.total) {
-      if (index < currentView.gaps.length) return next({ snapshot: currentView, index: index - direction }, direction, settled);
+      if (index < currentView.gaps.length) return next({ snapshot: currentView, index: index - direction }, direction, settled, skip);
       // A recovered save can start beyond the loaded prefix. Seek its next
       // rank directly, while allowing Previous to fetch the preceding page.
       const offset = direction > 0 ? index : Math.max(0, index + 1 - pageSize);
       const revision = authorization.current;
-      void more(snapshot, offset).then(page => {
+      const continueAfterPublication = direction > 0 ? () => {
+        setContinuation({ generation: snapshot.generation, index: index - direction, skip });
+        setRefresh(value => value + 1);
+      } : undefined;
+      void more(snapshot, offset, continueAfterPublication).then(page => {
         if (revision !== authorization.current || document.hidden || !latest.current?.gaps) return;
         if (page && index < (page.offset ?? 0) + page.gaps.length) {
-          next({ snapshot: page, index: index - direction }, direction, settled);
+          next({ snapshot: page, index: index - direction }, direction, settled, skip);
         } else returnToList();
       });
       return;
@@ -318,31 +325,24 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
   function skipStale(current) {
     const snapshot = rankedPage.current ?? latest.current;
     if (!mounted.current || document.hidden || activeBoard.current !== current ||
-        snapshot?.generation !== current.snapshot.generation ||
-        snapshot.disclosure_basis !== current.snapshot.disclosure_basis ||
-        latest.current?.generation !== snapshot.generation ||
-        latest.current.disclosure_basis !== snapshot.disclosure_basis) return;
+        !snapshot?.gaps || snapshot.disclosure_basis !== current.snapshot.disclosure_basis ||
+        latest.current?.disclosure_basis !== snapshot.disclosure_basis) return;
     const command = stored(storage + ".save");
-    if (command && draftAddress(command).report === snapshot.generation &&
+    if (command && draftAddress(command).report === current.snapshot.generation &&
         draftAddress(command).gap === current.index) return;
+    if (snapshot.generation !== current.snapshot.generation) {
+      next(current);
+      return;
+    }
     if (staleRanks.current?.generation !== snapshot.generation ||
         staleRanks.current.disclosure_basis !== snapshot.disclosure_basis) {
       staleRanks.current = { generation: snapshot.generation, disclosure_basis: snapshot.disclosure_basis, ordinals: new Set() };
     }
     staleRanks.current.ordinals.add(current.index);
-    const end = Math.min((snapshot.offset ?? 0) + snapshot.gaps.length, current.index + 1 + pageSize);
-    for (let index = current.index + 1; index < end; index++) {
-      if (visibleRow(snapshot, index)) {
-        open(snapshot, index);
-        return;
-      }
-    }
-    returnToList();
-    setMessage("The selected gap is no longer current. Refreshing priorities.");
-    setRefresh(value => value + 1);
+    next(current);
   }
 
-  async function more(snapshot = view, offset = snapshot?.gaps?.length) {
+  async function more(snapshot = view, offset = snapshot?.gaps?.length, onPublication) {
     if (!snapshot?.gaps || append.current || document.hidden) return null;
     const request = new AbortController();
     append.current = request;
@@ -354,6 +354,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       const page = await readViewWithRetry(endpoint + "?" + query, request.signal);
       const current = latest.current;
       if (request.signal.aborted || current?.generation !== snapshot.generation) return;
+      if (page.dataset === dataset && page.status === "changed") {
+        invalidate();
+        onPublication?.();
+        return;
+      }
       if (page.dataset !== dataset || page.generation !== current.generation ||
           page.disclosure_basis !== current.disclosure_basis) {
         invalidate();
@@ -383,20 +388,20 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       return { generation, ordinals };
     });
     // A receipt invalidates any first-page request already in flight.
-    const epoch = ++receiptEpoch.current;
+    receiptEpoch.current += 1;
     initialPage.current?.abort();
-    setContinuation({ generation, index, epoch });
+    setContinuation({ generation, index });
     setRefresh(value => value + 1);
   }
 
   useEffect(() => {
     if (!continuation || outside || document.hidden || append.current ||
-        !view?.gaps || view !== latest.current || view.status !== "ready" || view.stale || view.refreshing ||
-        acceptedEpoch.current < continuation.epoch) return;
+        !view?.gaps || view !== latest.current) return;
     setContinuation(null);
     if (active && (active.snapshot.generation !== continuation.generation || active.index !== continuation.index)) return;
-    const index = view.generation === continuation.generation ? continuation.index : -1;
-    next({ snapshot: view, index });
+    const index = view.generation === continuation.generation ? continuation.index : matchingRank(view, continuation.skip);
+    const current = active?.snapshot.generation === view.generation ? active : { snapshot: view, index };
+    next(current, 1, closed, continuation.skip ?? null);
   }, [continuation, outside, view, appending, active]);
 
   async function save(command) {
@@ -546,8 +551,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
   const currentTargets = active?.owners ?? [];
   const selectedTarget = currentTargets.find(item => item.id === owner);
   const markTargets = active?.targets ?? [];
-  const rankedBoard = active && view?.gaps && view.generation === active.snapshot.generation &&
-    view.disclosure_basis === active.snapshot.disclosure_basis;
+  const canNavigate = active && view?.gaps && view.disclosure_basis === active.snapshot.disclosure_basis;
+  const rankedBoard = canNavigate && view.generation === active.snapshot.generation;
   const saveDisabled = saveBusy || appending || Boolean(pending) || Boolean(continuation);
   const markDisabled = markBusy || Boolean(pendingMark) || Boolean(continuation);
   return <>
@@ -573,7 +578,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
         <button type="button" disabled={!rankedBoard || saveBusy || appending || Boolean(continuation) || active.index === 0} onClick={() => next(active, -1)}>Previous gap</button>
         <span className="priority-gap-progress">{rankedBoard
           ? `Gap ${(active.index + 1).toLocaleString()} of ${view.total.toLocaleString()}` : `Gap ${(active.index + 1).toLocaleString()}`}</span>
-        <button type="button" disabled={!rankedBoard || saveBusy || appending || Boolean(continuation)} onClick={() => next(active)}>Skip</button>
+        <button type="button" disabled={!canNavigate || saveBusy || appending || Boolean(continuation)} onClick={() => next(active)}>Skip</button>
         {currentTargets.length > 0 && <label className="priority-gap-destination">Save to:
           <select aria-label="Save to repertoire" value={owner} title={selectedTarget?.name}
             disabled={saveDisabled} onChange={event => { cancelMarkAdvance(); setOwner(event.target.value); }}>
@@ -582,7 +587,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
           </select>
         </label>}
       </nav>
-      {continuation && <p role="status">Refreshing priorities after your save…</p>}
+      {continuation && <p role="status">Opening the next gap…</p>}
       {!currentTargets.length && <p>{markTargets.length ? "No repertoire can receive this route. Restore an outside move or choose another gap." : "Create a repertoire for " + active.row.color + " to save a reply."}</p>}
       <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index])}
         dataset={dataset} active={active} boardCheck={boardCheck} boardRead={boardRead}
