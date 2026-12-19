@@ -68,6 +68,12 @@ offset on return. Ranking and model availability leave the panel usable.
 Choosing Priority gaps dismisses the handoff and opens the ranked list. An
 open gap board rechecks its own address if the ranked list refresh fails.
 Accepted marks and replies each recover through their own exact journal.
+After a confirmed reply save, Priority gaps immediately offers the next
+available ranked position from its authorized list. Its addressed check can
+skip a position already resolved by the save. Priority preparation continues
+in the background; a newly published order is used at the next navigation
+without replacing the active board or draft. If a requested next page has been
+replaced, navigation continues from the newly authorized order.
 
 Coverage reads the dataset, mark revision and one page of 30 marks with one
 lookahead in the same snapshot as Study's withheld positions. An optional
