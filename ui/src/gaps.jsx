@@ -64,6 +64,16 @@ function matchingGap(report, gap) {
     Boolean(row.variant_owned) === Boolean(gap.variant_owned));
 }
 
+function replacementRank(replacement, selected, direction) {
+  if (!replacement || !selected) return null;
+  const page = replacement.page;
+  const match = matchingGap(page, selected);
+  if (match >= 0) return match;
+  // Absence from a partial refreshed page does not establish a new rank.
+  // Even confirmed absence cannot identify a previous gap in the new order.
+  return direction > 0 && page.gaps.length === page.total ? -1 : null;
+}
+
 function viewIdentity(draft) {
   const report = reportOf(draft);
   const accepted = draft.saveAcknowledgement?.report === report ? draft.saveAcknowledgement?.command : null;
@@ -804,9 +814,9 @@ function DatasetGaps({
   function navigate(direction, source = report, index = gapIndex, selected = candidateGap) {
     if (!source || document.hidden || currentDraft().report !== source.id) return;
     const replacement = availableReplacement(source);
-    if (replacement) {
-      const match = matchingGap(replacement.page, selected);
-      if (direction < 0 && match <= 0) return;
+    const match = replacementRank(replacement, selected, direction);
+    if (match !== null) {
+      if (direction < 0 && match === 0) return;
       const next = nextRank({ ...currentDraft(), closedReport: null, closedGaps: [] }, replacement.page, match, direction);
       adoptPrepared(replacement, next, false, direction);
       return;
@@ -1306,13 +1316,14 @@ function DatasetGaps({
     value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
   const activeReview = Boolean(report && Number.isSafeInteger(gapIndex) && !saved);
   const preparedNavigation = availableReplacement(report);
-  const previousRank = preparedNavigation ? matchingGap(preparedNavigation.page, candidateGap) : gapIndex;
+  const previousRank = replacementRank(preparedNavigation, candidateGap, -1) ?? gapIndex;
+  const skipRank = replacementRank(preparedNavigation, candidateGap, 1);
   return <section className={activeReview ? "scoped-gap-review" : undefined}>
     {activeReview && <nav className="priority-gap-toolbar" aria-label="Gap navigation">
       <button type="button" disabled={locked || boardDraftDirty} onClick={() => preparedNavigation ? adoptPrepared(preparedNavigation, null) : open(null)}>Back to list</button>
       <button type="button" disabled={blockedSelection || boardDraftDirty || previousRank <= 0} onClick={() => navigate(-1)}>Previous gap</button>
       <span>Gap {gapIndex + 1} of {report.total} · {report.variant_name ?? reportBook?.example_line ?? "Repertoire"}</span>
-      <button type="button" disabled={blockedSelection || boardDraftDirty || (!preparedNavigation && gapIndex + 1 >= report.total)} onClick={() => navigate(1)}>Skip</button>
+      <button type="button" disabled={blockedSelection || boardDraftDirty || (skipRank === null && gapIndex + 1 >= report.total)} onClick={() => navigate(1)}>Skip</button>
     </nav>}
     {activeReview && retainedStaleDraft && <section>
       <p role="status">This gap is no longer open. Your unsaved draft is retained.</p>

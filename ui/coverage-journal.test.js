@@ -2114,3 +2114,70 @@ for (const linked of [false, true]) test(`scoped Coverage preserves a ${linked ?
     assert.equal(JSON.parse(values.get(draftKey)).index, 1);
   } finally { await view.unmount(); }
 });
+
+for (const direction of ["Previous gap", "Skip"]) test(`scoped Coverage ${direction} keeps the authorized off-page order after refresh`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 39, through: 10 })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const offPage = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const secondPage = Array(20).fill(offPage);
+  secondPage[8] = { fen: "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d5"], probability: .3 };
+  secondPage[10] = { fen: "rnbqkbnr/pppp1ppp/4p3/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "e7e6"], probability: .3 };
+  secondPage[11] = { fen: "rnbqkbnr/ppp1pppp/3p4/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "d7d6"], probability: .3 };
+  const scan = Promise.withResolvers();
+  const inspected = [];
+  let refreshedPages = 0;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page(Array(30).fill(gapPosition), 50));
+    if (path === "/api/coverage/test-report/gaps?offset=30") return Response.json(page(secondPage, 50));
+    if (path === "/api/coverage/new-report/gaps") {
+      refreshedPages++;
+      return Response.json({ ...page(Array(30).fill(gapPosition), 50), id: "new-report" });
+    }
+    if (path.includes("/gap?")) {
+      const url = new URL(path, "http://localhost");
+      const id = url.pathname.split("/")[3];
+      const ordinal = Number(url.searchParams.get("ordinal"));
+      inspected.push([id, ordinal]);
+      return Response.json({ id, ordinal, dataset: "B", disclosure_basis: "test-basis", status: "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") return Response.json({ command: "saved-off-page", responses: [], conflicts: [], new_replies: 1 });
+    if (path === "/api/coverage/save") return Response.json({ command: "saved-off-page", lines: ["saved-line"] });
+    if (path === "/api/coverage") return scan.promise;
+    return coverageRead(path);
+  });
+  const waitFor = async index => {
+    for (let i = 0; i < 100; i++) {
+      if (JSON.parse(values.get(draftKey)).index === index && button("Show all legal moves")) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(`Gap rank ${index} unavailable: ${document.body.textContent}`);
+  };
+  try {
+    await view.render();
+    await waitFor(39);
+    await click("Show all legal moves");
+    await act(async () => document.querySelector('.analysis-move-row[data-san="Nc3"]').click());
+    await click("Confirm Nc3 and next");
+    await waitFor(40);
+    // Before publication, the saved rank 39 is passed in either direction.
+    await click(direction);
+    await waitFor(direction === "Previous gap" ? 38 : 41);
+    await click(direction === "Previous gap" ? "Skip" : "Previous gap");
+    await waitFor(40);
+    assert.equal(refreshedPages, 0);
+    await act(async () => scan.resolve(Response.json({ id: "new-report" })));
+    assert.equal(refreshedPages, 1);
+    assert.equal(button(direction)?.disabled, false);
+    await click(direction);
+    const next = direction === "Previous gap" ? 38 : 41;
+    await waitFor(next);
+    assert.equal(JSON.parse(values.get(draftKey)).report, "test-report");
+    assert.deepEqual(inspected.at(-1), ["test-report", next]);
+  } finally {
+    scan.resolve(Response.json({ id: "new-report" }));
+    await view.unmount();
+  }
+});
