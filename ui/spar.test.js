@@ -5,10 +5,9 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
 import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
-test("mounted Spar resumes a learner decision and finishes while Maia waits", async t => {
+test("mounted Spar confirms a Browse prefix, resumes a learner decision and finishes while Maia waits", async t => {
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Spar } from "./src/spar.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
@@ -24,6 +23,9 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
   const calls = [];
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
+  let savedLine;
+  let sourceBasis = "source";
+  let protectedChoices = false;
   let remountCase = false;
   let heldMove = null;
   let heldFinish = null;
@@ -47,6 +49,15 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
       const body = options.body && JSON.parse(options.body);
       calls.push({path:url.pathname,body});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
+      if (url.pathname === "/api/openings/browse") {
+        if (body.book) {
+          assert.equal(body.projection, "prefix");
+          return Response.json({kind:"prefix", disclosure_basis:"open", matched:body.moves.length, next:body.moves.length ? [] : ["e2e4"], spar_basis:sourceBasis});
+        }
+        assert.equal(body.choice_color, "white");
+        return Response.json({kind:"page", disclosure_basis:protectedChoices ? "blind" : "open",
+          books:[{repertoire:{id:"fixture", color:"white", example_line:protectedChoices ? "Repertoire" : "public name sentinel"}}]});
+      }
       if (url.pathname === "/api/spar/report") {
         await report.promise;
         return Response.json({game:"saved",revision:2,learner:{status:"unknown"},opponent:{status:"unknown"},
@@ -56,9 +67,14 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
       assert.equal(url.pathname,"/api/spar");
       if (!body) {
         if (url.searchParams.has("game") && failLatest) throw new Error("Saved game unavailable");
-        return Response.json(url.searchParams.has("game") ? game : {lines:[],games:[{id:"saved",name:"King pawn",result:game.result}]});
+        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
       }
       const receipt = value => Response.json({...value,request:body.request,dataset:"profile"});
+      if (body.kind === "save_line") {
+        if (body.route_basis !== sourceBasis) return Response.json({kind:"rejected",error:"Saved route changed"});
+        savedLine = {...body.line, revision:1};
+        return receipt({id:savedLine.id});
+      }
       if (timingRecoveryCase && body.kind === "move") {
         if (body.revision === 0) {
           assert.equal(body.request,"lost-timing-receipt");
@@ -132,6 +148,8 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
   Object.assign(globalThis,globals);
   const mod = { exports:{} };
   new Function("module","exports","require",bundle.text)(mod,mod.exports,createRequire(import.meta.url));
+  document.oninput = null;
+  const { createRoot } = await import("react-dom/client");
   const root = createRoot(document.querySelector("main"));
   const button = text => [...document.querySelectorAll("button")].find(node=>node.textContent.trim()===text);
   const click = async text => act(async ()=>{
@@ -140,7 +158,48 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
     node.dispatchEvent(new window.Event("click",{bubbles:true}));
   });
   try {
-    await act(async()=>root.render(createElement(mod.exports.Spar)));
+    const initialRoute = {dataset:"profile", repertoire:"fixture", color:"white", moves:["e2e4"]};
+    await act(async()=>root.render(createElement(mod.exports.Spar, {initialRoute})));
+    assert.ok(button("Save as Spar line").disabled);
+    const name = document.querySelector("input");
+    // Linkedom omits the browser default type for a bare input.
+    name.type = "text";
+    await act(async()=>{
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value").set.call(name,"King pawn prefix");
+      name.dispatchEvent(new window.Event("input",{bubbles:true}));
+    });
+    sourceBasis = "revised-source";
+    await click("Save as Spar line");
+    assert.equal(name.value,"King pawn prefix");
+    assert.ok(document.body.textContent.includes("Saved route changed"));
+    await click("Save as Spar line");
+    const saves = calls.filter(call=>call.body?.kind==="save_line").map(call=>call.body);
+    assert.deepEqual(saves.map(command=>command.route_basis),["source","revised-source"]);
+    assert.deepEqual(saves[0].line,saves[1].line);
+    assert.deepEqual(savedLine,{id:saves[0].line.id, color:"white", repertoire:"fixture",
+      name:"King pawn prefix", moves:["e2e4"], revision:1});
+    assert.ok(document.querySelector('option[value="'+savedLine.id+'"]').selected);
+    assert.equal(button("Start game").disabled,false);
+    assert.equal(storage.size,0);
+    await click("Choose repertoire line");
+    assert.ok(document.body.textContent.includes("public name sentinel"));
+    const choices = document.querySelector('option[value="fixture"]').parentNode;
+    Object.defineProperty(choices, "value", {value:"fixture", configurable:true});
+    await act(async()=>choices.dispatchEvent(new window.Event("change",{bubbles:true})));
+    await click("e4");
+    assert.ok(calls.some(call=>call.body?.projection==="prefix" && call.body.book.id==="fixture" && call.body.moves.join(" ")==="e2e4"));
+    assert.ok(document.body.textContent.includes("e4"));
+    await click("Cancel");
+    await click("Choose repertoire line");
+    Object.defineProperty(document, "hidden", {value:true, configurable:true});
+    await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(!document.body.textContent.includes("public name sentinel"));
+    protectedChoices = true;
+    Object.defineProperty(document, "hidden", {value:false, configurable:true});
+    await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(!document.body.textContent.includes("public name sentinel"));
+    assert.ok(document.querySelector('option[value="fixture"]'), "Current choices must survive disclosure changes between drafts");
+    await click("Cancel");
     await click("King pawn · Resume");
     const board = document.querySelector('[aria-label="Interactive chessboard"]');
     assert.ok(board);

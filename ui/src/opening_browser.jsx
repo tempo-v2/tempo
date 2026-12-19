@@ -151,7 +151,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   return { current, retry: () => { setResult(null); retry(n => n + 1); }, setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
+export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -167,10 +167,10 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} onCoverage={onCoverage} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
+    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
+function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [parkedTape, setParkedTape] = useState(null);
   const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
@@ -295,10 +295,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
   const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
   const catalogCache = useRef({ dataset, choices: new Map() });
-  if (catalogCache.current.dataset !== dataset) catalogCache.current = { dataset, choices: new Map() };
+  const basis = current?.disclosure_basis;
+  if (catalogCache.current.dataset !== dataset || catalogCache.current.basis !== basis) {
+    catalogCache.current = { dataset, basis, choices: new Map() };
+  }
   const catalogChoices = catalogCache.current.choices;
   if (dataset && activeDataset === dataset && selected && !catalogChoices.has(repertoireKey(selected))) {
-    catalogChoices.set(repertoireKey(selected), selected);
+    catalogChoices.set(repertoireKey(selected), address(selected));
   }
   for (const group of groups) catalogChoices.set(repertoireKey(group.repertoire), group.repertoire);
   const selectedName = selected ? catalogChoices.get(repertoireKey(selected))?.example_line : null;
@@ -346,7 +349,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   useEffect(() => {
     if (!dataset) return;
     const retainedSession = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, dataset })); }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, selected: address(retainedSession.selected), dataset })); }
     catch { /* The current session is still usable without browser storage. */ }
   }, [session, dataset]);
 
@@ -500,6 +503,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {onSparLine && dataset && selected && chosen?.spar_basis &&
+          shown.length > 0 && shown.length <= 64 && matched >= shown.length &&
+          shown.every((move,index)=>move===queryMoves[index]) &&
+          <button type="button" onClick={()=>onSparLine({dataset,repertoire:selected.id,color:selected.color,moves:shown})}>Save as Spar line</button>}
         {onStudyOpening && dataset && selected && <button type="button" onClick={() => studyOpening(null)}>
           Study repertoire
         </button>}

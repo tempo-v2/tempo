@@ -9,11 +9,19 @@ use crate::{catalog, chess, db, optional_read::Unavailable};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
     dataset: String,
+    choice_color: Option<String>,
+    projection: Option<Projection>,
     moves: Vec<String>,
     book: Option<Address>,
     after: Option<Address>,
     line_after: Option<LineCursor>,
     disclosure_basis: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Projection {
+    Prefix,
 }
 
 impl Input {
@@ -62,6 +70,7 @@ pub(crate) struct Book {
     next: Vec<String>,
     lines: Vec<Line>,
     more_lines: Option<LineCursor>,
+    spar_basis: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -73,9 +82,34 @@ pub(crate) enum View {
         replies_withheld: bool,
         disclosure_basis: String,
     },
+    Prefix { matched: Option<usize>, next: Vec<String>, spar_basis: String, disclosure_basis: String },
     OtherDataset,
     MissingBook,
     Changed,
+}
+
+// A conservative authoring/disclosure snapshot for saving a disclosed prefix.
+fn spar_basis(db: &Connection, book: &Address, withheld: &[String]) -> Result<String> {
+    let basis = (
+        &book.id, &book.color, catalog::game_review_revision(db, &book.id, &book.color)?,
+        crate::opening_disclosure::basis(withheld),
+    );
+    Ok(blake3::hash(&serde_json::to_vec(&basis)?).to_hex().to_string())
+}
+
+pub(crate) fn verify_spar_prefix(
+    db: &Connection, repertoire: &str, color: &str, moves: &[String],
+    basis: &str, withheld: &[String],
+) -> Result<()> {
+    let book = Address { id: repertoire.into(), color: color.into() };
+    book.validate()?;
+    let route = chess::Route { fen: chess::fen(&chess::position("")?), moves: moves.to_vec() };
+    let message = "Saved route changed or is unavailable. Refresh the route and try again.";
+    ensure!(basis == spar_basis(db, &book, withheld)?, message);
+    ensure!((1..=64).contains(&moves.len()), message);
+    ensure!(disclosed_plies(&route, withheld, &|| false)? == moves.len(), message);
+    ensure!(has_path(db, &book, &route.fen, &path_key(moves)?)?, message);
+    Ok(())
 }
 
 fn path_key(moves: &[String]) -> Result<String> {
@@ -122,6 +156,22 @@ fn longest(
         }
     }
     Ok(Some(low))
+}
+
+fn next_moves(tx: &Connection, address: &Address, route: &chess::Route, ply: usize,
+    stopped: &dyn Fn() -> bool) -> Result<Vec<String>> {
+    let mut next = Vec::new();
+    let board = chess::board_at(route, ply)?;
+    let mut path = route.moves[..ply].to_vec();
+    for movement in chess::legal(&board) {
+        ensure!(!stopped(), Unavailable);
+        path.push(movement);
+        if has_path(tx, address, &route.fen, &path_key(&path)?)? {
+            next.push(path.last().expect("candidate was appended").clone());
+        }
+        path.pop();
+    }
+    Ok(next)
 }
 
 // The public tape stops at the first protected decision. A supplied guess
@@ -225,6 +275,13 @@ fn lines(
     Ok((result, Some(LineCursor { path: tail_path, id: tail_id, revision: 0 })))
 }
 
+fn disclosed_label(mut repertoire: catalog::Repertoire, withheld: &[String]) -> catalog::Repertoire {
+    if !withheld.is_empty() {
+        repertoire.example_line = "Repertoire".into();
+    }
+    repertoire
+}
+
 pub(crate) fn read(
     tx: &Connection,
     input: Input,
@@ -253,6 +310,30 @@ pub(crate) fn read(
     {
         return Ok(View::Changed);
     }
+    if input.projection.is_some() {
+        ensure!(input.book.is_some() && input.after.is_none() && input.line_after.is_none()
+            && input.choice_color.is_none() && input.moves.len() <= 64, "Invalid prefix request");
+    }
+    if let Some(color) = &input.choice_color {
+        use pgn_reader::shakmaty::Color;
+        ensure!(input.book.is_none() && input.line_after.is_none() && input.moves.is_empty(),
+            "Invalid repertoire choices");
+        let side = match color.as_str() {
+            "white" => Color::White,
+            "black" => Color::Black,
+            _ => anyhow::bail!("Invalid practice color"),
+        };
+        let after = input.after.map_or_else(String::new, |address| address.id);
+        let choices = catalog::repertoire_page(tx, catalog::RepertoireSelection::LearnerColor {
+            after, color: side,
+        })?;
+        let more_books = choices.len() == 50;
+        let books = choices.into_iter().map(|repertoire| Book {
+            repertoire: disclosed_label(repertoire, withheld), matched: None,
+            next: Vec::new(), lines: Vec::new(), more_lines: None, spar_basis: None,
+        }).collect();
+        return Ok(View::Page { books, more_books, replies_withheld: false, disclosure_basis });
+    }
     let start = chess::position("")?;
     let mut route = chess::Route {
         fen: chess::fen(&start),
@@ -262,6 +343,16 @@ pub(crate) fn read(
     route.moves.truncate(end);
     let replies_withheld = !withheld.is_empty()
         && withheld.contains(&chess::position_id(&chess::board_at(&route, end)?));
+    if let Some(Projection::Prefix) = input.projection {
+        let book = input.book.expect("prefix requires an addressed book");
+        let matched = longest(tx, &book, &route.fen, &route.moves, stopped)?;
+        let next = if matched == Some(end) && !replies_withheld && end < 64 {
+            next_moves(tx, &book, &route, end, stopped)?
+        } else {
+            Vec::new()
+        };
+        return Ok(View::Prefix { matched, next, spar_basis: spar_basis(tx, &book, withheld)?, disclosure_basis });
+    }
     let selected = input.book.is_some();
     let repertoires = if let Some(book) = &input.book {
         let Some(book) = catalog::repertoire(tx, &book.id, &book.color)? else {
@@ -305,16 +396,7 @@ pub(crate) fn read(
                 }
                 // At an earlier public departure the next moves remain public.
                 if !replies_withheld || ply < end {
-                    let board = chess::board_at(&route, ply)?;
-                    let mut path = route.moves[..ply].to_vec();
-                    for movement in chess::legal(&board) {
-                        ensure!(!stopped(), Unavailable);
-                        path.push(movement);
-                        if has_path(tx, &address, &route.fen, &path_key(&path)?)? {
-                            next.push(path.last().expect("candidate was appended").clone());
-                        }
-                        path.pop();
-                    }
+                    next = next_moves(tx, &address, &route, ply, stopped)?;
                 }
                 (examples, more_lines) = lines(
                     tx,
@@ -334,11 +416,12 @@ pub(crate) fn read(
             }
         }
         books.push(Book {
-            repertoire,
+            repertoire: disclosed_label(repertoire, withheld),
             matched,
             next,
             lines: examples,
             more_lines,
+            spar_basis: if selected { Some(spar_basis(tx, &address, withheld)?) } else { None },
         });
     }
     Ok(View::Page { books, more_books, replies_withheld, disclosure_basis })
@@ -600,6 +683,26 @@ mod tests {
                 "dataset": dataset, "book": {"id":book, "color":"white"}, "moves": moves,
             }))?)
         };
+        // The mounted Spar picker asks for this projection. Example labels and
+        // payloads can be unavailable while membership and next moves still work.
+        let restricted = Database::read(&path)?;
+        restricted.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name: "repertoire_choices", column_name, .. }
+                if matches!(column_name, "repertoire_id" | "color") => Authorization::Allow,
+            AuthAction::Read { table_name, .. } if matches!(table_name,
+                "opening_catalog_head" | "opening_catalog_line" | "opening_line_revision") => Authorization::Allow,
+            AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let mut addressed = make_input(&prefix)?;
+        addressed.projection = Some(Projection::Prefix);
+        let picked = serde_json::to_value(read(&restricted, addressed, &[], &|| false)?)?;
+        assert_eq!(picked["kind"], "prefix");
+        assert_eq!(picked["matched"], prefix.len());
+        assert_eq!(picked["next"], json!(["b8c6"]));
+        assert!(picked["spar_basis"].is_string());
+        // The original full-page projection needs the prohibited example data.
+        assert!(read(&restricted, make_input(&prefix)?, &[], &|| false).is_err());
         let lookup = |moves: &[&str]| -> Result<Value> {
             let reader = Database::read(&path)?;
             reader.authorizer(Some(|context: AuthContext<'_>| match context.action {

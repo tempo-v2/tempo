@@ -102,6 +102,8 @@ impl Game {
 pub(crate) struct Command {
     dataset: String,
     request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route_basis: Option<String>,
     #[serde(flatten)]
     action: Action,
 }
@@ -224,7 +226,10 @@ fn sample(probabilities: &BTreeMap<String, f64>, legal: &[String], draw: f64) ->
     }
     anyhow::bail!("Invalid distribution")
 }
-fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
+type PrefixAuthorization = fn(&Connection, &str, &str, &[String], &str) -> Result<()>;
+
+fn apply_authorized(db: &mut Connection, command: Command, selected: Option<ModelChoice>,
+    authorize_prefix: PrefixAuthorization) -> Result<Value> {
     writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
         validate(tx, &command)?;
         if let Some(saved) = receipt(tx, &command)? {
@@ -242,6 +247,9 @@ fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -
                         && (1..=64).contains(&line.moves.len()),
                     "Invalid named line"
                 );
+                if let Some(basis) = &command.route_basis {
+                    authorize_prefix(tx, &line.repertoire, &line.color, &line.moves, basis)?;
+                }
                 crate::catalog::existing_repertoire(tx, &line.repertoire, &line.color)?;
                 let prior: Option<String> = tx
                     .query_row(
@@ -431,6 +439,7 @@ pub(crate) async fn command(
     path: PathBuf,
     writer: writer::Writer,
     command: Command,
+    authorize_prefix: PrefixAuthorization,
 ) -> crate::ApiResult {
     let mut selected = None;
     if let Action::Opponent { game: id, revision } = &command.action {
@@ -486,7 +495,7 @@ pub(crate) async fn command(
     }
     Ok(axum::Json(
         writer
-            .foreground(move |db| apply(db, command, selected))
+            .foreground(move |db| apply_authorized(db, command, selected, authorize_prefix))
             .await
             .or_else(|error| {
                 if error.is::<writer::BeforeCommitRollback>() {
@@ -701,10 +710,14 @@ pub(crate) async fn prepare_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
+        apply_authorized(db, command, selected, crate::application::authorize_spar_prefix)
+    }
     fn command(dataset: &str, request: &str, action: Action) -> Command {
         Command {
             dataset: dataset.into(),
             request: request.into(),
+            route_basis: None,
             action,
         }
     }
@@ -719,6 +732,114 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn repertoire_prefix_save_rechecks_current_disclosure_and_membership() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-prefix.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        for color in ["white", "black"] {
+            let moves = ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec();
+            let book = crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+                name: format!("{color} book"), color: color.into(),
+                route: Route { fen: String::new(), moves: moves.clone() }, start_at: 0,
+            }, None)?;
+            let prefix = moves[..2].to_vec();
+            let input = serde_json::from_value(json!({
+                "dataset":dataset, "book":{"id":book,"color":color}, "moves":prefix
+            }))?;
+            let page = serde_json::to_value(crate::opening_browser::read(&db, input, &[], &|| false)?)?;
+            assert_eq!(page["books"][0]["matched"], 2);
+            let basis = page["books"][0]["spar_basis"].as_str().unwrap().to_string();
+            let mut save = command(&dataset, &format!("save-{color}"), Action::SaveLine {
+                line: Line {
+                    id: format!("line-{color}"), name: "Prefix".into(), repertoire: book.clone(),
+                    color: color.into(), moves: prefix.clone(), revision: 0, repertoire_basis: None,
+                },
+            });
+            save.route_basis = Some(basis);
+            let accepted = apply(&mut db, save.clone(), None)?;
+            assert_eq!(accepted["moves"], json!(prefix));
+            assert_eq!(apply(&mut db, save.clone(), None)?, accepted);
+            let started = apply(&mut db, command(&dataset, &format!("game-{color}"),
+                Action::Start { line: format!("line-{color}"), color: color.into(), line_revision: 1 }), None)?;
+            assert_eq!(started["line"]["moves"], json!(prefix));
+            assert_eq!(started["route"]["moves"], if color == "black" { json!(["e2e4"]) } else { json!([]) });
+            let mut wrong = save.clone();
+            wrong.request = format!("wrong-{color}");
+            if let Action::SaveLine { line } = &mut wrong.action {
+                line.id = format!("wrong-{color}");
+                line.moves = vec!["d2d4".into()];
+            }
+            assert!(apply(&mut db, wrong, None).is_err());
+            if color == "black" {
+                // An issued blind tactic protects the second move of the route.
+                let board = chess::board_at(&Route { fen: String::new(), moves: prefix.clone() }, 1)?;
+                let protected_route = Route { fen: chess::fen(&board), moves: vec!["e7e5".into()] };
+                let tx = db.transaction()?;
+                let puzzle = crate::catalog::apply_authored_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+                    name: "Protected fixture", route: &protected_route,
+                    answers: &protected_route.moves, source: None,
+                })?, None)?;
+                crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+                crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+                tx.commit()?;
+                let secret = "protected reply sentinel";
+                db.execute("UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id=?2 AND color=?3",
+                    (secret, &book, color))?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&db)?;
+                assert!(!withheld.is_empty());
+                for query in [
+                    json!({"dataset":dataset,"choice_color":color,"moves":[]}),
+                    json!({"dataset":dataset,"book":{"id":book,"color":color},"moves":["e2e4"]}),
+                ] {
+                    let page = |positions: &[String]| -> Result<Value> {
+                        Ok(serde_json::to_value(crate::opening_browser::read(&db,
+                            serde_json::from_value(query.clone())?, positions, &|| false)?)?)
+                    };
+                    assert!(page(&[])?.to_string().contains(secret));
+                    let protected = page(&withheld)?;
+                    assert!(!protected.to_string().contains(secret));
+                    if query.get("book").is_some() {
+                        assert_eq!(protected["books"][0]["matched"], 1);
+                        assert_eq!(protected["books"][0]["next"], json!([]));
+                        assert_eq!(protected["replies_withheld"], true);
+                    }
+                }
+                let picker = serde_json::from_value(json!({
+                    "dataset": dataset, "projection": "prefix",
+                    "book": {"id": book, "color": color}, "moves": ["e2e4"],
+                }))?;
+                let current = serde_json::to_value(crate::opening_browser::read(
+                    &db, picker, &withheld, &|| false,
+                )?)?;
+                let mut extension = save.clone();
+                extension.route_basis = Some(current["spar_basis"].as_str().unwrap().into());
+                extension.request = "current-protected-extension".into();
+                if let Action::SaveLine { line } = &mut extension.action {
+                    line.id = "protected-extension".into();
+                }
+                let mut endpoint = extension.clone();
+                endpoint.request = "current-public-endpoint".into();
+                if let Action::SaveLine { line } = &mut endpoint.action {
+                    line.id = "public-endpoint".into();
+                    line.moves.truncate(1);
+                }
+                assert_eq!(apply(&mut db, endpoint, None)?["moves"], json!(["e2e4"]));
+                assert!(apply(&mut db, extension.clone(), None).is_err(), "withheld extension accepted");
+                assert!(receipt(&db, &extension)?.is_none());
+                assert!(line(&db, "protected-extension").is_err());
+                let mut stale = save.clone();
+                stale.request = "stale-protected".into();
+                if let Action::SaveLine { line } = &mut stale.action { line.id = "protected".into(); }
+                assert!(apply(&mut db, stale, None).is_err());
+                assert_eq!(apply(&mut db, save, None)?, accepted);
+                assert!(line(&db, "protected").is_err());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn persisted_game_retries_and_ignores_unrelated_repertoire() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1268,7 +1389,7 @@ mod tests {
             },
         );
         let started = Instant::now();
-        let accepted = super::command(path.clone(), writer.clone(), intent.clone())
+        let accepted = super::command(path.clone(), writer.clone(), intent.clone(), crate::application::authorize_spar_prefix)
             .await
             .map_err(|e| e.0)?
             .0;
@@ -1283,7 +1404,7 @@ mod tests {
         assert_eq!(current.model_moves.len(), 1);
         assert_eq!(current.model_moves[0].ply, 1);
         assert_eq!(
-            super::command(path, writer, intent)
+            super::command(path, writer, intent, crate::application::authorize_spar_prefix)
                 .await
                 .map_err(|e| e.0)?
                 .0,

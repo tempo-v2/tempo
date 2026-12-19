@@ -81,6 +81,7 @@ function App({ privateAccess }) {
   const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
   const [appearance] = useState(createAppearance);
+  const [sparRoute, setSparRoute] = useState(null);
   const [page, setPage] = useState(() => hasParkedContinuation() ? "Openings" : "Study");
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationToggle = useRef(null);
@@ -398,6 +399,7 @@ function App({ privateAccess }) {
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
+        onSparLine={route=>{setSparRoute(route);setPage("Spar");}}
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
@@ -419,7 +421,7 @@ function App({ privateAccess }) {
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
         onBacklogStudy={setBacklogStudySource}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
-      {page === "Spar" && <Spar />}
+      {page === "Spar" && <Spar initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} onPracticeTactic={practiceGameTactic} settings={() => setPage("Settings")} />}
       {page === "Activity" && <Activity />}

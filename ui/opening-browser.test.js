@@ -106,7 +106,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
     { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
-      moves: departedMoves, san: departedSan, selected: true, next: [], repliesWithheld: true },
+      moves: departedMoves, san: departedSan, selected: true, matched: departedMoves.length, next: [], repliesWithheld: true },
     { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], savedTape: true },
     { label: "a changed disclosure basis clears older Browse pages before a fresh lookup", dataset: "A",
@@ -186,7 +186,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           return Promise.resolve(Response.json({
             kind: "page", disclosure_basis: studyActive ? "after-study" : "before-study",
             replies_withheld: studyActive && !appendBasis && !tapeBasis,
-            books: next ? [{ repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
+            books: next ? [{ spar_basis:"current-book", repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
               more_lines: appendBasis && !studyActive ? { path: "public-cursor", id: "public", revision: 1 } : null }] : [],
           }));
         }
@@ -209,10 +209,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         }
         assert.equal(bookReads.length, count);
       }
+      const sparStarts = [];
       const drafts = [];
       const coverageStarts = [];
       try {
-        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start) })));
+        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onSparLine: start => sparStarts.push(start), onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start) })));
         assert.equal(board()?.getAttribute("aria-disabled"), "false", "board can play before profile confirmation");
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
@@ -244,13 +245,15 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         const persisted = JSON.parse(values.get(storageKey));
         assert.equal(persisted.dataset, dataset);
         assert.deepEqual(persisted.game, moves);
-        assert.deepEqual(persisted.selected, selected ? savedBook : null);
+        assert.deepEqual(persisted.selected, selected ? { id:savedBook.id, color:savedBook.color } : null);
         await waitForBook(1);
         assert.deepEqual(bookReads[0], { dataset, moves, book: selected ? { id: savedBook.id, color: savedBook.color } : null });
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
         if (repliesWithheld) {
+          await act(async () => click("Save as Spar line"));
+          assert.deepEqual(sparStarts, [{dataset,repertoire:savedBook.id,color:savedBook.color,moves}]);
           assert.equal(persisted.analysis, null, "a previously viewed server example needs a fresh disclosed read");
           assert.deepEqual(played(), departedSan, "the user's own board remains available");
           assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
