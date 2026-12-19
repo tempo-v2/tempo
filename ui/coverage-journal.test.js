@@ -2073,6 +2073,9 @@ for (const linked of [false, true]) test(`scoped Coverage preserves a ${linked ?
     await view.render();
     await settleAnalysis();
     if (linked) {
+      await view.click("Show all legal moves");
+      await act(async () => document.querySelector('.analysis-move-row[data-san="Nf3"]').click());
+      await view.click("Return to gap");
       await view.click("Paste PGN");
       const input = document.querySelector(".analysis-pgn textarea");
       assert.ok(input);
@@ -2086,6 +2089,7 @@ for (const linked of [false, true]) test(`scoped Coverage preserves a ${linked ?
     }
     assert.deepEqual(inspected, [0]);
     assert.equal(document.querySelector(".retained-gap-draft")?.textContent, pgn);
+    if (linked) assert.match(document.querySelector(".retained-gap-branches")?.textContent ?? "", /Nf3/);
     assert.equal(JSON.parse(values.get(draftKey)).index, 0);
     assert.match(document.body.textContent, /unsaved draft is retained/);
     await view.click("Discard draft and continue");

@@ -599,9 +599,9 @@ function DatasetGaps({
           const key = JSON.stringify([dataset, requestedReport, disclosureBasis, gapIndex]);
           const branches = analysisDrafts.get(key)?.branches;
           const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn : currentDraft().pgn;
-          const retained = pgn?.trim() ? pgn : branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
-          if (retained) {
-            setStaleDraft({ evidence: currentEvidence, pgn: retained, key });
+          const branchPgn = branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
+          if (pgn?.trim() || branchPgn) {
+            setStaleDraft({ evidence: currentEvidence, pgn: pgn?.trim() ? pgn : "", branchPgn, key });
           } else {
             closeRank(report, gapIndex);
             navigate(navigationDirection.current, report, gapIndex, candidateGap);
@@ -1316,8 +1316,10 @@ function DatasetGaps({
     </nav>}
     {activeReview && retainedStaleDraft && <section>
       <p role="status">This gap is no longer open. Your unsaved draft is retained.</p>
-      <p>Retained draft</p>
-      <pre className="retained-gap-draft">{retainedStaleDraft.pgn}</pre>
+      {retainedStaleDraft.pgn && <><p>Pasted draft</p>
+        <pre className="retained-gap-draft" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.pgn}</pre></>}
+      {retainedStaleDraft.branchPgn && <><p>Draft branches</p>
+        <pre className="retained-gap-branches" style={{ whiteSpace: "pre-wrap" }}>{retainedStaleDraft.branchPgn}</pre></>}
       <button type="button" disabled={locked} onClick={() => {
         analysisDrafts.delete(retainedStaleDraft.key);
         setStaleDraft(null);
