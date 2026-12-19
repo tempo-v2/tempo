@@ -8,7 +8,7 @@ import {
   matchesVariantReceipt, sameAddress, VariantEditor, VariantPicker, VariantReplacements, useVariantChoices, useVariantSave,
 } from "./opening_variants.jsx";
 import { analysisBranchesPgn } from "./analysis_pgn.js";
-import { GapAnalysisWorkspace, hasRetainedGapEditor } from "./gap_analysis.jsx";
+import { GapAnalysisWorkspace, hasRetainedGapEditor, hasRetainedGapDraft } from "./gap_analysis.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -733,16 +733,58 @@ function DatasetGaps({
       }
     }
   }
+  function addressedDraft(current) {
+    const report = reportOf(current);
+    const index = gapOf(current);
+    const address = { kind: "gap", report, gap: index };
+    const variant = gapDraft.read(dataset, address);
+    const pendingVariant = variantSave.readPending(dataset, address);
+    const entries = [];
+    if (report && Number.isSafeInteger(index)) {
+      for (const cache of [analysisDrafts, comparisonOnlyDrafts]) for (const [key, entry] of cache) {
+        const [profile, id, , rank] = JSON.parse(key);
+        if (profile === dataset && id === report && rank === index && hasRetainedGapDraft(cache, key)) entries.push({ cache, key, entry });
+      }
+    }
+    const dirty = Boolean(report && Number.isSafeInteger(index) && (current.pgn?.trim() || variant?.pgn.trim() || pendingVariant || entries.length));
+    return { report, index, address, identity: currentDraftIdentity(current), variant, entries, dirty };
+  }
+  function sameAddressedDraft(left, right) {
+    return left.report === right.report && left.index === right.index && left.identity === right.identity &&
+      left.variant === right.variant && left.entries.length === right.entries.length &&
+      left.entries.every((entry, index) => entry.cache === right.entries[index].cache && entry.key === right.entries[index].key && entry.entry === right.entries[index].entry);
+  }
+  function discardUnavailableDraft(snapshot) {
+    return withDraftLock(storage, () => {
+      const current = currentDraft();
+      const latest = addressedDraft(current);
+      if (!mounted.current || document.hidden || current.pending || current.applyCommand || currentReportOwner()?.visible ||
+          variantSave.readPending(dataset, latest.address) || !sameAddressedDraft(snapshot, latest)) {
+        refreshJournal();
+        return;
+      }
+      if (latest.variant) gapDraft.update(null);
+      for (const { cache, key } of latest.entries) cache.delete(key);
+      clearPreview();
+      updateLocked({ pgn: "", stagedReply: null, replacements: noReplacements });
+    });
+  }
   async function scan(request, previous, boardForm, advance = false, background = false) {
     if (!mounted.current || document.hidden) return;
-    const before = currentDraft();
+    const before = background ? currentDraft() : await withDraftLock(storage, () => {
+      if (!mounted.current || document.hidden) return null;
+      const current = currentDraft();
+      if (current.pending || current.applyCommand || addressedDraft(current).dirty || (boardForm && current.pgn?.trim())) {
+        throw new Error("Save or clear the current gap draft before scanning.");
+      }
+      return current;
+    });
+    if (!before) return;
     const currentVariantInput = () => gapDraft.read(dataset, { kind: "gap", report: reportOf(before), gap: gapOf(before) });
     const scanVariantInput = currentVariantInput();
-    if (!background && ((boardForm && before.pgn?.trim()) || scanVariantInput?.pgn.trim())) {
-      throw new Error("Save or clear the current gap draft before scanning.");
-    }
-    const verifyVariantDraft = () => {
-      if (!background && currentVariantInput() !== scanVariantInput) {
+    const verifyScanDraft = () => {
+      const current = currentDraft();
+      if (!background && (currentVariantInput() !== scanVariantInput || addressedDraft(current).dirty || (boardForm && current.pgn?.trim()))) {
         throw new Error("The gap draft changed during the scan. Save or clear it before scanning again.");
       }
     };
@@ -763,7 +805,6 @@ function DatasetGaps({
     try {
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
-      verifyVariantDraft();
       await readReportPage(id, signal, (page, denial) => {
         signal.throwIfAborted();
         if (scanOwner.current?.controller !== controller) return;
@@ -785,8 +826,9 @@ function DatasetGaps({
         if (changedBasis) {
           // A new disclosure observation retires the old projection even if a local edit wins draft arbitration.
           rejectReport(changedReportMessage);
+          if (!background && addressedDraft(currentDraft()).dirty) return;
         }
-        verifyVariantDraft();
+        verifyScanDraft();
         if (background) {
           if (pageError) throw pageError;
           if (!sameScan(next.scan, request)) throw new Error("The refreshed scan no longer matches this repertoire.");
@@ -1442,6 +1484,7 @@ function DatasetGaps({
   const gapAddress = { kind: "gap", report: requestedReport, gap: gapIndex };
   const gapInput = sameAddress(gapDraft.input?.address, gapAddress) ? gapDraft.input : null;
   const variantDraftDirty = Boolean(gapInput?.pgn.trim());
+  const scanDraft = addressedDraft(draft);
   const boardDraftDirty = Boolean(retainedStaleDraft || receiptWaiting || nestedEditorOpen) || variantDraftDirty || Boolean(draft.pgn?.trim());
   const markBoard = onOutside && gap && report.scan.route?.fen === standardStart ? gapPosition(report, gap) : null;
   const markMove = markBoard?.history({ verbose: true }).at(-1);
@@ -1521,10 +1564,10 @@ function DatasetGaps({
       <legend>Coverage from the board</legend>
       <p>{notation(position(boardStart.route)) || "Starting position"} · {boardStart.book.color}</p>
       {throughMove}
-      <button type="button" disabled={locked || boardDraftDirty}
+      <button type="button" disabled={locked || boardDraftDirty || scanDraft.dirty}
         onClick={() => run(scanBoardPosition)}>Scan from board position</button>
       <button type="button" disabled={locked} onClick={() => setBoardStart(null)}>Choose another starting line</button>
-      {boardDraftDirty && <p>Save or clear the current gap draft to scan from the board.</p>}
+      {(boardDraftDirty || scanDraft.dirty) && <p>Save or clear the current gap draft to scan from the board.</p>}
     </fieldset> : <fieldset><label>Repertoire <select disabled={locked} value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:"",variantDataset:null});}}>
       {!book && <option value="" disabled>Select a repertoire</option>}
       {books.map(b=><option key={repertoireKey(b)} value={repertoireKey(b)}>{b.example_line} ({b.color})</option>)}</select></label>
@@ -1546,8 +1589,8 @@ function DatasetGaps({
       </button>}
       <label>Starting line (PGN) <input disabled={locked} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
       {throughMove}
-      <button disabled={locked || variantDraftDirty || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button>
-      {variantDraftDirty && <p>Save or clear the current gap draft before scanning.</p>}
+      <button disabled={locked || scanDraft.dirty || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button>
+      {scanDraft.dirty && <p>Save or clear the current gap draft before scanning.</p>}
     </fieldset>}
     {showOverride && override && <React.Fragment key={variantChoices.scope + ":" + selectedId + ":" + variantEditRevision}>
       <VariantReplacements key={"replacements:" + variantEvidenceRevision.replacements} address={override}
@@ -1562,6 +1605,11 @@ function DatasetGaps({
         save={payload => submitVariant(payload, overrideDraft.submit)} />
     </React.Fragment>}
     </div>
+    {!report && scanDraft.dirty && <section>
+      <p role="status">An unsaved draft belongs to the unavailable gap. Reload it or discard the draft before scanning.</p>
+      <button type="button" disabled={locked || sameAddress(variantSave.pending?.draft.address, scanDraft.address)}
+        onClick={() => discardUnavailableDraft(scanDraft)}>Discard unavailable gap draft</button>
+    </section>}
     {variantSave.pending && <>
       <button type="button" disabled={variantSave.saving}
         onClick={() => submitVariant(variantSave.pending)}>Retry same variant save</button>
@@ -1589,7 +1637,7 @@ function DatasetGaps({
       <p>{report.total === 1 ? "1 gap to cover" : `${report.total} gaps to cover`} · Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
       {report.stale && <p role="status">Showing an earlier scan until refreshed results are available.</p>}
       {report.model_superseded && !report.scan.variant && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
-      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || variantDraftDirty || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
+      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || scanDraft.dirty || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
       {!report.scan.variant && <button disabled={locked||Boolean(saved)||report.stale||report.model_superseded} onClick={()=>applyOrder({ report: report.id, command: crypto.randomUUID() })}>Apply to opening order for due reviews</button>}
       {report.gaps.length>0 && <button disabled={blockedSelection} onClick={()=>navigateFromView(() => open(nextRank(currentDraft(),report,-1)))}>Work on next gap</button>}
       </div>

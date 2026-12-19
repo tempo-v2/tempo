@@ -948,9 +948,10 @@ for (const allowed of [false, true]) {
 for (const discoverViaAppend of [false, true]) {
   test("mounted Coverage conceals a scan after withholding from " + (discoverViaAppend ? "an append" : "the same report"), async t => {
     const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
-    const values = new Map([[draftKey, draft]]);
+    const clean = JSON.stringify({ ...JSON.parse(draft), pgn: "" });
+    const values = new Map([[draftKey, clean]]);
     const view = await coverageView(values);
-    const { document, click } = view;
+    const { document, window, click } = view;
     const scanPage = Promise.withResolvers();
     const withheld = () => Response.json({
       dataset: "B", id: "test-report", withheld: true, disclosure_basis: "changed-basis",
@@ -972,6 +973,12 @@ for (const discoverViaAppend of [false, true]) {
       assert.match(document.body.textContent, /Your white reply/);
       await click("Scan repertoire");
       assert.equal(reads, 2);
+      await act(async () => {
+        values.set(draftKey, draft);
+        const event = new window.Event("storage");
+        Object.defineProperty(event, "key", { value: draftKey });
+        window.dispatchEvent(event);
+      });
       if (discoverViaAppend) {
         await click("Show more gaps");
         assert.doesNotMatch(document.body.textContent, /Your white reply|1\. e4 e5/);
@@ -1157,13 +1164,14 @@ for (const crossesLeadIn of [true, false]) {
   });
 }
 
-for (const scanWithheld of [true, false]) {
-  test("mounted Coverage honors " + (scanWithheld ? "withheld scan" : "a changed scan basis") + " after another tab changes the draft", async t => {
-    const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" };
+for (const scanWithheld of [true, false]) for (const phase of ["POST", "page"]) {
+  test("mounted Coverage honors " + (scanWithheld ? "withheld scan" : "a changed scan basis") + ` after another tab changes the draft during ${phase}`, async t => {
+    const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "" };
     const values = new Map([[draftKey, JSON.stringify(draft)]]);
     const view = await coverageView(values);
     const { document, window, click } = view;
     const scanPage = Promise.withResolvers();
+    const scanPost = Promise.withResolvers();
     let reads = 0;
     let scanSignal;
     t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -1172,13 +1180,13 @@ for (const scanWithheld of [true, false]) {
         scanSignal = request.signal;
         return scanPage.promise;
       }
-      if (path === "/api/coverage") return Response.json({ id: "test-report" });
+      if (path === "/api/coverage") return phase === "POST" ? scanPost.promise : Response.json({ id: "test-report" });
       return coverageRead(path);
     });
     try {
       await view.render();
       await click("Scan repertoire");
-      assert.equal(reads, 2);
+      assert.equal(reads, phase === "POST" ? 1 : 2);
       const edited = JSON.stringify({ ...draft, pgn: "1. e4 e5 2. Bc4" });
       await act(async () => {
         values.set(draftKey, edited);
@@ -1186,6 +1194,8 @@ for (const scanWithheld of [true, false]) {
         Object.defineProperty(event, "key", { value: draftKey });
         window.dispatchEvent(event);
       });
+      if (phase === "POST") await act(async () => scanPost.resolve(Response.json({ id: "test-report" })));
+      assert.equal(reads, 2, "the scan result must still be observed for disclosure");
       assert.equal(scanSignal.aborted, false, "changing PGN keeps the report address current");
       assert.match(document.body.textContent, /Your white reply/);
       await act(async () => scanPage.resolve(Response.json(scanWithheld ? {
@@ -1196,6 +1206,8 @@ for (const scanWithheld of [true, false]) {
       assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
       assert.equal(values.get(draftKey), edited);
     } finally {
+      scanPost.resolve(Response.json({ id: "test-report" }));
+      scanPage.resolve(Response.json(page([], 0)));
       await view.unmount();
     }
   });
@@ -2849,5 +2861,95 @@ for (const linked of [false, true]) test(`scoped Coverage ${linked ? "linked" : 
   } finally {
     await view.unmount();
     refresh.resolve(Response.json({ id: "test-report" }));
+  }
+});
+
+for (const prior of ["withheld", "unavailable", "hydrating"]) test(`scoped Coverage protects an addressed draft from foreground scan while prior report is ${prior}`, async t => {
+  const pgn = "1. e4 e5 2. Nf3";
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  let holdDiscard = false;
+  const discardGate = Promise.withResolvers();
+  const view = await coverageView(values, { lockRequest: async (key, options, callback) => {
+    if (key === draftKey + ".draft" && holdDiscard) { holdDiscard = false; await discardGate.promise; }
+    return (callback ?? options)({});
+  } });
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const hydrating = Promise.withResolvers();
+  let recover = false;
+  const scans = [];
+  const withheld = { id: "test-report", dataset: "B", withheld: true, disclosure_basis: "concealed" };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      if (recover) return Response.json({ ...page([gapPosition], 1), stale: true });
+      if (prior === "withheld") return Response.json(withheld);
+      if (prior === "hydrating") return hydrating.promise;
+      return Response.json({ code: "view_unavailable", error: "Coverage unavailable" }, { status: 503 });
+    }
+    if (path.includes("/gap?")) return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal: 0, status: "ready" });
+    if (path === "/api/coverage/new-report/gaps") return Response.json({ ...page([], 0), id: "new-report" });
+    if (path === "/api/coverage/new-report/studied") return Response.json({ id: "new-report", studied: 0 });
+    if (path === "/api/coverage") {
+      scans.push(JSON.parse(request.body));
+      return Response.json({ id: "new-report" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  const waitFor = async predicate => {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(document.body.textContent);
+  };
+  try {
+    await view.render();
+    await waitFor(() => Boolean(button("Discard unavailable gap draft")));
+    assert.equal(button("Scan repertoire")?.disabled, true);
+    assert.doesNotMatch(document.body.textContent, /1\. e4 e5 2\. Nf3/);
+    await act(async () => button("Scan repertoire").click());
+    assert.equal(scans.length, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, pgn);
+    if (prior === "unavailable") {
+      await waitFor(() => Boolean(button("Reload gaps")));
+      recover = true;
+      await click("Reload gaps");
+      await waitFor(() => Boolean(document.querySelector(".analysis-pgn textarea")));
+      assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, pgn);
+      assert.equal(button("Scan repertoire")?.disabled, true);
+      assert.equal(button("Retry scan")?.disabled, true);
+      const input = document.querySelector(".analysis-pgn textarea");
+      await act(async () => { input.value = ""; input.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      await click("Back to list");
+    } else {
+      if (prior === "withheld") {
+        holdDiscard = true;
+        await click("Discard unavailable gap draft");
+        const newer = "1. e4 e5 2. Bb5";
+        await act(async () => {
+          values.set(draftKey, JSON.stringify({ ...draft, pgn: newer }));
+          const event = new window.Event("storage");
+          Object.defineProperty(event, "key", { value: draftKey });
+          window.dispatchEvent(event);
+          discardGate.resolve();
+        });
+        assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+        assert.doesNotMatch(document.body.textContent, /Bb5/);
+        assert.equal(button("Scan repertoire")?.disabled, true);
+      }
+      await click("Discard unavailable gap draft");
+      assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+      assert.equal(document.querySelector(".retained-gap-draft"), null);
+    }
+    await click("Scan repertoire");
+    await waitFor(() => JSON.parse(values.get(draftKey)).report === "new-report");
+    assert.equal(scans.length, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+  } finally {
+    discardGate.resolve();
+    hydrating.resolve(Response.json(withheld));
+    await view.unmount();
   }
 });

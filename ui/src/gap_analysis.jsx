@@ -18,6 +18,10 @@ export function hasRetainedGapEditor(cache, key) {
   return hasRetainedEditor(cache.get(key)?.comparisonDraft);
 }
 
+export function hasRetainedGapDraft(cache, key) {
+  return Boolean(cache.get(key)?.branches?.length) || hasRetainedGapEditor(cache, key);
+}
+
 export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveDisabled, markDisabled,
   onSettings, onConfirm, onMark, markRefresh, onWithheld, onBoardEdit = () => {}, allRepertoires = false,
   pastedPgn, onPastedPgn, actions, draftCache, draftKey, onExternal, renderEditor, nestedOnly = false, onEditingChange }) {
