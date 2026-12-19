@@ -107,7 +107,8 @@ recovery. Opponent delivery is separate from user acceptance. After a
 delivery failure the page rereads the game before retry. For a visible active
 opponent turn, the browser retries automatically after 1, 2, 4, 8 and then
 10 seconds per unavailable outcome. It retains one exact command identity
-per dataset/game/revision and at most one delivery and one retry timer. A
+for each continuous retry loop scoped to the dataset/game/revision, and at
+most one delivery and one retry timer. A
 hidden page pauses new work; interrupted delivery is reconciled on return.
 A changed revision, completed game, pending learner command, or leaving the
 game cancels the loop. If an uncertain outcome cannot be reconciled, the
