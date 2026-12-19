@@ -255,6 +255,8 @@ impl Database {
         // Spar tables must also be absent when rehearsing prior migrations.
         db.execute_batch(
             "DROP TABLE IF EXISTS stockfish_cache;
+             DROP TABLE IF EXISTS spar_review_observations;
+             DROP TABLE IF EXISTS spar_review_runs;
              DROP TABLE IF EXISTS spar_ply_evidence;
              DROP TABLE IF EXISTS spar_reports;
              DROP TABLE IF EXISTS spar_receipts;
