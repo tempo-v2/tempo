@@ -81,8 +81,11 @@ an addressed check of the current repertoire's route and missing reply before
 it can be edited or saved. Coverage and probabilities from the earlier scan
 remain available while Maia refreshes in the background. A refreshed report
 is adopted at navigation; any unsaved draft stays on its original address.
-The stale forecast cannot be applied to opening order or used to start a new
-batch save. Exact accepted receipts remain recoverable.
+A stale forecast cannot be applied to opening order. A new reviewed batch
+save requires the forecast's authored repertoire revision to remain current.
+Forecast input or model supersession alone affects ranking, while unchanged
+authored reply revisions may still authorize the continuation. Exact accepted
+receipts and admitted batch checkpoints remain recoverable.
 
 Coverage reads the dataset, mark revision and one page of 30 marks with one
 lookahead in the same snapshot as Study's withheld positions. An optional
