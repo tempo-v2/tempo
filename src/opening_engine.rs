@@ -431,6 +431,7 @@ pub(crate) async fn spar_roots(
 ) -> wire::SparRootsReply {
     use wire::SparRootsReply as Reply;
     let Some(endpoint)=endpoint else {return Reply::Unavailable {}};
+    if Instant::now() >= deadline {return Reply::TimedOut {};}
     let mut preempt=endpoint.preempt.subscribe();
     let _permit = {
         let reservation=endpoint.explicit.borrow();
@@ -443,14 +444,19 @@ pub(crate) async fn spar_roots(
         _=preempt.changed()=>return Reply::Busy {},
         result=timeout_at(deadline,endpoint.connect())=>result,
     };
-    let Ok(Ok(mut stream))=connected else{return Reply::Unavailable {}};
+    let mut stream = match connected {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) => return Reply::Unavailable {},
+        Err(_) => return Reply::TimedOut {},
+    };
     let remaining_ms=deadline.saturating_duration_since(Instant::now()).as_millis()
         .min(u128::from(if root.is_some(){5000}else{wire::QUICK_MAX_MILLIS})) as u16;
     let Ok(mut request)=serde_json::to_vec(&wire::EngineRequest {
         fen, mode:wire::EngineMode::SparRoots {history,root,remaining_ms},
     }) else {return Reply::Invalid {}};
     request.push(b'\n');
-    if request.len()>wire::ENGINE_REQUEST_BYTES || remaining_ms==0 {return Reply::Invalid {};}
+    if remaining_ms==0 {return Reply::TimedOut {};}
+    if request.len()>wire::ENGINE_REQUEST_BYTES {return Reply::Invalid {};}
     let reply=tokio::select! {
         biased;
         _=preempt.changed()=>Err(wire::QuickRootsReply::Busy {}),
@@ -682,6 +688,9 @@ mod tests {
         let path = dir.path().join("engine");
         let peer = tokio::net::UnixListener::bind(&path)?;
         let endpoint = Endpoint::at(path, dir.path().metadata()?.uid());
+        assert!(matches!(spar_roots(Some(&endpoint), String::new(),
+            wire::PositionHistory { start:String::new(), moves:vec![] }, None, Instant::now()).await,
+            wire::SparRootsReply::TimedOut {}));
         let deadline = Instant::now() + Duration::from_secs(2);
         let client_endpoint = endpoint.clone();
         let background = tokio::spawn(async move {
