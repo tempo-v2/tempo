@@ -2953,3 +2953,69 @@ for (const prior of ["withheld", "unavailable", "hydrating"]) test(`scoped Cover
     await view.unmount();
   }
 });
+
+for (const mode of ["active", "stale", "accepted", "legacy settled"]) test(`scoped Coverage protects replacement choices without pasted PGN (${mode})`, async t => {
+  const replacements = { "private-choice": "g1f3" };
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "", replacements,
+    ...(mode === "legacy settled" ? { savedReport: "test-report" } : {}) };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  if (mode === "accepted") values.set(draftKey + ".saved", JSON.stringify({ command: "accepted-old", report: "test-report", gap: 0, previous: 0 }));
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const refresh = Promise.withResolvers();
+  const inspected = [];
+  let scans = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json({ ...page([gapPosition, second], 2), stale: mode === "stale" });
+    if (path === "/api/coverage/new-report/gaps") return Response.json({ ...page([], 0), id: "new-report" });
+    if (path === "/api/coverage/new-report/studied") return Response.json({ id: "new-report", studied: 0 });
+    if (path === "/api/coverage") {
+      scans++;
+      return mode === "accepted" ? refresh.promise : Response.json({ id: "new-report" });
+    }
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal,
+        status: mode === "stale" && ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, replacements);
+    assert.equal(button("Scan repertoire")?.disabled, true);
+    if (mode !== "legacy settled") {
+      assert.equal(button("Skip")?.disabled, true);
+      assert.equal(button("Back to list")?.disabled, true);
+    }
+    assert.equal(scans, 0);
+    if (mode === "active") {
+      await click("Clear staged repertoire changes");
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, {});
+      await click("Back to list");
+      await click("Scan repertoire");
+      assert.equal(scans, 1);
+    } else if (mode === "legacy settled") {
+      await click("Discard unavailable gap draft");
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, {});
+      assert.equal(JSON.parse(values.get(draftKey)).savedReport, "test-report");
+      await click("Scan repertoire");
+      assert.equal(scans, 1);
+    } else {
+      assert.match(document.body.textContent, /Staged repertoire changes are retained/);
+      assert.doesNotMatch(document.body.textContent, /private-choice|g1f3/);
+      await click("Discard draft and continue");
+      await settleAnalysis();
+      assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+      assert.deepEqual(JSON.parse(values.get(draftKey)).replacements, {});
+    }
+  } finally {
+    refresh.resolve(Response.json({ id: "test-report" }));
+    await view.unmount();
+  }
+});
