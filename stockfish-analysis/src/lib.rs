@@ -276,6 +276,25 @@ impl Stockfish {
         self.run(board, search, deadline, pending()).await
     }
 
+    /// Report-only root evidence from a committed legal history, with the
+    /// same quick all-root or exact restricted-root search contract.
+    pub async fn report_roots_until(
+        &self, request: Request, moves: &[String], expected_fen: &str,
+        quick_min_depth: Option<u8>, deadline: Instant, cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        let (board, mut search) = Search::validate_history(request, moves)?;
+        if Fen::from_position(&board, EnPassantMode::Legal).to_string() != expected_fen {
+            return Err(Error::InvalidRequest { reason: "game history reaches a different position" });
+        }
+        if let Some(minimum) = quick_min_depth {
+            if minimum == 0 || minimum > search.depth || search.restricted {
+                return Err(Error::InvalidRequest { reason: "invalid quick report profile" });
+            }
+            search.quick_min_depth = Some(minimum);
+        }
+        self.run(board, search, deadline, cancel).await
+    }
+
     /// Quick all-root analysis under a deadline received from the operation owner.
     pub async fn quick_roots_until(
         &self,

@@ -34,6 +34,16 @@ case "${1:-develop}" in
     check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
     check_boundary spar::tests::repertoire_prefix_save_rechecks_current_disclosure_and_membership
     check_boundary spar::tests::report_marks_changed_repertoire_basis_unknown
+    check_boundary opening_engine::tests::explicit_request_preempts_spar_roots_and_waits_for_peer_cleanup
+    check_boundary spar::review::tests::settled_scan_cap_is_terminal_for_a_longer_game
+    check_boundary spar::review::tests::report_write_expires_while_waiting_for_the_real_writer
+    check_boundary spar::review::tests::proof_completes_with_a_saturated_shared_pool_and_respects_expiry
+    check_boundary spar::review::tests::cutoff_is_zero_based_for_both_sides_and_setup_parities
+    check_boundary spar::review::tests::material_confirmation_requires_all_restricted_roots_and_a_real_capture
+    check_boundary spar::review::tests::retained_material_checkpoint_resumes_through_worker_and_report
+    check_boundary spar::review::tests::retained_game_review_is_resumable_and_preserves_unrelated_effects
+    check_boundary spar::review::tests::comparable_roots_are_required_and_scores_follow_the_mover
+    check_boundary db::tests::spar_schema_105_retains_existing_line_game_report_and_evidence
     check_boundary spar::tests::weighted_choice_and_draw_rules
     check_boundary spar::tests::routed_spar_game_and_study_are_independent
     check_boundary db::interactive::move_glyphs::tests::settled_address_discloses_evidence_and_answer_never_reads_it

@@ -262,10 +262,12 @@ macro_rules! store_capability {
     };
 }
 
+owned_operation!(SparReviewStart { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> }, crate::spar::review::start, (input: crate::spar::review::Start) -> ApiResult);
+owned_operation!(SparReviewStatus { database: PathBuf }, crate::spar::review::status, (input: crate::spar::review::Address) -> ViewResult);
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
 owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_report, (input: crate::spar::ReportRequest) -> ApiResult);
 owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
-operation_state!(SparCommand { database: PathBuf, writer: writer::Writer });
+operation_state!(SparCommand { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> });
 
 pub(crate) fn authorize_spar_prefix(
     db: &rusqlite::Connection, repertoire: &str, color: &str, moves: &[String], basis: &str,
@@ -276,7 +278,13 @@ pub(crate) fn authorize_spar_prefix(
 
 impl SparCommand {
     pub(super) async fn call(self, command: crate::spar::Command) -> ApiResult {
-        crate::spar::command(self.database, self.writer, command, authorize_spar_prefix).await
+        let result = crate::spar::command(
+            self.database.clone(), self.writer.clone(), command.clone(), authorize_spar_prefix,
+        ).await?;
+        if let Some(input) = crate::spar::committed_review(&command, &result.0) {
+            crate::spar::review::offer(self.database, self.writer, self.opening_engine, input);
+        }
+        Ok(result)
     }
 }
 

@@ -13,7 +13,7 @@ use crate::{
     writer::{Unavailable, bounded_transaction},
 };
 use anyhow::{Context, Result, ensure};
-use pgn_reader::shakmaty::{Chess, Position};
+use pgn_reader::shakmaty::Chess;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, params,
 };
@@ -1439,8 +1439,10 @@ fn fork_lesson(
 
 /// Exact opponent mate proof vetoes a material answer even if its engine score is favorable.
 pub(crate) fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) -> Result<bool> {
-    let after = board.clone().play(chess::parse_move(board, answer)?)?;
-    chess::mates::has_short_mate(&after, deadline).map_err(|_| Unavailable.into())
+    crate::tactic_qualification::material::allows_short_mate(board, answer, deadline)
+        .map_err(|error| if error.is::<crate::tactic_qualification::material::ProofUnavailable>() {
+            Unavailable.into()
+        } else { error })
 }
 
 fn safe_answers(board: &Chess, answers: &[String], deadline: Instant) -> Result<bool> {
@@ -1458,17 +1460,10 @@ fn safe_material_route(
     endings: &[String],
     deadline: Instant,
 ) -> Result<bool> {
-    let mut board = board.clone();
-    for (ply, movement) in moves.iter().enumerate() {
-        if ply % 2 == 0 && allows_short_mate(&board, movement, deadline)? {
-            return Ok(false);
-        }
-        if ply + 1 == moves.len() && !safe_answers(&board, endings, deadline)? {
-            return Ok(false);
-        }
-        board = board.clone().play(chess::parse_move(&board, movement)?)?;
-    }
-    Ok(true)
+    crate::tactic_qualification::material::safe_material_route(board, moves, endings, deadline)
+        .map_err(|error| if error.is::<crate::tactic_qualification::material::ProofUnavailable>() {
+            Unavailable.into()
+        } else { error })
 }
 
 fn material_exercise(
