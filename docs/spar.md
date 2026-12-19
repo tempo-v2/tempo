@@ -173,8 +173,9 @@ reported as such. Exact mate proof takes precedence over material. One
 highlight can contain evaluation and tactical proof; the mate-in-one record
 and new shortest-mate evidence share the same replay address.
 
-The initial scan inspects up to 128 game plies, with a 180-second job deadline,
-one admitted engine request at a time and 100 ms between requests. Each
+The initial scan inspects up to 128 game plies. Its 180-second deadline starts
+before slot admission. It admits one engine request at a time and waits
+100 ms between requests. Each
 quick engine search has a 1.5-second deadline; each restricted root search
 has a five-second deadline. The three-candidate-per-generation qualification
 budget prioritizes the least recently attempted candidates, then the largest observed losses, and does not claim
@@ -183,10 +184,13 @@ admission through cleanup. Manual analysis can preempt report dispatch
 through the existing explicit reservation. The client waits for cancellation acknowledgment until its request deadline. After that deadline the companion still owns its physical search permit until cleanup finishes; an intervening foreground request can receive Busy.
 Each observation or terminal marker uses an addressed background writer
 transaction, the normal two-second admission bound and 250 ms transaction
-work deadline. A final in-flight cleanup or bounded writer admission can
-extend beyond the scan deadline. An unavailable dependency, abandoned
-pending generation or capped scan reports partial/unavailable with retry;
-complete coverage with no findings is a different terminal state.
+work deadline. Each read, queue admission, and write uses the earlier of its
+local limit and the remaining job budget. The last three seconds are reserved
+for recording terminal status. If finalization expires, the pending generation
+reads as interrupted once physical work exits. An unavailable dependency or
+interrupted run permits retry. Settled coverage of the first 128 plies of a
+longer game reports capped. The UI displays this limit and omits the retry
+action. A cold mount reads the saved review before considering admission.
 
 Review has no game archive intake, publication, Queue or Learning operation.
 Reads are limited to the dataset, addressed Spar game, existing run and

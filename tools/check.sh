@@ -35,6 +35,8 @@ case "${1:-develop}" in
     check_boundary spar::tests::repertoire_prefix_save_rechecks_current_disclosure_and_membership
     check_boundary spar::tests::report_marks_changed_repertoire_basis_unknown
     check_boundary opening_engine::tests::explicit_request_preempts_spar_roots_and_waits_for_peer_cleanup
+    check_boundary spar::review::tests::settled_scan_cap_is_terminal_for_a_longer_game
+    check_boundary spar::review::tests::report_write_expires_while_waiting_for_the_real_writer
     check_boundary spar::review::tests::proof_completes_with_a_saturated_shared_pool_and_respects_expiry
     check_boundary spar::review::tests::cutoff_is_zero_based_for_both_sides_and_setup_parities
     check_boundary spar::review::tests::material_confirmation_requires_all_restricted_roots_and_a_real_capture

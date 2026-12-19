@@ -22,6 +22,8 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   const report = Promise.withResolvers();
   const calls = [];
   let reviewGeneration=0;
+  let busyAdmissions=0;
+  let retainedCapped=false;
   let loseSecondStatus=true;
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
@@ -67,15 +69,22 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       }
       if (url.pathname === "/api/spar/review") {
         if (body) {
+          if (retainedCapped) throw Error("admission offline");
           if (body.ply!==undefined) return Response.json({status:"pending"});
+          if (!reviewGeneration && busyAdmissions<4) {
+            busyAdmissions++;
+            return Response.json({status:"busy"});
+          }
+          if (!reviewGeneration) assert.equal(body.retry_generation,undefined);
           if (body.retry_generation!==undefined) assert.equal(body.retry_generation,reviewGeneration);
           if(reviewGeneration===2 && body.retry_generation===2)return Response.json({status:"complete",generation:2});
           if (!reviewGeneration || body.retry_generation!==undefined) reviewGeneration++;
+          if(reviewGeneration===1) throw Error("admission response lost");
           return Response.json({status:"pending",generation:reviewGeneration});
         }
         if(reviewGeneration===2 && loseSecondStatus){loseSecondStatus=false;throw Error("status delivery failed");}
-        return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:reviewGeneration===1?"partial":"complete",
-          processed:game.route.moves.length,total:game.route.moves.length,
+        return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:retainedCapped?"capped":!reviewGeneration?"not_started":reviewGeneration===1?"partial":"complete",
+          processed:game.route.moves.length,total:retainedCapped?128:game.route.moves.length,game_plies:retainedCapped?129:game.route.moves.length,
           evaluation:{status:"complete",checked:0,eligible:0,failures:{}},
           short_mates:{status:"complete",checked:1,eligible:1},
           material_tactics:{status:reviewGeneration===1?"partial":"complete",checked:0,eligible:1,failures:{busy:1}},
@@ -233,6 +242,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await act(async()=>{ model.resolve(); report.resolve(); });
     assert.ok(document.body.textContent.includes("Mate-in-one check"));
     assert.ok(document.body.textContent.includes("No eligible moves"));
+    for(let i=0;i<60 && busyAdmissions<4;i++)await act(async()=>new Promise(resolve=>setTimeout(resolve,100)));
+    assert.equal(busyAdmissions,4);
+    await click("Retry analysis");
+    assert.equal(reviewGeneration,1);
+    assert.ok(document.body.textContent.includes("No eligible moves"));
     await click("Retry analysis");
     assert.equal(reviewGeneration,2);
     await click("Retry analysis");
@@ -240,6 +254,14 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.ok(document.body.textContent.includes("No qualifying moments"));
     assert.equal(calls.filter(call=>call.body?.kind==="move").length,1);
     assert.equal(storage.size,0);
+    retainedCapped=true;
+    const beforeCold=calls.filter(call=>call.path==="/api/spar/review" && call.body).length;
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"cold-report"})));
+    await click("King pawn · "+game.result);
+    assert.ok(document.body.textContent.includes("first 128 of 129 plies reviewed"));
+    assert.equal(button("Retry analysis"),undefined);
+    assert.equal(calls.filter(call=>call.path==="/api/spar/review" && call.body).length,beforeCold);
+    retainedCapped=false;
     // A detached command may settle after another mount has already recovered
     // it and journaled a different command. That old receipt must not clear it.
     remountCase=true;

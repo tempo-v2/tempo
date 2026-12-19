@@ -128,17 +128,30 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
       signal.addEventListener("abort",finish,{once:true});
     });
     try {
+      const load = async () => {
+        const value = await readView("spar/review?"+new URLSearchParams(address),signal,3000);
+        if(signal.aborted || value.game!==game.id || value.revision!==game.revision)return null;
+        return value;
+      };
+      if (attempt===0) {
+        const saved=await load().catch(()=>null);
+        if(signal.aborted)return;
+        if(saved) {
+          setReview(saved);
+          if(!["not_started","pending"].includes(saved.status))return;
+        }
+      }
       let admission;
       for (let attempt=0; attempt<4 && !signal.aborted; attempt++) {
         const reply = await commandAttempt("spar/review", {...address,
-          ...(retry.current !== null && {retry_generation:retry.current})},5000,signal);
+          ...(retry.current > 0 && {retry_generation:retry.current})},5000,signal).catch(()=>({status:"unavailable"}));
         if(signal.aborted)return;
         admission=reply.status;
         if(Number.isInteger(reply.generation))setReview(previous=>({...previous,status:reply.status,generation:reply.generation}));
         retry.current=null;
         do {
-          const value=await readView("spar/review?"+new URLSearchParams(address),signal,3000);
-          if(signal.aborted || value.game!==game.id || value.revision!==game.revision)return;
+          const value=await load();
+          if(!value)return;
           setReview({...value,admission});
           if(value.status==="pending"){await pause();continue;}
           if(admission==="busy" && value.status==="not_started"){await pause();break;}
@@ -176,10 +189,11 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
       {Object.entries(review.evaluation.failures??{}).map(([reason,count])=><p key={reason}>{count} evaluation {reason.replaceAll("_"," ")}</p>)}
       {Object.entries(review.material_tactics.failures??{}).map(([reason,count])=><p key={reason}>{count} tactics {reason.replaceAll("_"," ")}</p>)}
     </>}
-    {status && !["pending","complete"].includes(status) && <>
+    {status && !["pending","complete","capped"].includes(status) && <>
       <p role="status">{review.admission==="busy" ? "Analysis is busy." : "Analysis is incomplete."}</p>
       <button onClick={()=>{retry.current=review.generation??null;setAttempt(n=>n+1);}}>Retry analysis</button>
     </>}
+    {status==="capped" && <p>Scan limit reached · first {review.total} of {review.game_plies} plies reviewed.</p>}
     {status==="complete" && !grouped.size && <p>No qualifying moments in this scan.</p>}
     {["Your missed opportunities","Maia’s mistakes","Opportunities you converted"].map((label,index)=>{
       const rows = [...grouped.values()].filter(moment=>index===2 ? moment.converted : !moment.converted && moment.learner===(index===0)).sort((a,b)=>a.ply-b.ply);

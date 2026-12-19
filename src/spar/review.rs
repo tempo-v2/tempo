@@ -38,6 +38,7 @@ const PROFILE: &str = "spar-review-history-all-roots-v1";
 const MAX_PLIES: usize = 128;
 const LOSS_CP: i64 = 100;
 const MAX_MOMENTS: usize = 6;
+const FINALIZE_RESERVE: Duration = Duration::from_secs(3);
 const JOB_LIMIT: Duration = Duration::from_secs(180);
 static SLOT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 static FINISHED_WAIT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
@@ -685,12 +686,16 @@ async fn qualify_material(
             Some(generation),
             observation.clone(),
             false,
+            deadline,
         )
         .await?;
         if reason.is_some() {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+        )
+        .await;
     }
     let Some(identity) = engine else {
         return Ok(());
@@ -726,6 +731,7 @@ async fn qualify_material(
         Some(generation),
         observation,
         false,
+        deadline,
     )
     .await
 }
@@ -792,6 +798,9 @@ fn report(db: &Connection, input: &Address) -> Result<Value> {
                         != Some(&(input.dataset.clone(), game.id.clone(), generation))) =>
         {
             (generation, "interrupted".into())
+        }
+        Some((generation, _, status)) if status == "complete" && total < game.route.moves.len() => {
+            (generation, "capped".into())
         }
         Some((generation, _, status)) => (generation, status),
         None => (0, "not_started".into()),
@@ -961,6 +970,29 @@ fn report(db: &Connection, input: &Address) -> Result<Value> {
     )
 }
 
+async fn report_write<T: Send + 'static>(
+    writer: &writer::Writer,
+    deadline: tokio::time::Instant,
+    apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let end = deadline.into_std();
+    writer
+        .submit_before(
+            true,
+            end.min(Instant::now() + Duration::from_secs(2)),
+            None,
+            move |db| {
+                writer::bounded_transaction(
+                    db,
+                    end.min(Instant::now() + Duration::from_millis(250)),
+                    apply,
+                )
+            },
+        )?
+        .wait()
+        .await
+}
+
 async fn save(
     writer: &writer::Writer,
     input: Address,
@@ -968,9 +1000,9 @@ async fn save(
     generation: Option<i64>,
     observation: Observation,
     preserve_material: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
-    writer.submit(true, move |db| {
-        writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+    report_write(writer, deadline, move |tx| {
             let current = address(tx, &input)?;
             ensure!(current.revision >= revision, "Stale game");
             ensure!(current.route.moves.get(observation.ply) == Some(&observation.played), "Stale played move");
@@ -997,8 +1029,7 @@ async fn save(
                 WHERE position=excluded.position AND played=excluded.played",
                 (&current.id, observation.ply, PROFILE, &observation.position, &observation.played, serde_json::to_string(&observation)?,observation.complete()))?;
             Ok(())
-        })
-    })?.wait().await
+    }).await
 }
 
 async fn finish(
@@ -1006,19 +1037,20 @@ async fn finish(
     input: Address,
     revision: i64,
     generation: i64,
+    deadline: tokio::time::Instant,
 ) -> Result<()> {
-    writer.submit(true, move |db| writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+    report_write(writer, deadline, move |tx| {
         let game = address(tx, &input)?;
         ensure!(game.revision == revision, "Stale game");
         let (observed,complete):(usize,usize)=tx.query_row(
             "SELECT count(*),coalesce(sum(complete),0) FROM spar_review_observations WHERE game=?1 AND profile=?2",
             (&game.id,PROFILE),|row|Ok((row.get(0)?,row.get(1)?)))?;
-        let status = if complete == game.route.moves.len() { "complete" }
+        let status = if complete == game.route.moves.len().min(MAX_PLIES) { "complete" }
             else if observed==0 { "failed" } else { "partial" };
         tx.execute("UPDATE spar_review_runs SET status=?1 WHERE game=?2 AND revision=?3 AND generation=?4 AND process=?5 AND profile=?6 AND status='pending'",
             (status, &game.id, revision, generation, PROCESS.as_str(),PROFILE))?;
         Ok(())
-    }))?.wait().await
+    }).await
 }
 
 // Admission is disposable and never delays the accepted game receipt.
@@ -1029,21 +1061,25 @@ pub(crate) fn offer(
     endpoint: Option<opening_engine::Endpoint>,
     input: Start,
 ) {
+    let end = tokio::time::Instant::now() + JOB_LIMIT;
     if *writer.stopping().borrow() {
         return;
     }
     if let Ok(slot) = SLOT.clone().try_acquire_owned() {
         tokio::spawn(async move {
-            let _ = start_admitted(path, writer, endpoint, input, slot).await;
+            let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
         });
     } else if input.ply.is_none() {
         if let Ok(queued) = FINISHED_WAIT.clone().try_acquire_owned() {
             tokio::spawn(async move {
                 let _queued = queued;
-                if let Ok(Ok(slot)) =
-                    tokio::time::timeout(Duration::from_secs(6), SLOT.clone().acquire_owned()).await
+                if let Ok(Ok(slot)) = tokio::time::timeout_at(
+                    end.min(tokio::time::Instant::now() + Duration::from_secs(6)),
+                    SLOT.clone().acquire_owned(),
+                )
+                .await
                 {
-                    let _ = start_admitted(path, writer, endpoint, input, slot).await;
+                    let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
                 }
             });
         }
@@ -1056,10 +1092,11 @@ pub(crate) async fn start(
     endpoint: Option<opening_engine::Endpoint>,
     input: Start,
 ) -> crate::ApiResult {
+    let end = tokio::time::Instant::now() + JOB_LIMIT;
     let Ok(slot) = SLOT.clone().try_acquire_owned() else {
         return Ok(axum::Json(json!({"status":"busy"})));
     };
-    start_admitted(path, writer, endpoint, input, slot).await
+    start_admitted(path, writer, endpoint, input, slot, end).await
 }
 
 async fn start_admitted(
@@ -1068,7 +1105,9 @@ async fn start_admitted(
     endpoint: Option<opening_engine::Endpoint>,
     input: Start,
     slot: tokio::sync::OwnedSemaphorePermit,
+    end: tokio::time::Instant,
 ) -> crate::ApiResult {
+    let deadline = end - FINALIZE_RESERVE;
     let address = Address {
         dataset: input.dataset,
         game: input.game,
@@ -1077,7 +1116,7 @@ async fn start_admitted(
     let ply = input.ply;
     let retry = input.retry_generation;
     let (game, observed, prior) =
-        optional_read::read_value(Reader::SparReport, path, move |db, _| {
+        optional_read::project_before(Reader::SparReport, path, deadline.into_std().min(Instant::now() + optional_read::DEADLINE), optional_read::VM_BUDGET, move |db, _| {
             let game = self::address(db, &query)?;
             let (observed,prior)=if let Some(ply)=ply {
                 let saved:Option<String>=db.query_row("SELECT payload FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
@@ -1085,7 +1124,7 @@ async fn start_admitted(
                 (saved.map(|payload|serde_json::from_str(&payload)).transpose()?.into_iter().collect(),None)
             } else { (observations(db,&game)?,run_state(db,&game)?) };
             Ok((game,observed,prior))
-        })
+        }, |v,_,_| Ok(v))
         .await
         .map_err(crate::ApiError)?;
     if let Some(ply) = ply {
@@ -1107,14 +1146,15 @@ async fn start_admitted(
     let revision = game.revision;
     let generation = if ply.is_none() {
         let query = address.clone();
-        let admitted = writer.submit(true, move |db| writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+        let admitted = report_write(&writer, deadline, move |tx| {
             let game = self::address(tx, &query)?;
             ensure!(game.revision == revision && game.result.is_some(), "Stale game");
             let current = run_state(tx, &game)?;
             if let Some((generation, _, status)) = &current {
                 if current != prior || status == "complete" ||
                     (retry != Some(*generation) && !(retry.is_none() && status == "pending")) {
-                    return Ok(Err((status.clone(), *generation)));
+                    let displayed = if status == "complete" && game.route.moves.len() > MAX_PLIES { "capped" } else { status };
+                    return Ok(Err((displayed.to_owned(), *generation)));
                 }
             } else if retry.is_some() || prior.is_some() {
                 return Ok(Err(("not_started".into(), 0)));
@@ -1124,7 +1164,7 @@ async fn start_admitted(
                 ON CONFLICT(game,profile) DO UPDATE SET revision=excluded.revision,generation=excluded.generation,process=excluded.process,status='pending'",
                 (&game.id, PROFILE, revision, next, PROCESS.as_str()))?;
             Ok(Ok(next))
-        })).map_err(crate::ApiError)?.wait().await.map_err(crate::ApiError)?;
+        }).await.map_err(crate::ApiError)?;
         match admitted {
             Ok(generation) => Some(generation),
             Err((status, generation)) => {
@@ -1141,7 +1181,6 @@ async fn start_admitted(
     tokio::spawn(async move {
         let _slot = slot;
         let _running = RunningReview;
-        let deadline = tokio::time::Instant::now() + JOB_LIMIT;
         let mut stopping = writer.stopping();
         let mut observed = observed;
         let range = ply.map_or(0..game.route.moves.len().min(MAX_PLIES), |ply| ply..ply + 1);
@@ -1180,6 +1219,7 @@ async fn start_admitted(
                 generation,
                 observation.clone(),
                 false,
+                deadline,
             )
             .await
             .is_err()
@@ -1188,7 +1228,10 @@ async fn start_admitted(
             }
             observed.retain(|item| item.ply != ply);
             observed.push(observation);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+            )
+            .await;
         }
         if let Some(generation) = generation {
             // Prefer least recently tried frames, then large observed losses. A
@@ -1280,6 +1323,7 @@ async fn start_admitted(
                         Some(generation),
                         item,
                         true,
+                        deadline,
                     )
                     .await
                     .is_err()
@@ -1288,7 +1332,7 @@ async fn start_admitted(
                     }
                 }
             }
-            let _ = finish(&writer, address, revision, generation).await;
+            let _ = finish(&writer, address, revision, generation, end).await;
         }
     });
     Ok(axum::Json(
@@ -1409,6 +1453,125 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn report_write_expires_while_waiting_for_the_real_writer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = db::Database::init(&dir.path().join("deadline.sqlite"))?;
+        let writer = writer::Writer::start(db, None)?;
+        let (entered, claimed) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let held = writer.submit(false, move |_| {
+            let _ = entered.send(());
+            blocked.recv_timeout(Duration::from_secs(1))?;
+            Ok(())
+        })?;
+        claimed.await?;
+        let result = tokio::time::timeout(
+            Duration::from_millis(300),
+            report_write(
+                &writer,
+                tokio::time::Instant::now() + Duration::from_millis(30),
+                |tx| {
+                    tx.execute_batch("CREATE TABLE unexpected_late_report(id INTEGER)")?;
+                    Ok(())
+                },
+            ),
+        )
+        .await;
+        release.send(())?;
+        held.wait().await?;
+        assert!(result?.is_err());
+        assert_eq!(
+            writer
+                .foreground(|db| Ok(db.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name='unexpected_late_report'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?))
+                .await?,
+            0
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settled_scan_cap_is_terminal_for_a_longer_game() -> Result<()> {
+        let _lock = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("capped.sqlite");
+        let db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let mut game = fixture("white", 0, None);
+        game.route.moves = ["g1f3", "g8f6", "f3g1", "f6g8"]
+            .iter()
+            .cycle()
+            .take(MAX_PLIES + 1)
+            .map(|m| m.to_string())
+            .collect();
+        db.execute(
+            "INSERT INTO spar_games VALUES (?1,0,?2)",
+            (&game.id, serde_json::to_string(&game)?),
+        )?;
+        db.execute(
+            "INSERT INTO spar_review_runs VALUES (?1,?2,0,1,?3,'pending')",
+            (&game.id, PROFILE, PROCESS.as_str()),
+        )?;
+        for (ply, played) in game.route.moves.iter().take(MAX_PLIES).enumerate() {
+            let item = Observation {
+                ply,
+                position: String::new(),
+                played: played.clone(),
+                learner: ply % 2 == 0,
+                evaluation: Evaluation::Ineligible,
+                mate: Mate::Ineligible,
+                material: Material::Ineligible,
+            };
+            db.execute(
+                "INSERT INTO spar_review_observations VALUES (?1,?2,?3,'',?4,?5,1)",
+                (
+                    &game.id,
+                    ply,
+                    PROFILE,
+                    played,
+                    serde_json::to_string(&item)?,
+                ),
+            )?;
+        }
+        let writer = writer::Writer::start(db, None)?;
+        let addr = Address {
+            dataset: dataset.clone(),
+            game: game.id.clone(),
+        };
+        finish(
+            &writer,
+            addr.clone(),
+            0,
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await?;
+        let view = report(&db::Database::read(&path)?, &addr)?;
+        assert_eq!(view["status"], "capped");
+        assert_eq!(view["processed"], MAX_PLIES);
+        assert_eq!(view["evaluation"]["status"], "partial");
+        let reply = start(
+            path,
+            writer,
+            None,
+            Start {
+                dataset,
+                game: game.id,
+                ply: None,
+                retry_generation: Some(1),
+            },
+        )
+        .await
+        .map_err(|e| e.0)?
+        .0;
+        assert_eq!(reply, json!({"status":"capped","generation":1}));
         Ok(())
     }
 
