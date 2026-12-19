@@ -153,7 +153,11 @@ fn build_save(
         + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &edit.command)?;
-    ensure!(!(priority || edit.revalidated_scope) || !batched, catalog::OverBudget);
+    // A retained scoped forecast can authorize a current atomic save, but a
+    // new reviewed batch must be prepared against a current forecast. The
+    // existing stale response is terminal for an unadmitted exact command.
+    ensure!(!edit.revalidated_scope || !batched, Stale);
+    ensure!(!priority || !batched, catalog::OverBudget);
     if priority {
         edit.priority_line_revision = Some(opening_replacement::revision(c, &edit.repertoire)?);
         edit.priority_basis = Some(coverage::priority::AuthoringBasis::capture(c)?);

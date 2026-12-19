@@ -1863,7 +1863,7 @@ for (const { variant, destination } of [
   });
 }
 
-for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-extend"]) test(`Coverage quick Confirm ${outcome}`, async t => {
+for (const outcome of ["batch", "stale-batch", "interrupted-batch", "atomic", "recalculated-over-budget", "import-extend"]) test(`Coverage quick Confirm ${outcome}`, async t => {
   const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
   const view = await coverageView(values);
   const { document, window, click, button } = view;
@@ -1872,8 +1872,10 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
   t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
   const saves = [];
   const previews = [];
+  const reviewedBatch = ["batch", "stale-batch", "interrupted-batch"].includes(outcome);
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path.startsWith("/api/coverage/test-report/gap?")) return Response.json({ id: "test-report", ordinal: 0, dataset: "B", disclosure_basis: "test-basis", status: "ready" });
     if (path === "/api/openings/similar-moves") return review("ranked");
     if (path === "/api/openings/pgn" && outcome === "import-extend") return Response.json({
       main: { fen: route.fen, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"] },
@@ -1881,11 +1883,13 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
     });
     if (path === "/api/coverage/preview") {
       previews.push(JSON.parse(request.body));
-      return Response.json({ command: "preview", new_replies: outcome === "batch" ? 129 : 1, responses: [], conflicts: [], batched: outcome === "batch" });
+      return Response.json({ command: "preview", new_replies: reviewedBatch ? 129 : 1, responses: [], conflicts: [], batched: reviewedBatch });
     }
     if (path === "/api/coverage/save") {
       saves.push(JSON.parse(request.body));
       if (outcome === "recalculated-over-budget") return Response.json({ code: "content_over_budget", error: "This continuation exceeds the quick-save budget." }, { status: 413 });
+      if (outcome === "stale-batch") return Response.json({ code: "stale_gap", error: "The repertoire changed. Rescan and preview again." }, { status: 409 });
+      if (outcome === "interrupted-batch" && saves.length === 1) return Response.json({ code: "writer_unavailable", error: "Retry the same save." }, { status: 503 });
       return Response.json({ command: "preview", lines: ["accepted-line"] });
     }
     if (path === "/api/coverage") return Response.json({ id: "test-report" });
@@ -1916,7 +1920,7 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
       await click("Confirm Nf3 and next");
     }
     assert.equal(previews.length, 1);
-    if (outcome === "batch") {
+    if (reviewedBatch) {
       assert.equal(saves.length, 0);
       assert.equal(values.has(draftKey + ".save"), false);
       assert.match(document.body.textContent, /requires a reviewed batch save/);
@@ -1924,6 +1928,18 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-ex
       await click("Save to repertoire");
       assert.equal(saves.length, 1);
       assert.equal(saves[0].atomic, undefined, "explicit reviewed batch saves use the normal batch contract");
+      if (outcome === "stale-batch") {
+        assert.match(document.body.textContent, /Rescan and preview again/);
+        assert.equal(values.has(draftKey + ".save"), false);
+        assert.equal(values.has(draftKey + ".saved"), false);
+        assert.equal(button("Retry same save"), undefined);
+        assert.match(JSON.parse(values.get(draftKey)).pgn, /Nf3/);
+      } else if (outcome === "interrupted-batch") {
+        assert.equal(values.has(draftKey + ".save"), true);
+        await click("Retry same save");
+        assert.deepEqual(saves, [saves[0], saves[0]]);
+        assert.equal(values.has(draftKey + ".save"), false);
+      }
     } else {
       assert.equal(saves.length, 1);
       assert.equal(saves[0].atomic, true, "quick Confirm must enforce the atomic write limit at save time");

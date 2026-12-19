@@ -1008,9 +1008,43 @@ mod tests {
                     Ok((payload, accepted))
                 };
                 assert_eq!(inspect(0).await?["status"], "ready");
+                // Prepare a genuinely over-budget continuation against the fresh report,
+                // then change only a different gap before confirming that batch.
+                let reviewed_batch = if !linked {
+                    let alternatives = ["Nf6", "Na6", "Nh6", "a6", "a5", "b6", "b5", "d6", "d5",
+                        "e6", "e5", "f6", "f5", "g6", "g5", "h6", "h5", "Qc7", "Qb6", "Qa5"];
+                    let mut pgn = "1. e4 c5 2. Nc3 Nc6".to_owned();
+                    for movement in alternatives { pgn.push_str(&format!(" (2... {movement} 3. Nf3)")); }
+                    pgn.push_str(" 3. Nf3");
+                    let draft = json!({"report":id,"gap":1,"pgn":pgn,"anchor":"recorded_lead_in"});
+                    let mut preview = draft.clone();
+                    preview["dataset"] = json!(dataset);
+                    let response = client.post(format!("http://127.0.0.1:{port}/api/coverage/preview")).json(&preview).send().await?;
+                    let status = response.status();
+                    let prepared: Value = response.json().await?;
+                    assert_eq!(status, StatusCode::OK, "{prepared}");
+                    assert_eq!(prepared["batched"], true, "{prepared}");
+                    Some(json!({"dataset":dataset,"draft":draft,"command":prepared["command"]}))
+                } else { None };
                 let (first, receipt) = preview_and_save(0, "1. e4 e5 2. Nf3").await?;
                 assert_eq!(inspect(0).await?["status"], "stale");
                 assert_eq!(inspect(1).await?["status"], "ready");
+                if let Some(batch) = reviewed_batch {
+                    for _ in 0..2 {
+                        let response = client.post(format!("http://127.0.0.1:{port}/api/coverage/save"))
+                            .json(&batch).send().await?;
+                        let status = response.status();
+                        let body: Value = response.json().await?;
+                        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                        assert_eq!(body["code"], "stale_gap");
+                    }
+                    let read = Database::read(&path)?;
+                    let command = batch["command"].as_str().unwrap();
+                    let checkpoints: usize = read.query_row("SELECT count(*) FROM gap_batch WHERE command=?1", [command], |row| row.get(0))?;
+                    let receipts: usize = read.query_row("SELECT count(*) FROM gap_save_receipt WHERE command=?1", [command], |row| row.get(0))?;
+                    assert_eq!((checkpoints, receipts), (0, 0));
+                    assert_eq!(inspect(1).await?["status"], "ready");
+                }
                 // No new forecast was prepared. The old address still authorizes a current gap.
                 let (_, _) = preview_and_save(1, "1. e4 c5 2. Nc3").await?;
                 assert_eq!(inspect(1).await?["status"], "stale");
