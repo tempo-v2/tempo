@@ -83,9 +83,10 @@ remain available while Maia refreshes in the background. Navigation adopts
 a refreshed report when the active position's new rank is known. If it is
 outside the first refreshed page, Previous and Skip continue through the
 retained authorized order until its refreshed rank is known, the user returns
-to the list, or an accepted save advances. A confirmed absent position has no
-previous rank in the refreshed order. Any unsaved draft stays on its original
-address.
+to the list, or an accepted save advances. If the complete refreshed report
+confirms the position is absent, Skip starts at its first remaining candidate
+and Previous continues through the retained order. Any unsaved draft stays on
+its original address.
 A stale forecast cannot be applied to opening order. A new reviewed batch
 save requires the forecast's authored repertoire revision to remain current.
 Forecast input or model supersession alone affects ranking, while unchanged
