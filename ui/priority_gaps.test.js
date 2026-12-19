@@ -1861,6 +1861,46 @@ for (const publishDuringSkip of [false, true]) test(`Skip ${publishDuringSkip ? 
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
 });
 
+for (const currentRankKnown of [true, false]) test(`Previous after publication ${currentRankKnown ? "uses the new rank and preserves the active draft until navigation" : "stays unavailable when the active position is absent"}`, async t => {
+  let published = false;
+  let replacement;
+  const inspected = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (!published) return Response.json(fixture);
+      const gaps = currentRankKnown ? [...fixture.gaps].reverse() : fixture.gaps.slice(1);
+      replacement = { ...fixture, generation: "replacement", gaps, total: gaps.length };
+      return Response.json(replacement);
+    },
+    scopedRequest: url => {
+      if (url.pathname === "/api/coverage/priority/gap" && url.searchParams.get("generation") === "replacement") {
+        const ordinal = Number(url.searchParams.get("ordinal"));
+        const row = replacement.gaps[ordinal];
+        inspected.push(row.position);
+        return Response.json({ ...row, status: "ready", dataset: "profile", generation: "replacement", ordinal,
+          disclosure_basis: replacement.disclosure_basis });
+      }
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Show all legal moves$/);
+  await act(async () => screen.document.querySelector('.analysis-move-row[data-san="d3"]').click());
+  assert.match(screen.document.body.textContent, /1 added plies.*d3/);
+  assert.equal(screen.button(/^Previous gap$/).disabled, true);
+
+  published = true;
+  await screen.until(() => screen.document.querySelector(".priority-gap-progress")?.textContent === "Gap 1", "replacement list with current board preserved");
+  assert.deepEqual(inspected, []);
+  assert.match(screen.document.body.textContent, /1 added plies.*d3/);
+  assert.equal(screen.button(/^Previous gap$/).disabled, !currentRankKnown);
+  if (!currentRankKnown) return;
+  await screen.click(/^Previous gap$/);
+  await screen.until(() => inspected.length, "previous distinct position in the published order");
+  assert.deepEqual(inspected, ["queen"]);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+});
+
 test("an obsolete addressed stale response cannot advance another selected gap", async t => {
   const previous = deferred();
   const screen = await mountPriorityGaps(t, {

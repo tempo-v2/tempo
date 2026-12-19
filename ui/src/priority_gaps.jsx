@@ -284,8 +284,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
         currentView.disclosure_basis !== current.snapshot.disclosure_basis) return;
     // A newly published order is adopted at navigation, never during editing.
     if (currentView.generation !== current.snapshot.generation) {
-      if (direction > 0) {
-        const index = matchingRank(currentView, skip);
+      const index = matchingRank(currentView, skip);
+      if (direction > 0 || index > 0) {
         next({ snapshot: currentView, index }, direction, settled, skip);
       }
       return;
@@ -553,6 +553,9 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
   const markTargets = active?.targets ?? [];
   const canNavigate = active && view?.gaps && view.disclosure_basis === active.snapshot.disclosure_basis;
   const rankedBoard = canNavigate && view.generation === active.snapshot.generation;
+  const previousRank = rankedBoard ? active.index : canNavigate ? matchingRank(view, {
+    color: active.row.color, position: active.row.position, disclosure_basis: active.snapshot.disclosure_basis,
+  }) : -1;
   const saveDisabled = saveBusy || appending || Boolean(pending) || Boolean(continuation);
   const markDisabled = markBusy || Boolean(pendingMark) || Boolean(continuation);
   return <>
@@ -575,7 +578,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       : active ? <div className="priority-gap-review">
       <nav aria-label="Gap navigation" className="priority-gap-toolbar">
         <button type="button" disabled={saveBusy || appending} onClick={() => { setContinuation(null); returnToList(); }}>Back to list</button>
-        <button type="button" disabled={!rankedBoard || saveBusy || appending || Boolean(continuation) || active.index === 0} onClick={() => next(active, -1)}>Previous gap</button>
+        <button type="button" disabled={saveBusy || appending || Boolean(continuation) || previousRank <= 0} onClick={() => next(active, -1)}>Previous gap</button>
         <span className="priority-gap-progress">{rankedBoard
           ? `Gap ${(active.index + 1).toLocaleString()} of ${view.total.toLocaleString()}` : `Gap ${(active.index + 1).toLocaleString()}`}</span>
         <button type="button" disabled={!canNavigate || saveBusy || appending || Boolean(continuation)} onClick={() => next(active)}>Skip</button>
