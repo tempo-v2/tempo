@@ -425,6 +425,49 @@ pub async fn quick_roots(
     quick_roots_on(endpoint.map(|verification| &verification.0), fen, deadline).await
 }
 
+pub(crate) async fn spar_roots(
+    endpoint: Option<&Endpoint>, fen:String, history:wire::PositionHistory,
+    root:Option<String>, deadline:Instant,
+) -> wire::SparRootsReply {
+    use wire::SparRootsReply as Reply;
+    let Some(endpoint)=endpoint else {return Reply::Unavailable {}};
+    let mut preempt=endpoint.preempt.subscribe();
+    let _permit = {
+        let reservation=endpoint.explicit.borrow();
+        if *reservation {return Reply::Busy {};}
+        let Ok(permit)=endpoint.admission.try_acquire() else {return Reply::Busy {}};
+        permit
+    };
+    let connected=tokio::select! {
+        biased;
+        _=preempt.changed()=>return Reply::Busy {},
+        result=timeout_at(deadline,endpoint.connect())=>result,
+    };
+    let Ok(Ok(mut stream))=connected else{return Reply::Unavailable {}};
+    let remaining_ms=deadline.saturating_duration_since(Instant::now()).as_millis()
+        .min(u128::from(if root.is_some(){5000}else{wire::QUICK_MAX_MILLIS})) as u16;
+    let Ok(mut request)=serde_json::to_vec(&wire::EngineRequest {
+        fen, mode:wire::EngineMode::SparRoots {history,root,remaining_ms},
+    }) else {return Reply::Invalid {}};
+    request.push(b'\n');
+    if request.len()>wire::ENGINE_REQUEST_BYTES || remaining_ms==0 {return Reply::Invalid {};}
+    let reply=tokio::select! {
+        biased;
+        _=preempt.changed()=>Err(wire::QuickRootsReply::Busy {}),
+        result=timeout_at(deadline,exchange(&mut stream,&request))=>result.unwrap_or(Err(wire::QuickRootsReply::TimedOut {})),
+    };
+    // On preemption hold local admission until the companion closes its
+    // reply side. Its physical engine permit survives every cancellation.
+    if reply.is_err() { stop_progressive(BufReader::new(stream),deadline).await; }
+    reply.unwrap_or_else(|failure|match failure {
+        wire::QuickRootsReply::Busy{}=>Reply::Busy{},
+        wire::QuickRootsReply::TimedOut{}=>Reply::TimedOut{},
+        wire::QuickRootsReply::Malformed{}=>Reply::Malformed{},
+        wire::QuickRootsReply::Invalid{}=>Reply::Invalid{},
+        _=>Reply::Unavailable{},
+    })
+}
+
 pub async fn audit_roots(
     endpoint: Option<&Endpoint>,
     fen: String,

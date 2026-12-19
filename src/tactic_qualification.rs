@@ -1,4 +1,5 @@
-//! Publication policy for generated tactics.
+//! Qualification policy for generated tactics.
+pub(crate) mod material;
 use crate::chess;
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position};

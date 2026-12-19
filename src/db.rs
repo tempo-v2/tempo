@@ -38,7 +38,8 @@ const STOCKFISH_CACHE_SCHEMA: i32 = 101;
 const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
 const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
 const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
-pub(crate) const SCHEMA: i32 = 105;
+const SPAR_SCHEMA: i32 = 105;
+pub(crate) const SCHEMA: i32 = 106;
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
@@ -803,8 +804,11 @@ impl Database {
         if version >= DAILY_QUEUE_PREFERENCES_SCHEMA {
             db.execute_batch(DAILY_QUEUE_PREFERENCES)?;
         }
-        if version >= SCHEMA {
+        if version >= SPAR_SCHEMA {
             db.execute_batch(include_str!("spar.sql"))?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("spar/review.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -836,8 +840,15 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == SPAR_SCHEMA {
+            tx.execute_batch(include_str!("spar/review.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == DAILY_QUEUE_PREFERENCES_SCHEMA {
             tx.execute_batch(include_str!("spar.sql"))?;
+            tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -854,6 +865,7 @@ impl Database {
             }
             tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
             tx.execute_batch(include_str!("spar.sql"))?;
+            tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -894,6 +906,7 @@ impl Database {
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
         tx.execute_batch(include_str!("spar.sql"))?;
+        tx.execute_batch(include_str!("spar/review.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)
@@ -1790,6 +1803,33 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spar_schema_105_retains_existing_line_game_report_and_evidence() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("spar-review-predecessor.sqlite");
+        let db=Database::create(&path,SPAR_SCHEMA)?;
+        let dataset=dataset(&db)?;
+        db.execute("INSERT INTO spar_lines VALUES('line','white','line-payload')",[])?;
+        db.execute("INSERT INTO spar_games VALUES('game',4,'game-payload')",[])?;
+        db.execute("INSERT INTO spar_receipts VALUES('request','command','response')",[])?;
+        db.execute("INSERT INTO spar_reports VALUES('game',4,'report-payload')",[])?;
+        db.execute("INSERT INTO spar_ply_evidence VALUES('game',0,'position','e2e4','mate','evidence')",[])?;
+        let original=|db:&Connection| -> Result<String> {
+            Ok(db.query_row("SELECT json_array((SELECT payload FROM spar_lines),(SELECT payload FROM spar_games),
+                (SELECT response FROM spar_receipts),(SELECT payload FROM spar_reports),(SELECT payload FROM spar_ply_evidence))",[],|row|row.get(0))?)
+        };
+        let before=original(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db=Database::open(&path)?;
+        assert_eq!(Database::version(&db)?,SCHEMA);
+        assert_eq!(super::dataset(&db)?,dataset);
+        assert_eq!(original(&db)?,before);
+        assert_eq!(db.query_row("SELECT count(*) FROM spar_review_runs",[],|row|row.get::<_,i64>(0))?,0);
+        assert_eq!(db.query_row("SELECT count(*) FROM spar_review_observations",[],|row|row.get::<_,i64>(0))?,0);
+        Ok(())
+    }
+
     #[test]
     fn spar_schema_104_preserves_retained_learning_receipts_and_games() -> Result<()> {
         let dir = tempfile::tempdir()?;

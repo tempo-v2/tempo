@@ -17,6 +17,25 @@ use std::{
     time::Instant,
 };
 
+/// Candidate geometry for the supported ordinary material families.
+pub(crate) struct MaterialCandidates {
+    pub captures: Vec<String>,
+    pub forks: Vec<forks::ForkRoot>,
+    pub lines: Vec<line_tactics::Root>,
+}
+pub(crate) fn material_candidates(board: &Chess, deadline: Instant) -> Result<MaterialCandidates> {
+    let captures = board.legal_moves().into_iter()
+        .filter(|&movement| clean_piece_capture(board, movement)
+            && !board.clone().play(movement).expect("legal capture").is_stalemate())
+        .map(uci).collect();
+    let forks = forks::roots(board, deadline)?;
+    let mut lines = Vec::new();
+    for family in [line_tactics::Family::Pin, line_tactics::Family::Skewer, line_tactics::Family::Discovery] {
+        lines.extend(line_tactics::roots(board, family, deadline)?);
+    }
+    Ok(MaterialCandidates { captures,forks,lines })
+}
+
 pub const MAX_PLIES: usize = 1024;
 const MODE: CastlingMode = CastlingMode::Standard;
 

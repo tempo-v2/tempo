@@ -270,6 +270,11 @@ pub enum EngineMode {
     QuickRoots {
         remaining_ms: u16,
     },
+    SparRoots {
+        history: PositionHistory,
+        root: Option<String>,
+        remaining_ms: u16,
+    },
     QuickRootPair {
         second_fen: String,
         remaining_ms: u16,
@@ -346,6 +351,18 @@ pub enum QuickRootsReply {
         lines: Vec<Root>,
     },
     // Empty struct variants apply deny_unknown_fields to status-only replies.
+    Busy {},
+    Unavailable {},
+    Incomplete {},
+    Malformed {},
+    TimedOut {},
+    Invalid {},
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SparRootsReply {
+    Evaluated { engine: String, depth: u8, lines: Vec<ReplyLine> },
     Busy {},
     Unavailable {},
     Incomplete {},

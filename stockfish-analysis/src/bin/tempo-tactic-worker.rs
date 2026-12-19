@@ -487,6 +487,41 @@ async fn serve_engine(
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;
             return Ok(());
         }
+        EngineMode::SparRoots { history, root, remaining_ms } => {
+            use wire::SparRootsReply as Reply;
+            let max = if root.is_some() { 5000 } else { wire::QUICK_MAX_MILLIS };
+            let deadline = accepted_at + Duration::from_millis(u64::from((*remaining_ms).min(max)));
+            let response = if history.moves.len() > 128 || deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
+                Reply::TimedOut {}
+            } else if let Ok(_permit) = try_engine_admission(admission) {
+                let (coverage, depth, quick) = match root {
+                    Some(movement) => (Coverage::Moves { moves: vec![movement.clone()] }, wire::FORK_COMPARISON_DEPTH, None),
+                    None => (Coverage::All {}, wire::QUICK_MAX_DEPTH, Some(wire::QUICK_MIN_DEPTH)),
+                };
+                let result = engine.report_roots_until(
+                    Request {fen:history.start.clone(),options:Options{coverage,depth}},
+                    &history.moves, &request.fen, quick, (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
+                    async { let _ = reader.read_u8().await; },
+                ).await;
+                match result {
+                    Ok(Analysis::Evaluated { engine,depth,lines }) => Reply::Evaluated {
+                        engine, depth, lines:lines.into_iter().map(|mut line| {
+                            line.variation.truncate(8);
+                            wire::ReplyLine {first_move:line.first_move, score:wire_score(&line.score), variation:line.variation}
+                        }).collect(),
+                    },
+                    Ok(Analysis::Terminal { .. }) | Err(Error::InvalidRequest { .. }) => Reply::Invalid {},
+                    Err(Error::Busy) => Reply::Busy {},
+                    Err(Error::Timeout) => Reply::TimedOut {},
+                    Err(Error::Incomplete) => Reply::Incomplete {},
+                    Err(Error::Protocol) => Reply::Malformed {},
+                    Err(_) => Reply::Unavailable {},
+                }
+            } else { Reply::Busy {} };
+            drop(reader);
+            timeout_at(deadline, wire::send(&mut stream,&response)).await??;
+            return Ok(());
+        }
         EngineMode::QuickRootPair {
             second_fen,
             remaining_ms,
@@ -1905,6 +1940,57 @@ done
         assert_eq!(background_admission.available_permits(), 1);
         assert_eq!(analysis_admission.available_permits(), 1);
         assert_eq!(verification_admission.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a host-provisioned Stockfish 19 binary"]
+    async fn native_spar_review_all_roots_and_restricted_comparison() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let path = std::env::var_os("TEMPO_TEST_STOCKFISH").context("set TEMPO_TEST_STOCKFISH")?;
+        let engine = Stockfish::new(path.into());
+        let admission = Semaphore::new(1);
+        async fn request(engine:&Stockfish, admission:&Semaphore, fen:&str, root:Option<String>)
+            -> Result<wire::SparRootsReply> {
+            let (mut client,server)=UnixStream::pair()?;
+            let body=wire::EngineRequest {fen:fen.into(), mode:wire::EngineMode::SparRoots {
+                history:wire::PositionHistory{start:fen.into(),moves:vec![]},
+                remaining_ms:if root.is_some(){5000}else{wire::QUICK_MAX_MILLIS},root,
+            }};
+            let mut frame=serde_json::to_vec(&body)?;frame.push(b'\n');
+            let (served,reply)=tokio::join!(serve_engine(server,engine,admission,EngineService::Analysis,Instant::now()),async{
+                client.write_all(&frame).await?;
+                wire::read::<wire::SparRootsReply>(&mut client).await
+            });
+            served?;
+            Ok(reply?)
+        }
+        for (fen,played) in [
+            ("6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1","c2c1q"),
+            ("4k3/8/8/n7/8/8/8/R3K3 w - - 0 1","e1e2"),
+        ] {
+            let began=Instant::now();
+            let wire::SparRootsReply::Evaluated{engine:identity,depth,lines}=request(&engine,&admission,fen,None).await? else {
+                anyhow::bail!("No complete native quick frame at {fen}");
+            };
+            let quick_ms=began.elapsed().as_millis();
+            ensure!(lines.iter().any(|line|line.first_move==played),"Missing played root");
+            for line in &lines {ensure!(line.variation.first()==Some(&line.first_move),"Missing continuation");}
+            let began=Instant::now();
+            let mut restricted=Vec::new();
+            for line in &lines {
+                let wire::SparRootsReply::Evaluated{engine:current,depth,mut lines}=request(&engine,&admission,fen,Some(line.first_move.clone())).await? else {
+                    anyhow::bail!("Restricted root unavailable");
+                };
+                assert_eq!(current,identity);
+                assert_eq!(depth,wire::FORK_COMPARISON_DEPTH);
+                assert_eq!(lines.len(),1);
+                restricted.push(lines.remove(0));
+            }
+            println!("Spar sample fen={fen} played={played} quick_depth={depth} roots={} quick_ms={quick_ms} restricted_ms={} quick_scores={} restricted_scores={}",
+                lines.len(),began.elapsed().as_millis(),serde_json::to_string(&lines)?,serde_json::to_string(&restricted)?);
+            assert_eq!(admission.available_permits(),1);
+        }
         Ok(())
     }
 
