@@ -974,7 +974,7 @@ function DatasetGaps({
     }
     void continueAcceptedSave();
     return () => { cancelled = true; };
-  }, [receiptWaiting?.command, receiptDraftIdentity, receiptBranchPgn, report?.id, gapIndex, disclosureBasis, nestedEditorOpen]);
+  }, [receiptWaiting?.command, receiptWaiting?.draftDigest, receiptDraftIdentity, receiptBranchPgn, report?.id, gapIndex, disclosureBasis, nestedEditorOpen]);
 
   useEffect(() => {
     if (!waitingNext || !preparedReport || waitingNext !== report?.id) return;

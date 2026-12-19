@@ -118,8 +118,8 @@ export function useVariantSave(onSaved) {
     }
     const syncStorage = event => {
       if (!active.current) return;
-      const { key, acceptedKey } = journalFor(active.current);
-      if (event.key === key || event.key === acceptedKey || event.key === null) sync();
+      const { key, acceptedKey, acceptedDraftKey } = journalFor(active.current);
+      if (event.key === key || event.key === acceptedKey || event.key === acceptedDraftKey || event.key === null) sync();
     };
     window.addEventListener("storage", syncStorage);
     window.addEventListener(journalChanged, sync);
@@ -169,12 +169,16 @@ export function useVariantSave(onSaved) {
         const acceptedDraft = acceptance && digest ? { command: acceptance.command, digest } : null;
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
+          if (!discarded) {
+            // Old optional metadata should relinquish its storage before publishing a new receipt.
+            try { localStorage.removeItem(acceptedDraftKey); } catch { /* Mandatory write still reports its own failure. */ }
+            localStorage.setItem(acceptedKey, JSON.stringify(acceptance));
+          }
+          localStorage.removeItem(key);
           if (acceptedDraft) {
-            // The optional fingerprint aids draft recovery; it cannot block an accepted receipt.
+            // The optional fingerprint must use only space left after the accepted receipt.
             try { localStorage.setItem(acceptedDraftKey, JSON.stringify(acceptedDraft)); } catch { /* Legacy receipt recovery retains unverifiable drafts. */ }
           }
-          if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(acceptance));
-          localStorage.removeItem(key);
           return true;
         });
         if (settled && discarded && dataset === active.current) {
