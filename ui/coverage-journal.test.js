@@ -2427,6 +2427,7 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
   const refresh = Promise.withResolvers();
   const saves = [];
   const inspected = [];
+  let refreshes = 0;
   const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition, second], 2));
@@ -2435,7 +2436,7 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
       saves.push(JSON.parse(request.body));
       return save.promise;
     }
-    if (path === "/api/coverage") return refresh.promise;
+    if (path === "/api/coverage") { refreshes++; return refresh.promise; }
     if (path.includes("/gap?")) {
       const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
       inspected.push(ordinal);
@@ -2470,12 +2471,14 @@ for (const recovery of ["held receipt", "reloaded receipt", "legacy acknowledgem
     assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
     assert.equal(button("Show all legal moves"), undefined);
     assert.deepEqual(inspected, []);
+    assert.equal(refreshes, 0);
     await click("Discard draft and continue");
     await settleAnalysis();
     assert.equal(JSON.parse(values.get(draftKey)).index, 1);
     assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
     assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "accepted-old");
     assert.deepEqual(inspected, [1]);
+    assert.equal(refreshes, 1);
   } finally {
     save.resolve(Response.json({ command: "accepted-old", lines: ["accepted-line"] }));
     refresh.resolve(Response.json({ id: "test-report" }));

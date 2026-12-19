@@ -86,7 +86,11 @@ retained authorized order until its refreshed rank is known, the user returns
 to the list, or an accepted save advances. If the complete refreshed report
 confirms the position is absent, Skip starts at its first remaining candidate
 and Previous continues through the retained order. Any unsaved draft stays on
-its original address.
+its original address. If a base save is accepted after a newer draft was
+entered at the same address, the receipt remains accepted and the newer PGN
+stays available to copy. Automatic advance and its follow-up scan resume only
+after explicit discard of that retained draft. A recovered receipt without an
+exact draft identity also preserves any nonempty draft.
 A stale forecast cannot be applied to opening order. A new reviewed batch
 save requires the forecast's authored repertoire revision to remain current.
 Forecast input or model supersession alone affects ranking, while unchanged
