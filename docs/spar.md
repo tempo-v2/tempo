@@ -95,12 +95,13 @@ membership, Learning transition or puzzle publishing is part of Spar.
 ## UI operation scope
 
 The Spar page reads application context, the addressed Spar list and
-replay, and Openings choices while the line editor is visible. Openings Browse
-returns up to 50 choices for the selected color and binds pagination to the
-current disclosure basis. While Study protects a position, the repertoire
-selector shows a generic label because an authored name can contain the
-answer. The picker requests the current prefix, aborts superseded lookups,
-clears the board and labels on visibility loss, and rechecks them on return. Durable
+replay, and the existing color-filtered Openings repertoire catalog while
+the line editor is visible. Catalog pages return up to 50 saved repertoire
+names and identities for the selected color, independently of active Study.
+Selecting a repertoire and saving manually supplied legal moves requires no
+Study disclosure facts. The saved-prefix picker separately requests the current
+prefix, aborts superseded lookups, clears the board on visibility loss, and
+rechecks it on return. A withheld continuation remains protected. Durable
 learner actions use a dataset-scoped session journal and exact request
 recovery. Opponent delivery is separate from user acceptance. After a
 delivery failure the page rereads the game before retry. Finish remains

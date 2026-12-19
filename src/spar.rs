@@ -820,23 +820,46 @@ mod tests {
                     (secret, &book, color))?;
                 let withheld = crate::study_disclosure::withheld_opening_positions(&db)?;
                 assert!(!withheld.is_empty());
-                for query in [
-                    json!({"dataset":dataset,"choice_color":color,"moves":[]}),
-                    json!({"dataset":dataset,"book":{"id":book,"color":color},"moves":["e2e4"]}),
-                ] {
-                    let page = |positions: &[String]| -> Result<Value> {
-                        Ok(serde_json::to_value(crate::opening_browser::read(&db,
-                            serde_json::from_value(query.clone())?, positions, &|| false)?)?)
-                    };
-                    assert!(page(&[])?.to_string().contains(secret));
-                    let protected = page(&withheld)?;
-                    assert!(!protected.to_string().contains(secret));
-                    if query.get("book").is_some() {
-                        assert_eq!(protected["books"][0]["matched"], 1);
-                        assert_eq!(protected["books"][0]["next"], json!([]));
-                        assert_eq!(protected["replies_withheld"], true);
+                let query = json!({"dataset":dataset,"book":{"id":book,"color":color},"moves":["e2e4"]});
+                let page = |positions: &[String]| -> Result<Value> {
+                    Ok(serde_json::to_value(crate::opening_browser::read(&db,
+                        serde_json::from_value(query.clone())?, positions, &|| false)?)?)
+                };
+                assert!(page(&[])?.to_string().contains(secret));
+                let protected = page(&withheld)?;
+                assert!(!protected.to_string().contains(secret));
+                assert_eq!(protected["books"][0]["matched"], 1);
+                assert_eq!(protected["books"][0]["next"], json!([]));
+                assert_eq!(protected["replies_withheld"], true);
+                // The metadata-only choice read works during a blind attempt even
+                // when every table except the declared repertoire capability is denied.
+                let metadata = db::Database::read(&path)?;
+                metadata.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+                    use rusqlite::hooks::{AuthAction, Authorization};
+                    match ctx.action {
+                        AuthAction::Read { table_name: "repertoire_choices", .. }
+                        | AuthAction::Select => Authorization::Allow,
+                        _ => Authorization::Deny,
                     }
+                }));
+                let choices = crate::catalog::repertoire_page(&metadata,
+                    crate::catalog::RepertoireSelection::LearnerColor {
+                        after: String::new(), color: pgn_reader::shakmaty::Color::Black,
+                    })?;
+                assert_eq!(choices.len(), 1);
+                assert_eq!(choices[0].id, book);
+                assert_eq!(choices[0].example_line, secret);
+                drop(metadata);
+                // User-entered legal moves remain available during the same blind attempt.
+                let mut manual = save.clone();
+                manual.request = "manual-during-study".into();
+                manual.route_basis = None;
+                if let Action::SaveLine { line } = &mut manual.action {
+                    line.id = "manual-during-study".into();
                 }
+                assert_eq!(apply(&mut db, manual.clone(), None)?["moves"], json!(prefix));
+                assert_eq!(crate::study_disclosure::withheld_opening_positions(&db)?, withheld);
+                assert_eq!(apply(&mut db, manual, None)?["moves"], json!(prefix));
                 let picker = serde_json::from_value(json!({
                     "dataset": dataset, "projection": "prefix",
                     "book": {"id": book, "color": color}, "moves": ["e2e4"],
