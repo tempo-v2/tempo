@@ -38,6 +38,10 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let lostMove = null;
   let failOpponent = false;
   let timingRecoveryCase = false;
+  let automaticRetry = false;
+  let unavailableAttempts = 0;
+  const automaticRequests = [];
+  let heldAutomaticReply;
   const recoveredTiming = [];
   const learnerTiming = [];
   let game = { id:"saved", revision:0, line:{ id:"line", name:"King pawn", color:"white" },
@@ -125,6 +129,14 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
         assert.equal(body.revision,6);
         assert.equal(body.movement,"b5a4");
         game={...game,revision:7,route:{fen:"",moves:["e2e4","e7e5","g1f3","b8c6","f1b5","a7a6","b5a4"]},result:"Ended early (unfinished)"};
+        return receipt(game);
+      }
+      if (automaticRetry && body.kind === "opponent") {
+        assert.equal(body.revision,1);
+        automaticRequests.push(body.request);
+        if (unavailableAttempts-- > 0) return Response.json({kind:"opponent_unavailable"});
+        game={...game,revision:2,route:{fen:"",moves:["e2e4","e7e5"]}};
+        if (heldAutomaticReply) await heldAutomaticReply.promise;
         return receipt(game);
       }
       if (timingRecoveryCase && body.kind === "opponent") {
@@ -362,8 +374,63 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await act(async()=>playBoardMove(window,document.querySelector('[aria-label="Interactive chessboard"]'),"b5a4"));
     for(let n=0;n<20&&recoveredTiming.length<3;n++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));
     assert.equal(recoveredTiming[2],"interrupted","Learner turn recovered after a lost Maia response must be interrupted");
+    timingRecoveryCase=false;
+    automaticRetry=true;
+    unavailableAttempts=2;
+    game={...game,revision:1,route:{fen:"",moves:["e2e4"]},result:null};
+    Object.defineProperty(document,"hidden",{value:false,writable:true,configurable:true});
+    const visibility = async hidden => act(async()=>{
+      document.hidden=hidden;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    const wait = ms => act(async()=>new Promise(resolve=>setTimeout(resolve,ms)));
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"automatic-retry"})));
+    await click("King pawn · Resume");
+    assert.equal(automaticRequests.length,1);
+    assert.ok(document.body.textContent.includes("Retrying automatically"));
+    assert.equal(button("Retry Maia"),undefined);
+    await visibility(true);
+    await wait(1100);
+    assert.equal(automaticRequests.length,1,"Hidden Spar must not retry");
+    await visibility(false);
+    assert.equal(automaticRequests.length,2,"Visibility return resumes Maia");
+    await wait(2100);
+    assert.equal(automaticRequests.length,3,"Temporary unavailability must recover without a click");
+    assert.ok(document.body.textContent.includes("Your move"));
+    assert.equal(new Set(automaticRequests).size,1,"Retries use the same addressed command");
+    await wait(1100);
+    assert.equal(automaticRequests.length,3,"Learner turn stops retries");
+
+    unavailableAttempts=10;
+    game={...game,revision:1,route:{fen:"",moves:["e2e4"]},result:null};
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"leave-retry"})));
+    await click("King pawn · Resume");
+    assert.equal(automaticRequests.length,4);
+    await click("Saved games");
+    await wait(1100);
+    assert.equal(automaticRequests.length,4,"Leaving Spar game cancels retry delay");
+    await click("King pawn · Resume");
+    assert.equal(automaticRequests.length,5);
+    await click("End early for review");
+    await wait(1100);
+    assert.equal(automaticRequests.length,5,"Finishing game cancels retry delay");
+
+
+    unavailableAttempts=0;
+    heldAutomaticReply=Promise.withResolvers();
+    game={...game,revision:1,route:{fen:"",moves:["e2e4"]},result:null};
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"hidden-accepted"})));
+    await click("King pawn · Resume");
+    assert.equal(automaticRequests.length,6);
+    await visibility(true);
+    await visibility(false);
+    assert.ok(document.body.textContent.includes("Your move"),"Read the accepted move after an interrupted model delivery");
+    assert.equal(automaticRequests.length,6,"Accepted interrupted delivery must not cause another inference");
+    await act(async()=>heldAutomaticReply.resolve());
+    assert.ok(document.body.textContent.includes("Your move"));
+
   } finally {
-    model.resolve(); report.resolve(); lateMove.resolve(); lateFinish.resolve();
+    model.resolve(); report.resolve(); lateMove.resolve(); lateFinish.resolve(); heldAutomaticReply?.resolve();
     await act(async()=>root.unmount());
     restoreGeometry();
     Object.assign(globalThis,previous);
