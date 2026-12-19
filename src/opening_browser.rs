@@ -62,6 +62,7 @@ pub(crate) struct Book {
     next: Vec<String>,
     lines: Vec<Line>,
     more_lines: Option<LineCursor>,
+    spar_basis: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -76,6 +77,30 @@ pub(crate) enum View {
     OtherDataset,
     MissingBook,
     Changed,
+}
+
+// A conservative authoring/disclosure snapshot for saving a disclosed prefix.
+fn spar_basis(db: &Connection, book: &Address, withheld: &[String]) -> Result<String> {
+    let basis = (
+        &book.id, &book.color, catalog::game_review_revision(db, &book.id, &book.color)?,
+        crate::opening_disclosure::basis(withheld),
+    );
+    Ok(blake3::hash(&serde_json::to_vec(&basis)?).to_hex().to_string())
+}
+
+pub(crate) fn verify_spar_prefix(
+    db: &Connection, repertoire: &str, color: &str, moves: &[String],
+    basis: &str, withheld: &[String],
+) -> Result<()> {
+    let book = Address { id: repertoire.into(), color: color.into() };
+    book.validate()?;
+    let route = chess::Route { fen: chess::fen(&chess::position("")?), moves: moves.to_vec() };
+    let message = "Saved route changed or is unavailable. Refresh the route and try again.";
+    ensure!(basis == spar_basis(db, &book, withheld)?, message);
+    ensure!((1..=64).contains(&moves.len()), message);
+    ensure!(disclosed_plies(&route, withheld, &|| false)? == moves.len(), message);
+    ensure!(has_path(db, &book, &route.fen, &path_key(moves)?)?, message);
+    Ok(())
 }
 
 fn path_key(moves: &[String]) -> Result<String> {
@@ -339,6 +364,7 @@ pub(crate) fn read(
             next,
             lines: examples,
             more_lines,
+            spar_basis: if selected { Some(spar_basis(tx, &address, withheld)?) } else { None },
         });
     }
     Ok(View::Page { books, more_books, replies_withheld, disclosure_basis })

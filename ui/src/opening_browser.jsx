@@ -151,7 +151,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   return { current, retry: () => { setResult(null); retry(n => n + 1); }, setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
+export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -167,10 +167,10 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} onCoverage={onCoverage} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
+    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
+function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [parkedTape, setParkedTape] = useState(null);
   const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
@@ -500,6 +500,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {onSparLine && dataset && selected && chosen?.spar_basis && !replyWithheld &&
+          shown.length > 0 && shown.length <= 64 && matched >= shown.length &&
+          shown.every((move,index)=>move===queryMoves[index]) &&
+          <button type="button" onClick={()=>onSparLine({dataset,repertoire:selected.id,color:selected.color,moves:shown})}>Save as Spar line</button>}
         {onStudyOpening && dataset && selected && <button type="button" onClick={() => studyOpening(null)}>
           Study repertoire
         </button>}

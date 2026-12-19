@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ChessBoard, position } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
 import { useRepertoirePages } from "./repertoire_pages.js";
-import { commandAttempt, readView } from "./api.js";
+import { commandAttempt, readView, disposableAttempt, visibleRead } from "./api.js";
 
 const blank = color => ({ id: crypto.randomUUID(), color, repertoire: "", name: "", moves: [], revision: 0 });
 const query = (dataset, color, args = {}) => "spar?" + new URLSearchParams({ dataset, color, ...args });
@@ -18,12 +18,81 @@ function PositionAnalysis({ game, route, dataset }) {
   return <WorkspaceTools game={game} analysis={analysis} dataset={dataset} comparison={false}/>;
 }
 
-export function Spar() {
+function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refresh }) {
+  const [page, setPage] = useState(null);
+  const [retry, setRetry] = useState(0);
+  const key = JSON.stringify([dataset, draft.repertoire, draft.color, moves, refresh, retry]);
+  const current = page?.key === key ? page : null;
+  useEffect(() => {
+    onBasis(null);
+    if (!dataset || !draft.repertoire) return;
+    const hide = () => {
+      if (document.hidden) { setPage(null); onBasis(null); }
+    };
+    document.addEventListener("visibilitychange", hide);
+    const cleanup = visibleRead(async signal => {
+      setPage(null);
+      onBasis(null);
+      try {
+        const reply = await disposableAttempt("openings/browse", {
+          dataset, moves, book: {id:draft.repertoire,color:draft.color}
+        }, signal, 2000);
+        if (signal.aborted) return;
+        const book = reply.kind === "page" && reply.books?.[0];
+        if (!book || book.matched !== moves.length || !book.spar_basis) {
+          setPage({key, error:"Saved route changed or is unavailable. Go back or refresh."});
+          return;
+        }
+        setPage({key, book});
+        onBasis(book.spar_basis);
+      } catch {
+        if (!signal.aborted) setPage({key,error:"Route unavailable. Refresh to continue."});
+      }
+    }, undefined, {refreshOnReturn:true});
+    return () => { cleanup(); document.removeEventListener("visibilitychange", hide); };
+  }, [key]);
+  const board = current?.book ? position({fen:"",moves}) : null;
+  return <>
+    {board && <>
+      <ChessBoard game={board} orientation={draft.color} identity="spar-route-picker"
+        locked={!current.book.next.length || moves.length>=64} legal={moves.length<64?current.book.next:[]}
+        onMove={movement=>onMoves([...moves,movement])}/>
+      <p>{board.history().join(" ") || "Initial position"}</p>
+      {moves.length<64 && current.book.next.map(move=><button key={move} onClick={()=>onMoves([...moves,move])}>
+        {board.moves({verbose:true}).find(candidate=>candidate.lan===move)?.san}</button>)}
+    </>}
+    {current?.error && <p role="status">{current.error}</p>}
+    {!current && draft.repertoire && <p role="status">Checking saved route…</p>}
+    <button disabled={!moves.length} onClick={()=>onMoves(moves.slice(0,-1))}>Previous move</button>
+    <button onClick={()=>setRetry(n=>n+1)}>Refresh route</button>
+    <button onClick={onManual}>Enter a custom line</button>
+  </>;
+}
+
+export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const [dataset, setDataset] = useState(null);
   const [color, setColor] = useState("white");
   const [catalog, setCatalog] = useState({ lines: [], games: [] });
   const [draft, setDraft] = useState(null);
   const [text, setText] = useState("");
+  const [picker, setPicker] = useState(false);
+  const [routeMoves, setRouteMoves] = useState([]);
+  const [routeBasis, setRouteBasis] = useState(null);
+  const [routeRefresh, setRouteRefresh] = useState(0);
+  function chooseRouteMoves(moves) {
+    setRouteBasis(null);
+    setRouteMoves(moves);
+  }
+  useEffect(() => {
+    if (!dataset || !initialRoute) return;
+    if (dataset === initialRoute.dataset) {
+      setColor(initialRoute.color);
+      setDraft({...blank(initialRoute.color), repertoire:initialRoute.repertoire});
+      chooseRouteMoves(initialRoute.moves);
+      setPicker(true);
+    }
+    onInitialRouteUsed?.();
+  }, [dataset, initialRoute]);
   const [selected, setSelected] = useState("");
   const [game, setGame] = useState(null);
   const [ply, setPly] = useState(null);
@@ -137,7 +206,7 @@ export function Spar() {
         if (command.game) {
           try { adopt(await latest(command.game), true, true); }
           catch { closeForRecovery(command.game, "Command rejected. Refresh the saved game to continue."); return; }
-        } else { setSelected(""); void refresh(); }
+        } else { setSelected(""); void refresh(); if (command.route_basis) { setRouteBasis(null); setRouteRefresh(n=>n+1); } }
         setError(result.error);
         return;
       }
@@ -236,7 +305,7 @@ export function Spar() {
     }
   }
   function edit(line) {
-    setDraft(line); setText(line.moves.join(" "));
+    setPicker(false); setRouteBasis(null); setDraft(line); setText(line.moves.join(" "));
   }
   let preview = null;
   if (draft) {
@@ -289,20 +358,28 @@ export function Spar() {
       {visibleLines.length === 51 && <button onClick={()=>{setLineAfter(visibleLines.at(-1).id);setSelected("");}}>More lines</button>}
       {lineAfter && <button onClick={()=>{setLineAfter("");setSelected("");}}>First lines</button>}
       <button disabled={!selectedLine || busy || Boolean(pending)} onClick={()=>send({kind:"start",line:selectedLine.id,color,line_revision:selectedLine.revision})}>Start game</button>
-      <button onClick={()=>edit(blank(color))}>Create line</button>
+      <button onClick={()=>{ edit(blank(color)); chooseRouteMoves([]); setPicker(true); }}>Choose repertoire line</button>
+      <button onClick={()=>edit(blank(color))}>Create custom line</button>
       <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
       {draft && <div>
         <label>Name <input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
-        <label>Repertoire <select value={draft.repertoire} onChange={e=>setDraft({...draft,repertoire:e.target.value})}>
+        <label>Repertoire <select value={draft.repertoire} onChange={e=>{setDraft({...draft,repertoire:e.target.value}); if(picker)chooseRouteMoves([]);}}>
           <option value="">Choose repertoire</option>{repertoires.map(r=><option key={r.id} value={r.id}>{r.example_line}</option>)}
         </select></label>
         {(moreRepertoires || repertoireError) && <button disabled={repertoireBusy} onClick={()=>loadRepertoires(moreRepertoires)}>Load repertoires</button>}
+        {picker ? <>
+          <RoutePicker dataset={dataset} draft={draft} moves={routeMoves} onMoves={chooseRouteMoves}
+            onBasis={setRouteBasis} refresh={routeRefresh} onManual={()=>{setPicker(false);setText("");setRouteBasis(null);}}/>
+          <button disabled={!routeBasis || !draft.name.trim() || !routeMoves.length || busy || Boolean(pending)}
+            onClick={()=>send({kind:"save_line",route_basis:routeBasis,line:{...draft,moves:routeMoves}})}>Save as Spar line</button>
+        </> : <>
         <label>Moves (UCI, e.g. e2e4 e7e5) <input value={text} onChange={e=>setText(e.target.value)}/></label>
         {preview ? <ChessBoard game={preview} orientation={color} identity="spar-preview"
           locked={preview.isGameOver()} legal={preview.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??""))}
           onMove={movement=>setText(value=>[value.trim(),movement].filter(Boolean).join(" "))}/> : <p>Invalid move sequence</p>}
         <button disabled={!preview || !draft.name || !draft.repertoire || !text.trim() || busy || Boolean(pending)} onClick={()=>send({kind:"save_line",line:{...draft,moves:text.trim().split(/\s+/)}})}>Save line</button>
         <button disabled={!text.trim()} onClick={()=>setText(text.trim().split(/\s+/).slice(0,-1).join(" "))}>Remove last line move</button>
+        </>}
         <button onClick={()=>setDraft(null)}>Cancel</button>
         {draft.revision > 0 && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"delete_line",line:draft.id,revision:draft.revision})}>Remove line</button>}
       </div>}
