@@ -56,11 +56,15 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       if (url.pathname === "/api/openings/browse") {
         if (body.book) {
           assert.equal(body.projection, "prefix");
-          return Response.json({kind:"prefix", disclosure_basis:"open", matched:body.moves.length, next:body.moves.length ? [] : ["e2e4"], spar_basis:sourceBasis});
+          return Response.json({kind:"prefix", disclosure_basis:protectedChoices ? "blind" : "open", matched:body.moves.length, next:protectedChoices || body.moves.length ? [] : ["e2e4"], spar_basis:sourceBasis});
         }
-        assert.equal(body.choice_color, "white");
-        return Response.json({kind:"page", disclosure_basis:protectedChoices ? "blind" : "open",
-          books:[{repertoire:{id:"fixture", color:"white", example_line:protectedChoices ? "Repertoire" : "public name sentinel"}}]});
+        throw new Error("Spar must not use protected opening browsing for repertoire choices");
+      }
+      if (url.pathname === "/api/openings/repertoires") {
+        assert.equal(url.searchParams.get("dataset"), "profile");
+        assert.equal(url.searchParams.get("learner_color"), "white");
+        return Response.json([{id:"fixture", color:"white", example_line:"public name sentinel",name_revision:1},
+          {id:"other", color:"white", example_line:"Other repertoire",name_revision:1}]);
       }
       if (url.pathname === "/api/spar/report") {
         await report.promise;
@@ -98,7 +102,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       }
       const receipt = value => Response.json({...value,request:body.request,dataset:"profile"});
       if (body.kind === "save_line") {
-        if (body.route_basis !== sourceBasis) return Response.json({kind:"rejected",error:"Saved route changed"});
+        if (body.route_basis !== undefined && body.route_basis !== sourceBasis) return Response.json({kind:"rejected",error:"Saved route changed"});
         savedLine = {...body.line, revision:1};
         return receipt({id:savedLine.id});
       }
@@ -220,13 +224,34 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("Choose repertoire line");
     Object.defineProperty(document, "hidden", {value:true, configurable:true});
     await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
-    assert.ok(!document.body.textContent.includes("public name sentinel"));
     protectedChoices = true;
     Object.defineProperty(document, "hidden", {value:false, configurable:true});
     await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
-    assert.ok(!document.body.textContent.includes("public name sentinel"));
+    assert.ok(document.body.textContent.includes("public name sentinel"));
+    assert.ok(document.body.textContent.includes("Other repertoire"));
     assert.ok(document.querySelector('option[value="fixture"]'), "Current choices must survive disclosure changes between drafts");
     await click("Cancel");
+    await click("Create custom line");
+    assert.equal(protectedChoices, true);
+    const manualChoices = document.querySelector('option[value="fixture"]').parentNode;
+    Object.defineProperty(manualChoices, "value", {value:"fixture", configurable:true});
+    await act(async()=>manualChoices.dispatchEvent(new window.Event("change",{bubbles:true})));
+    const [manualName, manualMoves] = document.querySelectorAll("input");
+    const enter = async (input, value) => act(async()=>{
+      input.type = "text";
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,"value").set.call(input,value);
+      input.dispatchEvent(new window.Event("input",{bubbles:true}));
+    });
+    await enter(manualName, "Ruy Lopez");
+    await enter(manualMoves, "e2e4 e7e5 g1f3 b8c6 f1b5");
+    await click("Save line");
+    const manualSave = calls.filter(call=>call.body?.kind==="save_line").at(-1).body;
+    assert.equal(manualSave.route_basis, undefined);
+    assert.equal(manualSave.line.repertoire, "fixture");
+    assert.equal(manualSave.line.name, "Ruy Lopez");
+    assert.deepEqual(manualSave.line.moves,["e2e4","e7e5","g1f3","b8c6","f1b5"]);
+    assert.equal(button("Start game").disabled,false);
+    assert.ok(!calls.some(call=>call.body?.choice_color), "Spar choices must never depend on Study disclosure");
     await click("King pawn · Resume");
     const board = document.querySelector('[aria-label="Interactive chessboard"]');
     assert.ok(board);
