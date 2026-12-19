@@ -49,6 +49,8 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
       calls.push({path:url.pathname,body});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
       if (url.pathname === "/api/openings/browse") {
+        if (body.book) return Response.json({kind:"page", disclosure_basis:"open",
+          books:[{matched:0, next:[], spar_basis:"source"}]});
         assert.equal(body.choice_color, "white");
         return Response.json({kind:"page", disclosure_basis:protectedChoices ? "blind" : "open",
           books:[{repertoire:{id:"fixture", color:"white", example_line:protectedChoices ? "Repertoire" : "public name sentinel"}}]});
@@ -149,6 +151,12 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
     await act(async()=>root.render(createElement(mod.exports.Spar)));
     await click("Choose repertoire line");
     assert.ok(document.body.textContent.includes("public name sentinel"));
+    const choices = document.querySelector('option[value="fixture"]').parentNode;
+    Object.defineProperty(choices, "value", {value:"fixture", configurable:true});
+    await act(async()=>choices.dispatchEvent(new window.Event("change",{bubbles:true})));
+    assert.ok(calls.some(call=>call.body?.book?.id==="fixture"));
+    await click("Cancel");
+    await click("Choose repertoire line");
     Object.defineProperty(document, "hidden", {value:true, configurable:true});
     await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
     assert.ok(!document.body.textContent.includes("public name sentinel"));
@@ -156,6 +164,7 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
     Object.defineProperty(document, "hidden", {value:false, configurable:true});
     await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
     assert.ok(!document.body.textContent.includes("public name sentinel"));
+    assert.ok(document.querySelector('option[value="fixture"]'), "Current choices must survive disclosure changes between drafts");
     await click("Cancel");
     await click("King pawn · Resume");
     const board = document.querySelector('[aria-label="Interactive chessboard"]');

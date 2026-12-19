@@ -346,6 +346,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     }
   }
   function edit(line) {
+    setDisclosureBasis(null);
     setPicker(false); setRouteBasis(null); setDraft(line); setText(line.moves.join(" "));
   }
   let preview = null;
