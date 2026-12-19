@@ -427,9 +427,9 @@ export function VariantEditor({
         if (error.code === "opening_answer_withheld") {
           setPreview(null);
           onWithheld?.(draft.address, error.message);
-        } else if (error.code === "stale_gap" && comparisonRequest.current === controller) {
+        } else if (error.code === "stale_gap" && comparisonRequest.current === controller && onStale) {
           setPreview(null);
-          onStale?.(draft.address);
+          onStale(draft.address);
         }
         setComparison({ error: error.message, dataset });
       }
