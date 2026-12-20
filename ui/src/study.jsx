@@ -1029,13 +1029,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             };
             try { await replay(); }
             catch {
-              parked.set(key, {
+              // A failure delivered to an obsolete pass remains in the
+              // journal; the fresh pass must decide whether to retry it.
+              if (canDeliver()) parked.set(key, {
                 kind,
                 applies: () => applies(entry),
                 deliver: refresh => deliver(entry, refresh),
                 pending: () => pending(entry),
               });
-              if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
+              if (canDeliver() && cursors.reconciliation) cursors.reconciliation.remaining += 1;
             }
             if (!canDeliver()) { cursors[kind] = previousCursor; return; }
           }
