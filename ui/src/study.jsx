@@ -386,6 +386,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryCursors = useRef({});
   const [recoveryError, setRecoveryError] = useState(null);
   const recoveryPass = useRef(false);
+  const recoveryAbort = useRef(null);
+  const cancelRecovery = () => recoveryAbort.current?.abort();
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
@@ -577,11 +579,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => {
     covered.current = studyCovered;
+    if (studyCovered) cancelRecovery();
     coverChanges.dispatchEvent(new Event("change"));
   }, [studyCovered, coverChanges]);
   async function run(op, failedNext = undefined) {
     if (!op || waiting.current) return;
     waiting.current = true;
+    cancelRecovery();
     retry.current = op;
     setError(previous => previous?.studyNext ? previous : null);
     setPending(true);
@@ -642,6 +646,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
     const stale = { dataset, autoRefresh };
     staleBasis.current = stale;
+    cancelRecovery();
     focusContextBasis.current = null;
     rememberFocus(null);
     setFocusAvailability(null);
@@ -658,6 +663,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
   function setDataset(dataset) {
     if (recoveryBasis.current === dataset) return;
+    cancelRecovery();
     clearStaleDataset();
     dismissStudyNotice();
     recoveryBasis.current = dataset;
@@ -926,6 +932,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return;
     }
     recoveryPass.current = true;
+    const admission = new AbortController();
+    recoveryAbort.current = admission;
     const cursors = recoveryCursors.current;
     const parked = cursors.parked ??= new Map();
     const completed = cursors.completed ??= new Set();
@@ -986,15 +994,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         let prepared = true;
         try {
           if (prepare) {
-            await prepare(() => {
-              // Metadata-only checks do not touch the pending journal.
-              if (!canDeliver() || !remaining[kind]) return false;
-              remaining[kind] -= 1;
-              return true;
-            });
+            // Reserve before the journal transaction. It reports metadata-only
+            // work so the caller can return the reservation without a callback.
+            remaining[kind] -= 1;
+            const inspected = await prepare(admission.signal);
+            if (!inspected) remaining[kind] += 1;
           }
         } catch (error) {
-          failure ??= error;
+          if (error.name !== "AbortError") failure ??= error;
           prepared = false;
         }
         try {
@@ -1033,14 +1040,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         applies: entry => answerDecision(shownCard.current, entry),
         deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
         pending: hasPendingAnswer,
-        prepare: beforeInspect => importPredecessorAnswer(dataset, undefined, beforeInspect),
+        prepare: signal => importPredecessorAnswer(dataset, undefined, signal),
       });
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
         deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
-        prepare: beforeInspect => importPuzzleCommand("study", dataset, undefined, beforeInspect),
+        prepare: signal => importPuzzleCommand("study", dataset, undefined, signal),
       });
       await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
@@ -1077,6 +1084,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
+      if (recoveryAbort.current === admission) recoveryAbort.current = null;
       cursors.reconcileFirst = moreReconciliation && !reconcileFirst;
       if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
         // An interrupted or partial scan cannot acknowledge an earlier scan failure.
@@ -1097,7 +1105,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   });
   useEffect(() => {
     if (!recoveryDataset) return;
-    const recover = () => { void recoverOtherCommands(); };
+    const recover = () => { if (document.hidden) cancelRecovery(); else void recoverOtherCommands(); };
     window.addEventListener("focus", recover);
     document.addEventListener("visibilitychange", recover);
     return () => {
@@ -1112,6 +1120,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     mounted.current = true;
     return () => {
       mounted.current = false;
+      cancelRecovery();
       requiredRead.current?.abort();
     };
   }, []);

@@ -130,8 +130,12 @@ export async function recoverPuzzleActions(scope, {
   const canScan = () => !signal.aborted && (!authorized || authorized());
   let predecessor;
   let predecessorReadable = true;
-  try { predecessor = preparePuzzleCommandImport(scope, dataset, active ?? address, start, () => remaining--); }
-  catch (error) { predecessorReadable = false; onFailure(error); }
+  try {
+    const inspected = preparePuzzleCommandImport(scope, dataset, active ?? address, start);
+    if (inspected.inspected) remaining--;
+    if (inspected.error) throw inspected.error;
+    predecessor = inspected.candidate;
+  } catch (error) { predecessorReadable = false; onFailure(error); }
   async function deliver(command) {
     try {
       await deliverCommand(command, onAccepted);
@@ -157,8 +161,12 @@ export async function recoverPuzzleActions(scope, {
   }
   async function deliverPredecessor() {
     let saved;
-    try { saved = await predecessor.save(); }
-    catch (error) { onFailure(error, predecessor.command); predecessor = null; return; }
+    try { saved = await predecessor.save(signal); }
+    catch (error) {
+      if (error.name !== "AbortError") onFailure(error, predecessor.command);
+      predecessor = null;
+      return;
+    }
     clearPredecessor();
     if (!signal.aborted) return saved ? deliver(saved) : true;
   }
