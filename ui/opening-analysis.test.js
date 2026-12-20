@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -273,6 +274,9 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assert.deepEqual([...button("d4").querySelectorAll(".analysis-result-label")].map(node => node.textContent),
       ["200 games (50.0%)", "16 games (16.0%)"]);
     assert.equal(button("e4").querySelector(".analysis-result"), null);
+    const applicationCss = await readFile(new URL("./src/style.css", import.meta.url), "utf8");
+    assert.doesNotMatch(applicationCss, /\.board-display\s+[^,{]+|\.cg-[\w-]+|\b(?:cg-board|cg-container|cg-helper|cg-auto-pieces)\b|\.tempo-(?:coordinates|theme|pieces)-[\w-]+/,
+      "the mounted consumer does not style the Board's private descendants");
     const stockfish = arrows();
     assert.equal(stockfish.length, 3);
     await act(async () => {
