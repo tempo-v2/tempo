@@ -47,6 +47,7 @@ mod opening_engine;
 mod threat_analysis;
 mod opening_line;
 mod opening_retry;
+mod capture_recall;
 mod opening_learning_store;
 mod opening_maia;
 mod spar;
