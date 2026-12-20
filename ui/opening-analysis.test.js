@@ -26,6 +26,24 @@ async function analysisModule(component = "opening_analysis") {
   return module.exports;
 }
 
+test("ranked arrow widths stay distinct after Board rounding at every supported limit", async () => {
+  const { moveArrows } = await analysisModule("opening_arrows");
+  const moves = new Chess().moves({ verbose: true }).map(move => move.from + move.to);
+  assert.equal(moves.length, 20);
+  const probabilities = Object.fromEntries(moves.map((move, index) => [move, (20 - index) / 210]));
+  for (let limit = 1; limit <= 20; limit++) {
+    const arrows = moveArrows("maia", { kind: "ready", probabilities }, new Set(moves), "white", limit);
+    const widths = arrows.map(arrow => Math.round(arrow.modifiers.lineWidth));
+    assert.equal(widths.length, limit);
+    assert.equal(new Set(widths).size, limit, `distinct ranks retain distinct widths at limit ${limit}`);
+    assert.ok(widths.every((width, index) => width >= 1 && (index === 0 || widths[index - 1] > width)));
+  }
+  probabilities[moves[1]] = probabilities[moves[0]];
+  const tied = moveArrows("maia", { kind: "ready", probabilities }, new Set(moves), "white", 20);
+  assert.equal(tied[0].modifiers.lineWidth, tied[1].modifiers.lineWidth, "equal scores retain equal widths");
+  assert.ok(Math.round(tied[1].modifiers.lineWidth) > Math.round(tied[2].modifiers.lineWidth));
+});
+
 test("mounted Masters results remain available before profile confirmation and while rated Lichess stalls", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
   function Analysis(props) {

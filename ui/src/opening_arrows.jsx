@@ -46,7 +46,10 @@ export function moveArrows(measure, value, legal, side, limit) {
     const path = uci.slice(0, 4);
     if (paths.has(path)) continue;
     paths.add(path);
-    if (score !== previousScore) lineWidth = 20 - 15 * shapes.length / Math.max(1, limit - 1);
+    if (score !== previousScore) {
+      const minimumWidth = Math.min(5, 21 - limit);
+      lineWidth = 20 - (20 - minimumWidth) * shapes.length / Math.max(1, limit - 1);
+    }
     shapes.push({
       orig: path.slice(0, 2), dest: path.slice(2), brush: measures[measure].brush,
       modifiers: { lineWidth },
