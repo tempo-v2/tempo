@@ -195,3 +195,291 @@ test('touch cancellation discards an in-progress drawing', async () => {
     }
   }
 });
+
+test('document releases affect only the active Board input session', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const ref = React.createRef();
+  const moves = [];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target };
+    const ending = type === 'touchend' || type === 'touchcancel';
+    Object.assign(event, { isTrusted: true, touches: ending ? [] : [point], targetTouches: ending ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const mouse = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'gesture', positionRevision: 0,
+      destinations: new Map([['e2', ['e4']]]), onMove: move => moves.push(move) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { touch(surface, 'touchstart', 225, 325, 17); touch(surface, 'touchmove', 225, 225, 17); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true);
+    await React.act(async () => { touch(document, 'touchend', 20, 20, 18); mouse(surface, 'mouseup', 225, 225); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true, 'unrelated touch and wrong-modality mouse release keep the held touch');
+    assert.deepEqual(moves, []);
+    await React.act(async () => { touch(surface, 'touchend', 225, 225, 17); await frame(); });
+    assert.deepEqual(moves, [{ from: 'e2', to: 'e4', positionIdentity: 'gesture', positionRevision: 0 }], 'matching touch release succeeds');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('stale touch release cannot complete a later mouse gesture', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const ref = React.createRef();
+  const moves = [];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target };
+    const ending = type === 'touchend' || type === 'touchcancel';
+    Object.assign(event, { isTrusted: true, touches: ending ? [] : [point], targetTouches: ending ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const mouse = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'gesture', positionRevision: 0,
+      destinations: new Map([['e2', ['e4']]]), onMove: move => moves.push(move) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { touch(surface, 'touchstart', 225, 325, 17); ref.current.clearInput();
+      mouse(surface, 'mousedown', 225, 325); mouse(surface, 'mousemove', 225, 225); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true);
+    await React.act(async () => { touch(surface, 'touchend', 225, 225, 17); await frame(); });
+    assert.equal(moves.length, 0, 'stale touch release accepts no move');
+    assert.equal(ref.current.readInputSnapshot()?.started, true, 'a stale touch release does not consume the later mouse gesture');
+    await React.act(async () => { mouse(surface, 'mouseup', 225, 225); await frame(); });
+    assert.equal(moves.length, 1, 'matching mouse release succeeds');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('co-mounted boards route touch releases to their own held inputs', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const refs = [React.createRef(), React.createRef()], moves = [[], []];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target }, end = type === 'touchend';
+    Object.assign(event, { isTrusted: true, touches: end ? [] : [point], targetTouches: end ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement('div', null, refs.map((ref, index) =>
+      React.createElement(Board, { key: index, ref, fen: 'start', orientation: 'white', turn: 'white', check: false, mode: 'legal',
+        positionIdentity: `board-${index}`, positionRevision: 0, destinations: new Map([['e2', ['e4']]]), onMove: move => moves[index].push(move) })) )));
+    const surfaces = [...document.querySelectorAll('cg-board')];
+    await React.act(async () => {
+      touch(surfaces[0], 'touchstart', 225, 325, 17); touch(surfaces[1], 'touchstart', 225, 325, 18);
+      touch(surfaces[0], 'touchmove', 225, 225, 17); touch(surfaces[1], 'touchmove', 225, 225, 18); await frame();
+    });
+    assert.equal(refs[0].current.readInputSnapshot()?.started, true);
+    assert.equal(refs[1].current.readInputSnapshot()?.started, true);
+    await React.act(async () => { touch(surfaces[0], 'touchend', 225, 225, 17); await frame(); });
+    assert.equal(moves[0].length, 1);
+    assert.equal(moves[1].length, 0);
+    assert.equal(refs[1].current.readInputSnapshot()?.started, true, 'other board keeps its own active touch');
+    await React.act(async () => { touch(surfaces[1], 'touchend', 225, 225, 18); await frame(); });
+    assert.equal(moves[1].length, 1);
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('drawing waits for the matching gesture release', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main')), changes = [];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target }, end = type === 'touchend';
+    Object.assign(event, { isTrusted: true, shiftKey: true, touches: end ? [] : [point],
+      targetTouches: end ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'draw', positionRevision: 0, drawingEnabled: true, drawnShapes: [],
+      onDrawingChange: change => changes.push(change) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { touch(surface, 'touchstart', 225, 325, 27); touch(surface, 'touchmove', 225, 225, 27); await frame(); });
+    await React.act(async () => {
+      const mouseup = new window.Event('mouseup', { bubbles: true, cancelable: true });
+      Object.assign(mouseup, { isTrusted: true, clientX: 225, clientY: 225, button: 0, buttons: 0 });
+      surface.dispatchEvent(mouseup);
+      touch(surface, 'touchend', 225, 225, 28); await frame();
+    });
+    assert.deepEqual(changes, [], 'wrong mouse and touch releases cannot finish the drawing');
+    await React.act(async () => { touch(surface, 'touchend', 225, 225, 27); await frame(); });
+    assert.equal(changes.length, 1, 'the originating touch can finish the drawing');
+    assert.equal(changes[0].shapes[0].orig, 'e2');
+    assert.equal(changes[0].shapes[0].dest, 'e4');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('stale touch movement cannot steer a later mouse gesture', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const ref = React.createRef();
+  const moves = [];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target };
+    const ending = type === 'touchend' || type === 'touchcancel';
+    Object.assign(event, { isTrusted: true, touches: ending ? [] : [point], targetTouches: ending ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const mouse = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'gesture', positionRevision: 0,
+      destinations: new Map([['e2', ['e4']]]), onMove: move => moves.push(move) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { touch(surface, 'touchstart', 225, 325, 17); ref.current.clearInput();
+      mouse(surface, 'mousedown', 225, 325); touch(surface, 'touchmove', 225, 225, 17); await frame(); });
+    assert.deepEqual(ref.current.readInputSnapshot()?.piecePosition, [200, 300], 'a stale touch move cannot steer a later mouse drag');
+    await React.act(async () => { mouse(surface, 'mousemove', 225, 225); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true, 'the active mouse can move its own piece');
+    await React.act(async () => { mouse(surface, 'mouseup', 225, 225); await frame(); });
+    assert.equal(moves.length, 1, 'matching mouse release succeeds');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+
+test('unrelated touch cannot steer the active touch gesture', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const ref = React.createRef();
+  const moves = [];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target };
+    const ending = type === 'touchend' || type === 'touchcancel';
+    Object.assign(event, { isTrusted: true, touches: ending ? [] : [point], targetTouches: ending ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const mouse = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'gesture', positionRevision: 0,
+      destinations: new Map([['e2', ['e4']]]), onMove: move => moves.push(move) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { touch(surface, 'touchstart', 225, 325, 17); touch(surface, 'touchmove', 225, 225, 18); await frame(); });
+    assert.deepEqual(ref.current.readInputSnapshot()?.piecePosition, [200, 300], 'another touch cannot steer the held piece');
+    await React.act(async () => { touch(surface, 'touchmove', 225, 225, 17); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true);
+    await React.act(async () => { touch(document, 'touchend', 20, 20, 18); mouse(surface, 'mouseup', 225, 225); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true, 'unrelated touch and wrong-modality mouse release keep the held touch');
+    assert.deepEqual(moves, []);
+    await React.act(async () => { touch(surface, 'touchend', 225, 225, 17); await frame(); });
+    assert.deepEqual(moves, [{ from: 'e2', to: 'e4', positionIdentity: 'gesture', positionRevision: 0 }], 'matching touch release succeeds');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
