@@ -5896,7 +5896,9 @@ mod preview_tests {
         let calls_before_study = calls.load(SeqCst);
         app.test_writer().submit(true, |db| {
             while !queue_store::seed_batch(db)? {}
-            daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())
+            let now = chrono::Utc::now().timestamp();
+            daily_store::prepare_test_day(db, now)?;
+            daily_store::order::prepare_test_sources(db, now)
         })?.wait().await?;
         let (status, response) = submit(
             router, "/api/study/next?source=captured", json!({"dataset":dataset})
