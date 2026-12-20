@@ -1028,23 +1028,31 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             if (applies(entry)) continue;
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
+            let staleDuringDelivery = false;
             const replay = async () => {
-              await deliver(entry, refreshDatasetAfterRecovery);
+              await deliver(entry, stale => {
+                if (canDeliver()) staleDuringDelivery = true;
+                refreshDatasetAfterRecovery(stale);
+              });
               if (canDeliver()) refreshStudySummaries();
             };
+            let failed = false;
             try { await replay(); }
-            catch {
+            catch { failed = true; }
+            if (failed || staleDuringDelivery) {
               // A failure delivered to an obsolete pass remains in the
               // journal; the fresh pass must decide whether to retry it.
-              if (canDeliver()) parked.set(key, {
+              const currentStale = staleDuringDelivery && recoveryBasis.current === dataset && cursors === recoveryCursors.current;
+              if (canDeliver() || currentStale) parked.set(key, {
                 kind,
                 applies: () => applies(entry),
                 deliver: refresh => deliver(entry, refresh),
                 pending: () => pending(entry),
               });
-              if (canDeliver() && cursors.reconciliation) cursors.reconciliation.remaining += 1;
+              if (currentStale) setRecoveryError(true);
+              if ((canDeliver() || currentStale) && cursors.reconciliation) cursors.reconciliation.remaining += 1;
             }
-            if (!canDeliver()) { cursors[kind] = previousCursor; return; }
+            if (!canDeliver()) { if (!staleDuringDelivery) cursors[kind] = previousCursor; return; }
           }
           if (canDeliver()) moreCommands = true;
         } catch (error) { failure ??= error; }
