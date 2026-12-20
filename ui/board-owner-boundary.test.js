@@ -1060,3 +1060,52 @@ for (const mode of ['piece', 'drawing']) test(`stopped mousemove propagation sti
     }
   }
 });
+
+for (const mode of ['piece', 'drawing']) test(`same-board stopped renewed down abandons old ${mode} input`, async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  // LinkeDOM omits capture: deliver document capture before target handlers.
+  const captures = new Set(), add = document.addEventListener.bind(document), remove = document.removeEventListener.bind(document);
+  document.addEventListener = (type, listener, options) => { if (type === 'mousedown' && options === true) captures.add(listener); else add(type, listener, options); };
+  document.removeEventListener = (type, listener, options) => { if (type === 'mousedown' && options === true) captures.delete(listener); else remove(type, listener, options); };
+  const root = createRoot(document.querySelector('main')), ref = React.createRef(), accepted = [], drawings = [];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  const mouse = (target, type, x, y, button, buttons) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons });
+    if (type === 'mousedown') { event.target = target; for (const listener of captures) listener(event); }
+    target.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: mode, positionRevision: 0,
+      destinations: new Map([['e2', ['e3', 'e4']]]), onMove: move => accepted.push(move),
+      readOnly: mode === 'drawing', drawingEnabled: true, drawingWhileLocked: true, lockedDrawingBrush: 'blue',
+      drawnShapes: [], onDrawingChange: change => drawings.push(change) })));
+    const surface = document.querySelector('cg-board'), button = mode === 'piece' ? 0 : 2, held = mode === 'piece' ? 1 : 2;
+    await React.act(async () => { mouse(surface, 'mousedown', 225, 325, button, held); mouse(surface, 'mousemove', 225, 275, 0, held); await frame(); });
+    if (mode === 'piece') assert.equal(ref.current.readInputSnapshot()?.started, true, 'the original start remains active');
+    const child = document.createElement('span'); surface.appendChild(child);
+    child.addEventListener('mousedown', event => event.stopPropagation());
+    await React.act(async () => { mouse(child, 'mousedown', 225, 225, button, held);
+      mouse(surface, 'mouseup', 225, 225, button, 0); await frame(); });
+    if (mode === 'piece') assert.equal(ref.current.readInputSnapshot(), null);
+    assert.deepEqual(accepted, [], 'a stopped renewed down cannot submit the abandoned piece');
+    assert.deepEqual(drawings, [], 'a stopped renewed down cannot submit the abandoned drawing');
+  } finally {
+    await React.act(async () => root.unmount());
+    document.addEventListener = add; document.removeEventListener = remove;
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
