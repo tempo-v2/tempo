@@ -131,7 +131,7 @@ fn captured_introduction_requires_spaced_recall_through_both_consumers() -> Resu
 
 #[test]
 fn retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work() -> Result<()> {
-    for state in ["unscanned", "enrolled", "confirmed_then_new_miss", "newer_intro_after_acceptance"] {
+    for state in ["unscanned", "enrolled", "confirmed_then_new_miss", "newer_intro_after_acceptance", "replaced_after_acceptance", "revealed"] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(format!("retained-{state}.sqlite3"));
         let mut db = Database::init(&path)?;
@@ -159,7 +159,7 @@ fn retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work() -> Re
         // A predecessor attempt has no issued Learning token.
         db.execute("DELETE FROM capture_recall_issued WHERE attempt=?1", [first.attempt])?;
         let initial = capture_recall::get(&db, &card)?.unwrap();
-        if state == "unscanned" || state == "newer_intro_after_acceptance" {
+        if state == "unscanned" || state == "newer_intro_after_acceptance" || state == "replaced_after_acceptance" || state == "revealed" {
             db.execute("DELETE FROM capture_recall WHERE card=?1", [&card])?;
         } else if state == "confirmed_then_new_miss" {
             let confirmed = capture_recall::begin_confirmation(&db, &initial, 0, 3)?.unwrap();
@@ -177,37 +177,71 @@ fn retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work() -> Re
                 if matches!(table_name, "capture_recall_backfill_pending" | "capture_recall_backfill_state") => Authorization::Deny,
             _ => Authorization::Allow,
         }));
-        for (step, played) in [(0,"h2h4"),(2,"h4h5")] {
-            let request = full_line::Move { dataset:dataset.clone(), play:puzzle.play, step, played:Some(played.into()) };
-            let reply = review::move_full_line_at(&mut db, request, review::FullLineSurface::Study, now)?;
-            if step == 2 { assert!(matches!(reply.view.result.unwrap().rating, Rating::Good)); }
+        if state == "revealed" {
+            let reply = review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:0, played:None }, review::FullLineSurface::Study, now)?;
+            assert!(matches!(reply.view.result.unwrap().rating, Rating::Again));
+        } else {
+            for (step, played) in [(0,"h2h4"),(2,"h4h5")] {
+                let request = full_line::Move { dataset:dataset.clone(), play:puzzle.play, step, played:Some(played.into()) };
+                let reply = review::move_full_line_at(&mut db, request, review::FullLineSurface::Study, now)?;
+                if step == 2 { assert!(matches!(reply.view.result.unwrap().rating, Rating::Good)); }
+            }
         }
         assert!(crate::db::prior_review(&db, &card)?.is_none(), "{state}: retained answer cannot schedule FSRS");
         assert_eq!(capture_recall::get(&db, &card)?.map(|value| value.generation), before, "{state}: newer work survives");
-        let replay = review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:2, played:Some("h4h5".into()) }, review::FullLineSurface::Study, now)?;
-        assert!(matches!(replay.view.result.unwrap().rating, Rating::Good));
+        let replay = review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:if state == "revealed" {0} else {2}, played:if state == "revealed" {None} else {Some("h4h5".into())} }, review::FullLineSurface::Study, now)?;
+        let replay_rating = replay.view.result.unwrap().rating;
+        assert!(matches!(replay_rating, Rating::Good) || state == "revealed" && matches!(replay_rating, Rating::Again));
         assert!(crate::db::prior_review(&db, &card)?.is_none(), "{state}: replay cannot schedule");
         assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake WHERE card=?1", [&card], |row| row.get::<_,i64>(0))?, 1);
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let mut previous = first.attempt;
+        if state == "unscanned" {
+            for _ in 0..3 {
+                daily_store::order::prepare_test(&mut db, now)?;
+                let next = review::next(&mut db, Next { after:Some(previous), dataset:Some(dataset.clone()) })?.context("pre-intake other card")?;
+                assert_ne!(study_store::test_attempt_card(&db, next.attempt)?, card);
+                review::answer(&mut db, AnswerIntentV1 { attempt:next.attempt, dataset:dataset.clone(), action:AnswerAction::Play("e2e4".into()) })?;
+                previous = next.attempt;
+            }
+            db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                    if matches!(table_name, "capture_recall_backfill_pending" | "capture_recall_backfill_state") => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
         let newer_generation = if state == "newer_intro_after_acceptance" {
             assert!(capture_recall::create_introduction(&db, &card, &initial.version)?);
             Some(capture_recall::get(&db, &card)?.unwrap().generation)
         } else { None };
+        if state == "replaced_after_acceptance" {
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves) SELECT puzzle,'v2',fen,moves FROM lichess_versions WHERE (puzzle,version)=(SELECT puzzle,version FROM lichess_cards WHERE card=?1)", [&card])?;
+            tx.execute("UPDATE lichess_cards SET version='v2' WHERE card=?1", [&card])?;
+            capture_recall::require_publication_intake(&tx, &card)?;
+            tx.commit()?;
+        }
         let tx = db.transaction()?;
         let recovered = crate::capture_recall_backfill::turn(&tx)?;
         assert_eq!(recovered.examined, 1, "required intake survives the completed scan");
-        assert!(recovered.covered.iter().any(|value| value.card == card));
+        if state == "replaced_after_acceptance" {
+            assert!(capture_recall::get(&tx, &card)?.is_none());
+            assert_eq!(tx.query_row("SELECT count(*) FROM capture_recall_required_intake WHERE card=?1", [&card], |r| r.get::<_,i64>(0))?, 0);
+            let next = crate::capture_recall_backfill::turn(&tx)?;
+            assert!(next.covered.iter().any(|value| value.card == card && value.version == "v2"));
+        } else { assert!(recovered.covered.iter().any(|value| value.card == card)); }
         let work = capture_recall::get(&tx, &card)?.unwrap();
-        if state == "unscanned" {
+        if state == "unscanned" || state == "revealed" {
             assert_eq!(work.phase, capture_recall::Phase::Confirmation);
             assert!((3..=15).contains(&work.required));
-            assert_eq!(work.after_completion, crate::opening_retry::completion_basis(&tx)?);
-        } else { assert_eq!(Some(work.generation), newer_generation.or(before)); }
+            assert!(work.after_completion <= crate::opening_retry::completion_basis(&tx)?);
+        } else if state != "replaced_after_acceptance" { assert_eq!(Some(work.generation), newer_generation.or(before)); }
         crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&work), true)?;
         tx.commit()?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         if state == "unscanned" {
-            let mut previous = first.attempt;
-            for _ in 0..work.required {
+            for _ in 3..work.required {
                 daily_store::order::prepare_test(&mut db, now)?;
                 daily_store::order::prepare_test_sources(&mut db, now)?;
                 let next = review::next(&mut db, Next { after: Some(previous), dataset: Some(dataset.clone()) })?.context("other completion")?;
@@ -252,7 +286,7 @@ fn unrelated_unbound_imported_tactic_keeps_normal_grade() -> Result<()> {
     db.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
         | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
-            if matches!(table_name, "capture_recall" | "capture_recall_address" | "capture_recall_confirmed" | "capture_recall_confirmed_issued" | "capture_recall_issued" | "capture_recall_epoch" | "capture_recall_backfill_pending" | "capture_recall_backfill_state") => {
+            if matches!(table_name, "capture_recall" | "capture_recall_intake_scheduler" | "capture_recall_address" | "capture_recall_confirmed" | "capture_recall_confirmed_issued" | "capture_recall_issued" | "capture_recall_epoch" | "capture_recall_backfill_pending" | "capture_recall_backfill_state") => {
                 eprintln!("Forbidden {table_name} access via {:?}", context.accessor);
                 Authorization::Deny
             },
@@ -378,7 +412,7 @@ fn unrelated_tactic_import_does_not_access_capture_learning_or_backfill() -> Res
     db.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
         | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
-            if matches!(table_name, "capture_recall" | "capture_recall_address" | "capture_recall_confirmed" | "capture_recall_confirmed_issued" | "capture_recall_issued" | "capture_recall_epoch" | "capture_recall_backfill_pending" | "capture_recall_backfill_state" | "capture_recall_required_intake" | "capture_recall_publication_intake") => {
+            if matches!(table_name, "capture_recall" | "capture_recall_intake_scheduler" | "capture_recall_address" | "capture_recall_confirmed" | "capture_recall_confirmed_issued" | "capture_recall_issued" | "capture_recall_epoch" | "capture_recall_backfill_pending" | "capture_recall_backfill_state" | "capture_recall_required_intake" | "capture_recall_publication_intake") => {
                 eprintln!("Forbidden {table_name} access via {:?}", context.accessor);
                 Authorization::Deny
             },
@@ -392,7 +426,7 @@ fn unrelated_tactic_import_does_not_access_capture_learning_or_backfill() -> Res
 #[test]
 fn unrelated_import_does_not_read_any_learning_card_child() -> Result<()> {
     let mut failed = Vec::new();
-    for table in ["capture_recall", "capture_recall_epoch", "capture_recall_confirmed", "capture_recall_address"] {
+    for table in ["capture_recall", "capture_recall_epoch", "capture_recall_confirmed", "capture_recall_address", "capture_recall_intake_scheduler"] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(format!("isolate-{table}.sqlite3"));
         drop(Database::init(&path)?);
@@ -412,5 +446,138 @@ fn unrelated_import_does_not_read_any_learning_card_child() -> Result<()> {
         }
     }
     assert!(failed.is_empty(), "unrelated import accessed Learning-private children: {failed:?}");
+    Ok(())
+}
+
+#[test]
+fn astra_unscanned_terminal_miss_spaces() -> Result<()> {
+    for state in ["unscanned"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("retained-{state}.sqlite3"));
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for n in 0..16 {
+            let id = format!("retained-other-{n:02}");
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))", (&id,&fen))?;
+            db.execute("INSERT INTO learning VALUES(?1,2.5,3.5,?2,?3)", (&id,now-172800,now-86400))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let dataset = crate::db::dataset(&db)?;
+        let command = tactic_capture::Command::<tactic_import::Input> {
+            dataset: dataset.clone(), request: "00000000-0000-4000-8000-000000000004".into(),
+            input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+        };
+        let key = command.key("capture-pgn-v1")?;
+        let plan = tactic_import::fixture(command.input)?;
+        let accepted = key.apply_with(&mut db, &plan, |tx, card| queue_store::prepend_capture(tx, card, now))?;
+        let card = accepted["id"].as_str().context("captured card")?.to_owned();
+        daily_store::order::prepare_test(&mut db, now)?;
+        let first = review::next(&mut db, Next { after: None, dataset: None })?.context("retained attempt")?;
+        let Activity::FullLine { puzzle, .. } = first.activity else { anyhow::bail!("capture must use full line") };
+        // A predecessor attempt has no issued Learning token.
+        db.execute("DELETE FROM capture_recall_issued WHERE attempt=?1", [first.attempt])?;
+        let initial = capture_recall::get(&db, &card)?.unwrap();
+        if state == "unscanned" || state == "newer_intro_after_acceptance" {
+            db.execute("DELETE FROM capture_recall WHERE card=?1", [&card])?;
+        } else if state == "confirmed_then_new_miss" {
+            let confirmed = capture_recall::begin_confirmation(&db, &initial, 0, 3)?.unwrap();
+            assert!(capture_recall::complete(&db, &confirmed)?);
+            assert!(capture_recall::create_confirmation(&db, &card, &confirmed.version, 0, 3)?);
+        }
+        let before = capture_recall::get(&db, &card)?.map(|value| value.generation);
+        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
+        drop(db);
+        let mut db = Database::open(&path)?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if matches!(table_name, "capture_recall_backfill_pending" | "capture_recall_backfill_state") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+
+        let reply=review::move_full_line_at(&mut db,full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:0, played:None },review::FullLineSurface::Study,now)?;
+        assert!(matches!(reply.view.result.unwrap().rating,Rating::Again));
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        crate::capture_recall_backfill::turn(&db)?;
+        assert_eq!(capture_recall::get(&db,&card)?.unwrap().phase,capture_recall::Phase::Confirmation);
+    }
+    Ok(())
+}
+
+#[test]
+fn astra_completions_before_intake_count() -> Result<()> {
+    for state in ["unscanned"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(format!("retained-{state}.sqlite3"));
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for n in 0..16 {
+            let id = format!("retained-other-{n:02}");
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))", (&id,&fen))?;
+            db.execute("INSERT INTO learning VALUES(?1,2.5,3.5,?2,?3)", (&id,now-172800,now-86400))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let dataset = crate::db::dataset(&db)?;
+        let command = tactic_capture::Command::<tactic_import::Input> {
+            dataset: dataset.clone(), request: "00000000-0000-4000-8000-000000000004".into(),
+            input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+        };
+        let key = command.key("capture-pgn-v1")?;
+        let plan = tactic_import::fixture(command.input)?;
+        let accepted = key.apply_with(&mut db, &plan, |tx, card| queue_store::prepend_capture(tx, card, now))?;
+        let card = accepted["id"].as_str().context("captured card")?.to_owned();
+        daily_store::order::prepare_test(&mut db, now)?;
+        let first = review::next(&mut db, Next { after: None, dataset: None })?.context("retained attempt")?;
+        let Activity::FullLine { puzzle, .. } = first.activity else { anyhow::bail!("capture must use full line") };
+        // A predecessor attempt has no issued Learning token.
+        db.execute("DELETE FROM capture_recall_issued WHERE attempt=?1", [first.attempt])?;
+        let initial = capture_recall::get(&db, &card)?.unwrap();
+        if state == "unscanned" || state == "newer_intro_after_acceptance" {
+            db.execute("DELETE FROM capture_recall WHERE card=?1", [&card])?;
+        } else if state == "confirmed_then_new_miss" {
+            let confirmed = capture_recall::begin_confirmation(&db, &initial, 0, 3)?.unwrap();
+            assert!(capture_recall::complete(&db, &confirmed)?);
+            assert!(capture_recall::create_confirmation(&db, &card, &confirmed.version, 0, 3)?);
+        }
+        let before = capture_recall::get(&db, &card)?.map(|value| value.generation);
+        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
+        drop(db);
+        let mut db = Database::open(&path)?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if matches!(table_name, "capture_recall_backfill_pending" | "capture_recall_backfill_state") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        for (step, played) in [(0,"h2h4"),(2,"h4h5")] {
+            let request = full_line::Move { dataset:dataset.clone(), play:puzzle.play, step, played:Some(played.into()) };
+            let reply = review::move_full_line_at(&mut db, request, review::FullLineSurface::Study, now)?;
+            if step == 2 { assert!(matches!(reply.view.result.unwrap().rating, Rating::Good)); }
+        }
+        assert!(crate::db::prior_review(&db, &card)?.is_none(), "{state}: retained answer cannot schedule FSRS");
+        assert_eq!(capture_recall::get(&db, &card)?.map(|value| value.generation), before, "{state}: newer work survives");
+        let replay = review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:2, played:Some("h4h5".into()) }, review::FullLineSurface::Study, now)?;
+        assert!(matches!(replay.view.result.unwrap().rating, Rating::Good));
+        assert!(crate::db::prior_review(&db, &card)?.is_none(), "{state}: replay cannot schedule");
+        assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake WHERE card=?1", [&card], |row| row.get::<_,i64>(0))?, 1);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        let before=crate::opening_retry::completion_basis(&db)?;
+        let mut prior=first.attempt;
+        for _ in 0..3 {
+            daily_store::order::prepare_test(&mut db, now)?;
+            let offered=review::next(&mut db,Next { after: Some(prior), dataset:Some(dataset.clone()) })?.context("ordinary")?;
+            assert_ne!(study_store::test_attempt_card(&db, offered.attempt)?,card);
+            review::answer(&mut db,AnswerIntentV1 { attempt:offered.attempt,dataset:dataset.clone(),action:AnswerAction::Play("e2e4".into()) })?;
+            prior=offered.attempt;
+        }
+        assert_eq!(crate::opening_retry::completion_basis(&db)?-before,3);
+    }
     Ok(())
 }

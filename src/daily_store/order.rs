@@ -1781,7 +1781,7 @@ fn publish_with_stage(
 }
 
 pub(super) fn prune(db: &Connection) -> Result<()> {
-    let pruned = db.execute(
+    db.execute(
         "DELETE FROM study_order_entry WHERE (generation,ordinal) IN (
            SELECT generation,ordinal FROM study_order_entry
            WHERE generation < (SELECT generation FROM study_order_state)
@@ -1791,28 +1791,6 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
              AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
            ORDER BY generation,ordinal LIMIT ?1)",
         [WINDOW],
-    )?;
-    let capture_pruned = db.execute(
-        "DELETE FROM queue_capture_recall_window WHERE (generation,ordinal) IN (
-           SELECT generation,ordinal FROM queue_capture_recall_window
-           WHERE generation < (SELECT generation FROM study_order_state)
-             AND generation IS NOT (SELECT head FROM queue_capture_recall_window_state)
-             AND generation IS NOT (SELECT required_stage FROM study_order_state)
-             AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
-             AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
-             AND generation IS NOT (SELECT stage_generation FROM queue_capture_recall_window_state)
-           ORDER BY generation,ordinal LIMIT ?1)", [WINDOW - pruned],
-    )?;
-    db.execute(
-        "DELETE FROM queue_capture_recall_window_stage WHERE generation IN (
-           SELECT generation FROM queue_capture_recall_window_stage
-           WHERE generation < (SELECT generation FROM study_order_state)
-             AND generation IS NOT (SELECT head FROM queue_capture_recall_window_state)
-             AND generation IS NOT (SELECT required_stage FROM study_order_state)
-             AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
-             AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
-             AND generation IS NOT (SELECT stage_generation FROM queue_capture_recall_window_state)
-           ORDER BY generation LIMIT ?1)", [WINDOW - pruned - capture_pruned],
     )?;
     Ok(())
 }

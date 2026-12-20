@@ -24,7 +24,7 @@ pub(crate) enum IntakeStatus { Complete, Pending }
 
 pub(crate) fn intake_status(db: &Connection) -> Result<IntakeStatus> {
     let pending: bool = db.query_row(
-        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant=0 LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_publication_intake LIMIT 1) FROM capture_recall_backfill_state WHERE singleton=1",
+        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant!=1 LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_publication_intake LIMIT 1) FROM capture_recall_backfill_state WHERE singleton=1",
         [], |row| row.get(0),
     )?;
     Ok(if pending { IntakeStatus::Pending } else { IntakeStatus::Complete })
@@ -192,7 +192,7 @@ pub(crate) fn require_solved_intake(db: &Connection, attempt: i64, card: &str, v
 /// Durable addressed intent accepted alongside a Capture or Replace receipt.
 pub(crate) fn require_publication_intake(db: &Connection, card: &str) -> Result<()> {
     ensure!(!card.is_empty(), "Invalid publication intake");
-    db.execute("INSERT OR IGNORE INTO capture_recall_publication_intake(card) VALUES(?1)", [card])?;
+    db.execute("INSERT INTO capture_recall_publication_intake(card) VALUES(?1) ON CONFLICT(card) DO UPDATE SET dormant=0 WHERE dormant!=0", [card])?;
     Ok(())
 }
 

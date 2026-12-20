@@ -43,6 +43,12 @@ CREATE TABLE capture_recall_confirmed_issued (
     version TEXT NOT NULL,
     generation INTEGER NOT NULL CHECK(generation>0)
 ) STRICT;
+-- Required intake scheduling is independent of the disposable scan cursor.
+CREATE TABLE capture_recall_intake_scheduler (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    next_lane INTEGER NOT NULL CHECK(next_lane BETWEEN 0 AND 2)
+) STRICT;
+INSERT INTO capture_recall_intake_scheduler VALUES(1,0);
 -- Required Learning intake intents are accepted atomically with predecessor
 -- answer receipts. The optional worker may drain them after the scan ends.
 -- No FK: unrelated Study and Catalog writes must not inspect Learning tables.
@@ -53,7 +59,7 @@ CREATE TABLE capture_recall_required_intake (
     basis INTEGER,
     required INTEGER,
     generation INTEGER,
-    dormant INTEGER NOT NULL DEFAULT 0 CHECK(dormant IN (0,1)),
+    dormant INTEGER NOT NULL DEFAULT 0 CHECK(dormant IN (0,1,2)),
     CHECK((version IS NULL AND basis IS NULL AND required IS NULL AND generation IS NULL) OR
           (version IS NOT NULL AND length(version)>0 AND basis IS NOT NULL AND basis>=0 AND required IS NOT NULL AND required BETWEEN 3 AND 15 AND generation IS NOT NULL AND generation>=0))
 ) STRICT;
@@ -62,5 +68,7 @@ CREATE INDEX capture_recall_required_intake_ready ON capture_recall_required_int
 -- A publication can coalesce repeated addressed enrollment requests. The
 -- worker resolves the current version, so a replay cannot erase newer work.
 CREATE TABLE capture_recall_publication_intake (
-    card TEXT PRIMARY KEY
+    card TEXT PRIMARY KEY,
+    dormant INTEGER NOT NULL DEFAULT 0 CHECK(dormant IN (0,1))
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX capture_recall_publication_ready ON capture_recall_publication_intake(dormant,card);

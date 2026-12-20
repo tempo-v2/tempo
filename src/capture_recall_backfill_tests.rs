@@ -181,7 +181,11 @@ fn solved_intent_sleeps_when_retired_and_resumes_on_publication() -> Result<()> 
     card(&db, "x", true, true)?;
     db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
     capture_recall::require_solved_intake(&db, 123, "x", "v1", 0, 3)?;
+    crate::queue_store::track_capture_intake(&db, 123)?;
     capture_recall_backfill::turn(&db)?;
+    let basis = crate::opening_retry::completion_basis(&db)?;
+    crate::opening_retry::completed(&db, "while-inactive")?;
+    assert_eq!(crate::opening_retry::completion_basis(&db)?, basis);
     assert_eq!(capture_recall::intake_status(&db)?, capture_recall::IntakeStatus::Complete);
     let before = db.total_changes();
     capture_recall_backfill::turn(&db)?;
@@ -189,6 +193,8 @@ fn solved_intent_sleeps_when_retired_and_resumes_on_publication() -> Result<()> 
     let tx = db.transaction()?;
     assert_eq!(crate::publication_composition::restore_card(&tx, "x")?, 1);
     tx.commit()?;
+    crate::opening_retry::completed(&db, "before-wakeup")?;
+    assert_eq!(crate::opening_retry::completion_basis(&db)?, basis);
     for _ in 0..3 { capture_recall_backfill::turn(&db)?; }
     let work = capture_recall::get(&db, "x")?.unwrap();
     assert_eq!(work.phase, Phase::Confirmation);
@@ -209,5 +215,81 @@ fn solved_intake_rejects_partial_or_out_of_range_facts_atomically() -> Result<()
     capture_recall::require_solved_intake(&db, 1, "x", "v1", 0, 3)?;
     assert!(capture_recall::require_solved_intake(&db, 1, "x", "v1", 0, 3).is_err());
     assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 1);
+    Ok(())
+}
+
+#[test]
+fn superseded_solved_intents_do_not_starve_other_intake() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::init(&tmp.path().join("superseded.sqlite3"))?;
+    db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
+    for n in 0..5 {
+        let id = format!("stale-{n}");
+        card(&db, &id, true, false)?;
+        capture_recall::require_solved_intake(&db, n+1, &id, "old", 0, 3)?;
+        capture_recall::require_publication_intake(&db, &id)?;
+    }
+    card(&db, "later", true, false)?;
+    capture_recall::require_solved_intake(&db, 6, "later", "v1", 0, 3)?;
+    for _ in 0..8 { capture_recall_backfill::turn(&db)?; }
+    assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 0);
+    assert_eq!(capture_recall::get(&db, "later")?.unwrap().phase, Phase::Confirmation);
+    for n in 0..5 { assert_eq!(capture_recall::get(&db, &format!("stale-{n}"))?.unwrap().version, "v1"); }
+    Ok(())
+}
+
+#[test]
+fn astra_replaced_solved_intent_makes_progress() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("intake.sqlite3"))?;
+    card(&db,"x",true,false)?;
+    db.execute("UPDATE capture_recall_backfill_state SET scan_done=1",[])?;
+    capture_recall::require_solved_intake(&db, 123, "x", "v1", 0, 3)?;
+    db.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES('x','v2','start','[]')", [])?;
+    db.execute("UPDATE lichess_cards SET version='v2' WHERE card='x'", [])?;
+    capture_recall::require_publication_intake(&db,"x")?;
+    for _ in 0..24 {
+        let tx=db.transaction()?;
+        let _=capture_recall_backfill::turn(&tx)?;
+        tx.commit()?;
+    }
+    let state:(i64,i64)=db.query_row("SELECT (SELECT count(*) FROM capture_recall_required_intake),(SELECT count(*) FROM capture_recall_publication_intake)", [], |r|Ok((r.get(0)?,r.get(1)?)))?;
+    assert_eq!((capture_recall::get(&db,"x")?.map(|o|o.version),state), (Some("v2".into()),(0,0)));
+    Ok(())
+}
+
+#[test]
+fn astra_accepted_intake_survives_scan_cursor_failure() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let tmp=tempfile::tempdir()?;
+    let db=Database::init(&tmp.path().join("cursor.sqlite3"))?;
+    card(&db,"x",true,false)?;
+    capture_recall::require_solved_intake(&db,123,"x","v1",0,3)?;
+    db.authorizer(Some(|ctx:AuthContext<'_>|match ctx.action {
+        AuthAction::Read {table_name:"capture_recall_backfill_state",column_name:"cursor"}=>Authorization::Deny,
+        _=>Authorization::Allow
+    }));
+    let result=capture_recall_backfill::turn(&db);
+    assert!(capture_recall::get(&db,"x")?.is_some(),"addressed work blocked by historical cursor: {result:?}");
+    Ok(())
+}
+
+#[test]
+fn unresolved_active_publication_sleeps_without_writes_until_new_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::init(&tmp.path().join("unresolved.sqlite3"))?;
+    card(&db, "x", false, false)?;
+    db.execute("UPDATE capture_recall_backfill_state SET scan_done=1", [])?;
+    capture_recall::require_solved_intake(&db, 901, "x", "v1", 0, 3)?;
+    capture_recall::require_publication_intake(&db, "x")?;
+    for _ in 0..8 { capture_recall_backfill::turn(&db)?; }
+    assert_eq!(capture_recall::intake_status(&db)?, capture_recall::IntakeStatus::Pending);
+    let before = db.total_changes();
+    for _ in 0..4 { capture_recall_backfill::turn(&db)?; }
+    assert_eq!(db.total_changes(), before);
+    publish(&db, "x")?;
+    capture_recall::require_publication_intake(&db, "x")?;
+    for _ in 0..6 { capture_recall_backfill::turn(&db)?; }
+    assert_eq!(capture_recall::get(&db, "x")?.unwrap().phase, Phase::Confirmation);
     Ok(())
 }

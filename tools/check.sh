@@ -46,16 +46,25 @@ case "${1:-develop}" in
     check_boundary queue_store::tests::ordinary_study_build_and_next_do_not_read_captured_candidates
     check_boundary queue_store::tests::unrelated_tactic_import_does_not_access_capture_queue_projections
     check_boundary queue_store::tests::recall_projection_requires_an_addressed_tactic_queue_row
+    check_boundary queue_store::tests::accepted_intake_tracking_records_distinct_completions_and_replays_safely
     check_boundary queue_store::tests::captured_empty_waits_for_enrollment_but_ready_work_does_not
     check_boundary queue_store::tests::study_counts_report_required_intake_and_isolate_optional_failure
     check_boundary study_card_actions::tests::captured_delete_and_replace_withdraw_only_the_addressed_queue_obligation
     check_boundary study_card_actions::tests::unrelated_tactic_rename_does_not_access_captured_queue_projections
     check_boundary daily_store::tests::source_workers_never_use_the_other_sources_capabilities
+    check_boundary daily_store::tests::ordinary_order_worker_and_next_do_not_access_captured_caches
+    check_boundary daily_store::tests::astra_capture_cache_cannot_block_mixed_order_publication
     check_boundary opening_retry::tests::capture_obligations_advance_the_distinct_completion_clock
     check_boundary capture_recall_backfill_tests::backfill_pages_preserve_history_and_defer_unavailable_addresses
     check_boundary capture_recall_backfill_tests::intake_lanes_rotate_with_continuous_addressed_work
+    check_boundary capture_recall_backfill_tests::superseded_solved_intents_do_not_starve_other_intake
+    check_boundary capture_recall_backfill_tests::astra_replaced_solved_intent_makes_progress
+    check_boundary capture_recall_backfill_tests::astra_accepted_intake_survives_scan_cursor_failure
+    check_boundary capture_recall_consumer_tests::astra_unscanned_terminal_miss_spaces
+    check_boundary capture_recall_consumer_tests::astra_completions_before_intake_count
     check_boundary capture_recall_backfill_tests::solved_intent_sleeps_when_retired_and_resumes_on_publication
     check_boundary capture_recall_backfill_tests::solved_intake_rejects_partial_or_out_of_range_facts_atomically
+    check_boundary capture_recall_backfill_tests::unresolved_active_publication_sleeps_without_writes_until_new_publication
     check_boundary capture_recall_backfill_tests::republished_capture_replaces_only_the_old_obligation
     check_boundary capture_recall_backfill_tests::confirmed_same_version_is_not_reintroduced_by_intake_retry
     check_boundary publication_composition::tests::source_neutral_publication_rebinds_only_the_addressed_learning

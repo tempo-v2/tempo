@@ -225,11 +225,11 @@ pub(crate) struct CompletionChanges {
 }
 
 pub(crate) fn completed(db: &Connection, card: &str) -> Result<CompletionChanges> {
-    let capture_pending: bool = db.query_row(
-        "SELECT capture_pending>0 FROM study_completion_clock WHERE singleton=1", [], |row| row.get(0),
+    let (capture_pending, intake_pending): (bool,bool) = db.query_row(
+        "SELECT capture_pending>0,capture_intake_pending>0 FROM study_completion_clock WHERE singleton=1", [], |row| Ok((row.get(0)?,row.get(1)?)),
     )?;
     let opening_pending = has_pending(db)?;
-    if !opening_pending && !capture_pending {
+    if !opening_pending && !capture_pending && !intake_pending {
         return Ok(CompletionChanges::default());
     }
     let before = recent(db)?;
@@ -301,8 +301,8 @@ mod tests {
             CREATE TABLE queue_capture_recall(generation INTEGER PRIMARY KEY,card TEXT UNIQUE,version TEXT,after_completion INTEGER,required INTEGER);
             CREATE INDEX queue_capture_recall_spacing ON queue_capture_recall(required,after_completion,generation);
             CREATE INDEX queue_capture_recall_card_spacing ON queue_capture_recall(required,card,after_completion,generation);
-            CREATE TABLE study_completion_clock(singleton INTEGER PRIMARY KEY,value INTEGER,capture_pending INTEGER NOT NULL DEFAULT 0);
-            INSERT INTO study_completion_clock VALUES(1,0,0);
+            CREATE TABLE study_completion_clock(singleton INTEGER PRIMARY KEY,value INTEGER,capture_pending INTEGER NOT NULL DEFAULT 0,capture_intake_pending INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO study_completion_clock VALUES(1,0,0,0);
             CREATE TABLE study_recent_completion(card TEXT PRIMARY KEY,completed INTEGER UNIQUE);
             ")?;
         assert_eq!(completed(&db, "ignored")?, CompletionChanges::default());

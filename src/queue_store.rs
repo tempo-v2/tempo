@@ -1249,6 +1249,21 @@ pub(crate) fn invalidate_opening_retry_order(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Track an opaque accepted Study attempt until its required Learning intake settles.
+/// The application composition validates the accepted identity in the same transaction.
+pub(crate) fn track_capture_intake(db: &Connection, attempt: i64) -> Result<()> {
+    ensure!(attempt>0, "Invalid accepted intake identity");
+    db.execute("INSERT OR IGNORE INTO queue_capture_intake_tracking(attempt) VALUES(?1)",[attempt])?;
+    Ok(())
+}
+
+/// Release only the settled accepted identity; replay is a no-op.
+pub(crate) fn finish_capture_intake_tracking(db: &Connection, attempt: i64) -> Result<()> {
+    ensure!(attempt>0, "Invalid accepted intake identity");
+    db.execute("DELETE FROM queue_capture_intake_tracking WHERE attempt=?1",[attempt])?;
+    Ok(())
+}
+
 /// Accepted completion invalidates only disposable captured readiness; it
 /// does not invalidate the currently usable ordinary Study order.
 pub(crate) fn mark_capture_readiness_dirty(db: &Connection) -> Result<()> {
@@ -2711,6 +2726,26 @@ mod tests {
     }
 
     #[test]
+    fn accepted_intake_tracking_records_distinct_completions_and_replays_safely() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let db=Database::init(&dir.path().join("intake-completion-clock.sqlite"))?;
+        track_capture_intake(&db,42)?;
+        track_capture_intake(&db,42)?;
+        assert_eq!(db.query_row("SELECT capture_intake_pending FROM study_completion_clock WHERE singleton=1",[],|r|r.get::<_,i64>(0))?,1);
+        for card in ["target","other-a","other-a","other-b","other-c"] {
+            crate::opening_retry::completed(&db,card)?;
+        }
+        let recent=crate::opening_retry::recent(&db)?;
+        assert_eq!(recent.iter().filter(|(card,_)|card!="target").count(),3);
+        finish_capture_intake_tracking(&db,99)?;
+        assert_eq!(db.query_row("SELECT capture_intake_pending FROM study_completion_clock WHERE singleton=1",[],|r|r.get::<_,i64>(0))?,1);
+        finish_capture_intake_tracking(&db,42)?;
+        finish_capture_intake_tracking(&db,42)?;
+        assert_eq!(db.query_row("SELECT capture_intake_pending FROM study_completion_clock WHERE singleton=1",[],|r|r.get::<_,i64>(0))?,0);
+        Ok(())
+    }
+
+    #[test]
     fn recall_projection_requires_an_addressed_tactic_queue_row() -> Result<()> {
         let dir=tempfile::tempdir()?;
         let db=Database::init(&dir.path().join("capture-address.sqlite"))?;
@@ -2727,7 +2762,7 @@ mod tests {
     #[test]
     fn unrelated_tactic_import_does_not_access_capture_queue_projections() -> Result<()> {
         let dir=tempfile::tempdir()?;
-        for table in ["queue_capture_recall", "queue_capture_recall_coverage", "queue_capture_recall_window", "queue_games_window"] {
+        for table in ["queue_capture_recall", "queue_capture_recall_coverage", "queue_capture_recall_window", "queue_games_window", "queue_capture_intake_tracking", "study_completion_clock.capture_intake_pending"] {
             let path=dir.path().join(format!("{table}.sqlite"));
             drop(Database::init(&path)?);
             let input=serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?;
@@ -2737,6 +2772,8 @@ mod tests {
             let observed=denied.clone();
             db.authorizer(Some(move |ctx:AuthContext<'_>| {
                 let forbidden=match ctx.action {
+                    AuthAction::Read {table_name:"study_completion_clock",column_name:"capture_intake_pending"}
+                    | AuthAction::Update {table_name:"study_completion_clock",column_name:"capture_intake_pending"} => table=="study_completion_clock.capture_intake_pending",
                     AuthAction::Read {table_name,..} | AuthAction::Insert {table_name} | AuthAction::Delete {table_name} | AuthAction::Update {table_name,..} => table_name==table,
                     _=>false,
                 };
@@ -2806,8 +2843,9 @@ mod tests {
         db.execute("UPDATE capture_recall_required_intake SET dormant=0 WHERE attempt=1",[])?;
         assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],true);
         db.execute("DELETE FROM capture_recall_required_intake",[])?;
-        db.execute("INSERT INTO capture_recall_publication_intake VALUES('pending')",[])?;
-        assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],true);
+        db.execute("INSERT INTO capture_recall_publication_intake(card,dormant) VALUES('pending',1)",[])?;
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],true,
+            "an active unresolved publication remains incomplete while dormant");
         db.execute("DELETE FROM capture_recall_publication_intake",[])?;
         drop(db);
         let mut db=Database::open(&path)?;

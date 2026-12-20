@@ -1888,7 +1888,7 @@ mod tests {
         db.authorizer(Some(move |ctx:AuthContext<'_>| {
             let forbidden=match ctx.action {
                 AuthAction::Read {table_name,..} | AuthAction::Insert {table_name} | AuthAction::Delete {table_name} | AuthAction::Update {table_name,..} =>
-                    matches!(table_name,"queue_capture_recall" | "queue_capture_recall_coverage" | "queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage" | "queue_games_window"),
+                    matches!(table_name,"queue_capture_recall" | "queue_capture_recall_coverage" | "queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage" | "queue_games_window" | "queue_capture_intake_tracking"),
                 _=>false,
             };
             if forbidden {observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed); Authorization::Deny} else {Authorization::Allow}
@@ -1921,7 +1921,8 @@ mod tests {
             let target = metadata(&db,&card)?.unwrap().target;
             if replace {
                 use rusqlite::hooks::{AuthAction,AuthContext,Authorization};
-                db.execute("UPDATE capture_recall_backfill_state SET scan_done=1,next_lane=1",[])?;
+                db.execute("UPDATE capture_recall_backfill_state SET scan_done=1",[])?;
+                db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=1",[])?;
                 let make_edit = || -> Result<TacticEdit> { Ok(TacticEdit { dataset:db::dataset(&db::Database::read(&path)?)?, request:"c84def9e-0012-4141-ad4e-000000000010".into(),
                     target:target.clone(), name:"Replacement".into(), pgn:"1. d4 d5 2. c4 *".into() }) };
                 let read = db::Database::read(&path)?;

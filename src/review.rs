@@ -189,7 +189,7 @@ pub(crate) fn move_full_line_at(
                         learning::unbound_study_requires_recall(captured, confirmed)
                     } else { false };
                     if requires_recall {
-                        if matches!(rating, Rating::Good) { retained_solved = true; } else { crate::capture_recall::require_intake(&tx, attempt, &card)?; }
+                        retained_solved = true;
                         outcome.repeat = RepeatDisposition::Deferred;
                     } else {
                         (outcome.repeat, outcome.due_day) =
@@ -202,6 +202,7 @@ pub(crate) fn move_full_line_at(
                 if retained_solved {
                     use rand::Rng;
                     crate::capture_recall::require_solved_intake(&tx, attempt, &card, &issued.version, opening_retry::completion_basis(&tx)?, rand::rng().random_range(3..=15))?;
+                    queue_store::track_capture_intake(&tx, attempt)?;
                 }
                 finish_attempt(&tx, attempt, now)?;
             }

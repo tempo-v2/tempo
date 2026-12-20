@@ -10,6 +10,17 @@ CREATE TABLE queue_capture_recall_coverage (
 ALTER TABLE study_order_entry ADD COLUMN recall_generation INTEGER;
 ALTER TABLE queue_issued ADD COLUMN recall_generation INTEGER;
 ALTER TABLE study_completion_clock ADD COLUMN capture_pending INTEGER NOT NULL DEFAULT 0 CHECK(capture_pending>=0);
+-- Opaque accepted attempt identities bridge Learning intake without reading it.
+ALTER TABLE study_completion_clock ADD COLUMN capture_intake_pending INTEGER NOT NULL DEFAULT 0 CHECK(capture_intake_pending>=0);
+CREATE TABLE queue_capture_intake_tracking (
+    attempt INTEGER PRIMARY KEY CHECK(attempt>0)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER queue_capture_intake_tracking_insert AFTER INSERT ON queue_capture_intake_tracking BEGIN
+    UPDATE study_completion_clock SET capture_intake_pending=capture_intake_pending+1 WHERE singleton=1;
+END;
+CREATE TRIGGER queue_capture_intake_tracking_delete AFTER DELETE ON queue_capture_intake_tracking BEGIN
+    UPDATE study_completion_clock SET capture_intake_pending=capture_intake_pending-1 WHERE singleton=1;
+END;
 CREATE TRIGGER queue_recall_count_insert AFTER INSERT ON queue_capture_recall BEGIN
     UPDATE study_completion_clock SET capture_pending=capture_pending+1 WHERE singleton=1;
 END;

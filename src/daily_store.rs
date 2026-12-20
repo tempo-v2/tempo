@@ -4016,6 +4016,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_order_worker_and_next_do_not_access_captured_caches() -> Result<()> {
+        let files=tempfile::tempdir()?;
+        let path=files.path().join("ordinary-order-no-capture-cache.sqlite3");
+        let mut db=Database::init(&path)?;
+        let now=Utc::now().timestamp();
+        let fen=crate::chess::fen(&crate::chess::position("")?);
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES('ordinary','tactic','ordinary','white',?1,'ordinary',json_array('e2e4'))",[fen])?;
+        db.execute("INSERT INTO learning VALUES('ordinary',2.5,3.5,?1,?2)",(now-172800,now-86400))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db,now)?;
+        db.execute("UPDATE study_order_state SET basis=NULL,revision=revision+1 WHERE singleton=1",[])?;
+        let writer=Writer::start(db,None)?;
+        let guard=WorkerSqlGuard::default();
+        assert!(guarded_worker_turn(&path,&writer,now,Lane::Order,&mut None,&guard).await?,"ordinary order must publish");
+        assert_worker_guard(&guard);
+        let mut consumer=Database::open(&path)?;
+        consumer.authorizer(Some(|ctx:AuthContext<'_>| match ctx.action {
+            AuthAction::Read {table_name:"queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage",..}
+            | AuthAction::Insert {table_name:"queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage"}
+            | AuthAction::Update {table_name:"queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage",..}
+            | AuthAction::Delete {table_name:"queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage"} => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        let next=crate::review::next_at(&mut consumer,crate::study::Next {after:None,dataset:None},now)?
+            .context("ordinary next after background publication")?;
+        assert_eq!(crate::study_store::test_attempt_card(&consumer,next.attempt)?,"ordinary");
+        consumer.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn astra_capture_cache_cannot_block_mixed_order_publication() -> Result<()> {
+        let files=tempfile::tempdir()?;
+        let path=files.path().join("astra-order.sqlite3");
+        let mut db=Database::init(&path)?;
+        let now=Utc::now().timestamp();
+        tactic(&db,"ordinary",Some(now-1))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db,now)?;
+        db.execute("UPDATE study_order_state SET head=NULL,basis=NULL",[])?;
+        db.execute("INSERT INTO queue_capture_recall_window_stage VALUES(-10,0,0,NULL)",[])?;
+        db.execute_batch("CREATE TRIGGER fail_optional_reclaim BEFORE DELETE ON queue_capture_recall_window_stage BEGIN SELECT RAISE(ABORT,'unavailable optional captured stage'); END;")?;
+        let writer=Writer::start(db,None)?;
+        let result=tokio::task::block_in_place(||turn(&path,&writer,now,Lane::Order,&mut None));
+        let db=Database::read(&path)?;
+        let head:Option<i64>=db.query_row("SELECT head FROM study_order_state",[],|r|r.get(0))?;
+        assert!(head.is_some(),"head={head:?}, worker={result:?}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn source_workers_never_use_the_other_sources_capabilities() -> Result<()> {
         let files = tempfile::tempdir()?;
         let path = files.path().join("source-boundaries.sqlite3");
