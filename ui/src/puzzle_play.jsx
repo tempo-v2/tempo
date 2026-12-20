@@ -153,19 +153,20 @@ export async function* iteratePuzzleRecovery(scope, input) {
       catch (error) { predecessor = null; yield { kind: "failure", error, command: entry.command }; return false; }
       yield* clearPredecessor();
     }
-    return yield { kind: "deliver", command: entry.command };
+    return yield { kind: "deliver", command: entry.command, key: entry.key };
   }
   async function* legacy() {
+    const key = predecessor.key;
     let command;
     try { command = await predecessor.save(signal); }
     catch (error) {
-      if (error.name !== "AbortError") yield { kind: "failure", error, command: predecessor.command };
+      if (!signal.aborted) yield { kind: "failure", error, command: predecessor.command };
       predecessor = null;
       return false;
     }
     yield* clearPredecessor();
     if (signal.aborted) return false;
-    return command ? yield { kind: "deliver", command } : true;
+    return command ? yield { kind: "deliver", command, key } : true;
   }
   if (signal.aborted) return false;
   if (active) {

@@ -29,7 +29,7 @@ async function pending(mode, operation, signal) {
       db.close();
     }
   } catch (cause) {
-    if (cause?.name === "AbortError") throw cause;
+    if (signal?.aborted && cause?.name === "AbortError") throw cause;
     throw new Error("Tempo could not access its saved puzzle commands. Retry.", { cause });
   }
 }

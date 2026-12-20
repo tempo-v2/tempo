@@ -14,8 +14,11 @@ import { installBoardGeometry } from "./board-fixture.js";
 function indexedDbFixture(kind) {
   const stores = new Map();
   const held = Promise.withResolvers();
-  let release;
+  let release, fail;
   let hold = true;
+  let heldCount = 0;
+  let openArmed = false;
+  const releases = [];
   let aborts = 0;
   const index = (db, store) => {
     const id = db + "/" + store;
@@ -36,7 +39,7 @@ function indexedDbFixture(kind) {
     cmp,
     open(name) {
       const request = {};
-      queueMicrotask(() => {
+      const finishOpen = () => {
         request.result = { close() {}, transaction() {
           let pending = 0, canceled = false, completeTimer;
           const writes = [];
@@ -63,7 +66,11 @@ function indexedDbFixture(kind) {
                     tx.oncomplete?.();
                   }, 0);
                 };
-                if (wait && hold) { hold = false; release = execute; held.resolve(); }
+                if (wait && hold) {
+                  hold = false; release = execute; heldCount++; releases.push(execute);
+                  fail = () => { canceled = true; tx.error = new DOMException("Storage aborted.", "AbortError"); queueMicrotask(() => tx.onabort?.()); };
+                  held.resolve();
+                }
                 else queueMicrotask(execute);
                 return request;
               }
@@ -72,7 +79,7 @@ function indexedDbFixture(kind) {
                 get: key => requestFor(() => map.get(JSON.stringify(key))?.value,
                   kind === "answer" && name === "tempo-study-answer-journal" && storeName === "metadata" && key === "tempo.pending-answer.v2"),
                 getKey: key => requestFor(() => map.has(JSON.stringify(key)) ? key : undefined),
-                getAll: (range, count) => requestFor(() => match(range).slice(0,count).map(row => row.value)),
+                getAll: (range, count) => requestFor(() => match(range).slice(0,count).map(row => row.value), kind === "read-answer" && name === "tempo-study-answer-journal" && storeName === "pending" && range.first.length === 1),
                 getAllKeys: (range, count) => requestFor(() => match(range).slice(0,count).map(row => row.key), kind === "puzzle" && name === "tempo-puzzle-command-journal" && storeName === "pending"),
                 put: (value, key) => requestFor(() => { writes.push(() => map.set(JSON.stringify(key), {key,value})); }),
                 add: (value, key) => requestFor(() => { writes.push(() => map.set(JSON.stringify(key), {key,value})); }),
@@ -83,30 +90,39 @@ function indexedDbFixture(kind) {
           return tx;
         } };
         request.onsuccess?.();
-      });
+      };
+      if (kind === "late-open-answer" && name === "tempo-study-answer-journal" && openArmed && hold) {
+        hold = false; heldCount++; releases.push(finishOpen); held.resolve();
+      } else queueMicrotask(finishOpen);
       return request;
     },
   };
-  return { indexedDB, held: held.promise, release: () => release?.(), aborts: () => aborts,
-    pending: () => [...index(kind === "answer" ? "tempo-study-answer-journal" : "tempo-puzzle-command-journal", "pending").values()].map(row => row.value),
-    seed: (key,value) => index(kind === "answer" ? "tempo-study-answer-journal" : "tempo-puzzle-command-journal", "pending").set(JSON.stringify(key),{key,value}),
+  return { indexedDB, held: held.promise, isHeld: () => heldCount > 0, heldCount: () => heldCount, pauseNext: () => { hold = true; }, armOpen: () => { openArmed = true; }, release: (number = 1) => releases[number - 1]?.(), fail: () => fail?.(), aborts: () => aborts,
+    pending: () => [...index(kind !== "puzzle" ? "tempo-study-answer-journal" : "tempo-puzzle-command-journal", "pending").values()].map(row => row.value),
+    seed: (key,value) => index(kind !== "puzzle" ? "tempo-study-answer-journal" : "tempo-puzzle-command-journal", "pending").set(JSON.stringify(key),{key,value}),
     IDBKeyRange: { bound: (first,last,openFirst,openLast) => ({first,last,openFirst,openLast}) } };
 }
 
-for (const kind of ["answer", "puzzle"]) for (const mode of ["cover", "peer"]) test(`mounted Study ${mode === "cover" ? "cancels and resumes" : "preserves a peer decision during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
+for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({ stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: dir }, bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true });
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   t.after(installBoardGeometry(window));
-  const fixture = indexedDbFixture(kind);
-  if (mode === "peer") {
+  const fixture = indexedDbFixture(mode === "read-fence" ? "read-answer" : mode === "late-open" ? "late-open-answer" : kind);
+  if (mode === "peer" || mode === "read-fence") {
     if (kind === "answer") fixture.seed(["A",18,"d2d4"], {version:1,dataset:"A",attempt:18,action:{kind:"play",move:"d2d4"}});
     else fixture.seed(["study","A","move",7,0,"d2d4"], {kind:"move",intent:{dataset:"A",play:7,step:0,played:"d2d4"}});
   }
-  const local = new Map(kind === "answer" ? [["tempo.pending-answer.v2", JSON.stringify({ dataset: "A", attempt: 18, played: "e2e4" })]] : []);
+  const local = new Map(kind === "answer" && mode !== "read-fence" ? [["tempo.pending-answer.v2", JSON.stringify({ dataset: "A", attempt: 18, played: "e2e4" })]] : []);
   const session = new Map(kind === "puzzle" ? [["tempo.lichess.v1.study", JSON.stringify({kind:"move", intent:{dataset:"A",play:7,step:0,played:"e2e4"}})]] : []);
-  const storage = map => ({ getItem: key => map.get(key) ?? null, setItem: (key,value) => map.set(key,value), removeItem: key => map.delete(key) });
+  let legacyReads = 0;
+  const storage = map => ({ getItem: key => {
+    if (mode === "late-open" && map === local && key === "tempo.pending-answer.v2" && ++legacyReads === 2) fixture.armOpen();
+    return map.get(key) ?? null;
+  }, setItem: (key,value) => map.set(key,value), removeItem: key => map.delete(key) });
   const globals = { window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback,0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }), ResizeObserver: class { observe() {} disconnect() {} },
@@ -118,7 +134,7 @@ for (const kind of ["answer", "puzzle"]) for (const mode of ["cover", "peer"]) t
   const { Study, Notifications } = module.exports;
   const root = createRoot(document.querySelector("main"));
   const game = new Chess();
-  const card = { dataset:"A", attempt:19, kind:"tactic", activity_mode:"single_answer", color:"white", fen:game.fen(), legal:["e2e4"], result:null };
+  const card = { dataset:"A", attempt:19, kind:"tactic", activity_mode:"single_answer", color:"white", fen:game.fen(), legal:["e2e4"], result:mode === "note" ? {rating:"Again",display_move:"e2e4",answers:["e2e4"]} : null };
   const commands=[];
   t.mock.method(globalThis,"fetch",async (path,options) => {
     const url = new URL(path,"http://tempo.test");
@@ -126,6 +142,8 @@ for (const kind of ["answer", "puzzle"]) for (const mode of ["cover", "peer"]) t
     if (url.pathname === "/api/context") return Response.json({dataset:"A"});
     if (url.pathname === "/api/study/counts") return Response.json({code:"view_unavailable"},{status:503});
     if (url.pathname === "/api/study/opening-corrections") return Response.json({state:"unavailable"});
+    if (url.pathname === "/api/study/notes/19/address") return Response.json({game:"g",ply:0});
+    if (url.pathname === "/api/study/notes/19") return Response.json({game:"g",ply:0,revision:0,text:""});
     if (["/api/study/answer", "/api/study/puzzle-move"].includes(url.pathname)) { commands.push(JSON.parse(options.body)); return Response.json({error:"retry"},{status:503}); }
     return Response.json(null);
   });
@@ -134,10 +152,50 @@ for (const kind of ["answer", "puzzle"]) for (const mode of ["cover", "peer"]) t
   const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
   try {
     await act(async () => render(false));
-    await act(async () => { await Promise.race([fixture.held,delay(3000).then(() => {throw new Error("migration was not held");})]); });
-    if (mode === "cover") {
+    for (let poll = 0; poll < 60 && !fixture.isHeld(); poll++) {
+      await act(async () => { await delay(30); });
+      if (!fixture.isHeld()) await act(async () => window.dispatchEvent(new window.Event("focus")));
+    }
+    assert.ok(fixture.isHeld(), "migration was not held");
+    if (mode === "note") {
+      const noteButton = () => [...document.querySelectorAll("button")].find(button => button.textContent === "Add note");
+      for (let poll = 0; poll < 60 && !noteButton(); poll++) await act(async () => { await delay(20); });
+      assert.ok(noteButton(), "settled tactic exposes its note");
+      await act(async () => noteButton().click());
+      assert.ok(document.querySelector('dialog[aria-label="Position note"]'), "note is open");
+      assert.equal(fixture.aborts(), 1, "opening the note cancels in-flight recovery");
+      fixture.release();
+      await act(async () => { await delay(30); });
+      assert.deepEqual(commands, []);
+      const close = [...document.querySelectorAll('dialog button')].find(button => button.textContent === "Close");
+      assert.ok(close);
+      await act(async () => close.click());
+      await act(async () => { await delay(150); });
+      assert.deepEqual(commands,[{dataset:"A",attempt:18,played:"e2e4"}],"closing the note restarts retained recovery");
+      return;
+    }
+    if (mode === "read-fence") {
+      await act(async () => render(true));
+      await act(async () => render(false));
+      fixture.pauseNext();
+      fixture.release(1);
+      for (let poll = 0; poll < 60 && fixture.heldCount() < 2; poll++) await act(async () => { await delay(30); });
+      assert.equal(fixture.heldCount(), 2, "fresh recovery pass performs its own read");
+      assert.deepEqual(commands, [], "obsolete read must not dispatch after the view returns");
+      fixture.release(2);
+      await act(async () => { await delay(100); });
+      assert.deepEqual(commands,[{dataset:"A",attempt:18,played:"d2d4"}],"fresh pass delivers retained decision");
+      return;
+    }
+    if (mode === "storage") {
+      await act(async () => { fixture.fail(); await delay(80); });
+      assert.match(document.body.textContent, /A saved Study command is still pending/, "storage abort must remain visible for retry");
+      assert.deepEqual(commands, [], "failed storage admission cannot send a command");
+      return;
+    }
+    if (mode === "cover" || mode === "late-open") {
       await act(async () => { render(true); await delay(20); });
-      assert.equal(fixture.aborts(),1,"cover aborts the journal transaction");
+      assert.equal(fixture.aborts(),mode === "late-open" ? 0 : 1,mode === "late-open" ? "database open has no transaction to abort" : "cover aborts the journal transaction");
       fixture.release();
       await act(async () => { await delay(30); });
       assert.deepEqual(fixture.pending(),[],"canceled import commits no pending intent");

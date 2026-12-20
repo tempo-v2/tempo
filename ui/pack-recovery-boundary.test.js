@@ -9,10 +9,10 @@ import { createRoot } from "react-dom/client";
 import { Chess } from "chess.js";
 import { installBoardGeometry } from "./board-fixture.js";
 
-function puzzleJournal(initial, holdFirstScan = false) {
+function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false) {
   const held = Promise.withResolvers();
   let release;
-  let hold = holdFirstScan;
+  let hold = holdFirstScan || holdFirstKey;
   const entries = new Map();
   for (const [key, command] of initial) entries.set(JSON.stringify(key), { key, command });
   function compare(left, right) {
@@ -33,7 +33,7 @@ function puzzleJournal(initial, holdFirstScan = false) {
         transaction() {
           const tx = { objectStore() { return store; } };
           let pending = 0;
-          function call(run, scan = false) {
+          function call(run, kind = "other") {
             const request = {};
             pending++;
             const finish = () => {
@@ -41,7 +41,7 @@ function puzzleJournal(initial, holdFirstScan = false) {
               request.onsuccess?.();
               if (--pending === 0) tx.oncomplete?.();
             };
-            if (scan && hold) { hold = false; release = finish; held.resolve(); }
+            if (hold && ((kind === "scan" && holdFirstScan) || (kind === "key" && holdFirstKey))) { hold = false; release = finish; held.resolve(); }
             else queueMicrotask(finish);
             return request;
           }
@@ -51,8 +51,8 @@ function puzzleJournal(initial, holdFirstScan = false) {
           }
           const store = {
             get: key => call(() => entries.get(JSON.stringify(key))?.command),
-            getKey: key => call(() => entries.has(JSON.stringify(key)) ? key : undefined),
-            getAll: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.command), true),
+            getKey: key => call(() => entries.has(JSON.stringify(key)) ? key : undefined, "key"),
+            getAll: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.command), "scan"),
             getAllKeys: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.key)),
             add: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
             put: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
@@ -195,6 +195,60 @@ test("puzzle recovery yields a bounded page without mutating caller selection or
     assert.equal(progress.length,8);
     assert.deepEqual(page,{},"the caller alone owns its cursor");
   } finally {
+    for(const [key,descriptor] of Object.entries(original)) descriptor?Object.defineProperty(globalThis,key,descriptor):delete globalThis[key];
+  }
+});
+
+test("mounted Pack rechecks a selected claim after an unrelated delivery waits", {timeout:10000}, async t => {
+  const dir=fileURLToPath(new URL(".",import.meta.url));
+  const {outputFiles:[bundle]}=await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
+  const {document,window}=parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia=()=>Object.assign(new window.EventTarget(),{matches:true});
+  t.after(installBoardGeometry(window));
+  const command={kind:"move",intent:{dataset:"A",play:9,step:0,played:"e2e4"}};
+  const journal=puzzleJournal([[['tactics','A','move',9,0,'e2e4'],command]],false,true);
+  const storage={getItem:()=>null,setItem(){},removeItem(){}};
+  const globals={window,document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,sessionStorage:storage,localStorage:storage,indexedDB:journal.indexedDB,IDBKeyRange:journal.IDBKeyRange,
+    requestAnimationFrame:callback=>setTimeout(callback,0),cancelAnimationFrame:clearTimeout,getComputedStyle:()=>({getPropertyValue:()=>""}),ResizeObserver:class{observe(){} disconnect(){}}};
+  const original=Object.fromEntries(Object.keys(globals).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const [key,value] of Object.entries(globals)) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+  const module={exports:{}};
+  new Function("require","module","exports",bundle.text)(createRequire(import.meta.url),module,module.exports);
+  const root=createRoot(document.querySelector("main"));
+  const board=new Chess();
+  const view={dataset:"A",mode:"practice",play:9,puzzle:"p9",color:"white",fen:board.fen(),legal:board.moves({verbose:true}).map(move=>move.lan),step:0,result:null,solution:null,last_move:null};
+  const posted=Promise.withResolvers(), response=Promise.withResolvers();
+  const posts=[];
+  t.mock.method(globalThis,"fetch",async (path,options)=>{
+    const url=new URL(path,"http://tempo.test");
+    if(url.pathname==="/api/context") return Response.json({dataset:"A"});
+    if(url.pathname==="/api/tactics/packs") return Response.json({dataset:"A",revision:"R",themes:[{key:"hangingPiece"}]});
+    if(url.pathname==="/api/tactics/packs/hangingPiece") return Response.json({revision:"R",packs:[]});
+    if(url.pathname==="/api/tactics/plays") return Response.json([{play:9,puzzle:"p9"}]);
+    if(url.pathname==="/api/tactics/plays/9") return Response.json(view);
+    if(url.pathname==="/api/tactics/plays/move") {posts.push(JSON.parse(options.body));posted.resolve();await response.promise;return Response.json({error:"selected failed"},{status:503});}
+    return Response.json(null);
+  });
+  const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const button=()=>[...document.querySelectorAll("button")].find(node=>node.textContent==="Resume p9");
+  try {
+    await act(async()=>root.render(createElement(module.exports.Notifications,null,createElement(module.exports.TacticPacks,{sounds:{play(){},cancel(){}}}))));
+    await Promise.race([journal.held,delay(2000).then(()=>{throw new Error("unrelated delivery did not reach held exact-key read");})]);
+    for(let poll=0;poll<60&&!button();poll++) await act(async()=>{await delay(20)});
+    assert.ok(button(),"in-progress selected play is available");
+    await act(async()=>button().click());
+    await Promise.race([posted.promise,delay(2000).then(()=>{throw new Error("selected delivery did not start");})]);
+    assert.deepEqual(posts,[command.intent]);
+    journal.release();
+    await act(async()=>{await delay(50)});
+    response.resolve();
+    await act(async()=>{await delay(100)});
+    const alerts=[...document.querySelectorAll('[role="alert"]')].filter(node=>node.textContent.includes("selected failed"));
+    assert.equal(alerts.length,1,"selected failure must not also be parked as unrelated recovery");
+    assert.equal(posts.length,1,"selected and unrelated lanes do not duplicate the command");
+  } finally {
+    journal.release(); response.resolve();
+    await act(async()=>root.unmount());
     for(const [key,descriptor] of Object.entries(original)) descriptor?Object.defineProperty(globalThis,key,descriptor):delete globalThis[key];
   }
 });

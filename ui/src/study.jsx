@@ -924,7 +924,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
 
   const recoverOtherCommands = useEffectEvent(async () => {
     const dataset = recoveryDataset;
-    const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
+    let admission;
+    const canDeliver = () => !admission?.signal.aborted && mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
       !waiting.current && !document.hidden && !covered.current;
     if (!dataset || !canDeliver()) return;
     if (recoveryPass.current) {
@@ -932,7 +933,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return;
     }
     recoveryPass.current = true;
-    const admission = new AbortController();
+    admission = new AbortController();
     recoveryAbort.current = admission;
     const cursors = recoveryCursors.current;
     const parked = cursors.parked ??= new Map();
@@ -962,9 +963,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         remaining[entry.kind] -= 1;
         visited += 1;
         try {
-          if (!(await entry.pending())) parked.delete(key);
-          else if (retry && canDeliver() && !entry.applies()) {
-            try { await entry.deliver(); }
+          const pending = await entry.pending();
+          if (!canDeliver()) { cursor.next = next; return visited - 1; }
+          if (!pending) parked.delete(key);
+          else if (retry && !entry.applies()) {
+            try { await entry.deliver(); if (canDeliver()) refreshStudySummaries(); }
             catch { /* Failed delivery stays parked for another deliberate retry. */ }
           }
         } catch (error) { failure ??= error; }
@@ -973,7 +976,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
     async function reconcileParked() {
       const cursor = cursors.reconciliation ??= { entries: parked.entries(), remaining: parked.size };
-      cursor.remaining -= await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+      const visited = await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+      if (canDeliver()) cursor.remaining -= visited;
     }
     const retryRequested = cursors.retryRequested;
     const reconcileFirst = cursors.reconcileFirst && !retryRequested;
@@ -1001,7 +1005,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             if (!inspected) remaining[kind] += 1;
           }
         } catch (error) {
-          if (error.name !== "AbortError") failure ??= error;
+          if (!admission.signal.aborted) failure ??= error;
           prepared = false;
         }
         try {
@@ -1019,14 +1023,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             if (parked.has(key)) continue;
             const replay = async () => {
               await deliver(entry);
-              if (mounted.current && recoveryBasis.current === dataset) refreshStudySummaries();
+              if (canDeliver()) refreshStudySummaries();
             };
             try { await replay(); }
             catch {
               parked.set(key, {
                 kind,
                 applies: () => applies(entry),
-                deliver: replay,
+                deliver: () => deliver(entry),
                 pending: () => pending(entry),
               });
               if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
@@ -1085,6 +1089,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     } finally {
       recoveryPass.current = false;
       if (recoveryAbort.current === admission) recoveryAbort.current = null;
+      if (admission.signal.aborted) {
+        if (retryRequested) cursors.retryRequested = true;
+        if (mounted.current && recoveryRequested.current) {
+          recoveryRequested.current = false;
+          queueMicrotask(() => { void recoverOtherCommands(); });
+        }
+        return;
+      }
       cursors.reconcileFirst = moreReconciliation && !reconcileFirst;
       if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
         // An interrupted or partial scan cannot acknowledge an earlier scan failure.
@@ -1114,8 +1126,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     };
   }, [recoveryDataset]);
   useEffect(() => {
-    if (!pending && !queuedNext && !overlayOpen) void recoverOtherCommands();
-  }, [recoveryDataset, pending, queuedNext, overlayOpen]);
+    if (!pending && !queuedNext && !studyCovered) void recoverOtherCommands();
+  }, [recoveryDataset, pending, queuedNext, studyCovered]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {

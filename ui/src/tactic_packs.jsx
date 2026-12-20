@@ -375,9 +375,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
       return displayed;
     }
-    async function deliverAuthorized(lane, command, onAccepted, signal) {
+    async function deliverAuthorized(lane, command, onAccepted, signal, eligible = () => true) {
       const dataset = command.intent.dataset;
-      const authorized = () => visible() && contextDataset.current === dataset;
+      const authorized = () => visible() && contextDataset.current === dataset && eligible();
       try { return await deliverPackRecovery(lane, command, onAccepted, signal, authorized); }
       catch (error) {
         if (error.code === "stale_dataset" && contextDataset.current === dataset) contextDataset.current = null;
@@ -435,7 +435,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           decision = skip?.(event.command, event.key) ? "skip" : "deliver";
         } else if (event.kind === "deliver") {
           try {
-            await deliverCommand(event.command, onAccepted);
+            await deliverCommand(event.command, onAccepted, event.key);
             decision = true;
           } catch (error) {
             onFailure?.(error, event.command);
@@ -718,7 +718,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             if (command) parkedPackCommands.set(packCommandKey(command), { error, number: ++packFailureNumber });
             scan.failure ??= error;
           },
-          deliverCommand: (command, onAccepted) => deliverAuthorized("unrelated", command, onAccepted, signal),
+          deliverCommand: (command, onAccepted, key) =>
+            deliverAuthorized("unrelated", command, onAccepted, signal, () => !skip(command, key)),
         });
         if (signal.aborted) return;
         if (scan.failure) setRecoveryIssue({ message: scan.failure.message, retry: retryRecovery });

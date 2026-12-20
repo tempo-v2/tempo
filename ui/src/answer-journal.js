@@ -33,7 +33,7 @@ async function journal(stores, mode, operation, signal) {
       db.close();
     }
   } catch (cause) {
-    if (cause?.name === "AbortError") throw cause;
+    if (signal?.aborted && cause?.name === "AbortError") throw cause;
     throw new Error("Study could not access its saved Answers. Retry.", { cause });
   }
 }
