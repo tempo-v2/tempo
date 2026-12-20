@@ -277,6 +277,11 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     const applicationCss = await readFile(new URL("./src/style.css", import.meta.url), "utf8");
     assert.doesNotMatch(applicationCss, /\.board-display\s+[^,{]+|\.cg-[\w-]+|\b(?:cg-board|cg-container|cg-helper|cg-auto-pieces)\b|\.tempo-(?:coordinates|theme|pieces)-[\w-]+/,
       "the mounted consumer does not style the Board's private descendants");
+    const renderedLine = document.querySelector(".cg-shapes line");
+    const outlineReference = renderedLine?.getAttribute("filter");
+    assert.match(outlineReference ?? "", /^url\(#tempo-arrow-outline-\d+-above\)$/, "the actual Board outlines the rendered arrow");
+    const outlineId = outlineReference.slice(5, -1);
+    assert.equal(document.getElementById(outlineId)?.querySelector("feMorphology")?.getAttribute("radius"), ".02");
     const stockfish = arrows();
     assert.equal(stockfish.length, 3);
     await act(async () => {

@@ -14,8 +14,53 @@ test("mounted board styling stays inside the Board owner", async () => {
     stdin: { contents: '@import "@tempo-v2/core-components/styles.css";', resolveDir: new URL(".", import.meta.url).pathname, loader: "css" },
     bundle: true, write: false, loader: { ".svg": "dataurl" },
   });
-  assert.match(css.text, /\.tempo-board \.cg-shapes g line\s*\{[^}]*filter:\s*drop-shadow/s,
-    "the consumed Core stylesheet owns the arrow outline");
   assert.match(css.text, /\.tempo-board \.tempo-coordinates-inset coords/,
     "the consumed Core stylesheet owns edge-coordinate styling");
+});
+
+test("packaged boards own separate arrow filters across orientations and layers", async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import("linkedom"), import("react"), import("react-dom/client"), import("@tempo-v2/core-components"), import("./board-fixture.js"),
+  ]);
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector("main"));
+  const render = orientation => React.act(async () => {
+    const props = { fen: "start", turn: "white", check: false, mode: "legal", positionIdentity: "test", positionRevision: 0,
+      shapes: [{ orig: "a1", dest: "h8", brush: "green" }] };
+    root.render(React.createElement("div", null,
+      React.createElement(Board, { ...props, orientation }),
+      React.createElement(Board, { ...props, orientation: "black", shapes: [{ orig: "a2", dest: "a4", brush: "blue", below: true }] })));
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+  try {
+    await render("white");
+    await React.act(() => new Promise(resolve => setTimeout(resolve, 40)));
+    const boards = () => [...document.querySelectorAll(".tempo-board")];
+    const filter = (board, layer) => board.querySelector(`${layer} line`)?.getAttribute("filter");
+    const above = filter(boards()[0], ".cg-shapes");
+    const below = filter(boards()[1], ".cg-shapes-below");
+    assert.match(above ?? "", /^url\(#tempo-arrow-outline-\d+-above\)$/);
+    assert.match(below ?? "", /^url\(#tempo-arrow-outline-\d+-below\)$/);
+    assert.notEqual(above, below, "boards and layers have independent SVG filter ids");
+    assert.ok(document.getElementById(above.slice(5, -1)));
+    assert.ok(document.getElementById(below.slice(5, -1)));
+    await render("black");
+    await React.act(() => new Promise(resolve => setTimeout(resolve, 40)));
+    assert.equal(filter(boards()[0], ".cg-shapes"), above, "flipping keeps the filter connected");
+    assert.ok(document.getElementById(above.slice(5, -1)), "the flipped board owns its filter");
+    assert.equal(filter(boards()[1], ".cg-shapes-below"), below, "another board remains independent");
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
 });
