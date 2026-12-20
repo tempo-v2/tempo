@@ -674,3 +674,143 @@ test('window blur abandons a held drawing', async () => {
     }
   }
 });
+
+for (const scenario of ['legal', 'rejected', 'drawing']) test(`touch release uses final changedTouch for ${scenario} endpoint`, async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const accepted = [], rejected = [], drawings = [];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  const touch = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: 7, target }, ending = type === 'touchend';
+    Object.assign(event, { isTrusted: true, shiftKey: scenario === 'drawing',
+      touches: ending ? [] : [point], targetTouches: ending ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: scenario, positionRevision: 1,
+      destinations: new Map([['e2', scenario === 'rejected' ? ['e3'] : ['e3', 'e4']]]),
+      drawingEnabled: true, drawnShapes: [], onDrawingChange: event => drawings.push(event),
+      onMove: event => accepted.push(event), onRejectedMove: event => rejected.push(event) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { touch(surface, 'touchstart', 225, 325); touch(surface, 'touchmove', 225, 275); await frame();
+      touch(surface, 'touchend', 225, 225); await frame(); });
+    if (scenario === 'legal') {
+      assert.deepEqual(accepted, [{ from: 'e2', to: 'e4', positionIdentity: 'legal', positionRevision: 1 }]);
+      assert.deepEqual(rejected, []);
+    } else if (scenario === 'rejected') {
+      assert.deepEqual(accepted, [], 'last move position cannot submit a stale legal move');
+      assert.deepEqual(rejected, [{ from: 'e2', to: 'e4', positionIdentity: 'rejected', positionRevision: 1 }]);
+    } else {
+      assert.equal(drawings.length, 1);
+      assert.equal(drawings[0].shapes[0].orig, 'e2');
+      assert.equal(drawings[0].shapes[0].dest, 'e4', 'drawing uses the final touch position');
+    }
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('stopped mouseup propagation cannot leave a piece drag armed', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  // LinkeDOM has no capture phase. Model document capture before target dispatch.
+  const captures = new Set(), add = document.addEventListener.bind(document), remove = document.removeEventListener.bind(document);
+  document.addEventListener = (type, listener, options) => { if (type === 'mouseup' && options === true) captures.add(listener); else add(type, listener, options); };
+  document.removeEventListener = (type, listener, options) => { if (type === 'mouseup' && options === true) captures.delete(listener); else remove(type, listener, options); };
+  const root = createRoot(document.querySelector('main')), ref = React.createRef(), accepted = [];
+  const mouse = (target, type, x, y, buttons) => { const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons });
+    if (type === 'mouseup') { event.target = target; for (const listener of captures) listener(event); }
+    target.dispatchEvent(event); };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'stop', positionRevision: 1,
+      destinations: new Map([['e2', ['e4']]]), onMove: event => accepted.push(event) })));
+    const surface = document.querySelector('cg-board');
+    const stop = event => event.stopPropagation();
+    await React.act(async () => { mouse(surface, 'mousedown', 225, 325, 1); mouse(surface, 'mousemove', 225, 275, 1); await frame(); });
+    assert.equal(ref.current.readInputSnapshot()?.started, true);
+    surface.addEventListener('mouseup', stop);
+    await React.act(async () => { mouse(surface, 'mouseup', 225, 275, 0); await frame(); });
+    surface.removeEventListener('mouseup', stop);
+    assert.equal(ref.current.readInputSnapshot(), null, 'capture completes a release even when target stops propagation');
+    await React.act(async () => { mouse(surface, 'mousemove', 225, 225, 0); mouse(surface, 'mousedown', 225, 225, 1);
+      mouse(surface, 'mouseup', 225, 225, 0); await frame(); });
+    assert.deepEqual(accepted, [], 'later hover and click cannot complete an old drag');
+  } finally {
+    await React.act(async () => root.unmount());
+    document.addEventListener = add; document.removeEventListener = remove;
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('stopped mouseup propagation cannot orphan a drawing', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  // LinkeDOM has no capture phase. Model document capture before target dispatch.
+  const captures = new Set(), add = document.addEventListener.bind(document), remove = document.removeEventListener.bind(document);
+  document.addEventListener = (type, listener, options) => { if (type === 'mouseup' && options === true) captures.add(listener); else add(type, listener, options); };
+  document.removeEventListener = (type, listener, options) => { if (type === 'mouseup' && options === true) captures.delete(listener); else remove(type, listener, options); };
+  const root = createRoot(document.querySelector('main')), drawings = [];
+  const mouse = (target, type, x, y, buttons, shiftKey = false) => { const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons, shiftKey });
+    if (type === 'mouseup') { event.target = target; for (const listener of captures) listener(event); }
+    target.dispatchEvent(event); };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'draw-stop', positionRevision: 1,
+      drawingEnabled: true, drawnShapes: [], onDrawingChange: event => drawings.push(event) })));
+    const surface = document.querySelector('cg-board'), stop = event => event.stopPropagation();
+    await React.act(async () => { mouse(surface, 'mousedown', 225, 325, 1, true); mouse(surface, 'mousemove', 225, 275, 1, true); await frame(); });
+    surface.addEventListener('mouseup', stop);
+    await React.act(async () => { mouse(surface, 'mouseup', 225, 275, 0, true); await frame(); });
+    surface.removeEventListener('mouseup', stop);
+    assert.equal(drawings.length, 1, 'drawing completes at the matched release despite propagation being stopped');
+    assert.equal(drawings[0].shapes[0].dest, 'e3');
+    await React.act(async () => { mouse(surface, 'mousemove', 225, 225, 0); mouse(surface, 'mouseup', 225, 225, 0); await frame(); });
+    assert.equal(drawings.length, 1, 'later mouseup cannot complete the drawing again');
+  } finally {
+    await React.act(async () => root.unmount());
+    document.addEventListener = add; document.removeEventListener = remove;
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
