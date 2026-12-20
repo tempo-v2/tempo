@@ -12,7 +12,7 @@ test("mounted board styling stays inside the Board owner", async () => {
     .flatMap(match => match[1].split(",")).map(selector => selector.trim());
   for (const selector of selectors) {
     assert.doesNotMatch(selector,
-      /\.cg-[\w-]+|\b(?:cg-board|cg-container|cg-helper|cg-auto-pieces)\b|\.tempo-(?:coordinates|theme|pieces)-[\w-]+|(?:^|[\s>+~,(])coords?(?=$|[\s.#:[>+~,)])/,
+      /\.cg-[\w-]+|\b(?:cg-board|cg-container|cg-helper|cg-auto-pieces)\b|\.tempo-board-[\w-]+|\.tempo-(?:coordinates|theme|pieces)-[\w-]+|(?:^|[\s>+~,(])coords?(?=$|[\s.#:[>+~,)])/,
       `application selector must not access Board renderer internals: ${selector}`);
     // The application may style the Board root itself, including simple
     // interaction states, but may not select any descendant of that root.
