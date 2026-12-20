@@ -293,7 +293,7 @@ test('stale touch release cannot complete a later mouse gesture', async () => {
   }
 });
 
-test('co-mounted boards route touch releases to their own held inputs', async () => {
+test('co-mounted boards route mouse and touch to their own held inputs', async () => {
   const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
     import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
   ]);
@@ -312,6 +312,11 @@ test('co-mounted boards route touch releases to their own held inputs', async ()
     Object.assign(event, { isTrusted: true, touches: end ? [] : [point], targetTouches: end ? [] : [point], changedTouches: [point] });
     target.dispatchEvent(event);
   };
+  const mouse = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons: type === 'mouseup' ? 0 : 1 });
+    target.dispatchEvent(event);
+  };
   const frame = () => new Promise(resolve => setTimeout(resolve, 30));
   try {
     await React.act(async () => root.render(React.createElement('div', null, refs.map((ref, index) =>
@@ -319,16 +324,16 @@ test('co-mounted boards route touch releases to their own held inputs', async ()
         positionIdentity: `board-${index}`, positionRevision: 0, destinations: new Map([['e2', ['e4']]]), onMove: move => moves[index].push(move) })) )));
     const surfaces = [...document.querySelectorAll('cg-board')];
     await React.act(async () => {
-      touch(surfaces[0], 'touchstart', 225, 325, 17); touch(surfaces[1], 'touchstart', 225, 325, 18);
-      touch(surfaces[0], 'touchmove', 225, 225, 17); touch(surfaces[1], 'touchmove', 225, 225, 18); await frame();
+      touch(surfaces[0], 'touchstart', 225, 325, 17); mouse(surfaces[1], 'mousedown', 225, 325);
+      touch(surfaces[0], 'touchmove', 225, 225, 17); mouse(surfaces[1], 'mousemove', 225, 225); await frame();
     });
     assert.equal(refs[0].current.readInputSnapshot()?.started, true);
     assert.equal(refs[1].current.readInputSnapshot()?.started, true);
     await React.act(async () => { touch(surfaces[0], 'touchend', 225, 225, 17); await frame(); });
     assert.equal(moves[0].length, 1);
     assert.equal(moves[1].length, 0);
-    assert.equal(refs[1].current.readInputSnapshot()?.started, true, 'other board keeps its own active touch');
-    await React.act(async () => { touch(surfaces[1], 'touchend', 225, 225, 18); await frame(); });
+    assert.equal(refs[1].current.readInputSnapshot()?.started, true, 'other board keeps its own active mouse drag');
+    await React.act(async () => { mouse(surfaces[1], 'mouseup', 225, 225); await frame(); });
     assert.equal(moves[1].length, 1);
   } finally {
     await React.act(async () => root.unmount());
@@ -475,6 +480,192 @@ test('unrelated touch cannot steer the active touch gesture', async () => {
     assert.deepEqual(moves, []);
     await React.act(async () => { touch(surface, 'touchend', 225, 225, 17); await frame(); });
     assert.deepEqual(moves, [{ from: 'e2', to: 'e4', positionIdentity: 'gesture', positionRevision: 0 }], 'matching touch release succeeds');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+for (const interruption of ['other mouse button', 'touch']) test(`ignored ${interruption} cannot break a held right-button drawing`, async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main')), changes = [];
+  const mouse = (target, type, x, y, button, buttons) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons });
+    target.dispatchEvent(event);
+  };
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'draw', positionRevision: 0, readOnly: true, drawingEnabled: true,
+      drawingWhileLocked: true, lockedDrawingBrush: 'blue', drawnShapes: [], onDrawingChange: change => changes.push(change) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { mouse(surface, 'mousedown', 225, 325, 2, 2); mouse(surface, 'mousemove', 225, 225, 0, 2); await frame(); });
+    await React.act(async () => {
+      if (interruption === 'other mouse button') {
+        mouse(surface, 'mousedown', 225, 225, 0, 3); mouse(surface, 'mouseup', 225, 225, 0, 2);
+      } else {
+        const p = { clientX: 225, clientY: 225, identifier: 18, target: surface };
+        for (const type of ['touchstart', 'touchend']) {
+          const event = new window.Event(type, { bubbles: true, cancelable: true });
+          Object.assign(event, { isTrusted: true, touches: type === 'touchend' ? [] : [p],
+            targetTouches: type === 'touchend' ? [] : [p], changedTouches: [p] });
+          surface.dispatchEvent(event);
+        }
+      }
+      await frame();
+    });
+    assert.deepEqual(changes, [], 'an ignored start or unrelated release cannot commit the held drawing');
+    await React.act(async () => { mouse(surface, 'mouseup', 225, 225, 2, 0); await frame(); });
+    assert.equal(changes.length, 1, 'the initiating right button still completes the drawing');
+    assert.equal(changes[0].shapes[0].brush, 'blue');
+    assert.equal(changes[0].shapes[0].orig, 'e2');
+    assert.equal(changes[0].shapes[0].dest, 'e4');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('realistic overlapping touches cancel ambiguity without accepting a stale move', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main')), refs = [React.createRef(), React.createRef()], moves = [[], []];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  const emit = (target, type, changed, touches, targetTouches) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, changedTouches: changed, touches, targetTouches });
+    target.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement('div', null, refs.map((ref, index) =>
+      React.createElement(Board, { key: index, ref, fen: 'start', orientation: 'white', turn: 'white', check: false, mode: 'legal',
+        positionIdentity: `board-${index}`, positionRevision: 0, destinations: new Map([['e2', ['e3', 'e4']]]), onMove: move => moves[index].push(move) })) )));
+    const surfaces = [...document.querySelectorAll('cg-board')];
+    const a = { clientX: 225, clientY: 325, identifier: 17, target: surfaces[0] };
+    const b = { clientX: 225, clientY: 325, identifier: 18, target: surfaces[1] };
+    await React.act(async () => { emit(surfaces[0], 'touchstart', [a], [a], [a]); a.clientY = 275;
+      emit(surfaces[0], 'touchmove', [a], [a], [a]); await frame(); });
+    assert.equal(refs[0].current.readInputSnapshot()?.started, true);
+    await React.act(async () => {
+      emit(surfaces[1], 'touchstart', [b], [a, b], [b]);
+      a.clientY = 225; emit(surfaces[0], 'touchmove', [a], [a, b], [a]); await frame();
+      emit(surfaces[0], 'touchend', [a], [b], []); await frame();
+      emit(surfaces[1], 'touchend', [b], [], []); await frame();
+    });
+    assert.deepEqual(moves, [[], []], 'ambiguous overlapping touches cannot submit stale moves');
+    assert.equal(refs[0].current.readInputSnapshot(), null);
+    assert.equal(refs[1].current.readInputSnapshot(), null);
+    const fresh = { clientX: 225, clientY: 325, identifier: 19, target: surfaces[1] };
+    await React.act(async () => { emit(surfaces[1], 'touchstart', [fresh], [fresh], [fresh]); fresh.clientY = 225;
+      emit(surfaces[1], 'touchmove', [fresh], [fresh], [fresh]); await frame();
+      emit(surfaces[1], 'touchend', [fresh], [], []); await frame(); });
+    assert.equal(moves[1].length, 1, 'a fresh single-touch gesture works after cancellation');
+    assert.equal(moves[1][0].to, 'e4');
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('window blur abandons held input before another board is used', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const blurListeners = new Set();
+  const add = window.addEventListener.bind(window), remove = window.removeEventListener.bind(window);
+  window.addEventListener = (type, listener, options) => { if (type === 'blur') blurListeners.add(listener); return add(type, listener, options); };
+  window.removeEventListener = (type, listener, options) => { if (type === 'blur') blurListeners.delete(listener); return remove(type, listener, options); };
+  const root = createRoot(document.querySelector('main')), refs = [React.createRef(), React.createRef()], moves = [[], []];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  const mouse = (target, type, x, y, button = 0, buttons = type === 'mouseup' ? 0 : 1) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons });
+    target.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement('div', null, refs.map((ref, index) =>
+      React.createElement(Board, { key: index, ref, fen: 'start', orientation: 'white', turn: 'white', check: false, mode: 'legal',
+        positionIdentity: `blur-${index}`, positionRevision: 0, destinations: new Map([['e2', ['e4']]]), onMove: move => moves[index].push(move) })) )));
+    const surfaces = [...document.querySelectorAll('cg-board')];
+    await React.act(async () => { mouse(surfaces[0], 'mousedown', 225, 325); mouse(surfaces[0], 'mousemove', 225, 225); await frame(); });
+    assert.equal(refs[0].current.readInputSnapshot()?.started, true);
+    await React.act(async () => { window.dispatchEvent(new window.Event('blur')); await frame(); });
+    assert.equal(refs[0].current.readInputSnapshot(), null, 'blur cancels the held piece');
+    await React.act(async () => { mouse(surfaces[1], 'mousedown', 225, 325); mouse(surfaces[1], 'mousemove', 225, 225); await frame();
+      mouse(surfaces[1], 'mouseup', 225, 225); await frame(); });
+    assert.equal(moves[0].length, 0, 'the stale board cannot accept the later release');
+    assert.equal(moves[1].length, 1, 'the newly focused board works normally');
+    assert.equal(blurListeners.size, 2, 'each Board owns one blur listener');
+  } finally {
+    await React.act(async () => root.unmount());
+    assert.equal(blurListeners.size, 0, 'unmount removes both blur listeners');
+    window.addEventListener = add; window.removeEventListener = remove;
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
+test('window blur abandons a held drawing', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main')), changes = [];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  const mouse = (target, type, x, y, button, buttons) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons }); target.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: 'draw', positionRevision: 0, readOnly: true, drawingEnabled: true,
+      drawingWhileLocked: true, lockedDrawingBrush: 'blue', drawnShapes: [], onDrawingChange: change => changes.push(change) })));
+    const surface = document.querySelector('cg-board');
+    await React.act(async () => { mouse(surface, 'mousedown', 225, 325, 2, 2); mouse(surface, 'mousemove', 225, 225, 0, 2); await frame();
+      window.dispatchEvent(new window.Event('blur')); mouse(surface, 'mouseup', 225, 225, 2, 0); await frame(); });
+    assert.deepEqual(changes, [], 'blurred drawing cannot be committed by a later release');
   } finally {
     await React.act(async () => root.unmount());
     restoreGeometry();
