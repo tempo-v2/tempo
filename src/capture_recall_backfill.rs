@@ -31,9 +31,12 @@ fn defer(db: &Connection, card: &str, active: bool) -> Result<()> {
 
 /// Inspect one address only. Failed or currently unavailable publications are
 /// retained for retry; a successful intake does not touch the prior schedule.
-fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_recall::Obligation>, Option<(String, String, i64)>)> {
+fn admit(db: &Connection, card: &str, required_intake: bool) -> Result<(bool, Option<crate::capture_recall::Obligation>, Option<(String, String, i64)>)> {
+    if !required_intake && db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_card WHERE card=?1)", [card], |r| r.get::<_,bool>(0))? {
+        return Ok((false, None, None));
+    }
     if !crate::catalog::study_available(db, card)? {
-        defer(db, card, false)?;
+        db.execute("DELETE FROM capture_recall_backfill_pending WHERE card=?1", [card])?;
         return Ok((false, None, None));
     }
     let Some(version) = crate::full_line_store::published_version(db, card)? else {
@@ -77,23 +80,35 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
         "SELECT cursor,scan_done,next_lane FROM capture_recall_backfill_state WHERE singleton=1", [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let required: Vec<(i64, String)> = if next_lane == 0 {
-        let mut query = db.prepare_cached("SELECT attempt,card FROM capture_recall_required_intake ORDER BY attempt LIMIT ?1")?;
-        let rows = query.query_map([PAGE as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let required: Vec<(i64, String, Option<String>, Option<i64>, Option<u8>, Option<i64>)> = if next_lane == 0 {
+        let mut query = db.prepare_cached("SELECT attempt,card,version,basis,required,generation FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant=0 ORDER BY attempt LIMIT ?1")?;
+        let rows = query.query_map([PAGE as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)))?;
         rows.collect::<rusqlite::Result<_>>()?
     } else { Vec::new() };
     if !required.is_empty() {
         let mut covered = Vec::new();
         let mut confirmed = Vec::new();
         let mut deferred = 0;
-        for (attempt, card) in &required {
-            let (settled, obligation, prior_confirmation) = admit(db, card)?;
+        for (attempt, card, version, basis, spacing, generation) in &required {
+            let (settled, obligation, prior_confirmation) = if let (Some(version), Some(basis), Some(spacing), Some(generation)) = (version, basis, spacing, generation) {
+                let current = crate::capture_recall::get(db, card)?;
+                if *generation == 0 && current.is_none() && !crate::capture_recall::confirmed(db, card, version)? {
+                    if let Some(target) = crate::catalog::verified_tactic_target(db, card, version)? {
+                        crate::capture_recall::create_confirmation_verified(db, &target, *basis, *spacing)?;
+                        (true, crate::capture_recall::get(db, card)?, None)
+                    } else { (false, None, None) }
+                } else { (true, current, None) }
+            } else { admit(db, card, true)? };
             if !settled { deferred += 1; }
             if let Some(obligation) = obligation { covered.push(obligation); }
             if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
-            db.execute("DELETE FROM capture_recall_required_intake WHERE attempt=?1 AND card=?2", (attempt, card))?;
+            if !settled && version.is_some() {
+                if crate::catalog::study_available(db, card)? { defer(db, card, true)?; }
+                db.execute("UPDATE capture_recall_required_intake SET dormant=1 WHERE attempt=?1", [attempt])?;
+            }
+            if settled || version.is_none() { db.execute("DELETE FROM capture_recall_required_intake WHERE attempt=?1 AND card=?2", (attempt, card))?; }
         }
-        db.execute("UPDATE capture_recall_backfill_state SET next_lane=1 WHERE singleton=1", [])?;
+        db.execute("UPDATE capture_recall_backfill_state SET next_lane=1 WHERE singleton=1 AND EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant=0 LIMIT 1)", [])?;
         return Ok(Turn { examined: required.len(), scan_done, deferred, covered, confirmed });
     }
     let publications: Vec<String> = if next_lane != 2 {
@@ -106,11 +121,13 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
         let mut confirmed = Vec::new();
         let mut deferred = 0;
         for card in &publications {
-            let (settled, obligation, prior_confirmation) = admit(db, card)?;
+            if crate::catalog::study_available(db, card)? { db.execute("UPDATE capture_recall_required_intake SET dormant=0 WHERE card=?1 AND dormant=1", [card])?; }
+            let (settled, obligation, prior_confirmation) = admit(db, card, false)?;
             if !settled { deferred += 1; }
             if let Some(obligation) = obligation { covered.push(obligation); }
             if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
-            db.execute("DELETE FROM capture_recall_publication_intake WHERE card=?1", [card])?;
+            let blocked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_card WHERE card=?1)", [card], |r| r.get(0))?;
+            if !blocked { db.execute("DELETE FROM capture_recall_publication_intake WHERE card=?1", [card])?; }
         }
         db.execute("UPDATE capture_recall_backfill_state SET next_lane=2 WHERE singleton=1", [])?;
         return Ok(Turn { examined: publications.len(), scan_done, deferred, covered, confirmed });
@@ -125,7 +142,7 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
     } else {
         let mut q = db.prepare_cached(
             "SELECT card FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_retry
-             ORDER BY retry,card LIMIT ?1",
+             WHERE reason='active_unresolved' ORDER BY retry,card LIMIT ?1",
         )?;
         let rows = q.query_map([PAGE as i64], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -134,7 +151,7 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
     let mut covered = Vec::new();
     let mut confirmed = Vec::new();
     for card in &cards {
-        let (settled, obligation, prior_confirmation) = admit(db, card)?;
+        let (settled, obligation, prior_confirmation) = admit(db, card, false)?;
         if !settled { deferred += 1; }
         if let Some(obligation) = obligation { covered.push(obligation); }
         if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
@@ -146,7 +163,9 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
     if done && !scan_done {
         db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
     }
-    db.execute("UPDATE capture_recall_backfill_state SET next_lane=0 WHERE singleton=1", [])?;
+    if next_lane != 0 {
+        db.execute("UPDATE capture_recall_backfill_state SET next_lane=0 WHERE singleton=1", [])?;
+    }
     Ok(Turn { examined: cards.len(), scan_done: done, deferred, covered, confirmed })
 }
 

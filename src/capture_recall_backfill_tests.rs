@@ -58,14 +58,19 @@ fn backfill_pages_preserve_history_and_defer_unavailable_addresses() -> Result<(
     publish(&db,"c")?;
     let tx = db.transaction()?;
     let retry = capture_recall_backfill::turn(&tx)?;
-    assert_eq!((retry.examined,retry.deferred),(2,1));
+    assert_eq!((retry.examined,retry.deferred),(1,0));
     assert!(retry.covered.iter().any(|item| item.card=="c"));
     tx.commit()?;
     assert_eq!(capture_recall::get(&db,"c")?.unwrap().phase, Phase::Introduction);
+    let before_idle = db.total_changes();
+    let idle = capture_recall_backfill::turn(&db)?;
+    assert_eq!(idle.examined, 0);
+    assert_eq!(db.total_changes(), before_idle);
     let tx = db.transaction()?;
-    let retry_again = capture_recall_backfill::turn(&tx)?;
-    assert_eq!((retry_again.examined,retry_again.deferred),(1,1));
+    assert_eq!(crate::publication_composition::restore_card(&tx, "d")?, 1);
     tx.commit()?;
+    let resumed = capture_recall_backfill::turn(&db)?;
+    assert!(resumed.covered.iter().any(|item| item.card == "d"));
     Ok(())
 }
 
@@ -166,5 +171,43 @@ fn intake_lanes_rotate_with_continuous_addressed_work() -> Result<()> {
     assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 8);
     assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_publication_intake", [], |r| r.get::<_,i64>(0))?, 8);
     assert!(!db.query_row("SELECT cursor FROM capture_recall_backfill_state WHERE singleton=1", [], |r| r.get::<_,String>(0))?.is_empty(), "historical scan cannot starve behind accepted commands");
+    Ok(())
+}
+
+#[test]
+fn solved_intent_sleeps_when_retired_and_resumes_on_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("dormant.sqlite3"))?;
+    card(&db, "x", true, true)?;
+    db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
+    capture_recall::require_solved_intake(&db, 123, "x", "v1", 0, 3)?;
+    capture_recall_backfill::turn(&db)?;
+    assert_eq!(capture_recall::intake_status(&db)?, capture_recall::IntakeStatus::Complete);
+    let before = db.total_changes();
+    capture_recall_backfill::turn(&db)?;
+    assert_eq!(db.total_changes(), before);
+    let tx = db.transaction()?;
+    assert_eq!(crate::publication_composition::restore_card(&tx, "x")?, 1);
+    tx.commit()?;
+    for _ in 0..3 { capture_recall_backfill::turn(&db)?; }
+    let work = capture_recall::get(&db, "x")?.unwrap();
+    assert_eq!(work.phase, Phase::Confirmation);
+    assert_eq!((work.after_completion, work.required), (0,3));
+    Ok(())
+}
+
+#[test]
+fn solved_intake_rejects_partial_or_out_of_range_facts_atomically() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::init(&tmp.path().join("intake-constraints.sqlite3"))?;
+    for sql in [
+        "INSERT INTO capture_recall_required_intake(attempt,card,version) VALUES(1,'x','v1')",
+        "INSERT INTO capture_recall_required_intake(attempt,card,version,basis,required,generation) VALUES(1,'x','v1',0,2,0)",
+        "INSERT INTO capture_recall_required_intake(attempt,card,version,basis,required,generation) VALUES(1,'x','v1',-1,3,0)",
+    ] { assert!(db.execute(sql, []).is_err()); }
+    assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 0);
+    capture_recall::require_solved_intake(&db, 1, "x", "v1", 0, 3)?;
+    assert!(capture_recall::require_solved_intake(&db, 1, "x", "v1", 0, 3).is_err());
+    assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 1);
     Ok(())
 }

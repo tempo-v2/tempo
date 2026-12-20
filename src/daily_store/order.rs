@@ -49,7 +49,7 @@ pub(super) struct PublishedOrder {
 }
 
 pub(super) fn published_order(db: &Connection, key: &str) -> Result<Option<PublishedOrder>> {
-    Ok(db
+    let mut result = db
         .query_row(
             "SELECT head,cursor<size OR EXISTS(
                  SELECT 1 FROM study_order_entry WHERE generation=head AND ordinal=-1
@@ -68,7 +68,18 @@ pub(super) fn published_order(db: &Connection, key: &str) -> Result<Option<Publi
                 })
             },
         )
-        .optional()?)
+        .optional()?;
+    if let Some(order) = &mut result {
+        let recall: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_order_entry WHERE generation=?1 AND ordinal=?2)",
+            (order.generation.0, RECALL_ORDINAL), |row| row.get(0),
+        )?;
+        if recall && super::focus::active_request(db,key)?.is_none() {
+            order.remaining = true;
+            order.empty = false;
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Debug)]

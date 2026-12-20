@@ -131,11 +131,17 @@ fn captured_introduction_requires_spaced_recall_through_both_consumers() -> Resu
 
 #[test]
 fn retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work() -> Result<()> {
-    for state in ["unscanned", "enrolled", "confirmed_then_new_miss"] {
+    for state in ["unscanned", "enrolled", "confirmed_then_new_miss", "newer_intro_after_acceptance"] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(format!("retained-{state}.sqlite3"));
         let mut db = Database::init(&path)?;
         let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for n in 0..16 {
+            let id = format!("retained-other-{n:02}");
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))", (&id,&fen))?;
+            db.execute("INSERT INTO learning VALUES(?1,2.5,3.5,?2,?3)", (&id,now-172800,now-86400))?;
+        }
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
         let dataset = crate::db::dataset(&db)?;
@@ -153,7 +159,7 @@ fn retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work() -> Re
         // A predecessor attempt has no issued Learning token.
         db.execute("DELETE FROM capture_recall_issued WHERE attempt=?1", [first.attempt])?;
         let initial = capture_recall::get(&db, &card)?.unwrap();
-        if state == "unscanned" {
+        if state == "unscanned" || state == "newer_intro_after_acceptance" {
             db.execute("DELETE FROM capture_recall WHERE card=?1", [&card])?;
         } else if state == "confirmed_then_new_miss" {
             let confirmed = capture_recall::begin_confirmation(&db, &initial, 0, 3)?.unwrap();
@@ -183,12 +189,41 @@ fn retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work() -> Re
         assert!(crate::db::prior_review(&db, &card)?.is_none(), "{state}: replay cannot schedule");
         assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake WHERE card=?1", [&card], |row| row.get::<_,i64>(0))?, 1);
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let newer_generation = if state == "newer_intro_after_acceptance" {
+            assert!(capture_recall::create_introduction(&db, &card, &initial.version)?);
+            Some(capture_recall::get(&db, &card)?.unwrap().generation)
+        } else { None };
         let tx = db.transaction()?;
         let recovered = crate::capture_recall_backfill::turn(&tx)?;
         assert_eq!(recovered.examined, 1, "required intake survives the completed scan");
         assert!(recovered.covered.iter().any(|value| value.card == card));
-        assert!(capture_recall::get(&tx, &card)?.is_some());
+        let work = capture_recall::get(&tx, &card)?.unwrap();
+        if state == "unscanned" {
+            assert_eq!(work.phase, capture_recall::Phase::Confirmation);
+            assert!((3..=15).contains(&work.required));
+            assert_eq!(work.after_completion, crate::opening_retry::completion_basis(&tx)?);
+        } else { assert_eq!(Some(work.generation), newer_generation.or(before)); }
+        crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&work), true)?;
         tx.commit()?;
+        if state == "unscanned" {
+            let mut previous = first.attempt;
+            for _ in 0..work.required {
+                daily_store::order::prepare_test(&mut db, now)?;
+                daily_store::order::prepare_test_sources(&mut db, now)?;
+                let next = review::next(&mut db, Next { after: Some(previous), dataset: Some(dataset.clone()) })?.context("other completion")?;
+                assert_ne!(study_store::test_attempt_card(&db, next.attempt)?, card);
+                review::answer(&mut db, AnswerIntentV1 { attempt:next.attempt, dataset:dataset.clone(), action:AnswerAction::Play("e2e4".into()) })?;
+                previous = next.attempt;
+            }
+            daily_store::order::prepare_test_sources(&mut db, now)?;
+            let next = review::next_requested(&mut db, (Next { after:Some(previous), dataset:Some(dataset.clone()) }, Some(queue_store::TacticSource::Captured)))?.context("retained spaced confirmation")?;
+            assert_eq!(study_store::test_attempt_card(&db, next.attempt)?, card);
+            let Activity::FullLine { puzzle, .. } = next.activity else { anyhow::bail!("confirmation board") };
+            for (step, played) in [(0,"h2h4"),(2,"h4h5")] {
+                review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step, played:Some(played.into()) }, review::FullLineSurface::Study, now)?;
+            }
+            assert!(crate::db::prior_review(&db, &card)?.is_some());
+        }
     }
     Ok(())
 }

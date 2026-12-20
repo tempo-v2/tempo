@@ -11,7 +11,13 @@ fn apply<T>(tx: &Transaction<'_>, card: &str, operation: impl FnOnce() -> Result
     let result = operation()?;
     let version = crate::full_line_store::published_version(tx, card)?;
     let active = crate::catalog::study_available(tx, card)?;
-    if before_version != version || before_active != active {
+    if (before_version != version || before_active != active)
+        && matches!(crate::catalog::capture_intake_fact(tx, card)?, crate::catalog::CaptureIntakeFact::Captured)
+    {
+        // A newly available captured target may predate Learning enrollment,
+        // or have a dormant accepted-intake receipt. Queue addressed recovery
+        // alongside publication so both cases resume after a finished scan.
+        if active { crate::capture_recall::require_publication_intake(tx, card)?; }
         use crate::capture_recall::PublicationDecision;
         match crate::capture_recall::publication_intent(tx, card, version.as_deref(), active)? {
             PublicationDecision::Unchanged => {},
@@ -182,6 +188,31 @@ fn game_publisher_uses_catalog_generated_target_without_interpreting_it() -> Res
     assert_eq!(current.version, "new-version");
     assert_ne!(current.generation, original.generation);
     tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn ordinary_game_publication_does_not_read_capture_learning() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("ordinary-game.sqlite3");
+    let db = Database::init(&path)?;
+    crate::games::test_puzzle_game(&db, "game", None)?;
+    let id = crate::catalog::game_publication_target(&db, "game", 7)?.as_str().to_owned();
+    let route = crate::chess::Route { fen: "4k3/8/8/8/8/8/8/R6K w - - 0 1".into(), moves: vec!["a1a8".into()] };
+    let exercise = crate::full_line::PublishedExercise::from_source("exercise", &id, "version".into(), route)?;
+    drop(db);
+    let mut db = Database::open(&path)?;
+    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+            if matches!(table_name, "capture_recall" | "capture_recall_epoch" | "capture_recall_confirmed" | "capture_recall_address" | "capture_recall_issued" | "capture_recall_confirmed_issued") => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let tx = db.transaction()?;
+    super::publish_game_line(&tx, "game", 7, "a1a2", &exercise, &["a1a8".into()], "Lesson")?;
+    tx.commit()?;
+    assert!(crate::catalog::study_available(&db, &id)?);
     Ok(())
 }
 

@@ -700,7 +700,12 @@ pub(crate) fn maintenance_order(db: &Connection, now: i64) -> Result<Maintenance
     Ok(MaintenanceOrder::Preparing)
 }
 
+#[cfg(test)]
 pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
+    counts_with_intake(db, now, true)
+}
+
+pub(crate) fn counts_with_intake(db: &Connection, now: i64, recall_updating: bool) -> Result<Option<Value>> {
     let Some(day) = day(db, &day_at(now)?)? else {
         return Ok(None);
     };
@@ -789,10 +794,6 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     // deferred publication intake make the observed prefix a lower bound.
     let recall_observed: u32 = db.query_row(
         "SELECT count(*) FROM (SELECT 1 FROM queue_capture_recall LIMIT 10001)", [], |row| row.get(0),
-    )?;
-    let recall_updating: bool = db.query_row(
-        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1)
-         FROM capture_recall_backfill_state WHERE singleton=1", [], |row| row.get(0),
     )?;
     let recall_pending = capped(recall_observed, recall_updating);
     // Empty Study uses order availability separately from the header totals.

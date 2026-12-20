@@ -17,7 +17,9 @@ pub use crate::daily_store::Preparing;
 
 pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     let snapshot = db.transaction()?;
-    queue_store::counts(&snapshot, Utc::now().timestamp())
+    let recall_updating = !matches!(crate::capture_recall::intake_status(&snapshot),
+        Ok(crate::capture_recall::IntakeStatus::Complete));
+    queue_store::counts_with_intake(&snapshot, Utc::now().timestamp(), recall_updating)
 }
 
 fn completed_card(db: &Connection, card: &str) -> Result<()> {
@@ -156,6 +158,7 @@ pub(crate) fn move_full_line_at(
                 None
             };
             let study = matches!(surface, FullLineSurface::Study);
+            let mut retained_solved = false;
             // Complete the issued board and its receipt even when a card has
             // since been withdrawn or rebound to a different publication.
             if !study || (crate::catalog::study_available(&tx, &card)?
@@ -186,7 +189,7 @@ pub(crate) fn move_full_line_at(
                         learning::unbound_study_requires_recall(captured, confirmed)
                     } else { false };
                     if requires_recall {
-                        crate::capture_recall::require_intake(&tx, attempt, &card)?;
+                        if matches!(rating, Rating::Good) { retained_solved = true; } else { crate::capture_recall::require_intake(&tx, attempt, &card)?; }
                         outcome.repeat = RepeatDisposition::Deferred;
                     } else {
                         (outcome.repeat, outcome.due_day) =
@@ -196,6 +199,10 @@ pub(crate) fn move_full_line_at(
             }
             if study {
                 completed_card(&tx, &card)?;
+                if retained_solved {
+                    use rand::Rng;
+                    crate::capture_recall::require_solved_intake(&tx, attempt, &card, &issued.version, opening_retry::completion_basis(&tx)?, rand::rng().random_range(3..=15))?;
+                }
                 finish_attempt(&tx, attempt, now)?;
             }
         }
@@ -233,9 +240,12 @@ fn settle_game_puzzle(
     // affect this addressed target; Tactics does not inspect its policy.
     let eligibility = (|| {
         let intake = crate::catalog::capture_intake_fact(tx, &card)?;
-        let (required, pending) = crate::capture_recall::independent_practice_facts(tx, &card)?;
+        let captured = matches!(intake, crate::catalog::CaptureIntakeFact::Captured);
+        let (required, pending) = if captured {
+            crate::capture_recall::independent_practice_facts(tx, &card)?
+        } else { (false, false) };
         Ok::<_, anyhow::Error>(learning::independent_practice_eligibility(
-            matches!(intake, crate::catalog::CaptureIntakeFact::Captured), required, pending,
+            captured, required, pending,
         ))
     })()
         .unwrap_or(learning::IndependentPracticeEligibility::Unavailable);
@@ -580,6 +590,11 @@ fn next_with_source(
             }
             None if singleton.is_some() => return Err(opening_line::ContextUnavailable.into()),
             None => {
+                if matches!(source, Some(queue_store::TacticSource::Captured))
+                    && !matches!(crate::capture_recall::intake_status(&tx), Ok(crate::capture_recall::IntakeStatus::Complete))
+                {
+                    return Err(Preparing.into());
+                }
                 study_store::issue(&tx, None)?;
                 None
             }

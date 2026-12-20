@@ -46,20 +46,26 @@ case "${1:-develop}" in
     check_boundary queue_store::tests::ordinary_study_build_and_next_do_not_read_captured_candidates
     check_boundary queue_store::tests::unrelated_tactic_import_does_not_access_capture_queue_projections
     check_boundary queue_store::tests::recall_projection_requires_an_addressed_tactic_queue_row
+    check_boundary queue_store::tests::captured_empty_waits_for_enrollment_but_ready_work_does_not
+    check_boundary queue_store::tests::study_counts_report_required_intake_and_isolate_optional_failure
     check_boundary study_card_actions::tests::captured_delete_and_replace_withdraw_only_the_addressed_queue_obligation
     check_boundary study_card_actions::tests::unrelated_tactic_rename_does_not_access_captured_queue_projections
     check_boundary daily_store::tests::source_workers_never_use_the_other_sources_capabilities
     check_boundary opening_retry::tests::capture_obligations_advance_the_distinct_completion_clock
     check_boundary capture_recall_backfill_tests::backfill_pages_preserve_history_and_defer_unavailable_addresses
     check_boundary capture_recall_backfill_tests::intake_lanes_rotate_with_continuous_addressed_work
+    check_boundary capture_recall_backfill_tests::solved_intent_sleeps_when_retired_and_resumes_on_publication
+    check_boundary capture_recall_backfill_tests::solved_intake_rejects_partial_or_out_of_range_facts_atomically
     check_boundary capture_recall_backfill_tests::republished_capture_replaces_only_the_old_obligation
     check_boundary capture_recall_backfill_tests::confirmed_same_version_is_not_reintroduced_by_intake_retry
     check_boundary publication_composition::tests::source_neutral_publication_rebinds_only_the_addressed_learning
     check_boundary publication_composition::tests::game_publication_owner_addresses_a_retained_noncanonical_card
     check_boundary publication_composition::tests::game_publisher_uses_catalog_generated_target_without_interpreting_it
+    check_boundary publication_composition::tests::ordinary_game_publication_does_not_read_capture_learning
     check_boundary publication_composition::tests::withdrawn_binding_fences_unissued_work_but_preserves_issued_identity
     check_boundary capture_publication::tests::planned_lesson_rebinds_retained_capture_and_addresses_feedback
     check_boundary game_puzzles::tests::captured_game_practice_keeps_recall_until_study_confirmation
+    check_boundary game_puzzles::tests::noncaptured_game_grade_ignores_capture_learning_failure
     check_boundary game_source_capture::tests::captures_only_ready_ninety_day_games_in_due_then_unseen_order
     check_boundary game_source_consumer_tests::games_next_uses_prepared_head_and_resumes_active_without_live_date_reads
     check_boundary game_source_consumer_tests::failed_games_preparation_keeps_ordinary_study_available

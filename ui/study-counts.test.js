@@ -293,6 +293,16 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(summary(), /0 new · 0 reviews/);
     assert.equal(commands.length, 1, "a published Game-only offer invalidates the empty message without making a command");
 
+    await act(async () => root.render(null));
+    commands.length = 0;
+    totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: false, order_has_work: false };
+    await mount();
+    assert.match(main.textContent, /No study cards are ready now/);
+    totals = { ...totals, recall_pending: 1, order_has_work: true };
+    await refresh();
+    assert.doesNotMatch(main.textContent, /No study cards are ready now/, "a sole ready captured recall clears the cached empty result");
+    assert.equal(commands.length, 1, "a counts refresh does not itself issue a card");
+
     await t.test("phone Study moves controls without changing accepted commands or recovery", async () => {
       await act(async () => root.render(null));
       commands.length = 0;

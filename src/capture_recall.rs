@@ -17,6 +17,19 @@ pub(crate) struct Obligation {
     pub required: u8,
 }
 
+/// Bounded Learning intake status for the composed Study summary.
+/// An unavailable read must be represented as unknown by the caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IntakeStatus { Complete, Pending }
+
+pub(crate) fn intake_status(db: &Connection) -> Result<IntakeStatus> {
+    let pending: bool = db.query_row(
+        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant=0 LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_publication_intake LIMIT 1) FROM capture_recall_backfill_state WHERE singleton=1",
+        [], |row| row.get(0),
+    )?;
+    Ok(if pending { IntakeStatus::Pending } else { IntakeStatus::Complete })
+}
+
 /// Learning supplies Queue's authoritative work availability, not its
 /// internal attempt or lifecycle state. No requirement explicitly permits
 /// ordinary selection; otherwise the supplied completion threshold applies.
@@ -165,6 +178,14 @@ pub(crate) fn require_intake(db: &Connection, attempt: i64, card: &str) -> Resul
     } else {
         db.execute("INSERT INTO capture_recall_required_intake(attempt,card) VALUES(?1,?2)", (attempt, card))?;
     }
+    Ok(())
+}
+
+/// Preserve a solved retained full-line's issued version and completion boundary.
+pub(crate) fn require_solved_intake(db: &Connection, attempt: i64, card: &str, version: &str, basis: i64, required: u8) -> Result<()> {
+    ensure!(attempt > 0 && !card.is_empty() && !version.is_empty() && basis >= 0 && (3..=15).contains(&required), "Invalid solved retained Study intake");
+    let generation = get(db, card)?.map(|work| work.generation).unwrap_or(0);
+    db.execute("INSERT INTO capture_recall_required_intake(attempt,card,version,basis,required,generation) VALUES(?1,?2,?3,?4,?5,?6)", (attempt,card,version,basis,required,generation))?;
     Ok(())
 }
 

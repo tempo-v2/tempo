@@ -1406,8 +1406,13 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
     }
 }
 
+#[cfg(test)]
 pub fn counts(db: &Connection, now: i64) -> Result<Option<serde_json::Value>> {
     daily_store::counts(db, now)
+}
+
+pub(crate) fn counts_with_intake(db: &Connection, now: i64, recall_updating: bool) -> Result<Option<serde_json::Value>> {
+    daily_store::counts_with_intake(db, now, recall_updating)
 }
 
 pub(crate) fn opening_correction_count(
@@ -2747,6 +2752,78 @@ mod tests {
     }
 
     #[test]
+    fn captured_empty_waits_for_enrollment_but_ready_work_does_not() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("captured-enrollment.sqlite");
+        let mut db=Database::init(&path)?;
+        let now=chrono::Utc::now().timestamp();
+        while !seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db,now)?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        let request=|| crate::study::Next {after:None,dataset:None};
+        let error=crate::review::next_requested(&mut db,(request(),Some(TacticSource::Captured))).err().ok_or_else(||anyhow::anyhow!("incomplete enrollment must prepare"))?;
+        assert!(error.is::<Preparing>());
+        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1",[])?;
+        assert!(crate::review::next_requested(&mut db,(request(),Some(TacticSource::Captured)))?.is_none());
+        let command=crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset:crate::db::dataset(&db)?,request:"00000000-0000-4000-8000-000000000021".into(),
+            input:serde_json::from_value(serde_json::json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+        };
+        let key=command.key("capture-pgn-v1")?;
+        let plan=crate::tactic_import::fixture(command.input)?;
+        let accepted=key.apply_with(&mut db,&plan,|tx,card|prepend_capture(tx,card,now))?;
+        let card=accepted["id"].as_str().unwrap().to_owned();
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        drop(db);
+        let mut db=Database::open(&path)?;
+        db.authorizer(Some(|ctx:AuthContext<'_>| match ctx.action {
+            AuthAction::Read {table_name:"capture_recall_backfill_state",..} => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        let ready=crate::review::next_requested(&mut db,(request(),Some(TacticSource::Captured)))?
+            .ok_or_else(||anyhow::anyhow!("ready capture must not wait for enrollment status"))?;
+        assert_eq!(crate::study_store::test_attempt_card(&db,ready.attempt)?,card);
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
+    fn study_counts_report_required_intake_and_isolate_optional_failure() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("intake-summary.sqlite");
+        let mut db=Database::init(&path)?;
+        let now=chrono::Utc::now().timestamp();
+        while !seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db,now)?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1",[])?;
+        let complete=crate::review::counts(&mut db)?.unwrap();
+        assert_eq!(complete["recall_updating"],false);
+        db.execute("INSERT INTO capture_recall_required_intake(attempt,card,dormant) VALUES(1,'pending',1)",[])?;
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],false);
+        db.execute("UPDATE capture_recall_required_intake SET dormant=0 WHERE attempt=1",[])?;
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],true);
+        db.execute("DELETE FROM capture_recall_required_intake",[])?;
+        db.execute("INSERT INTO capture_recall_publication_intake VALUES('pending')",[])?;
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],true);
+        db.execute("DELETE FROM capture_recall_publication_intake",[])?;
+        drop(db);
+        let mut db=Database::open(&path)?;
+        db.authorizer(Some(|ctx:AuthContext<'_>| match ctx.action {
+            AuthAction::Read {table_name:"capture_recall_backfill_state",..} => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        let unknown=crate::review::counts(&mut db)?.unwrap();
+        assert_eq!(unknown["recall_updating"],true);
+        assert_eq!(unknown["recall_pending"],serde_json::json!({"at_least":0}));
+        for field in ["new","reviews","immediate","captured","games"] { assert_eq!(unknown[field],complete[field],"{field}"); }
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_study_build_and_next_do_not_read_captured_candidates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ordinary-no-capture-scan.sqlite");
@@ -2808,6 +2885,8 @@ mod tests {
         daily_store::order::prepare_test_sources(&mut db,now)?;
         let mixed: String = db.query_row("SELECT e.card FROM study_order_state s JOIN study_order_entry e ON e.generation=s.head WHERE e.ordinal=?1",[daily_store::order::RECALL_ORDINAL],|row|row.get(0))?;
         assert_eq!(mixed,card);
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["order_has_work"],false,
+            "focused empty Study must not count the captured priority");
         let dataset=crate::db::dataset(&db)?;
         let request=crate::study::Next {after:None,dataset:Some(dataset)};
         assert!(crate::review::next(&mut db,request)?.is_none(), "focused Study must not issue a captured tactic");
@@ -2815,6 +2894,11 @@ mod tests {
         let captured=crate::review::next_requested(&mut db,(request,Some(TacticSource::Captured)))?
             .ok_or_else(|| anyhow::anyhow!("Captured practice must retain the ready recall"))?;
         assert_eq!(crate::study_store::test_attempt_card(&db,captured.attempt)?,card);
+        db.execute("UPDATE opening_study_focus SET active=0 WHERE active=1",[])?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["order_has_work"],true,
+            "the sole ready recall must clear the empty Study state after Focus ends");
         Ok(())
     }
 

@@ -90,3 +90,52 @@ fn captured_game_practice_keeps_recall_until_study_confirmation() -> Result<()> 
     assert!(crate::db::prior_review(&db,&card)?.is_none());
     Ok(())
 }
+
+#[test]
+fn noncaptured_game_grade_ignores_capture_learning_failure() -> Result<()> {
+    use crate::{catalog, review};
+    use crate::study::GamePuzzleStudyEffect;
+    let directory = tempfile::tempdir()?;
+    let mut db = crate::Database::init(&directory.path().join("ordinary-game.sqlite3"))?;
+    let dataset = crate::db::dataset(&db)?;
+    let now = chrono::Utc::now().timestamp();
+    let day = crate::learning::day_at(now)?;
+    let start_day = crate::daily_store::game_puzzle_start(&day)?;
+    let played_day = day.parse::<chrono::NaiveDate>()?.pred_opt().unwrap();
+    let proof = chess::mates::prove(&chess::position(MATE_FEN)?, Instant::now() + Duration::from_secs(2))?.unwrap();
+    let moves = proof.routes[0].clone();
+    let branch = Branch { moves: moves.clone(), endings: Vec::new(), checkmate_finish: true };
+    let legacy = PublishedExercise::from_source("legacy-game", "shared", "v1".into(), Route {
+        fen: MATE_FEN.into(), moves: moves.clone(),
+    })?.with_branches(vec![branch.clone()])?;
+    let tx = db.transaction()?;
+    let card = catalog::apply_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+        name:"Shared",route:legacy.route(),answers:&moves,source:Some(("shared",7,&moves[0])),
+    })?)?;
+    full_line_store::bind_existing_card(&tx, &legacy, &card)?;
+    publish(&tx,"shared",7,Some(played_day),PuzzleTheme::MateInOne,&moves[0],MATE_FEN,vec![branch],false)?;
+    let (puzzle,version): (String,String) = tx.query_row(
+        "SELECT puzzle,version FROM game_puzzle_collection WHERE game='shared' AND ply=7", [],
+        |r| Ok((r.get(0)?,r.get(1)?)),
+    )?;
+    assert!(prepare_study(&tx,&start_day,&day)?);
+    assert_eq!(study_binding(&tx,&puzzle)?.unwrap().card,card);
+    tx.commit()?;
+    while !crate::queue_store::seed_batch(&mut db)? {}
+    drop(db);
+    let mut db = crate::Database::open(&directory.path().join("ordinary-game.sqlite3"))?;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    db.authorizer(Some(|c:AuthContext<'_>| match c.action {
+        AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name } if table_name.starts_with("capture_recall") => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let play = start(&mut db, Start { dataset:dataset.clone(), puzzle:puzzle.clone(), revision:version.clone(), request:"00000000-0000-0000-0000-000000000099".into(), practice:true })?;
+    let action = || crate::full_line::Move { dataset:dataset.clone(), play:play.play, step:0, played:Some(moves[0].clone()) };
+    let surface = || review::FullLineSurface::Tactics { first_card:crate::lichess_play::first_card };
+    let result = review::move_full_line_at(&mut db,action(),surface(),now)?;
+    assert!(matches!(result.view.result.unwrap().game_study,Some(GamePuzzleStudyEffect::Scheduled)));
+    let replay = review::move_full_line_at(&mut db,action(),surface(),now)?;
+    assert!(matches!(replay.view.result.unwrap().game_study,Some(GamePuzzleStudyEffect::Scheduled)));
+    assert!(crate::db::prior_review(&db,&card)?.is_some());
+    Ok(())
+}
