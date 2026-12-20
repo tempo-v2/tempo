@@ -139,8 +139,43 @@ pub(crate) fn move_full_line_at(
             if !study || (crate::catalog::study_available(&tx, &card)?
                 && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
             {
-                (outcome.repeat, outcome.due_day) =
-                    record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+                let recall = if study {
+                    crate::capture_recall::issued(&tx, attempt)?
+                } else { None };
+                if let Some((generation, issued_card, version)) = recall {
+                    let current = crate::capture_recall::get(&tx, &card)?;
+                    if let Some(obligation) = current.filter(|o| o.generation == generation
+                        && o.card == issued_card && o.card == card
+                        && o.version == version && o.version == issued.version)
+                    {
+                        use crate::capture_recall::Phase;
+                        match (obligation.phase, rating) {
+                            (Phase::Introduction, _) | (Phase::Confirmation, Rating::Again) => {
+                                use rand::Rng;
+                                let basis = opening_retry::completion_basis(&tx)?;
+                                let required = rand::rng().random_range(3..=15);
+                                let next = match obligation.phase {
+                                    Phase::Introduction => crate::capture_recall::begin_confirmation(&tx, &obligation, basis, required)?,
+                                    Phase::Confirmation => crate::capture_recall::restart(&tx, &obligation, basis, required)?,
+                                };
+                                anyhow::ensure!(next.is_some(), Conflict::Attempt);
+                                queue_store::sync_capture_recall(&tx, &next.unwrap(), true)?;
+                                queue_store::invalidate_opening_retry_order(&tx)?;
+                                outcome.repeat = RepeatDisposition::Deferred;
+                            }
+                            (Phase::Confirmation, Rating::Good) => {
+                                anyhow::ensure!(crate::capture_recall::complete(&tx, &obligation)?, Conflict::Attempt);
+                                queue_store::complete_capture_recall(&tx, &card, generation)?;
+                                (outcome.repeat, outcome.due_day) =
+                                    record_rating(&tx, &card, attempt, None, rating, now, None)?;
+                                queue_store::invalidate_opening_retry_order(&tx)?;
+                            }
+                        }
+                    }
+                } else {
+                    (outcome.repeat, outcome.due_day) =
+                        record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+                }
             }
             if study {
                 completed_card(&tx, &card)?;
@@ -176,6 +211,30 @@ fn settle_game_puzzle(
         }
     };
     tx.execute_batch("RELEASE game_puzzle_enrollment")?;
+    // Game practice may share a Study card with a captured puzzle. Its own
+    // board receipt must settle, but only the exact issued Learning identity
+    // can refresh that outstanding obligation; a practice Good cannot clear it.
+    let snapshot = crate::capture_recall::game_play(tx, play)?;
+    let current = crate::capture_recall::get(tx, &card)?;
+    if snapshot.is_some() || current.is_some() {
+        if let (Some((generation, issued_card, version)), Some(obligation)) = (&snapshot, &current)
+            && *generation == obligation.generation && *issued_card == card
+            && *version == obligation.version
+            && matches!(rating, Rating::Again)
+        {
+            use rand::Rng;
+            let basis = opening_retry::completion_basis(tx)?;
+            let required = rand::rng().random_range(3..=15);
+            let updated = match obligation.phase {
+                crate::capture_recall::Phase::Introduction => crate::capture_recall::begin_confirmation(tx, obligation, basis, required)?,
+                crate::capture_recall::Phase::Confirmation => crate::capture_recall::restart(tx, obligation, basis, required)?,
+            }.ok_or(Conflict::Attempt)?;
+            queue_store::sync_capture_recall(tx, &updated, true)?;
+            queue_store::invalidate_opening_retry_order(tx)?;
+        }
+        outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
+        return Ok(());
+    }
     let day = learning::day_at(now)?;
     let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;
     let missed = matches!(rating, Rating::Again);
@@ -488,6 +547,13 @@ fn next_with_source(
             Some(target) => {
                 study_store::issue(&tx, Some((&target.card, &target.kind)))?;
                 study_store::bind_work(&tx, target.work)?;
+                if let Some(obligation) = crate::capture_recall::get(&tx, &target.card)? {
+                    let attempt = study_store::state(&tx)?.ok_or(Conflict::Attempt)?;
+                    let progress = full_line_store::review_progress(&tx, attempt)?.ok_or(Conflict::Attempt)?;
+                    if progress.version == obligation.version {
+                        crate::capture_recall::bind_issued(&tx, attempt, &obligation)?;
+                    }
+                }
                 study_store::current(&tx)?
             }
             None if singleton.is_some() => return Err(opening_line::ContextUnavailable.into()),

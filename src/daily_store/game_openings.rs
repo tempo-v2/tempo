@@ -743,6 +743,7 @@ impl Goal {
                                     pending_accepted_at: member.pending_accepted_at,
                                     obligation: member.obligation,
                                     opening_retry: None,
+            recall_generation: None,
                                     generation: 0,
                                     ordinal: 0,
                                     opening_pass: Some(opening_pass),

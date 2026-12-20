@@ -82,6 +82,7 @@ pub(crate) struct Entry {
     pub pending_accepted_at: Option<i64>,
     pub obligation: Option<i64>,
     pub opening_retry: Option<i64>,
+    pub recall_generation: Option<i64>,
     pub generation: i64,
     pub ordinal: i64,
     pub opening_pass: Option<String>,
@@ -118,11 +119,11 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
 
 fn read_entry(db: &Connection, generation: i64, ordinal: i64) -> Result<Option<Entry>> {
     Ok(db.query_row(
-        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation,opening_pass,affects_kind_order
+        "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation,opening_pass,affects_kind_order,recall_generation
          FROM study_order_entry WHERE generation=?1 AND ordinal=?2",
         (generation,ordinal), |r| Ok(Entry { card:r.get(0)?, kind:r.get(1)?, availability:r.get(2)?,
             schedule:r.get(3)?, balance:r.get(4)?, pending_after:r.get(5)?, pending_accepted_at:r.get(6)?,
-            obligation:r.get(7)?, opening_retry:None, generation, ordinal, opening_pass:r.get(8)?, affects_kind_order:r.get(9)?,
+            obligation:r.get(7)?, opening_retry:None, recall_generation:r.get(10)?, generation, ordinal, opening_pass:r.get(8)?, affects_kind_order:r.get(9)?,
             opening_prepared: None, opening_singleton: None }),
     ).optional()?)
 }
@@ -290,6 +291,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         pending_accepted_at: None,
         obligation: None,
         opening_retry: None,
+        recall_generation: None,
         generation: 0,
         ordinal: 0,
         opening_pass: None,
@@ -331,6 +333,7 @@ async fn read_lane(
                ORDER BY ordinal LIMIT ?6)
              SELECT d.card_id,d.kind,p.availability_version,p.schedule_version,d.ordinal,
                 coalesce(p.active=1 AND p.reserved=0 AND p.schedule_version=d.schedule_version
+                AND (p.kind<>'tactic' OR p.tactic_source IS NOT 'captured' OR EXISTS(SELECT 1 FROM queue_capture_base_offer b WHERE b.card=p.card_id))
                 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
                 AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
@@ -353,6 +356,7 @@ async fn read_lane(
              SELECT n.card_id,n.kind,p.availability_version,p.schedule_version,n.ordinal,
                 coalesce(p.active=1 AND p.reserved=0 AND p.due_at IS NULL AND p.tactic_source IS NULL
                 AND p.availability_version=n.availability_version
+                AND (p.kind<>'tactic' OR p.tactic_source IS NOT 'captured' OR EXISTS(SELECT 1 FROM queue_capture_base_offer b WHERE b.card=p.card_id))
                 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
                 AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
@@ -612,6 +616,12 @@ async fn capture_resumable(
     );
     let retry_scan_pending = add_opening_retry_offers(db, &day, revision, None, &mut pending, &mut remaining,
         capture_deadline, stop, quantum).await?;
+    let recall_scan_pending = add_recall_offers(db, &day, revision, &mut pending, &mut remaining,
+        capture_deadline, stop, quantum).await?;
+    pending.make_contiguous().sort_unstable_by(|a, b|
+        (a.after, a.entry.pending_accepted_at, &a.entry.card)
+            .cmp(&(b.after, b.entry.pending_accepted_at, &b.entry.card))
+    );
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -627,7 +637,7 @@ async fn capture_resumable(
         missing_witnesses: Vec::new(),
         paused_witnesses: Vec::new(),
         transient_witness_failure: false,
-        retry_scan_pending,
+        retry_scan_pending: retry_scan_pending || recall_scan_pending,
         focus_deadline: None,
         review,
         intro,
@@ -728,11 +738,10 @@ async fn read_immediate(
 ) -> Result<VecDeque<Entry>> {
     let mut entries = VecDeque::new();
     let mut captured = db.prepare_cached(
-        "SELECT card_id,kind,availability_version,schedule_version
-         FROM prepared_queue INDEXED BY prepared_immediate_tactic
-         WHERE active=1 AND reserved=0 AND due_at IS NULL
-           AND tactic_source='captured' AND tactic_hold_until IS NULL
-         ORDER BY availability_version,card_id LIMIT ?1",
+        "SELECT card,'tactic',availability,schedule
+         FROM queue_capture_base_offer INDEXED BY queue_capture_base_unseen
+         WHERE reserved=0 AND due_at IS NULL
+         ORDER BY availability,card LIMIT ?1",
     )?;
     let mut games = db.prepare_cached(
         "SELECT card_id,kind,availability_version,schedule_version
@@ -829,6 +838,7 @@ async fn add_opening_retry_offers(
                         pending_accepted_at: None,
                         obligation: None,
                         opening_retry: Some(candidate.assessment),
+                        recall_generation: None,
                         generation: 0,
                         ordinal: 0,
                         opening_pass: None,
@@ -868,6 +878,70 @@ async fn add_opening_retry_offers(
         pending.insert(at + offset, offer);
     }
     Ok(scanning)
+}
+
+/// Revision-scoped bounded continuation across confirmation threshold ranges.
+pub(super) struct RecallScan { revision: i64, day: String, after: (i64, i64) }
+
+async fn add_recall_offers(
+    db: &Connection, day: &Day, revision: i64, pending: &mut VecDeque<Pending>,
+    remaining: &mut usize, deadline: Instant, stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &super::Quantum,
+) -> Result<bool> {
+    let recent = crate::opening_retry::recent(db)?;
+    if recent.len() < 3 { quantum.recall_scan.replace(None); return Ok(false); }
+    let mut cursor = quantum.recall_scan.borrow().as_ref()
+        .filter(|scan| scan.revision==revision && scan.day==day.key)
+        .map_or((i64::MIN, i64::MIN), |scan| scan.after);
+    let limit = (Instant::now()+OPENING_REFILL_BUDGET)
+        .min(deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(deadline));
+    let mut added = 0;
+    let mut more = false;
+    quantum.limit_sql(db, limit, stop);
+    'pages: while added < WINDOW && Instant::now()<limit && !stop.is_some_and(|s| *s.borrow()) {
+        quantum.checkpoint().await;
+        let mut page = Vec::new();
+        for required in 3..=15usize.min(recent.len()) {
+            let mut rows = crate::capture_recall_queue::candidates(db,required as u8,recent[required-1].1,cursor,16)?;
+            page.append(&mut rows);
+        }
+        page.sort_unstable_by_key(|item| (item.after_completion,item.generation));
+        page.truncate(16);
+        if page.is_empty() { more=false; break; }
+        more=page.len()==16;
+        for offer in page {
+            let previous_cursor=cursor;
+            cursor=(offer.after_completion,offer.generation);
+            let ready=recent.iter().filter(|(card,_)| card!=&offer.card)
+                .nth(usize::from(offer.required)-1)
+                .is_some_and(|(_,sequence)| *sequence>offer.after_completion);
+            if !ready { continue; }
+            let eligible: bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM prepared_queue p JOIN queue_capture_recall_coverage c ON c.card=p.card_id
+                   WHERE p.card_id=?1 AND p.kind='tactic' AND p.active=1 AND p.tactic_hold_until IS NULL
+                     AND p.availability_version=?2 AND p.schedule_version=?3 AND (c.version,c.generation)=(?4,?5))",
+                (&offer.card,offer.availability,offer.schedule,&offer.version,offer.generation),|r| r.get(0))?;
+            if !eligible { continue; }
+            let Some(left)=remaining.checked_sub(offer.card.len()+std::mem::size_of::<Pending>()) else {
+                cursor=previous_cursor;
+                more=true;
+                break 'pages;
+            };
+            *remaining=left;
+            pending.push_back(Pending { entry: Entry { card:offer.card,kind:"tactic".into(),
+                availability:offer.availability,schedule:offer.schedule,affects_kind_order:false,balance:None,
+                pending_after:None,pending_accepted_at:None,obligation:None,opening_retry:None,
+                recall_generation:Some(offer.generation),generation:0,ordinal:0,opening_pass:None,
+                opening_prepared:None,opening_singleton:None }, after:0,review:0,intro:0 });
+            added+=1;
+            if added==WINDOW { more=true; break; }
+        }
+        if !more { break; }
+    }
+    if Instant::now()>=limit { more=true; }
+    quantum.limit_sql(db, deadline, stop);
+    quantum.recall_scan.replace(more.then(|| RecallScan {revision,day:day.key.clone(),after:cursor}));
+    Ok(more)
 }
 
 async fn read_pending(
@@ -915,6 +989,7 @@ async fn read_pending(
           q.accepted_at,q.obligation,
           q.available_after>=0 AND NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
           coalesce(({eligible_scope}) AND p.active=1 AND p.availability_version=q.availability
+           AND (p.kind<>'tactic' OR p.tactic_source IS NOT 'captured' OR EXISTS(SELECT 1 FROM queue_capture_base_offer b WHERE b.card=p.card_id))
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
@@ -1547,8 +1622,8 @@ fn insert_entries(tx: &Connection, generation: i64, entries: &[Entry]) -> Result
 pub(super) fn insert_entry(tx: &Connection, generation: i64, ordinal: i64, entry: &Entry) -> Result<()> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO study_order_entry(generation,ordinal,card,kind,availability,schedule,balance,pending_after,
-            pending_accepted_at,obligation,opening_pass,affects_kind_order,opening_prepared,opening_singleton)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            pending_accepted_at,obligation,opening_pass,affects_kind_order,opening_prepared,opening_singleton,recall_generation)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
     )?;
     insert.execute(params![
             generation,
@@ -1565,6 +1640,7 @@ pub(super) fn insert_entry(tx: &Connection, generation: i64, ordinal: i64, entry
             entry.affects_kind_order,
             entry.opening_prepared,
             entry.opening_singleton,
+            entry.recall_generation,
     ])?;
     Ok(())
 }
@@ -3179,6 +3255,7 @@ mod tests {
             pending_accepted_at: None,
             obligation: None,
             opening_retry: None,
+        recall_generation: None,
             generation: 0,
             ordinal: 0,
             opening_pass: Some(opening_pass.clone()),

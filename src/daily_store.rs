@@ -109,6 +109,7 @@ struct Quantum {
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     opening_retry_scan: RefCell<Option<order::OpeningRetryScan>>,
+    recall_scan: RefCell<Option<order::RecallScan>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
     tactic_build: RefCell<Option<TacticBuild>>,
     tactic_add_build: RefCell<Option<TacticBuild>>,
@@ -784,6 +785,16 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     let immediate = capped(captured + games, incomplete_pending);
     let captured = capped(captured, incomplete_pending);
     let games = capped(games, incomplete_pending);
+    // Queue's projection includes held and issued confirmations. Backfill and
+    // deferred publication intake make the observed prefix a lower bound.
+    let recall_observed: u32 = db.query_row(
+        "SELECT count(*) FROM (SELECT 1 FROM queue_capture_recall LIMIT 10001)", [], |row| row.get(0),
+    )?;
+    let recall_updating: bool = db.query_row(
+        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1)
+         FROM capture_recall_backfill_state WHERE singleton=1", [], |row| row.get(0),
+    )?;
+    let recall_pending = capped(recall_observed, recall_updating);
     // Empty Study uses order availability separately from the header totals.
     let order = order::published_order(db, &day.key)?;
     let order_has_work = order.as_ref().and_then(|order| {
@@ -798,7 +809,8 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
     let order_ready = order.is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
-        "immediate":immediate,"captured":captured,"games":games,"opening_order":day.source,
+        "immediate":immediate,"captured":captured,"games":games,
+        "recall_pending":recall_pending,"recall_updating":recall_updating,"opening_order":day.source,
         "order_has_work":order_has_work,
         "preparing":new_incomplete || incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
     ))

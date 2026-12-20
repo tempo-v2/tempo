@@ -144,6 +144,15 @@ test("Study shows provisional counts without granting them queue or command auth
       "a fresh preparing response retains Add more's existing admission behavior");
     assert.deepEqual(commands, [], "displaying provisional counts does not select or grade work");
 
+    totals = { ...totals, recall_pending: { at_least: 2 }, recall_updating: true };
+    await refresh();
+    assert.match(summary(), /2\+ awaiting recall \(updating\)/);
+    assert.equal(button("Reveal answer").disabled, false,
+      "recall intake status does not gate the active exercise");
+    assert.deepEqual(commands, [], "recall counts do not issue or grade work");
+    delete totals.recall_pending;
+    delete totals.recall_updating;
+
     totals = { ...totals, new: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 6 } };
     await refresh();
     assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles.*Updating counts…/);

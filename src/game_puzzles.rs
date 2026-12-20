@@ -625,6 +625,20 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         &input.puzzle,
         &input.revision,
     )?;
+    let bound = match full_line_store::game_study_card(&tx, &input.puzzle)? {
+        Some((card, _)) => Some(card),
+        None => study_binding(&tx, &input.puzzle)?.filter(|binding| !binding.withdrawn && binding.current)
+            .map(|binding| binding.card),
+    };
+    let recall = match bound {
+        Some(card) => {
+            let current = crate::capture_recall::get(&tx, &card)?;
+            let version = full_line_store::published_version(&tx, &card)?;
+            current.filter(|obligation| version.as_deref() == Some(obligation.version.as_str()))
+        }
+        None => None,
+    };
+    crate::capture_recall::bind_game_play(&tx, view.play, recall.as_ref())?;
     tx.execute(
         "INSERT INTO game_puzzle_launches VALUES (?1)",
         [&input.request],
@@ -913,6 +927,7 @@ pub(crate) fn prepare_study(
 
 #[cfg(test)]
 mod tests {
+    include!("game_puzzles_recall_tests.rs");
     use super::*;
     use axum::{
         ServiceExt,

@@ -709,7 +709,8 @@ mod tests {
         let entry = Entry {
             card, kind: "opening".into(), availability, schedule, affects_kind_order: true,
             balance: None, pending_after: None, pending_accepted_at: None, obligation: None,
-            opening_retry: Some(assessment), generation: 0, ordinal: 0,
+            opening_retry: Some(assessment),
+            recall_generation: None, generation: 0, ordinal: 0,
             opening_pass: None, opening_prepared: None, opening_singleton: None,
         };
         let day = daily_store::day(&db, &daily_store::day_at(now)?)?.context("prepared day")?;

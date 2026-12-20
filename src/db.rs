@@ -39,7 +39,8 @@ const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
 const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
 const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
 const SPAR_SCHEMA: i32 = 105;
-pub(crate) const SCHEMA: i32 = 106;
+const SPAR_REVIEW_SCHEMA: i32 = 106;
+pub(crate) const SCHEMA: i32 = 107;
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
@@ -246,6 +247,14 @@ impl Database {
         if randomized_spacing {
             db.execute_batch(OPENING_RETRY_SPACING)?;
         }
+        Ok(())
+    }
+
+    fn install_capture_recall(db: &Connection) -> Result<()> {
+        db.execute_batch(include_str!("capture_recall.sql"))?;
+        db.execute_batch(include_str!("capture_recall_queue.sql"))?;
+        db.execute_batch(include_str!("capture_recall_backfill.sql"))?;
+        db.execute_batch(include_str!("capture_recall_order.sql"))?;
         Ok(())
     }
 
@@ -809,8 +818,11 @@ impl Database {
         if version >= SPAR_SCHEMA {
             db.execute_batch(include_str!("spar.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= SPAR_REVIEW_SCHEMA {
             db.execute_batch(include_str!("spar/review.sql"))?;
+        }
+        if version >= SCHEMA {
+            Self::install_capture_recall(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -842,8 +854,15 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == SPAR_REVIEW_SCHEMA {
+            Self::install_capture_recall(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == SPAR_SCHEMA {
             tx.execute_batch(include_str!("spar/review.sql"))?;
+            Self::install_capture_recall(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -851,6 +870,7 @@ impl Database {
         if previous == DAILY_QUEUE_PREFERENCES_SCHEMA {
             tx.execute_batch(include_str!("spar.sql"))?;
             tx.execute_batch(include_str!("spar/review.sql"))?;
+            Self::install_capture_recall(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -868,6 +888,7 @@ impl Database {
             tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
             tx.execute_batch(include_str!("spar.sql"))?;
             tx.execute_batch(include_str!("spar/review.sql"))?;
+            Self::install_capture_recall(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -909,6 +930,7 @@ impl Database {
         tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
         tx.execute_batch(include_str!("spar.sql"))?;
         tx.execute_batch(include_str!("spar/review.sql"))?;
+        Self::install_capture_recall(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)

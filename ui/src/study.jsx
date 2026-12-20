@@ -119,6 +119,8 @@ function useStudyCounts(dataset, enabled) {
           return;
         }
         const valid = [...studyCountFields, "immediate"].every(field => validStudyCount(totals?.[field])) &&
+          (totals.recall_pending === undefined || validStudyCount(totals.recall_pending)) &&
+          (totals.recall_updating === undefined || typeof totals.recall_updating === "boolean") &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
           /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
@@ -1375,6 +1377,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             <span><strong>{formatStudyCount(displayCounts.reviews)}</strong> {displayCounts.reviews === 1 ? "review" : "reviews"}</span>
             <span className="count-separator" aria-hidden="true"> · </span>
             <span><strong>{formatStudyCount(displayCounts.captured)}</strong> captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
+            {counts.latest.recall_pending !== undefined && <>
+              <span className="count-separator" aria-hidden="true"> · </span>
+              <span><strong>{formatStudyCount(counts.latest.recall_pending)}</strong> awaiting recall{counts.latest.recall_updating ? " (updating)" : ""}</span>
+            </>}
             <span className="count-separator" aria-hidden="true"> · </span>
             <span><strong>{formatStudyCount(displayCounts.games)}</strong> game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
           </div>}

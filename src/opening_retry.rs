@@ -219,7 +219,10 @@ pub(crate) fn has_pending(db: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
-    if !has_pending(db)? {
+    let capture_pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capture_recall INDEXED BY capture_recall_spacing WHERE phase='confirmation')", [], |row| row.get(0),
+    )?;
+    if !has_pending(db)? && !capture_pending {
         return Ok(false);
     }
     let before = recent(db)?;
@@ -245,12 +248,21 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_card_spacing
            WHERE required_completions=?1 AND card=?2 AND after_completion>=?3 AND after_completion<?4)",
     )?;
+    let mut capture_common = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM capture_recall INDEXED BY capture_recall_spacing
+           WHERE phase='confirmation' AND required=?1 AND after_completion>=?2 AND after_completion<?3)",
+    )?;
+    let mut capture_by_card = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM capture_recall INDEXED BY capture_recall_card_spacing
+           WHERE phase='confirmation' AND required=?1 AND card=?2 AND after_completion>=?3 AND after_completion<?4)",
+    )?;
     for required in MIN_COMPLETIONS..=MAX_COMPLETIONS.min(after.len()) {
         let prior = threshold(&before, "", required);
         let current = threshold(&after, "", required);
         // As in preparation, a common cutoff may include a card that has
         // to exclude itself. Issuance always checks the exact cutoff.
-        if current > prior && common.query_row((required, prior, current), |row| row.get(0))? {
+        if current > prior && (common.query_row((required, prior, current), |row| row.get(0))?
+            || capture_common.query_row((required, prior, current), |row| row.get(0))?) {
             return Ok(true);
         }
         let exceptions: std::collections::BTreeSet<_> =
@@ -260,7 +272,8 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
             let prior = threshold(&before, except, required);
             let current = threshold(&after, except, required);
             if current > prior
-                && by_card.query_row((required, except, prior, current), |row| row.get(0))?
+                && (by_card.query_row((required, except, prior, current), |row| row.get(0))?
+                    || capture_by_card.query_row((required, except, prior, current), |row| row.get(0))?)
             {
                 return Ok(true);
             }
@@ -275,6 +288,31 @@ mod tests {
     use super::*;
     use crate::{catalog, chess, db::Database, review, study, study_store};
     use anyhow::Context;
+
+    #[test]
+    fn capture_obligations_advance_the_distinct_completion_clock() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE opening_route_miss(required_completions INTEGER,card TEXT,after_completion INTEGER,assessment INTEGER);
+            CREATE INDEX opening_route_miss_spacing ON opening_route_miss(required_completions,after_completion,assessment);
+            CREATE INDEX opening_route_miss_card_spacing ON opening_route_miss(required_completions,card,after_completion,assessment);
+            CREATE TABLE capture_recall(generation INTEGER PRIMARY KEY,card TEXT UNIQUE,version TEXT,after_completion INTEGER,required INTEGER,phase TEXT);
+            CREATE INDEX capture_recall_spacing ON capture_recall(phase,required,after_completion,generation);
+            CREATE INDEX capture_recall_card_spacing ON capture_recall(phase,required,card,after_completion,generation);
+            CREATE TABLE study_completion_clock(singleton INTEGER PRIMARY KEY,value INTEGER);
+            INSERT INTO study_completion_clock VALUES(1,0);
+            CREATE TABLE study_recent_completion(card TEXT PRIMARY KEY,completed INTEGER UNIQUE);
+            INSERT INTO capture_recall VALUES(1,'target','v1',0,3,'introduction');")?;
+        assert!(!completed(&db, "ignored")?);
+        assert_eq!(completion_basis(&db)?, 0);
+        db.execute("UPDATE capture_recall SET phase='confirmation'", [])?;
+        assert!(!completed(&db, "one")?);
+        assert!(!completed(&db, "one")?);
+        assert!(!completed(&db, "two")?);
+        assert!(completed(&db, "three")?);
+        assert_eq!(completion_basis(&db)?, 4);
+        assert_eq!(threshold(&recent(&db)?, "target", 3), 2);
+        Ok(())
+    }
 
     #[test]
     fn a_new_miss_restarts_spacing_and_repeated_cards_count_once() -> Result<()> {

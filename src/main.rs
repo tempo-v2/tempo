@@ -1,6 +1,11 @@
 mod activity;
 mod application;
 mod book_miss;
+mod capture_recall;
+mod capture_recall_backfill;
+#[cfg(test)]
+mod capture_recall_backfill_tests;
+mod capture_recall_queue;
 mod capture_publication;
 mod card_revision;
 mod catalog;
@@ -1979,6 +1984,9 @@ async fn serve_on(
     let nightly_gaps = tokio::spawn(application::nightly_priority_gaps(
         db.clone(), writer.clone(), shutdown.subscribe(),
     ));
+    let capture_recall_intake = tokio::spawn(capture_recall_backfill::run(
+        writer.clone(), shutdown.subscribe(),
+    ));
     let forecast = match daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe()) {
         Ok(thread) => Some(thread),
         Err(error) => {
@@ -2149,6 +2157,9 @@ async fn serve_on(
     }).await?;
     if let Err(error) = nightly_gaps.await {
         eprintln!("Nightly Priority Gaps worker exited: {error}");
+    }
+    if let Err(error) = capture_recall_intake.await {
+        eprintln!("Captured recall intake worker exited: {error}");
     }
     match close_writer_after_http_work(&runtime, writer, writer_thread).await {
         Ok(()) if writer_exited => failed.push("tempo-writer exited while serving".into()),

@@ -151,12 +151,22 @@ impl Key {
         }
         let puzzle = prepared.publish_intake(&tx, catalog::AuthoredTacticIntake::Capture)?;
         bind_solution(&tx, &puzzle)?;
+        if crate::db::prior_review(&tx, &puzzle.id)?.is_none() {
+            let version = full_line_store::published_version(&tx, &puzzle.id)?
+                .ok_or_else(|| anyhow::anyhow!("Captured puzzle has no published solution"))?;
+            crate::capture_recall::create_introduction(&tx, &puzzle.id, &version)?;
+        }
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
         tx.execute(
             "INSERT INTO tactic_capture_receipts(command,fingerprint,card_id,reply) VALUES (?1,?2,?3,?4)",
             params![self.request, self.fingerprint, puzzle.id, serde_json::to_string(&reply)?],
         )?;
         on_accept(&tx, &puzzle.id)?;
+        if let Some(obligation) = crate::capture_recall::get(&tx, &puzzle.id)? {
+            crate::queue_store::sync_capture_recall(&tx, &obligation, true)?;
+        } else {
+            crate::capture_recall_backfill::enqueue(&tx, &puzzle.id)?;
+        }
         tx.commit()?;
         Ok(reply)
     }
@@ -180,11 +190,14 @@ pub(crate) fn retain_source(
     previous: &str,
     card: &str,
 ) -> Result<()> {
-    tx.execute(
+    let marked = tx.execute(
         "UPDATE cards SET tactic_captured=1 WHERE id=?2 AND tactic_captured=0
          AND EXISTS(SELECT 1 FROM cards WHERE id=?1 AND tactic_captured=1)",
         (previous, card),
     )?;
+    if marked != 0 {
+        crate::capture_recall_backfill::enqueue(tx, card)?;
+    }
     Ok(())
 }
 
