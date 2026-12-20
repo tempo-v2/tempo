@@ -30,11 +30,12 @@ test("packaged boards own separate arrow filters across orientations and layers"
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   const root = createRoot(document.querySelector("main"));
-  const render = orientation => React.act(async () => {
+  const boardRef = React.createRef();
+  const render = (orientation, destination = "h8") => React.act(async () => {
     const props = { fen: "start", turn: "white", check: false, mode: "legal", positionIdentity: "test", positionRevision: 0,
-      shapes: [{ orig: "a1", dest: "h8", brush: "green" }] };
+      shapes: [{ orig: "a1", dest: destination, brush: "green" }] };
     root.render(React.createElement("div", null,
-      React.createElement(Board, { ...props, orientation }),
+      React.createElement(Board, { ...props, orientation, ref: boardRef }),
       React.createElement(Board, { ...props, orientation: "black", shapes: [{ orig: "a2", dest: "a4", brush: "blue", below: true }] })));
     await new Promise(resolve => setTimeout(resolve, 20));
   });
@@ -50,6 +51,18 @@ test("packaged boards own separate arrow filters across orientations and layers"
     assert.notEqual(above, below, "boards and layers have independent SVG filter ids");
     assert.ok(document.getElementById(above.slice(5, -1)));
     assert.ok(document.getElementById(below.slice(5, -1)));
+    const line = boards()[0].querySelector(".cg-shapes line");
+    let redundantWrites = 0;
+    const originalSet = line.setAttribute.bind(line);
+    line.setAttribute = (name, value) => {
+      if (name === "filter") redundantWrites++;
+      return originalSet(name, value);
+    };
+    await React.act(async () => { boardRef.current.selectSquare("e2"); await new Promise(resolve => setTimeout(resolve, 40)); });
+    assert.equal(redundantWrites, 0, "unchanged SVG redraw does not rewrite arrow filters");
+    await render("white", "g7");
+    await React.act(() => new Promise(resolve => setTimeout(resolve, 40)));
+    assert.equal(filter(boards()[0], ".cg-shapes"), above, "a changed arrow receives the outline filter");
     await render("black");
     await React.act(() => new Promise(resolve => setTimeout(resolve, 40)));
     assert.equal(filter(boards()[0], ".cg-shapes"), above, "flipping keeps the filter connected");
