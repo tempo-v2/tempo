@@ -27,8 +27,7 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, active = true
   const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side);
   const movement = highlight?.fen === fen && data.legal.has(highlight.move) ? highlight.move : null;
   const path = movement && { orig: movement.slice(0, 2), dest: movement.slice(2, 4), brush: "blue" };
-  const shown = path ? [...(arrows ?? []).filter(shape => shape.orig !== path.orig || shape.dest !== path.dest),
-    { ...path, modifiers: { lineWidth: 20 } }] : arrows;
+  const shown = path ? [{ ...path, modifiers: { lineWidth: 20 } }] : arrows;
   return { active, data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
 }
 

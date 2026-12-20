@@ -995,7 +995,7 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .scoped-gap-review .analysis-result-accessible { margin: 0; }
 
 /* Outline each arrow separately, including its SVG marker. */
-.board-display .cg-shapes > g > line {
+.board-display .cg-shapes g line {
   filter: drop-shadow(1px 0 0 #000) drop-shadow(-1px 0 0 #000)
     drop-shadow(0 1px 0 #000) drop-shadow(0 -1px 0 #000);
 }

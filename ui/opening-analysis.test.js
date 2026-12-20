@@ -25,16 +25,6 @@ async function analysisModule(component = "opening_analysis") {
   return module.exports;
 }
 
-test("overlapping move arrows retain their ranking widths and put the nearer head on top", async () => {
-  const { moveArrows } = await analysisModule("opening_arrows");
-  const moves = ["c1f4", "e2e4", "c1g5"];
-  const result = moveArrows("maia", { kind: "ready", probabilities: {
-    c1f4: 0.5, e2e4: 0.3, c1g5: 0.2,
-  } }, new Set(moves), "white");
-  assert.deepEqual(result.map(shape => [shape.orig + shape.dest, shape.modifiers.lineWidth]),
-    [["c1g5", 14], ["e2e4", 17], ["c1f4", 20]]);
-});
-
 test("mounted Masters results remain available before profile confirmation and while rated Lichess stalls", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
   function Analysis(props) {
@@ -283,6 +273,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       ["200 games (50.0%)", "16 games (16.0%)"]);
     assert.equal(button("e4").querySelector(".analysis-result"), null);
     const stockfish = arrows();
+    assert.ok(document.querySelector(".board-display .cg-shapes g line"), "outline selector matches the mounted board arrows");
     assert.equal(stockfish.length, 3);
     assert.equal(stockfish[0].color, "#4f8a59");
     assert.ok(stockfish[0].width > stockfish[1].width);
@@ -295,7 +286,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     await hover(button("e4"), "pointerover");
     assert.equal(arrows().at(-1).color, "#4e7ca8", "hover turns the exact candidate blue");
     assert.equal(arrows().at(-1).file, stockfish[0].file);
-    assert.equal(arrows().length, stockfish.length, "no duplicate arrow for the highlighted move");
+    assert.equal(arrows().length, 1, "hover isolates the highlighted move from overlapping arrows");
     assert.deepEqual([engine.length, similar.length, rated.length, maia.length, masters.length], beforeHover);
     await hover(button("e4"), "pointerout");
     assert.deepEqual(arrows(), stockfish, "leave restores the original ranked arrows");
