@@ -173,6 +173,10 @@ impl Prepared {
         })
     }
 
+    pub(crate) fn card_id(&self) -> &str {
+        self.plan.id()
+    }
+
     pub fn publish(&self, db: &rusqlite::Transaction<'_>) -> Result<catalog::Tactic> {
         self.publish_intake(db, catalog::AuthoredTacticIntake::Import)
     }

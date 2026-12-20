@@ -331,6 +331,7 @@ async fn read_lane(
                ORDER BY ordinal LIMIT ?6)
              SELECT d.card_id,d.kind,p.availability_version,p.schedule_version,d.ordinal,
                 coalesce(p.active=1 AND p.reserved=0 AND p.schedule_version=d.schedule_version
+                AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=d.card_id)
                 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
                 AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
@@ -732,6 +733,7 @@ async fn read_immediate(
          FROM prepared_queue INDEXED BY prepared_immediate_tactic
          WHERE active=1 AND reserved=0 AND due_at IS NULL
            AND tactic_source='captured' AND tactic_hold_until IS NULL
+           AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=prepared_queue.card_id)
          ORDER BY availability_version,card_id LIMIT ?1",
     )?;
     let mut games = db.prepare_cached(
@@ -915,6 +917,7 @@ async fn read_pending(
           q.accepted_at,q.obligation,
           q.available_after>=0 AND NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
           coalesce(({eligible_scope}) AND p.active=1 AND p.availability_version=q.availability
+           AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE

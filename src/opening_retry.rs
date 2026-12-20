@@ -219,7 +219,8 @@ pub(crate) fn has_pending(db: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
-    if !has_pending(db)? {
+    let capture_pending = crate::capture_recall::has_waiting(db)?;
+    if !capture_pending && !has_pending(db)? {
         return Ok(false);
     }
     let before = recent(db)?;
@@ -237,6 +238,9 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
         db.execute("DELETE FROM study_recent_completion WHERE card=?1", [oldest])?;
     }
     let after = recent(db)?;
+    if capture_pending && crate::capture_recall::readiness_changed(db, &before, &after)? {
+        return Ok(true);
+    }
     let mut common = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_spacing
            WHERE required_completions=?1 AND after_completion>=?2 AND after_completion<?3)",
