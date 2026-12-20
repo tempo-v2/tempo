@@ -54,7 +54,25 @@ export function moveArrows(measure, value, legal, side) {
     previousScore = score;
     if (shapes.length === 5) break;
   }
-  return shapes;
+  // Draw longer moves first when arrows share an origin and direction.
+  // This leaves the nearer arrowhead visible on top of the shared shaft.
+  const ray = shape => {
+    const dx = shape.dest.charCodeAt(0) - shape.orig.charCodeAt(0);
+    const dy = Number(shape.dest[1]) - Number(shape.orig[1]);
+    const direction = dx === 0 ? `v${Math.sign(dy)}` : dy === 0 ? `h${Math.sign(dx)}` :
+      Math.abs(dx) === Math.abs(dy) ? `d${Math.sign(dx)},${Math.sign(dy)}` : `n${dx},${dy}`;
+    return shape.orig + direction;
+  };
+  const groups = new Map();
+  for (const shape of shapes) {
+    const key = ray(shape);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(shape);
+  }
+  const length = shape => Math.hypot(shape.dest.charCodeAt(0) - shape.orig.charCodeAt(0),
+    Number(shape.dest[1]) - Number(shape.orig[1]));
+  for (const group of groups.values()) group.sort((a, b) => length(b) - length(a));
+  return shapes.map(shape => groups.get(ray(shape)).shift());
 }
 
 export function MoveArrowControl({ measure, onMeasure }) {

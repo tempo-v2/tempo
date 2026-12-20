@@ -25,6 +25,16 @@ async function analysisModule(component = "opening_analysis") {
   return module.exports;
 }
 
+test("overlapping move arrows retain their ranking widths and put the nearer head on top", async () => {
+  const { moveArrows } = await analysisModule("opening_arrows");
+  const moves = ["c1f4", "e2e4", "c1g5"];
+  const result = moveArrows("maia", { kind: "ready", probabilities: {
+    c1f4: 0.5, e2e4: 0.3, c1g5: 0.2,
+  } }, new Set(moves), "white");
+  assert.deepEqual(result.map(shape => [shape.orig + shape.dest, shape.modifiers.lineWidth]),
+    [["c1g5", 14], ["e2e4", 17], ["c1f4", 20]]);
+});
+
 test("mounted Masters results remain available before profile confirmation and while rated Lichess stalls", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
   function Analysis(props) {
