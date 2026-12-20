@@ -2,10 +2,13 @@ import { admitStudyDecision, isMove, SavedStudyDecision } from "./answer-journal
 
 function openJournal() {
   return new Promise((resolve, reject) => {
-    // Leave the ordinary Answer database at version 1 for still-loaded tabs.
+    // Keep the existing version so retained commands in still-loaded tabs
+    // remain usable. Target reservations use addressed records in this store.
     const request = indexedDB.open("tempo-puzzle-command-journal", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("pending");
-    request.onsuccess = () => resolve(request.result);
+    request.onsuccess = () => {
+      resolve(request.result);
+    };
     request.onerror = () => reject(request.error);
   });
 }
@@ -83,6 +86,94 @@ export async function savePuzzleCommand(scope, command, guardDecision = false, s
   return saved;
 }
 
+// Reserve by the actual Start target, not a randomly generated request ID.
+// Concurrent tabs serialize the lookup and insertion in one readwrite
+// transaction; a retained matching intent is replayed byte-for-byte.
+function gameStartTarget(command) {
+  const { dataset, puzzle, revision } = command.intent;
+  // Separate namespace: generic game-puzzle journal scans never see markers.
+  return ["game-puzzle-start-target", dataset, puzzle, revision];
+}
+
+export async function reserveGamePuzzleStart(command) {
+  const scope = "game-puzzles";
+  const key = commandKey(scope, command);
+  if (command.kind !== "start" || command.intent.practice !== true) {
+    throw new Error("Invalid game puzzle start.");
+  }
+  // Session-storage predecessor data belongs to this tab. Import a matching
+  // old intent first; an unreadable old value cannot safely prove independence.
+  const scalar = sessionStorage.getItem(`tempo.lichess.v1.${scope}`);
+  if (scalar) {
+    let value;
+    try { value = JSON.parse(scalar); }
+    catch (error) { throw new Error("A saved puzzle start could not be identified. Retry recovery.", { cause: error }); }
+    if (value?.kind !== "move") {
+      if (value?.kind !== "start" || typeof value.intent?.dataset !== "string" ||
+          typeof value.intent?.puzzle !== "string" || typeof value.intent?.revision !== "string" ||
+          typeof value.intent?.practice !== "boolean") {
+        throw new Error("A saved puzzle start could not be identified. Retry recovery.");
+      }
+      if (value.intent.dataset === command.intent.dataset && sameStartIntent(value.intent, command.intent)) {
+        const predecessor = preparePuzzleCommandImport(scope, command.intent.dataset);
+        if (predecessor.error) throw new Error("A saved puzzle start could not be identified. Retry recovery.", { cause: predecessor.error });
+        if (!await predecessor.candidate.save()) throw new Error("The saved puzzle start changed. Retry recovery.");
+        predecessor.candidate.clear();
+      }
+    }
+  }
+  const target = gameStartTarget(command);
+  const first = [scope, command.intent.dataset, "start"];
+  let saved;
+  let unavailable = false;
+  try {
+    await pending("readwrite", (store, transaction) => {
+      const deny = () => { unavailable = true; transaction.abort(); };
+      const valid = (value, address) => {
+        try { return value?.kind === "start" && indexedDB.cmp(commandKey(scope, value), address) === 0; }
+        catch { return false; }
+      };
+      function searchLegacy() {
+        const request = store.openCursor(IDBKeyRange.bound(first, [...first, []], true, true));
+        let checked = 0;
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            store.add(command, key);
+            store.put({ request: command.intent.request }, target);
+            saved = command;
+            return;
+          }
+          if (++checked > 8 || !valid(cursor.value, cursor.primaryKey)) { deny(); return; }
+          if (sameStartIntent(cursor.value.intent, command.intent)) {
+            saved = cursor.value;
+            store.put({ request: saved.intent.request }, target);
+            return;
+          }
+          cursor.continue();
+        };
+      }
+      const marker = store.get(target);
+      marker.onsuccess = () => {
+        if (!marker.result) { searchLegacy(); return; }
+        if (typeof marker.result.request !== "string") { deny(); return; }
+        const oldKey = [scope, command.intent.dataset, "start", marker.result.request];
+        const prior = store.get(oldKey);
+        prior.onsuccess = () => {
+          if (!prior.result) { store.delete(target); searchLegacy(); return; }
+          if (!valid(prior.result, oldKey) || !sameStartIntent(prior.result.intent, command.intent)) { deny(); return; }
+          saved = prior.result;
+        };
+      };
+    });
+  } catch (error) {
+    if (unavailable) throw new Error("Saved starts could not be safely checked. Retry recovery first.");
+    throw error;
+  }
+  if (!saved) throw new Error("The puzzle start could not be reserved. Retry.");
+  return saved;
+}
+
 export function hasPendingPuzzleCommand(scope, command) {
   return pending("readonly", store => store.getKey(commandKey(scope, command)))
     .then(key => key !== undefined);
@@ -90,7 +181,16 @@ export function hasPendingPuzzleCommand(scope, command) {
 
 export function resolvePuzzleCommand(scope, command) {
   const key = commandKey(scope, command);
-  return pending("readwrite", (store) => store.delete(key));
+  return pending("readwrite", (store) => {
+    if (scope === "game-puzzles" && command.kind === "start" && command.intent.practice === true) {
+      const target = gameStartTarget(command);
+      const marker = store.get(target);
+      marker.onsuccess = () => {
+        if (marker.result?.request === command.intent.request) store.delete(target);
+      };
+    }
+    return store.delete(key);
+  });
 }
 
 export async function nextPuzzleCommand(scope, after, dataset, decision, { first, last } = {}) {
