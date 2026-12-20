@@ -5,6 +5,8 @@ mod capture_recall;
 mod capture_recall_backfill;
 #[cfg(test)]
 mod capture_recall_backfill_tests;
+#[cfg(test)]
+mod capture_recall_consumer_tests;
 mod capture_recall_queue;
 mod capture_publication;
 mod card_revision;
@@ -78,9 +80,11 @@ mod opening_variants;
 mod optional_read;
 mod position_notes;
 mod private_web;
+mod publication_composition;
 mod providers;
 mod queue;
 mod queue_store;
+mod recall_availability;
 mod repertoire_consistency;
 mod repertoire_similarity;
 mod review;

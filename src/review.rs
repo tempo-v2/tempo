@@ -21,8 +21,11 @@ pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
 }
 
 fn completed_card(db: &Connection, card: &str) -> Result<()> {
-    if opening_retry::completed(db, card)? {
+    let changes = opening_retry::completed(db, card)?;
+    if changes.opening_changed {
         queue_store::invalidate_opening_retry_order(db)?;
+    } else if changes.capture_changed {
+        queue_store::invalidate_capture_recall_order(db)?;
     }
     Ok(())
 }
@@ -112,10 +115,20 @@ pub(crate) fn move_full_line_at(
             game_study: None,
         };
         if issued.mode == "practice" {
-            if matches!(surface, FullLineSurface::Tactics { .. })
-                && full_line_store::game_study_intent(&tx, input.play)?
-            {
-                settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
+            if matches!(surface, FullLineSurface::Tactics { .. }) {
+                // Optional Study grading cannot make an accepted Tactics
+                // result ambiguous. Roll back only its effects on failure.
+                tx.execute_batch("SAVEPOINT optional_game_study")?;
+                let assessment = full_line_store::game_study_intent(&tx, input.play).and_then(|enabled| {
+                    if enabled { settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome) }
+                    else { Ok(()) }
+                });
+                if assessment.is_err() {
+                    tx.execute_batch("ROLLBACK TO optional_game_study")?;
+                    outcome.game_study = Some(crate::study::GamePuzzleStudyEffect::Unavailable);
+                    outcome.due_day = None;
+                }
+                tx.execute_batch("RELEASE optional_game_study")?;
             }
         } else {
             let first = issued.mode == "first";
@@ -158,9 +171,10 @@ pub(crate) fn move_full_line_at(
                                     Phase::Introduction => crate::capture_recall::begin_confirmation(&tx, &obligation, basis, required)?,
                                     Phase::Confirmation => crate::capture_recall::restart(&tx, &obligation, basis, required)?,
                                 };
-                                anyhow::ensure!(next.is_some(), Conflict::Attempt);
-                                queue_store::sync_capture_recall(&tx, &next.unwrap(), true)?;
-                                queue_store::invalidate_opening_retry_order(&tx)?;
+                                let next = next.ok_or(Conflict::Attempt)?;
+                                let availability = crate::capture_recall::queue_availability(&next);
+                                queue_store::sync_capture_recall(&tx, &availability, true)?;
+                                queue_store::invalidate_capture_recall_order(&tx)?;
                                 outcome.repeat = RepeatDisposition::Deferred;
                             }
                             (Phase::Confirmation, Rating::Good) => {
@@ -168,7 +182,7 @@ pub(crate) fn move_full_line_at(
                                 queue_store::complete_capture_recall(&tx, &card, generation)?;
                                 (outcome.repeat, outcome.due_day) =
                                     record_rating(&tx, &card, attempt, None, rating, now, None)?;
-                                queue_store::invalidate_opening_retry_order(&tx)?;
+                                queue_store::invalidate_capture_recall_order(&tx)?;
                             }
                         }
                     }
@@ -211,29 +225,27 @@ fn settle_game_puzzle(
         }
     };
     tx.execute_batch("RELEASE game_puzzle_enrollment")?;
-    // Game practice may share a Study card with a captured puzzle. Its own
-    // board receipt must settle, but only the exact issued Learning identity
-    // can refresh that outstanding obligation; a practice Good cannot clear it.
-    let snapshot = crate::capture_recall::game_play(tx, play)?;
-    let current = crate::capture_recall::get(tx, &card)?;
-    if snapshot.is_some() || current.is_some() {
-        if let (Some((generation, issued_card, version)), Some(obligation)) = (&snapshot, &current)
-            && *generation == obligation.generation && *issued_card == card
-            && *version == obligation.version
-            && matches!(rating, Rating::Again)
-        {
-            use rand::Rng;
-            let basis = opening_retry::completion_basis(tx)?;
-            let required = rand::rng().random_range(3..=15);
-            let updated = match obligation.phase {
-                crate::capture_recall::Phase::Introduction => crate::capture_recall::begin_confirmation(tx, obligation, basis, required)?,
-                crate::capture_recall::Phase::Confirmation => crate::capture_recall::restart(tx, obligation, basis, required)?,
-            }.ok_or(Conflict::Attempt)?;
-            queue_store::sync_capture_recall(tx, &updated, true)?;
-            queue_store::invalidate_opening_retry_order(tx)?;
+    // A Tactics receipt remains acceptable when optional Learning facts are
+    // unavailable. Learning alone decides whether independent practice can
+    // affect this addressed target; Tactics does not inspect its policy.
+    let eligibility = (|| {
+        let intake = crate::catalog::capture_intake_fact(tx, &card)?;
+        let (required, pending) = crate::capture_recall::independent_practice_facts(tx, &card)?;
+        Ok::<_, anyhow::Error>(learning::independent_practice_eligibility(
+            matches!(intake, crate::catalog::CaptureIntakeFact::Captured), required, pending,
+        ))
+    })()
+        .unwrap_or(learning::IndependentPracticeEligibility::Unavailable);
+    match eligibility {
+        learning::IndependentPracticeEligibility::Allowed => {},
+        learning::IndependentPracticeEligibility::RecallPending => {
+            outcome.game_study = Some(GamePuzzleStudyEffect::RecallPending);
+            return Ok(());
         }
-        outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
-        return Ok(());
+        learning::IndependentPracticeEligibility::Unavailable => {
+            outcome.game_study = Some(GamePuzzleStudyEffect::ScheduleUnchanged);
+            return Ok(());
+        }
     }
     let day = learning::day_at(now)?;
     let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;

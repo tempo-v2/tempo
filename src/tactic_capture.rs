@@ -163,7 +163,7 @@ impl Key {
         )?;
         on_accept(&tx, &puzzle.id)?;
         if let Some(obligation) = crate::capture_recall::get(&tx, &puzzle.id)? {
-            crate::queue_store::sync_capture_recall(&tx, &obligation, true)?;
+            crate::queue_store::sync_capture_recall(&tx, &crate::capture_recall::queue_availability(&obligation), true)?;
         } else {
             crate::capture_recall_backfill::enqueue(&tx, &puzzle.id)?;
         }
@@ -195,7 +195,10 @@ pub(crate) fn retain_source(
          AND EXISTS(SELECT 1 FROM cards WHERE id=?1 AND tactic_captured=1)",
         (previous, card),
     )?;
-    if marked != 0 {
+    if marked != 0 || tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND tactic_captured=1)",
+        [card], |row| row.get::<_, bool>(0),
+    )? {
         crate::capture_recall_backfill::enqueue(tx, card)?;
     }
     Ok(())

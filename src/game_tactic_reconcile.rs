@@ -144,7 +144,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         if let Some(canonical) = duplicate {
             let exercise = full_line_store::game_exercise_for_card(tx, &canonical)?
                 .context("Missing saved mate exercise")?;
-            catalog::withdraw_game_material_at(tx, game, ply)?;
+            crate::publication_composition::withdraw_game(tx, game, ply)?;
             link(tx, game, ply, &played, label, &exercise, true, None)?;
         } else {
             let answers = exercise
@@ -152,7 +152,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 .iter()
                 .map(|branch| branch.moves[0].clone())
                 .collect::<Vec<_>>();
-            catalog::publish_game_discovery(tx, game, ply, &played, &exercise, &answers, label)?;
+            crate::publication_composition::publish_game_line(tx, game, ply, &played, &exercise, &answers, label)?;
             tx.execute(
                 "INSERT INTO game_mate_cards VALUES(?1,?2,?3)",
                 params![position, card, exercise.route().moves.len().div_ceil(2)],
@@ -213,7 +213,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 .iter()
                 .map(|branch| branch.moves[0].clone())
                 .collect::<Vec<_>>();
-            catalog::publish_game_discovery(tx, game, ply, &played, &exercise, &answers, label)?;
+            crate::publication_composition::publish_game_line(tx, game, ply, &played, &exercise, &answers, label)?;
             let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
             catalog::publish_game_puzzle_day(tx, &card, games::archived_source_day(tx, game)?)?;
             if *mate {
@@ -283,7 +283,7 @@ fn legacy_capture(
         },
     )?
     .with_branches(branches)?;
-    full_line_store::bind_existing_card(tx, &exercise, card)?;
+    crate::publication_composition::bind(tx, card, &exercise)?;
     crate::game_tactic_feedback::bind_saved_capture_feedback(tx, card, &exercise)?;
     Ok(Some((exercise, theme)))
 }

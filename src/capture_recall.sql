@@ -9,18 +9,24 @@ CREATE TABLE capture_recall (
 ) STRICT;
 CREATE INDEX capture_recall_spacing ON capture_recall(phase,required,after_completion,generation);
 CREATE INDEX capture_recall_card_spacing ON capture_recall(phase,required,card,after_completion,generation);
+CREATE TABLE capture_recall_epoch (
+    card TEXT PRIMARY KEY REFERENCES cards(id),
+    generation INTEGER NOT NULL UNIQUE
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER capture_recall_remember_epoch AFTER INSERT ON capture_recall BEGIN
+    INSERT INTO capture_recall_epoch(card,generation) VALUES(new.card,new.generation)
+    ON CONFLICT(card) DO UPDATE SET generation=excluded.generation;
+END;
+-- Confirmation is authoritative Learning evidence, not disposable Queue state.
+CREATE TABLE capture_recall_confirmed (
+    card TEXT PRIMARY KEY REFERENCES cards(id),
+    version TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation>0)
+) STRICT, WITHOUT ROWID;
 -- Immutable issued identity, intentionally not a foreign key to a mutable obligation.
 CREATE TABLE capture_recall_issued (
     attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
     generation INTEGER NOT NULL,
     card TEXT NOT NULL,
     version TEXT NOT NULL
-) STRICT;
-CREATE TABLE capture_recall_game_play (
-    play INTEGER PRIMARY KEY REFERENCES lichess_plays(id),
-    generation INTEGER,
-    card TEXT,
-    version TEXT,
-    CHECK((generation IS NULL AND card IS NULL AND version IS NULL)
-       OR (generation IS NOT NULL AND card IS NOT NULL AND version IS NOT NULL))
 ) STRICT;

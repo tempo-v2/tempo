@@ -185,7 +185,7 @@ fn apply_learner_mate(
                 permit.require()?;
             }
             if !target.retired {
-                withdrawn = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+                withdrawn = crate::publication_composition::withdraw_game(tx, &work.game, work.ply)?;
             }
             if cancellation != 0 {
                 queue_store::cancel(tx, &target.card)?;
@@ -236,7 +236,7 @@ fn apply_qualified(
         return Ok("kept");
     }
     permit.require()?;
-    let outcome = catalog::qualify_game_tactic(
+    let outcome = crate::publication_composition::qualify(
         tx,
         &work.game,
         work.ply,
@@ -246,7 +246,7 @@ fn apply_qualified(
     )?;
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let reactivated = if let Some(target) = target.filter(|target| target.retired) {
-        catalog::release_retained_game_tactic(tx, &target.card)?;
+        crate::publication_composition::release_retained(tx, &target.card)?;
         true
     } else {
         false

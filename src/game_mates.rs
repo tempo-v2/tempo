@@ -257,7 +257,7 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
             "Mate in 2"
         };
         let answers: Vec<_> = routes.iter().map(|route| route[0].clone()).collect();
-        catalog::publish_game_discovery(
+        crate::publication_composition::publish_game_line(
             tx,
             game,
             finding.ply,
@@ -367,7 +367,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
     ).optional()?;
     let (outcome, card) = if finding.covered && !played {
         crate::games::missed_tactics::withdraw_material_review(tx, game, finding.ply)?;
-        catalog::withdraw_game_material_at(tx, game, finding.ply)?;
+        crate::publication_composition::withdraw_game(tx, game, finding.ply)?;
         crate::game_puzzles::withdraw_material(tx, game, finding.ply)?;
         ("covered", None)
     } else {
@@ -394,7 +394,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
                 params![finding.position, card, proof.distance],
             )?;
         } else {
-            catalog::withdraw_game_material_at(tx, game, finding.ply)?;
+            crate::publication_composition::withdraw_game(tx, game, finding.ply)?;
         }
         let outcome = if played { "played" } else if existing.is_none() { "published" } else { "duplicate" };
         (outcome, Some(card))

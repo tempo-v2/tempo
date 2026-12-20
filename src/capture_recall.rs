@@ -17,6 +17,23 @@ pub(crate) struct Obligation {
     pub required: u8,
 }
 
+/// Learning supplies Queue's authoritative work availability, not its
+/// internal attempt or lifecycle state. No requirement explicitly permits
+/// ordinary selection; otherwise the supplied completion threshold applies.
+pub(crate) fn queue_availability(obligation: &Obligation) -> crate::recall_availability::QueueAvailability {
+    crate::recall_availability::QueueAvailability {
+        card: obligation.card.clone(),
+        version: obligation.version.clone(),
+        generation: obligation.generation,
+        completion_requirement: match obligation.phase {
+            Phase::Introduction => None,
+            Phase::Confirmation => Some(crate::recall_availability::CompletionRequirement {
+                after_completion: obligation.after_completion, required: obligation.required,
+            }),
+        },
+    }
+}
+
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Obligation> {
     let phase: String = row.get(3)?;
     let phase = match phase.as_str() {
@@ -74,9 +91,81 @@ pub(crate) fn restart(db: &Connection, current: &Obligation, after: i64, require
     replace_confirmation(db, current, after, required)
 }
 
+/// Fence a superseded publication without altering issued identities or grades.
+/// The caller owns the transaction and projects the returned generation to Queue.
+pub(crate) fn replace_version(db: &Connection, current: &Obligation, version: &str, after: i64, required: u8) -> Result<Option<Obligation>> {
+    ensure!(!version.is_empty() && after >= 0 && (3..=15).contains(&required), "Invalid recall version transition");
+    let removed = db.execute("DELETE FROM capture_recall WHERE generation=?1 AND card=?2 AND version=?3", (current.generation, &current.card, &current.version))?;
+    if removed == 0 { return Ok(None); }
+    match current.phase {
+        Phase::Introduction => { create_introduction(db, &current.card, version)?; }
+        Phase::Confirmation => { create_confirmation(db, &current.card, version, after, required)?; }
+    }
+    get(db, &current.card)
+}
+
 /// A stale accepted answer cannot clear a newer obligation.
 pub(crate) fn complete(db: &Connection, current: &Obligation) -> Result<bool> {
-    Ok(db.execute("DELETE FROM capture_recall WHERE generation=?1 AND card=?2 AND version=?3", (current.generation, &current.card, &current.version))? == 1)
+    db.execute_batch("SAVEPOINT capture_recall_complete")?;
+    let result: Result<bool> = (|| {
+        let removed = db.execute("DELETE FROM capture_recall WHERE generation=?1 AND card=?2 AND version=?3 AND phase='confirmation'", (current.generation, &current.card, &current.version))? == 1;
+        if removed {
+            db.execute("INSERT INTO capture_recall_confirmed(card,version,generation) VALUES(?1,?2,?3)
+                ON CONFLICT(card) DO UPDATE SET version=excluded.version,generation=excluded.generation
+                WHERE excluded.generation>capture_recall_confirmed.generation",
+                (&current.card, &current.version, current.generation))?;
+        }
+        Ok(removed)
+    })();
+    match result {
+        Ok(value) => { db.execute_batch("RELEASE capture_recall_complete")?; Ok(value) }
+        Err(error) => { db.execute_batch("ROLLBACK TO capture_recall_complete; RELEASE capture_recall_complete")?; Err(error) }
+    }
+}
+
+/// Exact published version previously confirmed by a blind Study solution.
+pub(crate) fn confirmed(db: &Connection, card: &str, version: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_confirmed WHERE card=?1 AND version=?2)", (card, version), |row| row.get(0))?)
+}
+
+/// Learning's decision about one authoritative publication change. Queue is
+/// given only these typed facts, never Learning storage or lifecycle policy.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum PublicationDecision {
+    Unchanged,
+    Unavailable,
+    Available(crate::recall_availability::QueueAvailability),
+    Confirmed { version: String, generation: i64 },
+    NeedsSpacing(PublicationIntent),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct PublicationIntent { card: String, version: String, current: Option<Obligation> }
+
+pub(crate) fn publication_intent(db: &Connection, card: &str, new_version: Option<&str>, active: bool) -> Result<PublicationDecision> {
+    let current = get(db, card)?;
+    let confirmed: Option<(String, i64)> = db.query_row(
+        "SELECT version,generation FROM capture_recall_confirmed WHERE card=?1",
+        [card], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if current.is_none() && confirmed.is_none() { return Ok(PublicationDecision::Unchanged); }
+    let Some(version) = new_version.filter(|_| active) else { return Ok(PublicationDecision::Unavailable); };
+    if let Some(obligation) = current {
+        if obligation.version == version { return Ok(PublicationDecision::Available(queue_availability(&obligation))); }
+        return Ok(PublicationDecision::NeedsSpacing(PublicationIntent { card: card.to_owned(), version: version.to_owned(), current: Some(obligation) }));
+    }
+    let (prior_version, generation) = confirmed.expect("confirmed state checked");
+    if prior_version == version { return Ok(PublicationDecision::Confirmed { version: prior_version, generation }); }
+    Ok(PublicationDecision::NeedsSpacing(PublicationIntent { card: card.to_owned(), version: version.to_owned(), current: None }))
+}
+
+pub(crate) fn accept_publication(db: &Connection, intent: &PublicationIntent, completion_basis: i64, required: u8) -> Result<crate::recall_availability::QueueAvailability> {
+    if let Some(current) = &intent.current {
+        return replace_version(db, current, &intent.version, completion_basis, required)?
+            .map(|obligation| queue_availability(&obligation)).ok_or_else(|| anyhow::anyhow!("Learning publication transition changed"));
+    }
+    ensure!(create_confirmation(db, &intent.card, &intent.version, completion_basis, required)?, "Learning publication transition changed");
+    Ok(queue_availability(&get(db, &intent.card)?.ok_or_else(|| anyhow::anyhow!("Learning publication transition missing"))?))
 }
 
 /// Snapshot the exact Learning obligation at issuance, in the issue transaction.
@@ -92,17 +181,13 @@ pub(crate) fn issued(db: &Connection, attempt: i64) -> Result<Option<(i64, Strin
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?)
 }
 
-/// Remember a play's exact Learning identity independently of later enrollment.
-/// A present row with no identity records an unresolved or ungated start.
-pub(crate) fn bind_game_play(db: &Connection, play: i64, obligation: Option<&Obligation>) -> Result<()> {
-    db.execute("INSERT INTO capture_recall_game_play(play,generation,card,version) VALUES(?1,?2,?3,?4)",
-        (play, obligation.map(|o| o.generation), obligation.map(|o| o.card.as_str()), obligation.map(|o| o.version.as_str())))?;
-    Ok(())
-}
-
-pub(crate) fn game_play(db: &Connection, play: i64) -> Result<Option<(i64,String,String)>> {
-    Ok(db.query_row("SELECT generation,card,version FROM capture_recall_game_play WHERE play=?1 AND generation IS NOT NULL", [play],
-        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+/// Return addressed Learning facts for independent practice assessment.
+/// The storage adapter supplies facts; the pure Learning policy decides.
+pub(crate) fn independent_practice_facts(db: &Connection, card: &str) -> Result<(bool, bool)> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capture_recall_epoch WHERE card=?1), EXISTS(SELECT 1 FROM capture_recall WHERE card=?1)",
+        [card], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 /// At most `limit` ordered addresses for one threshold and completion cutoff.
@@ -125,21 +210,6 @@ pub(crate) fn ready(obligation: &Obligation, recent: &[(String, i64)]) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn game_play_snapshot_retains_original_generation() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY) STRICT; CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; CREATE TABLE lichess_plays(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards VALUES('a'); INSERT INTO lichess_plays VALUES(1),(2);")?;
-        db.execute_batch(include_str!("capture_recall.sql"))?;
-        create_confirmation(&db, "a", "v1", 0, 3)?;
-        let old = get(&db, "a")?.unwrap();
-        bind_game_play(&db, 1, Some(&old))?;
-        bind_game_play(&db, 2, None)?;
-        let newer = restart(&db, &old, 1, 3)?.unwrap();
-        assert_ne!(newer.generation, old.generation);
-        assert_eq!(game_play(&db, 1)?, Some((old.generation,"a".into(),"v1".into())));
-        assert_eq!(game_play(&db, 2)?, None);
-        Ok(())
-    }
-    #[test]
     fn generation_fences_stale_completions_and_spacing_excludes_self() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY) STRICT; CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards VALUES('a'); INSERT INTO attempts VALUES(1);")?;
@@ -159,6 +229,18 @@ mod tests {
         assert_ne!(first.generation, newer.generation);
         assert!(!complete(&db, &first)?);
         assert!(complete(&db, &newer)?);
+        assert!(confirmed(&db, "a", "v1")?);
+        assert!(!confirmed(&db, "a", "v2")?);
+        assert!(!complete(&db, &newer)?);
+        assert!(confirmed(&db, "a", "v1")?);
+        assert!(matches!(publication_intent(&db, "a", Some("v1"), false)?, PublicationDecision::Unavailable));
+        assert!(matches!(publication_intent(&db, "a", Some("v1"), true)?, PublicationDecision::Confirmed { .. }));
+        let PublicationDecision::NeedsSpacing(intent) = publication_intent(&db, "a", Some("v2"), true)? else { panic!("changed version must require recall") };
+        let revised = accept_publication(&db, &intent, 30, 3)?;
+        assert_eq!(revised.version, "v2");
+        assert!(!complete(&db, &newer)?);
+        assert_eq!(get(&db, "a")?.unwrap().generation, revised.generation);
+        assert!(matches!(publication_intent(&db, "unrelated", Some("v1"), true)?, PublicationDecision::Unchanged));
         Ok(())
     }
 }

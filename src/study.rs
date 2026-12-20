@@ -283,6 +283,8 @@ pub enum GamePuzzleStudyEffect {
     Scheduled,
     ReviewQueued,
     AlreadyCounted,
+    RecallPending,
+    ScheduleUnchanged,
     Unavailable,
 }
 

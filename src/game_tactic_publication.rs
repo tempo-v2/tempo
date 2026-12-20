@@ -46,7 +46,7 @@ pub(crate) fn publish_qualified_game_tactic(
         .map(str::to_owned)
         .unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
     if existing_study_card.is_none() {
-        catalog::publish_game_discovery(tx, game, ply, played, exercise, &answers, label)?;
+        crate::publication_composition::publish_game_line(tx, game, ply, played, exercise, &answers, label)?;
     }
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, label, Some(theme), played, exercise, mate)?;
@@ -85,8 +85,8 @@ pub(crate) fn publish_saved_material(
         .iter()
         .map(|branch| branch.moves[0].clone())
         .collect();
-    catalog::publish_game_discovery(tx, game, ply, played, exercise, &answers, motif)?;
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+    crate::publication_composition::publish_game_line(tx, game, ply, played, exercise, &answers, motif)?;
     let day = crate::games::archived_source_day(tx, game)?;
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, motif, theme, played, exercise, false)?;
@@ -101,7 +101,7 @@ pub(crate) fn withdraw_material(
     game: &str,
     ply: usize,
 ) -> Result<bool> {
-    let removed = catalog::withdraw_game_material_at(tx, game, ply)?;
+    let removed = crate::publication_composition::withdraw_game(tx, game, ply)?;
     crate::game_puzzles::withdraw_material(tx, game, ply)?;
     missed_tactics::withdraw_material_review(tx, game, ply)?;
     Ok(removed)

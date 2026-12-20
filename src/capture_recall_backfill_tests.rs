@@ -86,3 +86,63 @@ fn rollback_keeps_cursor_and_obligations_unchanged() -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+#[test]
+fn republished_capture_replaces_only_the_old_obligation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("republished.sqlite3"))?;
+    card(&db, "x", true, false)?;
+    db.execute("INSERT INTO learning VALUES('x',2.5,3.5,100,200)", [])?;
+    let tx = db.transaction()?;
+    let first = capture_recall_backfill::turn(&tx)?;
+    let old = first.covered[0].clone();
+    crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&old), true)?;
+    tx.execute("INSERT INTO attempts(card_id) VALUES('x')", [])?;
+    let attempt = tx.last_insert_rowid();
+    capture_recall::bind_issued(&tx, attempt, &old)?;
+    tx.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES('x','v2','start','[]')", [])?;
+    tx.execute("UPDATE lichess_cards SET version='v2' WHERE card='x'", [])?;
+    capture_recall_backfill::enqueue(&tx, "x")?;
+    tx.commit()?;
+    let tx = db.transaction()?;
+    let next = capture_recall_backfill::turn(&tx)?;
+    let new = next.covered[0].clone();
+    crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&new), true)?;
+    assert_eq!(new.version, "v2");
+    assert_eq!(new.phase, Phase::Confirmation);
+    assert_ne!(new.generation, old.generation);
+    assert!(!capture_recall::complete(&tx, &old)?);
+    assert_eq!(capture_recall::issued(&tx, attempt)?.unwrap().0, old.generation);
+    assert_eq!(tx.query_row("SELECT due_at FROM learning WHERE card_id='x'", [], |r| r.get::<_,i64>(0))?, 200);
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn confirmed_same_version_is_not_reintroduced_by_intake_retry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("confirmed-retry.sqlite3"))?;
+    card(&db, "x", true, false)?;
+    db.execute("INSERT INTO learning VALUES('x',2.5,3.5,100,200)", [])?;
+    let tx = db.transaction()?;
+    let first = capture_recall_backfill::turn(&tx)?;
+    let obligation = &first.covered[0];
+    crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(obligation), true)?;
+    assert!(capture_recall::complete(&tx, obligation)?);
+    crate::queue_store::suspend_publication(&tx, "x")?;
+    capture_recall_backfill::enqueue(&tx, "x")?;
+    tx.commit()?;
+    let tx = db.transaction()?;
+    let retry = capture_recall_backfill::turn(&tx)?;
+    assert_eq!(retry.examined, 1);
+    assert!(retry.covered.is_empty());
+    assert_eq!(retry.confirmed.len(), 1);
+    for (card, version, generation) in &retry.confirmed {
+        crate::queue_store::resume_confirmed_publication(&tx, card, version, *generation)?;
+    }
+    assert!(tx.query_row("SELECT EXISTS(SELECT 1 FROM queue_capture_recall_coverage WHERE card='x' AND version='v1')", [], |r| r.get::<_,bool>(0))?);
+    assert!(capture_recall::get(&tx, "x")?.is_none());
+    assert!(capture_recall::confirmed(&tx, "x", "v1")?);
+    tx.commit()?;
+    Ok(())
+}

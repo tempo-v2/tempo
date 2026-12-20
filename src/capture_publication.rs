@@ -1071,7 +1071,7 @@ pub(crate) fn publish(
     if candidate.recheck {
         if material_authority && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
             permit.require()?;
-            catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+            crate::publication_composition::withdraw_game(tx, &work.game, work.ply)?;
         }
         let prepared = if held || mate_precedence {
             None
@@ -1121,7 +1121,7 @@ pub(crate) fn publish(
                 permit.require()?;
             }
         }
-        catalog::finish_deferred_game_capture(
+        crate::publication_composition::finish_deferred(
             tx,
             &card,
             !held && !mate_precedence && capture_answers.is_some(),
@@ -1136,7 +1136,7 @@ pub(crate) fn publish(
         let removed = if material_authority {
             crate::game_tactic_publication::withdraw_material(tx, &work.game, work.ply)?
         } else {
-            catalog::withdraw_game_material_at(tx, &work.game, work.ply)?
+            crate::publication_composition::withdraw_game(tx, &work.game, work.ply)?
         };
         ("best_outside_candidates", removed)
     } else {
@@ -1345,7 +1345,7 @@ fn finish_fork_recheck(
             if catalog::held_fork_matches(tx, &card, &previous)? {
                 permit.require()?;
             }
-            if catalog::release_rechecked_fork(tx, &card, &previous, solution, label)? {
+            if crate::publication_composition::release_fork(tx, &card, &previous, solution, label)? {
                 game_tactic_feedback::publish(
                     tx,
                     &card,
@@ -1668,7 +1668,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
         if fork {
             match fork_lesson(&card, &board, &finding.forks, best, deadline) {
                 Ok((exercise, label, targets)) => {
-                    catalog::revise_game_fork(tx, &card, &exercise, label)?;
+                    crate::publication_composition::revise_fork(tx, &card, &exercise, label)?;
                     game_tactic_feedback::publish(
                         tx,
                         &card,
@@ -1686,7 +1686,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
                 Err(error) => return Err(error),
             }
         } else {
-            catalog::qualify_game_tactic(tx, &game, ply, &fen, &played, Some(&[best.to_owned()]))?;
+            crate::publication_composition::qualify(tx, &game, ply, &fen, &played, Some(&[best.to_owned()]))?;
             game_tactic_feedback::publish(tx, &card, &fen, best, "", &played, &evidence, &[])?;
         }
     }
@@ -1694,8 +1694,8 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn withdraw_from_future_study(db: &Connection, card: &str) -> Result<()> {
-    catalog::retire_unverified_game_tactic(db, card)?;
+fn withdraw_from_future_study(db: &Transaction<'_>, card: &str) -> Result<()> {
+    crate::publication_composition::retire(db, card)?;
     queue_store::cancel(db, card)
 }
 
@@ -1945,7 +1945,7 @@ fn settle_capture_material_audit(
     let outcome = if card.fork {
         if let Some((evidence, answers)) = hanging_piece {
             permit.require()?;
-            catalog::replace_game_fork_with_capture(
+            crate::publication_composition::replace_fork(
                 tx,
                 &card.card,
                 ply,
@@ -1967,7 +1967,7 @@ fn settle_capture_material_audit(
     {
         if answers.len() > 1 {
             permit.require()?;
-            let qualification = catalog::qualify_game_tactic(
+            let qualification = crate::publication_composition::qualify(
                 tx,
                 game,
                 ply,
@@ -2004,7 +2004,7 @@ fn settle_capture_material_audit(
         && catalog::retired_game_tactic(tx, &card.card)?
     {
         permit.require()?;
-        catalog::release_retained_game_tactic(tx, &card.card)?;
+        crate::publication_composition::release_retained(tx, &card.card)?;
         let day = games::archived_source_day(tx, game)?;
         catalog::publish_game_puzzle_day(tx, &card.card, day)?;
     }
@@ -2101,7 +2101,7 @@ fn apply_capture(
     rejected: &'static str,
     answers: Option<&[String]>,
 ) -> Result<(&'static str, bool)> {
-    let qualification = catalog::qualify_game_tactic(
+    let qualification = crate::publication_composition::qualify(
         tx,
         &work.game,
         work.ply,

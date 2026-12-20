@@ -274,9 +274,17 @@ struct Input {
     intro: [VecDeque<Entry>; 2],
     immediate: VecDeque<Entry>,
     pending: VecDeque<Pending>,
+    recall_candidates: Vec<Entry>,
+    capture_scan_pending: bool,
     retained: Vec<(Entry, opening_pass::Member)>,
     day: Day,
     remaining: usize,
+}
+
+impl Input {
+    fn capture_recall_window(&self) -> Vec<Entry> {
+        self.recall_candidates.clone()
+    }
 }
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
@@ -553,6 +561,10 @@ async fn capture_resumable(
         } else {
             false
         };
+        let mut capture_pending = VecDeque::new();
+        let capture_scan_pending = add_recall_offers(db, &day, revision, &mut capture_pending,
+            &mut remaining, capture_deadline, stop, quantum).await?;
+        let recall_candidates = capture_pending.into_iter().map(|item| item.entry).collect();
         return Ok(Some(Input {
             revision,
             key: key.to_owned(),
@@ -568,12 +580,14 @@ async fn capture_resumable(
             missing_witnesses: Vec::new(),
             paused_witnesses: Vec::new(),
             transient_witness_failure: focus_unavailable,
-            retry_scan_pending,
+            retry_scan_pending: retry_scan_pending || capture_scan_pending,
             focus_deadline: Some(focus_deadline),
             review: [VecDeque::new(), VecDeque::new()],
             intro: [intro, VecDeque::new()],
             immediate: VecDeque::new(),
             pending,
+            recall_candidates,
+            capture_scan_pending,
             retained,
             day,
             remaining,
@@ -618,6 +632,9 @@ async fn capture_resumable(
         capture_deadline, stop, quantum).await?;
     let recall_scan_pending = add_recall_offers(db, &day, revision, &mut pending, &mut remaining,
         capture_deadline, stop, quantum).await?;
+    let recall_candidates = pending.iter().filter_map(|item| {
+        item.entry.recall_generation.map(|_| item.entry.clone())
+    }).collect();
     pending.make_contiguous().sort_unstable_by(|a, b|
         (a.after, a.entry.pending_accepted_at, &a.entry.card)
             .cmp(&(b.after, b.entry.pending_accepted_at, &b.entry.card))
@@ -643,6 +660,8 @@ async fn capture_resumable(
         intro,
         immediate,
         pending,
+        recall_candidates,
+        capture_scan_pending: recall_scan_pending,
         retained,
         day,
         remaining,
@@ -1548,6 +1567,8 @@ fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
         "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
              OR authored_prefix_ready=0
              OR EXISTS(SELECT 1 FROM study_order_witness_progress w WHERE w.singleton=1 AND w.generation=head)
+             OR EXISTS(SELECT 1 FROM queue_capture_recall_window_state c WHERE c.singleton=1
+                       AND c.basis=revision AND c.day=?1 AND c.cursor=c.size AND c.scan_pending=1)
              OR (complete=0 AND ((cursor>0 AND size-cursor<=?2)
                  OR (size=0 AND opening_unavailable=1)))
          FROM study_order_state WHERE singleton=1",
@@ -1595,6 +1616,8 @@ fn reserve_stage(
            AND (?2 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
               OR authored_prefix_ready=0
               OR EXISTS(SELECT 1 FROM study_order_witness_progress w WHERE w.singleton=1 AND w.generation=head)
+              OR EXISTS(SELECT 1 FROM queue_capture_recall_window_state c WHERE c.singleton=1
+                        AND c.basis=revision AND c.day=?1 AND c.cursor=c.size AND c.scan_pending=1)
               OR (complete=0 AND ((cursor>0 AND size-cursor<=?4)
                   OR (size=0 AND opening_unavailable=1))))
          RETURNING generation,revision",
@@ -1607,6 +1630,30 @@ fn reserve_stage(
 fn stage(db: &mut Connection, generation: i64, entries: &[Entry]) -> Result<()> {
     let tx = db.transaction()?;
     insert_entries(&tx, generation, entries)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn insert_capture_recall_window(db: &Connection, generation: i64, entries: &[Entry]) -> Result<()> {
+    ensure!(entries.len() <= WINDOW, "Captured recall window exceeds its limit");
+    for (ordinal, entry) in entries.iter().enumerate() {
+        let recall = entry.recall_generation.context("Missing recall identity")?;
+        db.execute(
+            "INSERT INTO queue_capture_recall_window(generation,ordinal,card,availability,schedule,recall_generation)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            (generation, ordinal as i64, &entry.card, entry.availability, entry.schedule, recall),
+        )?;
+    }
+    Ok(())
+}
+
+fn stage_with_capture(db: &mut Connection, generation: i64, entries: &[Entry], captures: &[Entry], scan_pending: bool) -> Result<()> {
+    let tx = db.transaction()?;
+    insert_entries(&tx, generation, entries)?;
+    tx.commit()?;
+    let tx = db.transaction()?;
+    insert_capture_recall_window(&tx, generation, captures)?;
+    tx.execute("INSERT INTO queue_capture_recall_window_stage VALUES(?1,?2)", (generation,scan_pending))?;
     tx.commit()?;
     Ok(())
 }
@@ -1672,7 +1719,7 @@ fn publish_with_stage(
     manual: bool,
 ) -> Result<bool> {
     let claim = if manual { "rebuild_stage IS ?1" } else { "(required_stage IS ?1 OR forecast_stage IS ?1)" };
-    Ok(db.execute(
+    let published = db.execute(
         &format!("UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5,
              opening_unavailable=?7,grouped_ready=1,authored_prefix_ready=1
          WHERE singleton=1 AND {claim} AND revision=?2
@@ -1688,11 +1735,21 @@ fn publish_with_stage(
             selected,
             opening_unavailable
         ],
-    )? == 1)
+    )? == 1;
+    if published {
+        db.execute(
+            "UPDATE queue_capture_recall_window_state SET head=?1,cursor=0,
+             size=(SELECT count(*) FROM queue_capture_recall_window WHERE generation=?1),basis=?2,day=?3,
+             scan_pending=coalesce((SELECT scan_pending FROM queue_capture_recall_window_stage WHERE generation=?1),0)
+             WHERE singleton=1",
+            (generation, revision, key),
+        )?;
+    }
+    Ok(published)
 }
 
 pub(super) fn prune(db: &Connection) -> Result<()> {
-    db.execute(
+    let pruned = db.execute(
         "DELETE FROM study_order_entry WHERE (generation,ordinal) IN (
            SELECT generation,ordinal FROM study_order_entry
            WHERE generation < (SELECT generation FROM study_order_state)
@@ -1702,6 +1759,26 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
              AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
            ORDER BY generation,ordinal LIMIT ?1)",
         [WINDOW],
+    )?;
+    let capture_pruned = db.execute(
+        "DELETE FROM queue_capture_recall_window WHERE (generation,ordinal) IN (
+           SELECT generation,ordinal FROM queue_capture_recall_window
+           WHERE generation < (SELECT generation FROM study_order_state)
+             AND generation IS NOT (SELECT head FROM queue_capture_recall_window_state)
+             AND generation IS NOT (SELECT required_stage FROM study_order_state)
+             AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
+             AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
+           ORDER BY generation,ordinal LIMIT ?1)", [WINDOW - pruned],
+    )?;
+    db.execute(
+        "DELETE FROM queue_capture_recall_window_stage WHERE generation IN (
+           SELECT generation FROM queue_capture_recall_window_stage
+           WHERE generation < (SELECT generation FROM study_order_state)
+             AND generation IS NOT (SELECT head FROM queue_capture_recall_window_state)
+             AND generation IS NOT (SELECT required_stage FROM study_order_state)
+             AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
+             AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
+           ORDER BY generation LIMIT ?1)", [WINDOW - pruned - capture_pruned],
     )?;
     Ok(())
 }
@@ -1760,23 +1837,27 @@ pub(super) async fn prepare(
     let Some(mut input) = input.filter(|input| input.revision == revision) else {
         return Ok(false);
     };
+    let captures = input.capture_recall_window();
+    let capture_scan_pending = input.capture_scan_pending;
     let (entries, complete, opening_unavailable) =
         input.build_ready(&tx, read_deadline, preparation.shutdown(), quantum).await;
     let witnesses = WitnessRecovery::capture(&tx, &mut input)?;
     tx.commit()?;
     ensure!(Instant::now() < read_deadline, Preparing);
     let size = entries.len();
+    let capture_size = captures.len();
     let selected = input.selected;
-    preparation.write_resumable(deadline, move |db| stage(db, generation, &entries)).await?;
+    preparation.write_resumable(deadline, move |db| stage_with_capture(db, generation, &entries, &captures, capture_scan_pending)).await?;
     let key = key.to_owned();
     let progressed = preparation.write_resumable(deadline, move |db| {
         let tx = db.transaction()?;
         let db = &tx;
         let mut published = false;
         if day_at(Utc::now().timestamp())? == key {
-            let equivalent_empty = size == 0 && db.query_row(
+            let equivalent_empty = size == 0 && capture_size == 0 && !capture_scan_pending && db.query_row(
                 "SELECT head IS NOT NULL AND size=0 AND day=?1 AND basis=?2 AND revision=?2
                     AND complete=?3 AND opening_unavailable=?4
+                    AND NOT EXISTS(SELECT 1 FROM queue_capture_recall_window_state c WHERE c.singleton=1 AND c.scan_pending=1)
                     AND (SELECT selected FROM queue_state WHERE singleton=1)=?5
                  FROM study_order_state WHERE singleton=1",
                 (&key, revision, complete, opening_unavailable, selected),
@@ -1836,6 +1917,7 @@ fn prepare_test_order(db: &mut Connection, now: i64) -> Result<()> {
         return Ok(());
     };
     assert_eq!(revision, input.revision);
+    let captures = input.capture_recall_window();
     let (entries, complete, opening_unavailable) =
         crate::daily_plan::complete_inline(input.build_ready(
             db, Instant::now() + super::READ_BUDGET, None, &super::Quantum::default(),
@@ -1843,7 +1925,7 @@ fn prepare_test_order(db: &mut Connection, now: i64) -> Result<()> {
     let parked = (!input.paused_witnesses.is_empty() || input.retry_scan_pending)
         .then(|| WitnessRecovery::capture(db, &mut input))
         .transpose()?;
-    stage(db, generation, &entries)?;
+    stage_with_capture(db, generation, &entries, &captures, input.capture_scan_pending)?;
     let tx = db.transaction()?;
     let applied = publish(
         &tx,
@@ -1921,17 +2003,30 @@ pub(super) async fn replace_due(
         return Ok(false);
     }
     let captured_size = staged_due_size(&snapshot, &key, due_generation)?;
+    let captures = input.capture_recall_window();
+    let capture_scan_pending = input.capture_scan_pending;
     let (entries, complete, opening_unavailable) =
         input.build_ready(&snapshot, capture_deadline, preparation.shutdown(), quantum).await;
     let witnesses = WitnessRecovery::capture(&snapshot, &mut input)?;
     snapshot.commit()?;
     ensure!(Instant::now() < capture_deadline, Preparing);
+    let reserve_key = key.clone();
+    let Some((generation, stage_revision)) = preparation.write_resumable(deadline, move |db| {
+        reserve(db, &reserve_key, true, false)
+    }).await? else { return Ok(false) };
+    if stage_revision != armed_revision { return Ok(false); }
+    let staged_entries = entries.clone();
+    let staged_captures = captures.clone();
+    preparation.write_resumable(deadline, move |db| {
+        stage_with_capture(db, generation, &staged_entries, &staged_captures, capture_scan_pending)
+    }).await?;
     #[cfg(test)]
     if let Some((captured, resume)) = HELD_DUE_CAPTURE.with(|hook| hook.take()) {
         let _ = captured.send(());
         let _ = resume.await;
     }
     let publication = DuePublication {
+        generation,
         basis,
         key,
         revision: armed_revision,
@@ -1946,6 +2041,7 @@ pub(super) async fn replace_due(
 }
 
 struct DuePublication {
+    generation: i64,
     basis: super::DueBasis,
     key: String,
     revision: i64,
@@ -1972,8 +2068,7 @@ impl DuePublication {
             return Ok(false);
         }
         let before = tx.total_changes();
-        let (generation, _) = reserve(&tx, &self.key, true, false)?.context(Preparing)?;
-        insert_entries(&tx, generation, &self.entries)?;
+        let generation = self.generation;
         super::activate_due(&tx, &self.key, self.basis.generation, self.basis.coverage)?;
         let revision = tx.query_row(
             "SELECT revision FROM study_order_state WHERE singleton=1", [], |row| row.get(0),
@@ -2044,6 +2139,8 @@ impl StagedOrder {
         let Some(mut input) = input.filter(|input| input.revision == revision) else {
             return Ok(None);
         };
+        let captures = input.capture_recall_window();
+        let capture_scan_pending = input.capture_scan_pending;
         let (entries, complete, opening_unavailable) =
             input.build_ready(&tx, capture_deadline, preparation.shutdown(), quantum).await;
         let witnesses = WitnessRecovery::capture(&tx, &mut input)?;
@@ -2051,7 +2148,7 @@ impl StagedOrder {
         ensure!(Instant::now() < capture_deadline, Preparing);
         let size = entries.len();
         let selected = input.selected;
-        super::stage_write(preparation, manual, deadline, move |db| stage(db, generation, &entries)).await?;
+        super::stage_write(preparation, manual, deadline, move |db| stage_with_capture(db, generation, &entries, &captures, capture_scan_pending)).await?;
         Ok(Some(Self { revision, selected, generation, size, complete, opening_unavailable, witnesses, manual }))
     }
 
@@ -3244,7 +3341,7 @@ mod tests {
         template["padding"] = serde_json::Value::String("x".repeat(extra));
         let opening_pass = serde_json::to_string(&template)?;
         assert_eq!(opening_pass.len(), 262_144);
-        let entries = (0..WINDOW).map(|ordinal| Entry {
+        let entries: Vec<Entry> = (0..WINDOW).map(|ordinal| Entry {
             card: format!("witness-{ordinal}"),
             kind: "opening".into(),
             availability: 1,
@@ -3262,8 +3359,11 @@ mod tests {
             opening_prepared: None,
             opening_singleton: None,
         }).collect();
+        let (order_generation, order_revision) = reserve(&db, &key, true, false)?.context("Missing staged order")?;
+        ensure!(order_revision == revision, "Order basis changed");
+        stage_with_capture(&mut db, order_generation, &entries, &[], false)?;
         let publication = DuePublication {
-            basis, key, revision, selected, captured_size: 0, entries,
+            generation: order_generation, basis, key, revision, selected, captured_size: 0, entries,
             complete: false, opening_unavailable: false,
             witnesses: WitnessRecovery {
                 retry_scan_pending: false,

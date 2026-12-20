@@ -344,6 +344,18 @@ pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result
         .filter(|label| !label.trim().is_empty()))
 }
 
+/// Accepted intake authority for one addressed content target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CaptureIntakeFact { Captured, Other }
+
+pub(crate) fn capture_intake_fact(db: &Connection, card: &str) -> Result<CaptureIntakeFact> {
+    let captured = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND kind='tactic' AND tactic_captured=1)",
+        [card], |row| row.get::<_, bool>(0),
+    )?;
+    Ok(if captured { CaptureIntakeFact::Captured } else { CaptureIntakeFact::Other })
+}
+
 /// Address only current visibility. The general Catalog view also projects
 /// titles and route payloads, which cannot gate availability or acceptance.
 pub(crate) fn study_available(db: &Connection, card: &str) -> Result<bool> {

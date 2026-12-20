@@ -1119,7 +1119,7 @@ pub(crate) fn apply(
                     && catalog::active_game_material(tx, &work.game, work.ply)?
                 {
                     permit.require()?;
-                    catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+                    crate::publication_composition::withdraw_game(tx, &work.game, work.ply)?;
                 }
                 "kept"
             };
@@ -1330,7 +1330,7 @@ fn finish(
         match lesson {
             Some(Lesson::Capture { answers, evidence }) => {
                 permit.require()?;
-                catalog::apply_simple_game_capture(tx, game, *ply, fen, &found.played, answers)?;
+                crate::publication_composition::publish_capture(tx, game, *ply, fen, &found.played, answers)?;
                 super::publish_capture_feedback(tx, &card, fen, answers, &found.played, evidence)?;
                 "published"
             }
@@ -1341,7 +1341,7 @@ fn finish(
                 evidence,
             }) => {
                 permit.require()?;
-                catalog::publish_game_discovery(
+                crate::publication_composition::publish_game_line(
                     tx,
                     game,
                     *ply,
@@ -1382,7 +1382,7 @@ fn finish(
             None => {
                 if catalog::active_game_material(tx, game, *ply)? {
                     permit.require()?;
-                    catalog::withdraw_game_material_at(tx, game, *ply)?;
+                    crate::publication_composition::withdraw_game(tx, game, *ply)?;
                     game_puzzles::withdraw_material(tx, game, *ply)?;
                 }
                 "kept"

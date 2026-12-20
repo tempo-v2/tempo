@@ -10,6 +10,34 @@ CREATE TABLE queue_capture_recall_coverage (
 ALTER TABLE study_order_entry ADD COLUMN recall_generation INTEGER;
 ALTER TABLE queue_issued ADD COLUMN recall_generation INTEGER;
 
+-- A source-specific view is staged under the same generation as the mixed
+-- Study order. It is never authoritative until the common head is published.
+-- Captured practice advances independently of the mixed Study cursor.
+CREATE TABLE queue_capture_recall_window (
+    generation INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    card TEXT NOT NULL REFERENCES cards(id),
+    availability INTEGER NOT NULL,
+    schedule INTEGER NOT NULL,
+    recall_generation INTEGER NOT NULL,
+    PRIMARY KEY(generation,ordinal),
+    UNIQUE(generation,card)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE queue_capture_recall_window_state (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    head INTEGER,
+    cursor INTEGER NOT NULL CHECK(cursor >= 0),
+    size INTEGER NOT NULL CHECK(size >= 0),
+    basis INTEGER,
+    day TEXT,
+    scan_pending INTEGER NOT NULL CHECK(scan_pending IN (0,1))
+) STRICT;
+INSERT INTO queue_capture_recall_window_state VALUES(1,NULL,0,0,NULL,NULL,0);
+CREATE TABLE queue_capture_recall_window_stage (
+    generation INTEGER PRIMARY KEY,
+    scan_pending INTEGER NOT NULL CHECK(scan_pending IN (0,1))
+) STRICT;
+
 -- Any addressed admission, restart, withdrawal or coverage change fences the
 -- prepared order. The published head stays present until normal rebuild.
 CREATE TRIGGER queue_recall_insert_fence AFTER INSERT ON queue_capture_recall BEGIN

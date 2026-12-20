@@ -990,6 +990,37 @@ pub(crate) fn select_tactic(
             db.execute("DELETE FROM queue_issued", [])?;
             return issue(db, &entry, now, None, false).map(Some);
         }
+        let recall = db.query_row(
+            "SELECT w.card,w.availability,w.schedule,w.recall_generation,s.head,s.cursor
+             FROM queue_capture_recall_window_state s
+             JOIN study_order_state o ON o.singleton=1 AND o.revision=s.basis
+             JOIN queue_capture_recall_window w ON (w.generation,w.ordinal)=(s.head,s.cursor)
+             WHERE s.singleton=1 AND s.day=?1 AND s.cursor<s.size",
+            [&day], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,
+                row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?)),
+        ).optional()?;
+        if let Some((card,availability,schedule,recall_generation,head,cursor)) = recall {
+            let entry = daily_store::order::Entry {
+                card, kind:"tactic".into(), availability, schedule, affects_kind_order:false,
+                balance:None, pending_after:None, pending_accepted_at:None, obligation:None,
+                opening_retry:None, recall_generation:Some(recall_generation),
+                generation:0, ordinal:0, opening_pass:None, opening_prepared:None, opening_singleton:None,
+            };
+            let selected = match issue(db, &entry, now, None, true) {
+                Ok(selected) => selected,
+                Err(error) if error.is::<Preparing>() => {
+                    invalidate_capture_recall_order(db)?;
+                    return Err(RecoveredQueueSelection.into());
+                }
+                Err(error) => return Err(error),
+            };
+            ensure!(db.execute(
+                "UPDATE queue_capture_recall_window_state SET cursor=cursor+1
+                 WHERE singleton=1 AND head=?1 AND cursor=?2", (head,cursor),
+            )? == 1, Preparing);
+            invalidate_capture_recall_order(db)?;
+            return Ok(Some(selected));
+        }
     }
     for (operator, due) in [("<=", Some(now)), ("IS", None)] {
         let entry_from_row = |row: &rusqlite::Row<'_>| {
@@ -1042,6 +1073,16 @@ pub(crate) fn select_tactic(
             [],
         )?;
         return Ok(Some(selected));
+    }
+    if matches!(source, TacticSource::Captured) {
+        let incomplete: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_capture_recall LIMIT 1)
+               AND NOT EXISTS(SELECT 1 FROM queue_capture_recall_window_state s
+                 JOIN study_order_state o ON o.singleton=1
+                 WHERE s.singleton=1 AND s.day=?1 AND s.basis=o.revision AND s.scan_pending=0)",
+            [&day], |row| row.get(0),
+        )?;
+        ensure!(!incomplete, Preparing);
     }
     Ok(None)
 }
@@ -1192,6 +1233,16 @@ fn expire_opening_retry_deferrals(db: &Connection) -> Result<()> {
 /// Fence the prepared order when an accepted checkpoint changes eligibility.
 pub(crate) fn invalidate_opening_retry_order(db: &Connection) -> Result<()> {
     expire_opening_retry_deferrals(db)?;
+    db.execute(
+        "UPDATE study_order_state SET revision=revision+1
+         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Fence captured-recall offers without changing opening retry policy.
+pub(crate) fn invalidate_capture_recall_order(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE study_order_state SET revision=revision+1
          WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
@@ -2557,6 +2608,120 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn accepted_completion_uses_queue_projection_without_learning_private_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("completion-authority.sqlite");
+        let mut db = Database::init(&path)?;
+        let fen = chess::fen(&chess::position("")?);
+        for card in ["target", "other-a", "other-b", "other-c"] {
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))", (card,&fen))?;
+        }
+        crate::capture_recall::create_confirmation(&db, "target", "v1", 0, 3)?;
+        let availability = crate::capture_recall::queue_availability(&crate::capture_recall::get(&db, "target")?.unwrap());
+        sync_capture_recall(&db, &availability, true)?;
+        while !seed_batch(&mut db)? {}
+        let dataset = crate::db::dataset(&db)?;
+        drop(db);
+        // A fresh connection avoids preparation-time authorizer cache reuse.
+        let mut db = Database::open(&path)?;
+        let denied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = denied.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "capture_recall" | "capture_recall_epoch" | "capture_recall_confirmed", .. } => {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        sync_capture_recall(&db, &availability, true)?;
+        for card in ["other-a", "other-b", "other-c"] {
+            crate::study_store::issue(&db, Some((card,"tactic")))?;
+            let attempt = crate::study_store::state(&db)?.unwrap();
+            crate::review::answer(&mut db, crate::study::AnswerIntentV1 {
+                attempt, dataset:dataset.clone(), action:crate::study::AnswerAction::Play("e2e4".into()),
+            })?;
+        }
+        assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed), 0,
+            "Accepted completion must not read Learning-private recall storage");
+        assert_eq!(crate::opening_retry::completion_basis(&db)?, 3);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_recall_window_refills_past_sixty_four_without_consuming_study_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Database::init(&dir.path().join("capture-window.sqlite"))?;
+        let now = chrono::Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for index in 0..70 {
+            let card = format!("capture-{index:03}");
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),1)", (&card,&fen))?;
+            crate::capture_recall::create_confirmation(&db, &card, "v1", 0, 3)?;
+        }
+        for card in ["other-a", "other-b", "other-c"] {
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))", (card,&fen))?;
+        }
+        while !seed_batch(&mut db)? {}
+        for index in 0..70 {
+            let card = format!("capture-{index:03}");
+            let obligation = crate::capture_recall::get(&db, &card)?.unwrap();
+            sync_capture_recall(&db, &crate::capture_recall::queue_availability(&obligation), true)?;
+        }
+        daily_store::prepare_test_day(&mut db, now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        assert!(select_tactic(&db, now, TacticSource::Captured)?.is_none(),
+            "Queue exhaustion cannot shorten the required distinct-card spacing");
+        for card in ["other-a", "other-b", "other-c"] {
+            let changed = crate::opening_retry::completed(&db, card)?;
+            if changed.capture_changed { invalidate_capture_recall_order(&db)?; }
+        }
+        daily_store::order::prepare_test(&mut db, now)?;
+        let first: String = db.query_row(
+            "SELECT w.card FROM queue_capture_recall_window w JOIN queue_capture_recall_window_state s
+             ON (w.generation,w.ordinal)=(s.head,s.cursor) WHERE s.singleton=1", [], |row| row.get(0),
+        )?;
+        let prior = crate::capture_recall::get(&db, &first)?.unwrap();
+        let basis = crate::opening_retry::completion_basis(&db)?;
+        let newer = crate::capture_recall::restart(&db, &prior, basis, 3)?.unwrap();
+        sync_capture_recall(&db, &crate::capture_recall::queue_availability(&newer), true)?;
+        let stale = select_tactic(&db, now, TacticSource::Captured).unwrap_err();
+        assert!(stale.is::<Preparing>(), "Stale source window must not issue its older generation");
+        for card in ["other-a", "other-b", "other-c"] {
+            let changed = crate::opening_retry::completed(&db, card)?;
+            if changed.capture_changed { invalidate_capture_recall_order(&db)?; }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let forbidden_writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = forbidden_writes.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            match context.action {
+                AuthAction::Update { table_name: "study_order_retry_state", .. }
+                | AuthAction::Insert { table_name: "study_order_retry_state" }
+                | AuthAction::Delete { table_name: "study_order_retry_state" } => {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }
+        }));
+        for _ in 0..70 {
+            daily_store::order::prepare_test(&mut db, now)?;
+            let selected = select_tactic(&db, now, TacticSource::Captured)?
+                .ok_or_else(|| anyhow::anyhow!("A ready recall disappeared"))?;
+            assert!(seen.insert(selected.card.clone()), "Recall repeated before completion");
+            let obligation = crate::capture_recall::get(&db, &selected.card)?.unwrap();
+            assert!(crate::capture_recall::complete(&db, &obligation)?);
+            assert!(complete_capture_recall(&db, &selected.card, obligation.generation)?);
+            finish(&db, selected.work, true, now)?;
+        }
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(seen.len(), 70);
+        assert_eq!(forbidden_writes.load(std::sync::atomic::Ordering::Relaxed), 0,
+            "Captured recall must not change opening retry policy");
+        Ok(())
+    }
 }
 
 /// Synchronize one Learning-owned recall obligation into Queue. Caller supplies
@@ -2564,24 +2729,23 @@ mod tests {
 /// This does not inspect Study attempts or load unrelated cards.
 pub(crate) fn sync_capture_recall(
     db: &Connection,
-    obligation: &crate::capture_recall::Obligation,
+    obligation: &crate::recall_availability::QueueAvailability,
     active: bool,
 ) -> Result<()> {
-    use crate::capture_recall::Phase;
     seed_card(db, &obligation.card, active)?;
     let (availability, schedule): (i64, i64) = db.query_row(
         "SELECT availability_version,schedule_version FROM prepared_queue WHERE card_id=?1 AND kind='tactic'",
         [&obligation.card], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    match obligation.phase {
-        Phase::Introduction => {
+    match &obligation.completion_requirement {
+        None => {
             db.execute("DELETE FROM queue_capture_recall WHERE card=?1 AND generation<?2", (&obligation.card, obligation.generation))?;
         }
-        Phase::Confirmation => {
+        Some(requirement) => {
             crate::capture_recall_queue::upsert(db, &crate::capture_recall_queue::RecallOffer {
                 card: obligation.card.clone(), generation: obligation.generation,
-                version: obligation.version.clone(), after_completion: obligation.after_completion,
-                required: obligation.required, availability, schedule,
+                version: obligation.version.clone(), after_completion: requirement.after_completion,
+                required: requirement.required, availability, schedule,
             })?;
         }
     }
@@ -2598,4 +2762,33 @@ pub(crate) fn sync_capture_recall(
 /// The caller commits Learning and its receipt in the same transaction.
 pub(crate) fn complete_capture_recall(db: &Connection, card: &str, generation: i64) -> Result<bool> {
     crate::capture_recall_queue::delete(db, card, generation)
+}
+
+/// Fence a withdrawn publication's unissued recall eligibility. The issued
+/// lease and Learning obligation remain owned by their respective components.
+pub(crate) fn suspend_publication(db: &Connection, card: &str) -> Result<()> {
+    db.execute("DELETE FROM queue_capture_recall WHERE card=?1", [card])?;
+    db.execute("DELETE FROM queue_capture_recall_coverage WHERE card=?1", [card])?;
+    Ok(())
+}
+
+/// Restore addressed confirmed eligibility without reviving an older
+/// publication over a newer outstanding recall generation.
+pub(crate) fn resume_confirmed_publication(
+    db: &Connection, card: &str, version: &str, generation: i64,
+) -> Result<bool> {
+    ensure!(generation > 0 && !version.is_empty(), "Invalid confirmed publication");
+    seed_card(db, card, true)?;
+    let newer: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_capture_recall WHERE card=?1 AND generation>?2)",
+        (card,generation), |row| row.get(0),
+    )?;
+    if newer { return Ok(false); }
+    db.execute("DELETE FROM queue_capture_recall WHERE card=?1 AND generation<=?2", (card,generation))?;
+    Ok(db.execute(
+        "INSERT INTO queue_capture_recall_coverage(card,version,generation) VALUES(?1,?2,?3)
+         ON CONFLICT(card) DO UPDATE SET version=excluded.version,generation=excluded.generation
+         WHERE excluded.generation>=queue_capture_recall_coverage.generation",
+        (card,version,generation),
+    )? != 0)
 }

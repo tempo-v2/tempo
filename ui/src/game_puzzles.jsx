@@ -153,6 +153,10 @@ function GameStudyFeedback({ result }) {
       return <p role="status">Queued for Study review</p>;
     case "already_counted":
       return <p role="status">Today’s Study grade already counted</p>;
+    case "recall_pending":
+      return <p role="status">Awaiting a from-memory solve in Study</p>;
+    case "schedule_unchanged":
+      return <p role="status">Study schedule unchanged</p>;
     case "unavailable":
       return <p role="status">Study scheduling is unavailable for this puzzle</p>;
     default:

@@ -2,6 +2,23 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 use fsrs::{FSRS, MemoryState};
 
+/// Learning's decision for an independent practice assessment. Tactics does
+/// not receive this policy or depend on it to start or settle its board.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IndependentPracticeEligibility {
+    Allowed,
+    RecallPending,
+    Unavailable,
+}
+
+pub(crate) fn independent_practice_eligibility(capture_intake: bool, has_requirement: bool, pending: bool) -> IndependentPracticeEligibility {
+    match (capture_intake, has_requirement, pending) {
+        (_, _, true) | (true, false, false) => IndependentPracticeEligibility::RecallPending,
+        (_, true, false) => IndependentPracticeEligibility::Unavailable,
+        (false, false, false) => IndependentPracticeEligibility::Allowed,
+    }
+}
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Rating {
     Good,

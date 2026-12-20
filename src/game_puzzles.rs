@@ -625,20 +625,6 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         &input.puzzle,
         &input.revision,
     )?;
-    let bound = match full_line_store::game_study_card(&tx, &input.puzzle)? {
-        Some((card, _)) => Some(card),
-        None => study_binding(&tx, &input.puzzle)?.filter(|binding| !binding.withdrawn && binding.current)
-            .map(|binding| binding.card),
-    };
-    let recall = match bound {
-        Some(card) => {
-            let current = crate::capture_recall::get(&tx, &card)?;
-            let version = full_line_store::published_version(&tx, &card)?;
-            current.filter(|obligation| version.as_deref() == Some(obligation.version.as_str()))
-        }
-        None => None,
-    };
-    crate::capture_recall::bind_game_play(&tx, view.play, recall.as_ref())?;
     tx.execute(
         "INSERT INTO game_puzzle_launches VALUES (?1)",
         [&input.request],
@@ -730,7 +716,7 @@ fn enroll(
         // Availability was suspended by this Catalog operation, and the
         // caller has obtained an actual current republication.
         if *withdrawn {
-            let restored = tx.execute("UPDATE cards SET retired=0 WHERE id=?1 AND quarantined=0", [card])?;
+            let restored = crate::publication_composition::restore_card(tx, card)?;
             if restored == 0 {
                 return Ok(None);
             }
@@ -772,7 +758,7 @@ fn enroll(
             return Ok(None);
         }
     }
-    let card = full_line_store::register_game_study_card(tx, puzzle, &publication.version)?;
+    let card = crate::publication_composition::register_game_card(tx, puzzle, &publication.version)?;
     tx.execute(
         "UPDATE cards SET source_game_id=?2,source_ply=?3
          WHERE id=?1 AND (source_game_id IS NOT ?2 OR source_ply IS NOT ?3)",
@@ -2600,6 +2586,39 @@ mod tests {
         assert!(matches!(old.view.result.unwrap().rating, crate::learning::Rating::Again));
         assert_eq!(schedule(&db)?, before, "An older Study board cannot grade the replacement");
         assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_republication_replaces_recall_without_rewriting_schedule() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&root.path().join("capture-republication.sqlite3"))?;
+        let day = "2026-12-13";
+        let board = chess::position(MATE_FEN)?;
+        let proof = chess::mates::prove(&board, Instant::now()+Duration::from_secs(2))?.unwrap();
+        let first = Branch { moves: proof.routes[0].clone(), endings: Vec::new(), checkmate_finish: true };
+        let alternate = Branch { moves: proof.routes[1].clone(), endings: Vec::new(), checkmate_finish: true };
+        let tx = db.transaction()?;
+        publish(&tx, "capture-republish", 7, Some(day.parse()?), PuzzleTheme::MateInOne, &first.moves[0], MATE_FEN, vec![first.clone()], false)?;
+        let (puzzle, version): (String, String) = tx.query_row("SELECT puzzle,version FROM game_puzzle_collection", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        let card = enroll_issued(&tx, &puzzle, &version)?.unwrap();
+        tx.execute("UPDATE cards SET tactic_captured=1 WHERE id=?1", [&card])?;
+        tx.execute("INSERT INTO learning VALUES(?1,2.5,3.5,100,200)", [&card])?;
+        crate::capture_recall::create_confirmation(&tx, &card, &version, 0, 3)?;
+        let old = crate::capture_recall::get(&tx, &card)?.unwrap();
+        crate::queue_store::sync_capture_recall(&tx, &crate::capture_recall::queue_availability(&old), true)?;
+        publish(&tx, "capture-republish", 7, Some(day.parse()?), PuzzleTheme::MateInOne, &first.moves[0], MATE_FEN, vec![first.clone(),alternate], false)?;
+        let newer = study_publication(&tx, &puzzle, None)?.unwrap().version;
+        assert_ne!(version, newer);
+        assert_eq!(enroll_issued(&tx, &puzzle, &newer)?, Some(card.clone()));
+        let current = crate::capture_recall::get(&tx, &card)?.unwrap();
+        assert_eq!(current.version, newer);
+        assert_ne!(current.generation, old.generation);
+        assert!(!crate::capture_recall::complete(&tx, &old)?);
+        assert_eq!(tx.query_row("SELECT due_at FROM learning WHERE card_id=?1", [&card], |r| r.get::<_, i64>(0))?, 200);
+        assert_eq!(enroll_issued(&tx, &puzzle, &newer)?, Some(card.clone()));
+        assert_eq!(crate::capture_recall::get(&tx, &card)?.unwrap().generation, current.generation);
+        tx.rollback()?;
         Ok(())
     }
 

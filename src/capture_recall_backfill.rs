@@ -13,6 +13,7 @@ pub(crate) struct Turn {
     pub scan_done: bool,
     pub deferred: usize,
     pub covered: Vec<crate::capture_recall::Obligation>,
+    pub confirmed: Vec<(String, String, i64)>,
 }
 
 fn defer(db: &Connection, card: &str, active: bool) -> Result<()> {
@@ -30,21 +31,29 @@ fn defer(db: &Connection, card: &str, active: bool) -> Result<()> {
 
 /// Inspect one address only. Failed or currently unavailable publications are
 /// retained for retry; a successful intake does not touch the prior schedule.
-fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_recall::Obligation>)> {
+fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_recall::Obligation>, Option<(String, String, i64)>)> {
     if !crate::catalog::study_available(db, card)? {
         defer(db, card, false)?;
-        return Ok((false, None));
+        return Ok((false, None, None));
     }
     let Some(version) = crate::full_line_store::published_version(db, card)? else {
         defer(db, card, true)?;
-        return Ok((false, None));
+        return Ok((false, None, None));
     };
     let already = crate::capture_recall::get(db, card)?;
     if let Some(existing) = already {
         if existing.version != version {
-            defer(db, card, true)?;
-            return Ok((false, None));
+            let basis = crate::opening_retry::completion_basis(db)?;
+            let required = rand::rng().random_range(3..=15);
+            crate::capture_recall::replace_version(db, &existing, &version, basis, required)?
+                .context("capture recall changed during version transition")?;
         }
+    } else if crate::capture_recall::confirmed(db, card, &version)? {
+        let crate::capture_recall::PublicationDecision::Confirmed { version, generation } =
+            crate::capture_recall::publication_intent(db, card, Some(&version), true)?
+        else { anyhow::bail!("Confirmed recall identity changed during intake"); };
+        db.execute("DELETE FROM capture_recall_backfill_pending WHERE card=?1", [card])?;
+        return Ok((true, None, Some((card.to_owned(), version, generation))));
     } else if crate::db::prior_review(db, card)?.is_some() {
         let after = crate::opening_retry::completion_basis(db)?;
         let required = rand::rng().random_range(3..=15);
@@ -54,7 +63,7 @@ fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_rec
     }
     db.execute("DELETE FROM capture_recall_backfill_pending WHERE card=?1", [card])?;
     let current = crate::capture_recall::get(db, card)?.context("capture recall intake lost its addressed obligation")?;
-    Ok((true, Some(current)))
+    Ok((true, Some(current), None))
 }
 
 /// At most four indexed card addresses per turn. The caller must atomically
@@ -81,10 +90,12 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
     };
     let mut deferred = 0;
     let mut covered = Vec::new();
+    let mut confirmed = Vec::new();
     for card in &cards {
-        let (settled, obligation) = admit(db, card)?;
+        let (settled, obligation, prior_confirmation) = admit(db, card)?;
         if !settled { deferred += 1; }
         if let Some(obligation) = obligation { covered.push(obligation); }
+        if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
         if !scan_done {
             db.execute("UPDATE capture_recall_backfill_state SET cursor=?1 WHERE singleton=1", [card])?;
         }
@@ -93,7 +104,7 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
     if done && !scan_done {
         db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
     }
-    Ok(Turn { examined: cards.len(), scan_done: done, deferred, covered })
+    Ok(Turn { examined: cards.len(), scan_done: done, deferred, covered, confirmed })
 }
 
 /// New authoritative publication/activation events enqueue their exact
@@ -116,7 +127,10 @@ pub(crate) async fn run(writer: crate::writer::Writer, mut shutdown: tokio::sync
             worker.archive_write(Instant::now() + Duration::from_secs(2), |tx| {
                 let turn = turn(tx)?;
                 for obligation in &turn.covered {
-                    crate::queue_store::sync_capture_recall(tx, obligation, true)?;
+                    crate::queue_store::sync_capture_recall(tx, &crate::capture_recall::queue_availability(obligation), true)?;
+                }
+                for (card, version, generation) in &turn.confirmed {
+                    crate::queue_store::resume_confirmed_publication(tx, card, version, *generation)?;
                 }
                 Ok((turn.scan_done, turn.examined))
             })

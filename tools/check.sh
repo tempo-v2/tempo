@@ -31,6 +31,16 @@ case "${1:-develop}" in
       fi
     }
     check_boundary db::tests::spar_schema_104_preserves_retained_learning_receipts_and_games
+    check_boundary capture_recall_consumer_tests::captured_introduction_requires_spaced_recall_through_both_consumers
+    check_boundary queue_store::tests::captured_recall_window_refills_past_sixty_four_without_consuming_study_head
+    check_boundary queue_store::tests::accepted_completion_uses_queue_projection_without_learning_private_reads
+    check_boundary opening_retry::tests::capture_obligations_advance_the_distinct_completion_clock
+    check_boundary capture_recall_backfill_tests::backfill_pages_preserve_history_and_defer_unavailable_addresses
+    check_boundary capture_recall_backfill_tests::republished_capture_replaces_only_the_old_obligation
+    check_boundary capture_recall_backfill_tests::confirmed_same_version_is_not_reintroduced_by_intake_retry
+    check_boundary publication_composition::tests::source_neutral_publication_rebinds_only_the_addressed_learning
+    check_boundary publication_composition::tests::withdrawn_binding_fences_unissued_work_but_preserves_issued_identity
+    check_boundary game_puzzles::tests::captured_game_practice_keeps_recall_until_study_confirmation
     check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
     check_boundary spar::tests::repertoire_prefix_save_rechecks_current_disclosure_and_membership
     check_boundary spar::tests::report_marks_changed_repertoire_basis_unknown
@@ -594,7 +604,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js
+    time npm --prefix ui test -- spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js tactic-backlogs.test.js predecessor-recall-compat.test.js current-recall-feedback.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes
