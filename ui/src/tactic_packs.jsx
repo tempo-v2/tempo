@@ -3,7 +3,7 @@ import { readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -409,6 +409,42 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         finally { requireVisible(); }
       };
     };
+    // Pack owns selection, retries, and delivery lanes. The shared iterator
+    // returns journal facts and never calls back into Pack's private policy.
+    async function recoverPackActions(scope, { onAccepted, onFailure, skip, authorized, deliverCommand, ...input }) {
+      const iterator = iteratePuzzleRecovery(scope, input);
+      let decision;
+      for (;;) {
+        if (input.signal.aborted || (authorized && !authorized())) {
+          await iterator.return(false);
+          return false;
+        }
+        const step = await iterator.next(decision);
+        decision = undefined;
+        if (input.signal.aborted || (authorized && !authorized())) {
+          await iterator.return(false);
+          return false;
+        }
+        if (step.done) return step.value;
+        const event = step.value;
+        if (event.kind === "progress") {
+          input.page.after = event.key;
+        } else if (event.kind === "failure") {
+          onFailure?.(event.error, event.command);
+        } else if (event.kind === "candidate") {
+          decision = skip?.(event.command, event.key) ? "skip" : "deliver";
+        } else if (event.kind === "deliver") {
+          try {
+            await deliverCommand(event.command, onAccepted);
+            decision = true;
+          } catch (error) {
+            onFailure?.(error, event.command);
+            if (error.code === "stale_dataset") throw error;
+            decision = false;
+          }
+        }
+      }
+    }
     function discardUnavailablePlay(address) {
       const session = savedPackSession();
       if (session?.dataset === address.dataset && session.play === address.play && !session.request) {
@@ -483,7 +519,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           await packAdmissions.get(moveDecision(pending));
           if (signal.aborted) return;
           let failure;
-          const settled = await recoverPuzzleActions("tactics", {
+          const settled = await recoverPackActions("tactics", {
             dataset: active.dataset, active: pending, signal,
             deliverCommand: (command, onAccepted) => deliverAddressed(command, onAccepted, signal),
             onFailure: error => { failure ??= error; },
@@ -536,7 +572,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           setPendingSuccessor(null);
           return;
         }
-        const settled = await recoverPuzzleActions("tactics", {
+        const settled = await recoverPackActions("tactics", {
           dataset, start, signal,
           onAccepted: reply => { accepted = reply; },
           onFailure: error => { failure ??= error; },
@@ -670,7 +706,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           }
           return false;
         }
-        const done = await recoverPuzzleActions("tactics", {
+        const done = await recoverPackActions("tactics", {
           dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
           authorized: () => visible() && contextDataset.current === dataset && !pendingDeferredClaim(),
           onAccepted: reply => {

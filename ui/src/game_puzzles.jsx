@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
 const scope = "game-puzzles";
@@ -268,10 +268,25 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     let recoveringMoves = true;
     try {
       const first = [scope, dataset, "move"];
-      const complete = await recoverPuzzleActions(scope, {
-        dataset, page: { first, last: [...first, []] }, signal,
-        onFailure: error => { issue ??= error; },
-      });
+      const page = { first, last: [...first, []] };
+      const iterator = iteratePuzzleRecovery(scope, { dataset, page, signal });
+      let decision, complete;
+      for (;;) {
+        const step = await iterator.next(decision);
+        decision = undefined;
+        if (step.done) { complete = step.value; break; }
+        if (step.value.kind === "progress") page.after = step.value.key;
+        else if (step.value.kind === "candidate") decision = "deliver";
+        else if (step.value.kind === "failure") issue ??= step.value.error;
+        else if (step.value.kind === "deliver") {
+          try { await deliverPuzzleCommand(scope, step.value.command); decision = true; }
+          catch (error) {
+            issue ??= error;
+            if (error.code === "stale_dataset") throw error;
+            decision = false;
+          }
+        }
+      }
       if (signal.aborted) return;
       if (issue) throw issue;
       if (!complete) {

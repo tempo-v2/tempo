@@ -120,14 +120,17 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
   return reply;
 }
 
-export async function recoverPuzzleActions(scope, {
-  dataset, active, play, start, page, skip, onAccepted, onFailure, signal, authorized,
-  deliverCommand = (command, accepted) => deliverPuzzleCommand(scope, command, accepted),
-}) {
+// Yield addressed journal facts to the caller. The caller owns selection,
+// delivery and presentation policy; this iterator never invokes its callbacks.
+export async function* iteratePuzzleRecovery(scope, input) {
+  const allowed = new Set(["dataset", "active", "play", "start", "page", "signal"]);
+  if (Object.keys(input).some(key => !allowed.has(key))) throw new Error("Unsupported puzzle recovery input.");
+  const { dataset, active, play, start, page, signal } = input;
+  const bounds = page && { first: page.first, last: page.last };
+  let after = page?.after;
   const activeEntry = active && !active.result && await nextPuzzleCommand(scope, undefined, active.dataset, active);
   const address = play === undefined ? undefined : { play };
   let remaining = 8;
-  const canScan = () => !signal.aborted && (!authorized || authorized());
   let predecessor;
   let predecessorReadable = true;
   try {
@@ -135,76 +138,70 @@ export async function recoverPuzzleActions(scope, {
     if (inspected.inspected) remaining--;
     if (inspected.error) throw inspected.error;
     predecessor = inspected.candidate;
-  } catch (error) { predecessorReadable = false; onFailure(error); }
-  async function deliver(command) {
-    try {
-      await deliverCommand(command, onAccepted);
-      return true;
-    }
-    catch (error) {
-      onFailure(error, command);
-      if (error.code === "stale_dataset") throw error;
-    }
+  } catch (error) {
+    predecessorReadable = false;
+    yield { kind: "failure", error };
   }
-  function clearPredecessor() {
+  async function* clearPredecessor() {
     try { predecessor.clear(); }
-    catch (error) { onFailure(error); }
+    catch (error) { yield { kind: "failure", error }; }
     predecessor = null;
   }
-  async function deliverSaved(entry) {
+  async function* saved(entry) {
     if (predecessor && indexedDB.cmp(predecessor.key, entry.key) === 0) {
       try { predecessor.checkDuplicate(entry.command); }
-      catch (error) { onFailure(error, entry.command); predecessor = null; return; }
-      clearPredecessor();
+      catch (error) { predecessor = null; yield { kind: "failure", error, command: entry.command }; return false; }
+      yield* clearPredecessor();
     }
-    return deliver(entry.command);
+    return yield { kind: "deliver", command: entry.command };
   }
-  async function deliverPredecessor() {
-    let saved;
-    try { saved = await predecessor.save(signal); }
+  async function* legacy() {
+    let command;
+    try { command = await predecessor.save(signal); }
     catch (error) {
-      if (error.name !== "AbortError") onFailure(error, predecessor.command);
+      if (error.name !== "AbortError") yield { kind: "failure", error, command: predecessor.command };
       predecessor = null;
-      return;
+      return false;
     }
-    clearPredecessor();
-    if (!signal.aborted) return saved ? deliver(saved) : true;
+    yield* clearPredecessor();
+    if (signal.aborted) return false;
+    return command ? yield { kind: "deliver", command } : true;
   }
-  if (signal.aborted) return;
+  if (signal.aborted) return false;
   if (active) {
-    if (activeEntry) return deliverSaved(activeEntry);
-    if (!active.result && predecessor?.matchesMove(active)) return deliverPredecessor();
+    if (activeEntry) return yield* saved(activeEntry);
+    if (!active.result && predecessor?.matchesMove(active)) return yield* legacy();
     return false;
   }
-  if (start && !signal.aborted) {
+  if (start) {
     const entry = await savedPuzzleStart(start, scope);
-    let settled = predecessorReadable;
-    if (entry) {
-      if (!signal.aborted) settled = await deliverSaved(entry);
-    } else if (predecessor?.command.kind === "start" && predecessor.command.intent.dataset === start.dataset &&
+    if (signal.aborted) return false;
+    if (entry) return yield* saved(entry);
+    if (predecessor?.command.kind === "start" && predecessor.command.intent.dataset === start.dataset &&
         predecessor.command.intent.request === start.request) {
-      if (predecessor.command.intent.revision === start.revision) {
-        if (!signal.aborted) settled = await deliverPredecessor();
-      } else {
-        onFailure(new Error("The saved puzzle start does not match this request. Retry."), predecessor.command);
-        predecessor = null;
-        settled = false;
-      }
+      if (predecessor.command.intent.revision === start.revision) return yield* legacy();
+      yield { kind: "failure", error: new Error("The saved puzzle start does not match this request. Retry."), command: predecessor.command };
+      return false;
     }
-    return settled;
+    return predecessorReadable;
   }
-  while (remaining-- > 0 && canScan()) {
-    const entry = await nextPuzzleCommand(scope, page.after, dataset, address, page);
-    if (!canScan()) return false;
+  while (remaining-- > 0 && !signal.aborted) {
+    const entry = await nextPuzzleCommand(scope, after, dataset, address, bounds);
+    if (signal.aborted) return false;
     if (!entry) {
-      const withinRange = !page.first || (predecessor &&
-        indexedDB.cmp(predecessor.key, page.first) >= 0 && indexedDB.cmp(predecessor.key, page.last) <= 0);
-      if (predecessor && withinRange && !skip?.(predecessor.command, predecessor.key)) await deliverPredecessor();
-      return canScan();
+      const withinRange = !bounds.first || (predecessor &&
+        indexedDB.cmp(predecessor.key, bounds.first) >= 0 && indexedDB.cmp(predecessor.key, bounds.last) <= 0);
+      if (predecessor && withinRange) {
+        const decision = yield { kind: "candidate", command: predecessor.command, key: predecessor.key };
+        if (decision === "deliver" && !signal.aborted) yield* legacy();
+      }
+      return !signal.aborted;
     }
-    if (!skip?.(entry.command, entry.key)) await deliverSaved(entry);
-    if (!canScan()) return false;
-    page.after = entry.key;
+    const decision = yield { kind: "candidate", command: entry.command, key: entry.key };
+    if (decision === "deliver" && !signal.aborted) yield* saved(entry);
+    if (signal.aborted) return false;
+    after = entry.key;
+    yield { kind: "progress", key: after };
   }
   return false;
 }

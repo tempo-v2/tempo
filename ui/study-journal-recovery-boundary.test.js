@@ -134,7 +134,7 @@ for (const kind of ["answer", "puzzle"]) for (const mode of ["cover", "peer"]) t
   const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
   try {
     await act(async () => render(false));
-    await Promise.race([fixture.held,delay(3000).then(() => {throw new Error("migration was not held");})]);
+    await act(async () => { await Promise.race([fixture.held,delay(3000).then(() => {throw new Error("migration was not held");})]); });
     if (mode === "cover") {
       await act(async () => { render(true); await delay(20); });
       assert.equal(fixture.aborts(),1,"cover aborts the journal transaction");

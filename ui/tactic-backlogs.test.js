@@ -226,6 +226,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       root.render(createElement(Notifications, null, createElement(Tactics, { sounds, openGame: (...args) => opened.push(args) })));
     });
     await flush();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    assert.doesNotMatch(document.body.textContent, /Unsupported puzzle recovery input/, "Pack recovery uses only its addressed journal contract");
     assert.deepEqual(requests.splice(0), reads("/api/tactics/packs", "/api/context"));
 
     const selected = () => document.querySelector('nav[aria-label="Tactics"] [aria-pressed=true]')?.textContent;
