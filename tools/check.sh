@@ -43,12 +43,15 @@ case "${1:-develop}" in
     check_boundary queue_store::tests::captured_recall_window_refills_past_sixty_four_without_consuming_study_head
     check_boundary queue_store::tests::accepted_completion_uses_queue_projection_without_learning_private_reads
     check_boundary queue_store::tests::focused_study_does_not_issue_prepared_captured_recall
+    check_boundary queue_store::tests::focused_study_fences_orphan_recall_lease_without_blocking_captured_practice
     check_boundary queue_store::tests::ordinary_study_build_and_next_do_not_read_captured_candidates
     check_boundary queue_store::tests::unrelated_tactic_import_does_not_access_capture_queue_projections
     check_boundary queue_store::tests::recall_projection_requires_an_addressed_tactic_queue_row
     check_boundary queue_store::tests::accepted_intake_tracking_records_distinct_completions_and_replays_safely
     check_boundary queue_store::tests::captured_empty_waits_for_enrollment_but_ready_work_does_not
     check_boundary queue_store::tests::study_counts_report_required_intake_and_isolate_optional_failure
+    check_boundary queue_store::tests::unavailable_recall_priority_or_orphan_preserves_ready_study_and_recovers
+    check_boundary queue_store::tests::study_counts_use_queue_scalar_when_recall_projection_is_unavailable
     check_boundary queue_store::tests::dormant_intake_growth_does_not_slow_real_counts_or_captured_next
     check_boundary study_card_actions::tests::captured_delete_and_replace_withdraw_only_the_addressed_queue_obligation
     check_boundary study_card_actions::tests::unrelated_tactic_rename_does_not_access_captured_queue_projections

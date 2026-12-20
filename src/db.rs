@@ -1858,29 +1858,28 @@ mod tests {
     fn spar_schema_104_preserves_retained_learning_receipts_and_games() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("spar-predecessor.sqlite");
-        let mut db = Database::create(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
+        let db = Database::create(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
         let dataset = dataset(&db)?;
         let fen = crate::chess::fen(&crate::chess::position("")?);
         db.execute(
             "INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES('tactic','tactic','Predecessor tactic','white',?1,'tactic','[\"e2e4\"]')",
             [fen],
         )?;
-        while !crate::queue_store::seed_batch(&mut db)? {}
-        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
-        let issued = crate::review::next(
-            &mut db,
-            crate::study::Next {
-                after: None,
-                dataset: Some(dataset.clone()),
-            },
-        )?
-        .ok_or_else(|| anyhow::anyhow!("missing Study prompt"))?;
+        // Build predecessor-owned retained rows directly: current day/order
+        // preparation depends on indexes introduced only after schema 104.
+        db.execute("INSERT INTO learning VALUES('tactic',2.5,3.5,100,200)", [])?;
+        db.execute("INSERT INTO attempts(id,card_id,issued_answers) VALUES(42,'tactic','[\"e2e4\"]')", [])?;
+        db.execute("INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved) VALUES('tactic','tactic',1,200,NULL,0)", [])?;
         let intent = || crate::study::AnswerIntentV1 {
-            attempt: issued.attempt,
+            attempt: 42,
             dataset: dataset.clone(),
             action: crate::study::AnswerAction::Play("e2e4".into()),
         };
-        let receipt = serde_json::to_value(crate::review::answer(&mut db, intent())?)?;
+        let receipt = serde_json::to_value(crate::study_store::accept_answer(
+            &db, &intent(),
+            crate::study::IssuedAnswer { card:"tactic".into(), fen:crate::chess::fen(&crate::chess::position("")?), answers:vec!["e2e4".into()], action:crate::study::AnswerAction::Play("e2e4".into()) },
+            crate::learning::Rating::Good, crate::study::RepeatDisposition::None,
+        )?)?;
         assert_eq!(receipt["rating"], "Good");
         let pgn = crate::chess::parse_pgn("[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1",false,1)?.remove(0);
         let candidate = crate::games::archive_game(pgn?, "Learner")?;

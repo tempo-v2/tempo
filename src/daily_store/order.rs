@@ -102,6 +102,10 @@ pub(crate) struct Entry {
     pub opening_singleton: Option<String>,
 }
 
+pub(crate) fn tactics_allowed(db: &Connection, key: &str) -> Result<bool> {
+    Ok(super::focus::active_request(db,key)?.is_none())
+}
+
 pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
     let (generation, cursor, size, complete): (i64, i64, i64, bool) = db
         .query_row(
@@ -120,7 +124,7 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         return Ok(regular);
     }
     if let Some(entry) = read_entry(db, generation, RECALL_ORDINAL)?
-        && super::focus::active_request(db, key)?.is_none()
+        && tactics_allowed(db,key)?
     {
         return Ok(Some(entry));
     }
@@ -936,10 +940,10 @@ async fn add_opening_retry_offers(
 }
 
 /// Revision-scoped bounded continuation across confirmation threshold ranges.
-pub(super) struct RecallScan { revision: i64, day: String, source_generation: Option<i64>, after: (i64, i64) }
+pub(super) struct RecallScan { revision: i64, day: String, source_generation: Option<(i64,i64)>, after: (i64, i64) }
 
 async fn add_recall_offers(
-    db: &Connection, day: &str, revision: i64, source_generation: Option<i64>, pending: &mut VecDeque<Pending>,
+    db: &Connection, day: &str, revision: i64, source_generation: Option<(i64,i64)>, pending: &mut VecDeque<Pending>,
     remaining: &mut usize, deadline: Instant, stop: Option<&tokio::sync::watch::Receiver<bool>>,
     quantum: &super::Quantum,
 ) -> Result<bool> {
@@ -1841,16 +1845,17 @@ pub(super) async fn prepare_capture_source(
     db: &Connection, preparation: Preparation<'_>, key: &str, now: i64,
     read_deadline: Instant, deadline: Instant, quantum: &super::Quantum,
 ) -> Result<bool> {
-    let current: Option<(i64,i64,bool)> = db.query_row(
-        "SELECT o.revision,c.change_generation,
+    let current: Option<(i64,i64,i64,bool)> = db.query_row(
+        "SELECT o.revision,c.change_generation,q.capture_refresh_generation,
           (c.head IS NULL OR c.day IS NOT ?1 OR c.basis IS NOT o.revision OR c.change_generation<>c.published_generation
+           OR c.recovery_generation<>q.capture_refresh_generation
            OR (c.scan_pending=1 AND c.cursor=c.size) OR coalesce(c.next_due<=?2,0))
-         FROM study_order_state o CROSS JOIN queue_capture_recall_window_state c
+         FROM study_order_state o CROSS JOIN queue_capture_recall_window_state c CROSS JOIN queue_state q
          WHERE o.singleton=1 AND o.head IS NOT NULL AND o.day=?1 AND o.basis=o.revision
-           AND c.singleton=1",
-        (key,now), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+           AND c.singleton=1 AND q.singleton=1",
+        (key,now), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
     ).optional()?;
-    let Some((revision,source_generation,true)) = current else { return Ok(false) };
+    let Some((revision,source_generation,recovery_generation,true)) = current else { return Ok(false) };
     let reserve_key = key.to_owned();
     let Some(generation) = preparation.write_resumable(deadline, move |db| {
         Ok(db.query_row(
@@ -1858,8 +1863,9 @@ pub(super) async fn prepare_capture_source(
               stage_generation=next_generation-1 WHERE singleton=1
               AND change_generation=?1 AND EXISTS(SELECT 1 FROM study_order_state
                 WHERE singleton=1 AND day=?2 AND basis=revision AND revision=?3 AND head IS NOT NULL)
+              AND (SELECT capture_refresh_generation FROM queue_state WHERE singleton=1)=?4
               RETURNING stage_generation",
-            (source_generation,&reserve_key,revision), |row| row.get::<_,i64>(0),
+            (source_generation,&reserve_key,revision,recovery_generation), |row| row.get::<_,i64>(0),
         ).optional()?)
     }).await? else { return Ok(false) };
     let tx = db.unchecked_transaction()?;
@@ -1867,7 +1873,7 @@ pub(super) async fn prepare_capture_source(
     let (captures,scan_pending,capture_next_due,mixed_recall) = {
         let (mut captures,ordinary,capture_next_due) = capture_base_window(&tx,&mut remaining,now)?;
         let mut pending = VecDeque::new();
-        let scan_pending = add_recall_offers(&tx,key,revision,Some(source_generation),&mut pending,&mut remaining,
+        let scan_pending = add_recall_offers(&tx,key,revision,Some((source_generation,recovery_generation)),&mut pending,&mut remaining,
             read_deadline,preparation.shutdown(),quantum).await?;
         let mixed_recall = pending.front().map(|item| item.entry.clone());
         captures.extend(pending.into_iter().map(|item|item.entry));
@@ -1891,8 +1897,9 @@ pub(super) async fn prepare_capture_source(
         let compatible: bool=tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM study_order_state o CROSS JOIN queue_capture_recall_window_state c
               WHERE o.singleton=1 AND o.head IS NOT NULL AND o.day=?1 AND o.basis=o.revision AND o.revision=?2
-                AND c.singleton=1 AND c.stage_generation=?3 AND c.change_generation=?4)",
-            (&key,revision,generation,source_generation), |row|row.get(0),
+                AND c.singleton=1 AND c.stage_generation=?3 AND c.change_generation=?4
+                AND (SELECT capture_refresh_generation FROM queue_state WHERE singleton=1)=?5)",
+            (&key,revision,generation,source_generation,recovery_generation), |row|row.get(0),
         )?;
         if !compatible { return Ok(false); }
         let mixed_head: i64 = tx.query_row("SELECT head FROM study_order_state WHERE singleton=1", [], |row| row.get(0))?;
@@ -1900,8 +1907,8 @@ pub(super) async fn prepare_capture_source(
         if let Some(entry) = mixed_recall.as_ref() { insert_entry(&tx,mixed_head,RECALL_ORDINAL,entry)?; }
         tx.execute("UPDATE queue_capture_recall_window_state SET head=?1,cursor=0,
                 size=(SELECT count(*) FROM queue_capture_recall_window WHERE generation=?1),basis=?2,day=?3,
-                scan_pending=?4,published_generation=?5,next_due=?6 WHERE singleton=1",
-                (generation,revision,&key,scan_pending,source_generation,capture_next_due))?;
+                scan_pending=?4,published_generation=?5,next_due=?6,recovery_generation=?7 WHERE singleton=1",
+                (generation,revision,&key,scan_pending,source_generation,capture_next_due,recovery_generation))?;
         tx.execute("UPDATE queue_capture_recall_window_state SET stage_generation=NULL WHERE singleton=1", [])?;
         tx.commit()?;
         Ok(true)
@@ -2048,13 +2055,14 @@ pub(crate) fn prepare_test_sources(db: &mut Connection, now: i64) -> Result<()> 
     let key=day_at(now)?;
     let revision: i64=db.query_row("SELECT revision FROM study_order_state WHERE singleton=1 AND day=?1 AND basis=revision AND head IS NOT NULL", [&key], |row|row.get(0))?;
     let source_generation: i64=db.query_row("SELECT change_generation FROM queue_capture_recall_window_state WHERE singleton=1", [], |row|row.get(0))?;
+    let recovery_generation: i64=db.query_row("SELECT capture_refresh_generation FROM queue_state WHERE singleton=1", [], |row|row.get(0))?;
     let generation:i64=db.query_row("UPDATE queue_capture_recall_window_state SET next_generation=next_generation-1,stage_generation=next_generation-1 WHERE singleton=1 RETURNING stage_generation",[],|row|row.get(0))?;
     let mut remaining=super::CAPTURE_BYTES;
     let (mut captures,ordinary,capture_next_due)=capture_base_window(db,&mut remaining,now)?;
     let mut pending=VecDeque::new();
     let quantum=super::Quantum::default();
     let deadline=Instant::now()+super::READ_BUDGET;
-    let scan_pending=crate::daily_plan::complete_inline(add_recall_offers(db,&key,revision,Some(source_generation),&mut pending,&mut remaining,deadline,None,&quantum))?;
+    let scan_pending=crate::daily_plan::complete_inline(add_recall_offers(db,&key,revision,Some((source_generation,recovery_generation)),&mut pending,&mut remaining,deadline,None,&quantum))?;
     let mixed_recall = pending.front().map(|item| item.entry.clone());
     captures.extend(pending.into_iter().map(|item|item.entry));
     captures.extend(ordinary); captures.truncate(1);
@@ -2067,7 +2075,7 @@ pub(crate) fn prepare_test_sources(db: &mut Connection, now: i64) -> Result<()> 
     let mixed_head: i64 = tx.query_row("SELECT head FROM study_order_state WHERE singleton=1", [], |row| row.get(0))?;
     tx.execute("DELETE FROM study_order_entry WHERE generation=?1 AND ordinal=?2", (mixed_head,RECALL_ORDINAL))?;
     if let Some(entry) = mixed_recall.as_ref() { insert_entry(&tx,mixed_head,RECALL_ORDINAL,entry)?; }
-    tx.execute("UPDATE queue_capture_recall_window_state SET head=?1,cursor=0,size=?2,basis=?3,day=?4,scan_pending=?5,published_generation=?6,next_due=?7,stage_generation=NULL WHERE singleton=1",(generation,captures.len() as i64,revision,&key,scan_pending,source_generation,capture_next_due))?;
+    tx.execute("UPDATE queue_capture_recall_window_state SET head=?1,cursor=0,size=?2,basis=?3,day=?4,scan_pending=?5,published_generation=?6,next_due=?7,stage_generation=NULL,recovery_generation=?8 WHERE singleton=1",(generation,captures.len() as i64,revision,&key,scan_pending,source_generation,capture_next_due,recovery_generation))?;
     tx.execute("UPDATE queue_games_window_state SET scan_pending=?1,retry_at=?2 WHERE singleton=1",(games_pending,now+15))?;
     if !games_pending { tx.execute("UPDATE queue_games_window_state SET head=?1,cursor=0,size=?2,basis=?3,day=?4,next_due=?5,source_generation=(SELECT personal_tactics FROM daily_clock WHERE singleton=1) WHERE singleton=1",(generation,games.len() as i64,revision,&key,game_next_due))?; }
     tx.commit()?;

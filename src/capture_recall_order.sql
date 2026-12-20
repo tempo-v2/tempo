@@ -9,6 +9,8 @@ CREATE TABLE queue_capture_recall_coverage (
 -- Persist the exact obligation selected by the prepared order and lease.
 ALTER TABLE study_order_entry ADD COLUMN recall_generation INTEGER;
 ALTER TABLE queue_issued ADD COLUMN recall_generation INTEGER;
+-- Queue-core recovery generation stays writable when the disposable source is unavailable.
+ALTER TABLE queue_state ADD COLUMN capture_refresh_generation INTEGER NOT NULL DEFAULT 0 CHECK(capture_refresh_generation>=0);
 ALTER TABLE study_completion_clock ADD COLUMN capture_pending INTEGER NOT NULL DEFAULT 0 CHECK(capture_pending>=0);
 -- Opaque accepted attempt identities bridge Learning intake without reading it.
 ALTER TABLE study_completion_clock ADD COLUMN capture_intake_pending INTEGER NOT NULL DEFAULT 0 CHECK(capture_intake_pending>=0);
@@ -57,9 +59,10 @@ CREATE TABLE queue_capture_recall_window_state (
     published_generation INTEGER NOT NULL DEFAULT 0 CHECK(published_generation>=0),
     next_generation INTEGER NOT NULL DEFAULT 0 CHECK(next_generation<=0),
     stage_generation INTEGER,
-    next_due INTEGER
+    next_due INTEGER,
+    recovery_generation INTEGER NOT NULL DEFAULT 0 CHECK(recovery_generation>=0)
 ) STRICT;
-INSERT INTO queue_capture_recall_window_state VALUES(1,NULL,0,0,NULL,NULL,0,0,0,0,NULL,NULL);
+INSERT INTO queue_capture_recall_window_state VALUES(1,NULL,0,0,NULL,NULL,0,0,0,0,NULL,NULL,0);
 CREATE TABLE queue_capture_recall_window_stage (
     generation INTEGER PRIMARY KEY,
     scan_pending INTEGER NOT NULL CHECK(scan_pending IN (0,1)),

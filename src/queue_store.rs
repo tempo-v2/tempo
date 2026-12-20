@@ -533,6 +533,15 @@ fn opening_current(db: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
+#[derive(Debug)]
+struct RecallValidationUnavailable;
+impl std::fmt::Display for RecallValidationUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Captured recall validation is temporarily unavailable")
+    }
+}
+impl std::error::Error for RecallValidationUnavailable {}
+
 fn issue(
     db: &Connection,
     entry: &daily_store::order::Entry,
@@ -552,8 +561,9 @@ fn issue(
         anyhow::ensure!(allowed, Preparing);
     }
     if let Some(generation) = entry.recall_generation {
-        let offer = crate::capture_recall_queue::get(db, card)?.ok_or(Preparing)?;
-        let recent = opening_retry::recent(db)?;
+        let offer = crate::capture_recall_queue::get(db, card)
+            .map_err(|_| RecallValidationUnavailable)?.ok_or(Preparing)?;
+        let recent = opening_retry::recent(db).map_err(|_| RecallValidationUnavailable)?;
         let ready = recent.iter().filter(|(other,_)| other != card)
             .nth(usize::from(offer.required)-1)
             .is_some_and(|(_,sequence)| *sequence>offer.after_completion);
@@ -561,7 +571,8 @@ fn issue(
             "SELECT EXISTS(SELECT 1 FROM prepared_queue p JOIN queue_capture_recall_coverage c ON c.card=p.card_id
                WHERE p.card_id=?1 AND p.active=1 AND p.kind='tactic' AND p.tactic_hold_until IS NULL
                  AND (p.availability_version,p.schedule_version,c.version,c.generation)=(?2,?3,?4,?5))",
-            (card,entry.availability,entry.schedule,&offer.version,generation), |r| r.get(0))?;
+            (card,entry.availability,entry.schedule,&offer.version,generation), |r| r.get(0))
+            .map_err(|_| RecallValidationUnavailable)?;
         anyhow::ensure!(offer.generation==generation && offer.availability==entry.availability
             && offer.schedule==entry.schedule && ready && valid, Preparing);
     }
@@ -683,7 +694,7 @@ impl std::error::Error for RecoveredQueueSelection {}
 /// Study calls a selector only when it has no active attempt. A retained
 /// opening lease without a prepared witness can return to Queue as pending
 /// work, preserving its exact accepted obligation and current reservation.
-fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
+fn resumable_selection(db: &Connection, now: i64, respect_focus: bool, recovered_optional: &mut bool) -> Result<Option<Selected>> {
     let Some(lease) = current(db)? else {
         return Ok(None);
     };
@@ -693,8 +704,13 @@ fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
              FROM queue_issued q JOIN prepared_queue p ON p.card_id=q.card_id WHERE q.work=?1",
             [lease.work], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?;
+        if respect_focus && !daily_store::order::tactics_allowed(db,&daily_store::day_at(now)?)? {
+            finish(db,lease.work,false,now)?;
+            if captured { mark_capture_readiness_dirty(db)?; }
+            return Err(RecoveredQueueSelection.into());
+        }
         if captured {
-            let valid = if !schedule_current { false } else if let Some(generation) = generation {
+            let validation = (|| -> Result<bool> { Ok(if !schedule_current { false } else if let Some(generation) = generation {
                 if let Some(offer) = crate::capture_recall_queue::get(db,&lease.card)? {
                     let recent=opening_retry::recent(db)?;
                     let spaced=recent.iter().filter(|(other,_)|other!=&lease.card)
@@ -708,11 +724,17 @@ fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
                     )?;
                     offer.generation==generation && spaced && covered
                 } else { false }
-            } else { base_enabled };
+            } else { base_enabled }) })();
+            let unavailable=validation.is_err();
+            let valid=validation.unwrap_or(false);
             if !valid {
                 ensure!(db.execute("DELETE FROM queue_issued WHERE work=?1",[lease.work])?==1,Preparing);
                 refresh_capture_pending(db,&lease.card)?;
                 mark_capture_readiness_dirty(db)?;
+                if unavailable && respect_focus {
+                    *recovered_optional=true;
+                    return Ok(None);
+                }
                 return Err(RecoveredQueueSelection.into());
             }
         }
@@ -771,7 +793,8 @@ pub(crate) fn select_without_group(db: &Connection, now: i64, card: &str) -> Res
 }
 
 fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Option<Selected>> {
-    if let Some(mut lease) = resumable_selection(db, now)? {
+    let mut recovered_optional=false;
+    if let Some(mut lease) = resumable_selection(db, now, true, &mut recovered_optional)? {
         if let Some(card) = singleton {
             anyhow::ensure!(lease.kind == "opening" && lease.card == card, Preparing);
             let (plan, prepared): (String, String) = db.query_row(
@@ -807,6 +830,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 daily_store::order::head(db, &key)?
             };
             let Some(entry) = head else {
+                if recovered_optional || skipped_captures>0 { return Err(RecoveredQueueSelection.into()); }
                 return Ok(None);
             };
             if let Some(card) = singleton {
@@ -932,7 +956,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
             })();
             let selected = match attempt {
                 Ok(selected) => { db.execute_batch("RELEASE tactic_issue")?; selected }
-                Err(error) if error.is::<Preparing>() => {
+                Err(error) if error.is::<Preparing>() || (entry.recall_generation.is_some() && error.is::<RecallValidationUnavailable>()) => {
                     db.execute_batch("ROLLBACK TO tactic_issue; RELEASE tactic_issue")?;
                     let captured: bool = db.query_row(
                         "SELECT coalesce(tactic_source='captured',0) FROM prepared_queue WHERE card_id=?1",
@@ -1006,7 +1030,8 @@ pub(crate) fn select_tactic(
     now: i64,
     source: TacticSource,
 ) -> Result<Option<Selected>> {
-    if let Some(current) = resumable_selection(db, now)? {
+    let mut recovered_optional=false;
+    if let Some(current) = resumable_selection(db, now, false, &mut recovered_optional)? {
         return Ok(Some(current));
     }
     anyhow::ensure!(prepared(db)?, Preparing);
@@ -1018,6 +1043,7 @@ pub(crate) fn select_tactic(
                     w.pending_after,w.pending_accepted_at,w.obligation,w.affects_kind_order
              FROM queue_capture_recall_window_state s
              JOIN study_order_state o ON o.singleton=1 AND o.revision=s.basis AND o.basis=o.revision AND o.head IS NOT NULL AND o.day=s.day
+             JOIN queue_state q ON q.singleton=1 AND q.capture_refresh_generation=s.recovery_generation
              JOIN queue_capture_recall_window w ON (w.generation,w.ordinal)=(s.head,s.cursor)
              WHERE s.singleton=1 AND s.day=?1 AND s.cursor<s.size
                AND s.change_generation=s.published_generation AND (s.next_due IS NULL OR s.next_due>?2)",
@@ -1041,7 +1067,7 @@ pub(crate) fn select_tactic(
             })();
             let selected = match attempted {
                 Ok(selected) => { db.execute_batch("RELEASE captured_source_issue")?; selected }
-                Err(error) if error.is::<Preparing>() => {
+                Err(error) if error.is::<Preparing>() || error.is::<RecallValidationUnavailable>() => {
                     db.execute_batch("ROLLBACK TO captured_source_issue; RELEASE captured_source_issue")?;
                     mark_capture_readiness_dirty(db)?;
                     return Err(RecoveredQueueSelection.into());
@@ -1110,6 +1136,7 @@ pub(crate) fn select_tactic(
     if matches!(source, TacticSource::Captured) {
         let ready: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM queue_capture_recall_window_state s JOIN study_order_state o ON o.singleton=1 AND o.basis=o.revision AND o.head IS NOT NULL AND o.day=s.day
+             JOIN queue_state q ON q.singleton=1 AND q.capture_refresh_generation=s.recovery_generation
              WHERE s.singleton=1 AND s.day=?1 AND s.basis=o.revision AND s.scan_pending=0
                AND s.change_generation=s.published_generation AND (s.next_due IS NULL OR s.next_due>?2))", (&day,now), |row|row.get(0),
         )?;
@@ -1299,7 +1326,7 @@ pub(crate) fn finish_capture_intake_tracking(db: &Connection, attempt: i64) -> R
 /// does not invalidate the currently usable ordinary Study order.
 pub(crate) fn mark_capture_readiness_dirty(db: &Connection) -> Result<()> {
     db.execute(
-        "UPDATE queue_capture_recall_window_state SET change_generation=change_generation+1 WHERE singleton=1",
+        "UPDATE queue_state SET capture_refresh_generation=capture_refresh_generation+1 WHERE singleton=1",
         [],
     )?;
     Ok(())
@@ -2934,6 +2961,91 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_recall_priority_or_orphan_preserves_ready_study_and_recovers() -> Result<()> {
+        for (orphan,ordinary_ready) in [(false,true),(true,true),(false,false),(true,false)] {
+            let dir=tempfile::tempdir()?;
+            let path=dir.path().join("unavailable-recall.sqlite");
+            let mut db=Database::init(&path)?;
+            let now=chrono::Utc::now().timestamp();
+            let fen=chess::fen(&chess::position("")?);
+            for card in ["capture","ordinary"] {
+                if card=="ordinary" && !ordinary_ready { continue; }
+                db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),?3)",(card,&fen,card=="capture"))?;
+            }
+            if ordinary_ready { db.execute("INSERT INTO learning VALUES('ordinary',2.5,3.5,?1,?2)",(now-172800,now-86400))?; }
+            crate::capture_recall::create_confirmation(&db,"capture","v1",0,3)?;
+            while !seed_batch(&mut db)? {}
+            let obligation=crate::capture_recall::get(&db,"capture")?.unwrap();
+            sync_capture_recall(&db,&crate::capture_recall::queue_availability(&obligation),true)?;
+            for card in ["other-a","other-b","other-c"] {crate::opening_retry::completed(&db,card)?;}
+            daily_store::prepare_test_day(&mut db,now)?;
+            daily_store::order::prepare_test(&mut db,now)?;
+            daily_store::order::prepare_test_sources(&mut db,now)?;
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM study_order_entry WHERE recall_generation IS NOT NULL)",[],|row|row.get::<_,bool>(0))?);
+            if orphan {
+                let lease=select(&db,now)?.ok_or_else(||anyhow::anyhow!("expected recall lease"))?;
+                assert_eq!(lease.card,"capture");
+                assert!(crate::study_store::state(&db)?.is_none());
+            }
+            drop(db);
+            let mut db=Database::open(&path)?;
+            let denied=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen=denied.clone();
+            db.authorizer(Some(move |ctx:AuthContext<'_>| match ctx.action {
+                AuthAction::Read {table_name:"queue_capture_recall" | "queue_capture_recall_coverage" | "queue_capture_recall_window_state",..}
+                | AuthAction::Update {table_name:"queue_capture_recall_window_state",..}
+                | AuthAction::Insert {table_name:"queue_capture_recall_window_state"}
+                | AuthAction::Delete {table_name:"queue_capture_recall_window_state"} => {
+                    seen.fetch_add(1,std::sync::atomic::Ordering::Relaxed); Authorization::Deny
+                }
+                _=>Authorization::Allow,
+            }));
+            let next=crate::review::next_at(&mut db,crate::study::Next {after:None,dataset:None},now);
+            if ordinary_ready {
+                let next=next?.ok_or_else(||anyhow::anyhow!("ordinary ready card must remain available"))?;
+                assert_eq!(crate::study_store::test_attempt_card(&db,next.attempt)?,"ordinary");
+            } else {
+                let error=next.err().ok_or_else(||anyhow::anyhow!("unavailable recall must not report exhaustion"))?;
+                assert!(error.is::<Preparing>());
+            }
+            assert!(denied.load(std::sync::atomic::Ordering::Relaxed)>0);
+            db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+            assert!(db.query_row("SELECT q.capture_refresh_generation>s.recovery_generation FROM queue_state q JOIN queue_capture_recall_window_state s ON s.singleton=1 WHERE q.singleton=1",[],|row|row.get::<_,bool>(0))?);
+            daily_store::order::prepare_test_sources(&mut db,now)?;
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM study_order_state s JOIN study_order_entry e ON e.generation=s.head WHERE e.ordinal=?1 AND e.card='capture')",[daily_store::order::RECALL_ORDINAL],|row|row.get::<_,bool>(0))?,"recovery must republish the recall");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn study_counts_use_queue_scalar_when_recall_projection_is_unavailable() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let path=dir.path().join("recall-count-scalar.sqlite");
+        let mut db=Database::init(&path)?;
+        let now=chrono::Utc::now().timestamp();
+        let fen=chess::fen(&chess::position("")?);
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES('capture','tactic','capture','white',?1,'capture',json_array('e2e4'),1)",[fen])?;
+        crate::capture_recall::create_confirmation(&db,"capture","v1",0,3)?;
+        while !seed_batch(&mut db)? {}
+        let obligation=crate::capture_recall::get(&db,"capture")?.unwrap();
+        sync_capture_recall(&db,&crate::capture_recall::queue_availability(&obligation),true)?;
+        daily_store::prepare_test_day(&mut db,now)?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1",[])?;
+        drop(db);
+        let mut db=Database::open(&path)?;
+        db.authorizer(Some(|ctx:AuthContext<'_>| match ctx.action {
+            AuthAction::Read {table_name:"queue_capture_recall",..} => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        let counts=crate::review::counts(&mut db)?.unwrap();
+        assert_eq!(counts["recall_pending"],1);
+        assert_eq!(counts["recall_updating"],false);
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_study_build_and_next_do_not_read_captured_candidates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ordinary-no-capture-scan.sqlite");
@@ -2966,6 +3078,44 @@ mod tests {
         assert_eq!(crate::study_store::test_attempt_card(&db,next.attempt)?,"ordinary");
         assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed),0);
         db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
+    fn focused_study_fences_orphan_recall_lease_without_blocking_captured_practice() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let mut db=Database::init(&dir.path().join("focused-orphan-recall.sqlite"))?;
+        let now=chrono::Utc::now().timestamp();
+        let day=daily_store::day_at(now)?;
+        while !seed_batch(&mut db)? {}
+        let command=crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset:crate::db::dataset(&db)?,request:"00000000-0000-4000-8000-000000000023".into(),
+            input:serde_json::from_value(serde_json::json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+        };
+        let key=command.key("capture-pgn-v1")?;
+        let plan=crate::tactic_import::fixture(command.input)?;
+        let receipt=key.apply_with(&mut db,&plan,|tx,card|prepend_capture(tx,card,now))?;
+        let card=receipt["id"].as_str().unwrap().to_owned();
+        let introduction=crate::capture_recall::get(&db,&card)?.unwrap();
+        let obligation=crate::capture_recall::begin_confirmation(&db,&introduction,0,3)?.unwrap();
+        sync_capture_recall(&db,&crate::capture_recall::queue_availability(&obligation),true)?;
+        cancel_capture_introduction(&db,&card)?;
+        for other in ["other-a","other-b","other-c"] {crate::opening_retry::completed(&db,other)?;}
+        daily_store::prepare_test_day(&mut db,now)?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        assert_eq!(select(&db,now)?.unwrap().card,card);
+        assert!(crate::study_store::state(&db)?.is_none());
+        db.execute("INSERT INTO opening_study_focus(request,day,repertoire,color,line,active) VALUES('focus',?1,'missing','white',NULL,1)",[&day])?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        let result=crate::review::next(&mut db,crate::study::Next {after:None,dataset:None});
+        match result {Ok(None)=>{},Err(error) if error.is::<Preparing>()=>{},_=>anyhow::bail!("focused Study issued an orphan tactic lease")}
+        assert!(crate::study_store::state(&db)?.is_none());
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        let captured=crate::review::next_requested(&mut db,(crate::study::Next {after:None,dataset:None},Some(TacticSource::Captured)))?
+            .ok_or_else(||anyhow::anyhow!("Captured practice must retain the ready recall"))?;
+        assert_eq!(crate::study_store::test_attempt_card(&db,captured.attempt)?,card);
         Ok(())
     }
 

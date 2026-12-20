@@ -792,9 +792,14 @@ pub(crate) fn counts_with_intake(db: &Connection, now: i64, recall_updating: boo
     let games = capped(games, incomplete_pending);
     // Queue's projection includes held and issued confirmations. Backfill and
     // deferred publication intake make the observed prefix a lower bound.
-    let recall_observed: u32 = db.query_row(
-        "SELECT count(*) FROM (SELECT 1 FROM queue_capture_recall LIMIT 10001)", [], |row| row.get(0),
-    )?;
+    // Queue maintains this scalar atomically with addressed recall projection
+    // inserts/deletes, so summary does not scan or depend on disposable rows.
+    let (recall_observed, recall_updating): (u32,bool) = match db.query_row(
+        "SELECT min(capture_pending,10001) FROM study_completion_clock WHERE singleton=1", [], |row| row.get(0),
+    ) {
+        Ok(observed) => (observed,recall_updating),
+        Err(_) => (0,true),
+    };
     let recall_pending = capped(recall_observed, recall_updating);
     // Empty Study uses order availability separately from the header totals.
     let order = order::published_order(db, &day.key)?;
@@ -3705,6 +3710,7 @@ mod tests {
                 AuthAction::Read { table_name, column_name } => {
                     let columns: &[&str] = match table_name {
                         "study_order_state" => &["singleton","head","day","basis","revision"],
+                        "queue_state" if captured => &["singleton","capture_refresh_generation"],
                         "study_order_entry" if captured && writer => &["generation","ordinal"],
                         "cards" if writer => &["id"],
                         "daily_clock" if !captured => &["singleton","personal_tactics"],
@@ -3713,7 +3719,7 @@ mod tests {
                         "study_recent_completion" if captured && !writer => &["card","completed"],
                         "queue_capture_recall" if captured && !writer => &["card","generation","version","after_completion","required","availability","schedule"],
                         "queue_capture_recall_coverage" if captured && !writer => &["card","version","generation"],
-                        "queue_capture_recall_window_state" if captured => &["singleton","head","cursor","size","basis","day","scan_pending","change_generation","published_generation","next_generation","stage_generation","next_due"],
+                        "queue_capture_recall_window_state" if captured => &["singleton","head","cursor","size","basis","day","scan_pending","change_generation","published_generation","next_generation","stage_generation","next_due","recovery_generation"],
                         "queue_capture_recall_window" if captured && writer => &["generation","ordinal","card"],
                         "queue_capture_recall_window_stage" if captured && writer => &["generation"],
                         "queue_games_window_state" if !captured => &["singleton","head","cursor","size","basis","day","scan_pending","retry_at","next_due","source_generation","next_generation","stage_generation"],
@@ -3724,7 +3730,7 @@ mod tests {
                     columns.contains(&column_name)
                 }
                 AuthAction::Update { table_name, column_name } if writer => match (captured,table_name) {
-                    (true,"queue_capture_recall_window_state") => ["next_generation","stage_generation","head","cursor","size","basis","day","scan_pending","published_generation","next_due"].contains(&column_name),
+                    (true,"queue_capture_recall_window_state") => ["next_generation","stage_generation","head","cursor","size","basis","day","scan_pending","published_generation","next_due","recovery_generation"].contains(&column_name),
                     (false,"queue_games_window_state") => ["next_generation","stage_generation","head","cursor","size","basis","day","scan_pending","retry_at","next_due","source_generation"].contains(&column_name),
                     _ => false,
                 },
