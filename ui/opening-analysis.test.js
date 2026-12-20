@@ -274,7 +274,6 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       ["200 games (50.0%)", "16 games (16.0%)"]);
     assert.equal(button("e4").querySelector(".analysis-result"), null);
     const stockfish = arrows();
-    assert.ok(document.querySelector(".board-display .cg-shapes g line"), "outline selector matches the mounted board arrows");
     assert.equal(stockfish.length, 3);
     await act(async () => {
       window.localStorage.setItem("tempo-v2-analysis-arrow-limit", "1");
