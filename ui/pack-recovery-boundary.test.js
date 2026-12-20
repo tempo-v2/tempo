@@ -199,14 +199,14 @@ test("puzzle recovery yields a bounded page without mutating caller selection or
   }
 });
 
-test("mounted Pack rechecks a selected claim after an unrelated delivery waits", {timeout:10000}, async t => {
+for (const stage of ["waiting", "sent"]) test(`mounted Pack rechecks a selected claim when unrelated delivery is ${stage}`, {timeout:10000}, async t => {
   const dir=fileURLToPath(new URL(".",import.meta.url));
   const {outputFiles:[bundle]}=await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
   const {document,window}=parseHTML("<html><body><main></main></body></html>");
   window.matchMedia=()=>Object.assign(new window.EventTarget(),{matches:true});
   t.after(installBoardGeometry(window));
   const command={kind:"move",intent:{dataset:"A",play:9,step:0,played:"e2e4"}};
-  const journal=puzzleJournal([[['tactics','A','move',9,0,'e2e4'],command]],false,true);
+  const journal=puzzleJournal([[['tactics','A','move',9,0,'e2e4'],command]],false,stage === "waiting");
   const storage={getItem:()=>null,setItem(){},removeItem(){}};
   const globals={window,document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,sessionStorage:storage,localStorage:storage,indexedDB:journal.indexedDB,IDBKeyRange:journal.IDBKeyRange,
     requestAnimationFrame:callback=>setTimeout(callback,0),cancelAnimationFrame:clearTimeout,getComputedStyle:()=>({getPropertyValue:()=>""}),ResizeObserver:class{observe(){} disconnect(){}}};
@@ -217,7 +217,7 @@ test("mounted Pack rechecks a selected claim after an unrelated delivery waits",
   const root=createRoot(document.querySelector("main"));
   const board=new Chess();
   const view={dataset:"A",mode:"practice",play:9,puzzle:"p9",color:"white",fen:board.fen(),legal:board.moves({verbose:true}).map(move=>move.lan),step:0,result:null,solution:null,last_move:null};
-  const posted=Promise.withResolvers(), response=Promise.withResolvers();
+  const posted=Promise.withResolvers(), response=Promise.withResolvers(), selectedRead=Promise.withResolvers();
   const posts=[];
   t.mock.method(globalThis,"fetch",async (path,options)=>{
     const url=new URL(path,"http://tempo.test");
@@ -225,7 +225,7 @@ test("mounted Pack rechecks a selected claim after an unrelated delivery waits",
     if(url.pathname==="/api/tactics/packs") return Response.json({dataset:"A",revision:"R",themes:[{key:"hangingPiece"}]});
     if(url.pathname==="/api/tactics/packs/hangingPiece") return Response.json({revision:"R",packs:[]});
     if(url.pathname==="/api/tactics/plays") return Response.json([{play:9,puzzle:"p9"}]);
-    if(url.pathname==="/api/tactics/plays/9") return Response.json(view);
+    if(url.pathname==="/api/tactics/plays/9") {selectedRead.resolve();return Response.json(view);}
     if(url.pathname==="/api/tactics/plays/move") {posts.push(JSON.parse(options.body));posted.resolve();await response.promise;return Response.json({error:"selected failed"},{status:503});}
     return Response.json(null);
   });
@@ -233,13 +233,14 @@ test("mounted Pack rechecks a selected claim after an unrelated delivery waits",
   const button=()=>[...document.querySelectorAll("button")].find(node=>node.textContent==="Resume p9");
   try {
     await act(async()=>root.render(createElement(module.exports.Notifications,null,createElement(module.exports.TacticPacks,{sounds:{play(){},cancel(){}}}))));
-    await Promise.race([journal.held,delay(2000).then(()=>{throw new Error("unrelated delivery did not reach held exact-key read");})]);
+    await Promise.race([stage === "waiting" ? journal.held : posted.promise,delay(2000).then(()=>{throw new Error("unrelated delivery did not reach the expected stage");})]);
     for(let poll=0;poll<60&&!button();poll++) await act(async()=>{await delay(20)});
     assert.ok(button(),"in-progress selected play is available");
     await act(async()=>button().click());
-    await Promise.race([posted.promise,delay(2000).then(()=>{throw new Error("selected delivery did not start");})]);
+    await Promise.race([selectedRead.promise,delay(2000).then(()=>{throw new Error("selected read did not start");})]);
+    await Promise.race([posted.promise,delay(2000).then(()=>{throw new Error("delivery did not start");})]);
     assert.deepEqual(posts,[command.intent]);
-    journal.release();
+    if (stage === "waiting") journal.release();
     await act(async()=>{await delay(50)});
     response.resolve();
     await act(async()=>{await delay(100)});
@@ -248,6 +249,79 @@ test("mounted Pack rechecks a selected claim after an unrelated delivery waits",
     assert.equal(posts.length,1,"selected and unrelated lanes do not duplicate the command");
   } finally {
     journal.release(); response.resolve();
+    await act(async()=>root.unmount());
+    for(const [key,descriptor] of Object.entries(original)) descriptor?Object.defineProperty(globalThis,key,descriptor):delete globalThis[key];
+  }
+});
+
+for (const staleCase of ["obsolete", "current"]) test(`mounted Pack handles ${staleCase} stale delivery without losing context or spinning`, {timeout:10000}, async t => {
+  const dir=fileURLToPath(new URL(".",import.meta.url));
+  const {outputFiles:[bundle]}=await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
+  const {document,window}=parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia=()=>Object.assign(new window.EventTarget(),{matches:true});
+  t.after(installBoardGeometry(window));
+  const old={kind:"move",intent:{dataset:"A",play:9,step:0,played:"e2e4"}};
+  const journal=puzzleJournal([[['tactics','A','move',9,0,'e2e4'],old]]);
+  const storage={getItem:()=>null,setItem(){},removeItem(){}};
+  const globals={window,document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,sessionStorage:storage,localStorage:storage,indexedDB:journal.indexedDB,IDBKeyRange:journal.IDBKeyRange,
+    requestAnimationFrame:callback=>setTimeout(callback,0),cancelAnimationFrame:clearTimeout,getComputedStyle:()=>({getPropertyValue:()=>""}),ResizeObserver:class{observe(){} disconnect(){}}};
+  const original=Object.fromEntries(Object.keys(globals).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const [key,value] of Object.entries(globals)) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+  const module={exports:{}};
+  new Function("require","module","exports",bundle.text)(createRequire(import.meta.url),module,module.exports);
+  const root=createRoot(document.querySelector("main"));
+  const board=new Chess();
+  const view={dataset:"A",mode:"practice",play:7,puzzle:"p7",color:"white",fen:board.fen(),legal:board.moves({verbose:true}).map(move=>move.lan),step:0,result:null,solution:null,last_move:null};
+  const oldPosted=Promise.withResolvers(), oldResponse=Promise.withResolvers();
+  let contexts=0;
+  const posts=[];
+  t.mock.method(globalThis,"fetch",async (path,options)=>{
+    const url=new URL(path,"http://tempo.test");
+    if(url.pathname==="/api/context") {contexts++;return Response.json({dataset:"A"});}
+    if(url.pathname==="/api/tactics/packs") return Response.json({dataset:"A",revision:"R",themes:[{key:"hangingPiece"}]});
+    if(url.pathname==="/api/tactics/packs/hangingPiece") return Response.json({revision:"R",packs:[]});
+    if(url.pathname==="/api/tactics/plays") return Response.json([{play:7,puzzle:"p7"}]);
+    if(url.pathname==="/api/tactics/plays/7") return Response.json(view);
+    if(url.pathname==="/api/tactics/plays/move") {
+      const body=JSON.parse(options.body);posts.push(body);
+      if(body.play===9 && posts.filter(post=>post.play===9).length===1){oldPosted.resolve();if(staleCase === "obsolete") await oldResponse.promise;return Response.json({code:"stale_dataset"},{status:409});}
+      return Response.json({error:"selected failed"},{status:503});
+    }
+    return Response.json(null);
+  });
+  const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const button=text=>[...document.querySelectorAll("button")].find(node=>node.textContent===text);
+  const sounds={play(){},cancel(){}};
+  const render=overlayOpen=>root.render(createElement(module.exports.Notifications,null,createElement(module.exports.TacticPacks,{sounds,overlayOpen})));
+  try {
+    await act(async()=>render(false));
+    await Promise.race([oldPosted.promise,delay(2000).then(()=>{throw new Error("old delivery did not start");})]);
+    if(staleCase === "current") {
+      await act(async()=>{await delay(120)});
+      assert.equal(posts.filter(post=>post.play===9).length,1,"current stale failure must not cause an unbounded retry loop");
+      assert.ok(contexts <= 2,"current stale failure must not continuously reread context");
+      assert.match(document.body.textContent,/Retry/,"current stale failure remains visible for deliberate recovery");
+      return;
+    }
+    await act(async()=>render(true));
+    await act(async()=>render(false));
+    for(let poll=0;poll<60&&!button("Resume p7");poll++) await act(async()=>{await delay(20)});
+    assert.ok(button("Resume p7"));
+    await act(async()=>button("Resume p7").click());
+    for(let poll=0;poll<60&&!button("Reveal answer");poll++) await act(async()=>{await delay(20)});
+    assert.ok(button("Reveal answer"));
+    await act(async()=>button("Reveal answer").click());
+    for(let poll=0;poll<60&&!button("Retry");poll++) await act(async()=>{await delay(20)});
+    assert.ok(button("Retry"));
+    assert.equal(contexts,2,"selected command reacquires its dataset after uncovering");
+    oldResponse.resolve();
+    await act(async()=>{await delay(100)});
+    await act(async()=>button("Retry").click());
+    await act(async()=>{await delay(100)});
+    assert.equal(contexts,2,"obsolete stale response must not erase the new dataset context");
+    assert.equal(posts.filter(post=>post.play===7).length,2,"selected retry retains its exact intent");
+  } finally {
+    oldResponse.resolve();
     await act(async()=>root.unmount());
     for(const [key,descriptor] of Object.entries(original)) descriptor?Object.defineProperty(globalThis,key,descriptor):delete globalThis[key];
   }

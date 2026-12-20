@@ -815,12 +815,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     recordNextResult(view, leave.dataset);
     await adoptView(view);
   }
-  async function cleanHandoff(leave) {
+  async function cleanHandoff(leave, signal) {
+    const scope = recoveryCursors.current;
     try {
       await finishOpeningHandoff(leave);
     } catch (failure) {
-      if (mounted.current && recoveryBasis.current === leave.dataset) {
-        recoveryCursors.current.failedLeave = leave;
+      if (!signal?.aborted && mounted.current && recoveryBasis.current === leave.dataset && recoveryCursors.current === scope) {
+        scope.failedLeave = leave;
         setRecoveryError(failure);
       }
     }
@@ -938,7 +939,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const cursors = recoveryCursors.current;
     const parked = cursors.parked ??= new Map();
     const completed = cursors.completed ??= new Set();
-    const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
+    const refreshDatasetAfterRecovery = stale => { if (canDeliver()) invalidateDataset(stale, true); };
     // Scanning, explicit retry and peer reconciliation share each family’s budget.
     const remaining = { answer: recoveryPage, puzzle: recoveryPage, opening: recoveryPage };
     let failure = null;
@@ -967,7 +968,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           if (!canDeliver()) { cursor.next = next; return visited - 1; }
           if (!pending) parked.delete(key);
           else if (retry && !entry.applies()) {
-            try { await entry.deliver(); if (canDeliver()) refreshStudySummaries(); }
+            try { await entry.deliver(refreshDatasetAfterRecovery); if (canDeliver()) refreshStudySummaries(); }
             catch { /* Failed delivery stays parked for another deliberate retry. */ }
           }
         } catch (error) { failure ??= error; }
@@ -1010,7 +1011,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         }
         try {
           while (remaining[kind] && canDeliver()) {
-            const entry = await read(cursors[kind]);
+            const previousCursor = cursors[kind];
+            const entry = await read(previousCursor);
             if (!canDeliver()) return;
             cursors[kind] = entry;
             if (!entry) {
@@ -1022,7 +1024,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
             const replay = async () => {
-              await deliver(entry);
+              await deliver(entry, refreshDatasetAfterRecovery);
               if (canDeliver()) refreshStudySummaries();
             };
             try { await replay(); }
@@ -1030,11 +1032,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
               parked.set(key, {
                 kind,
                 applies: () => applies(entry),
-                deliver: () => deliver(entry),
+                deliver: refresh => deliver(entry, refresh),
                 pending: () => pending(entry),
               });
               if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
             }
+            if (!canDeliver()) { cursors[kind] = previousCursor; return; }
           }
           if (canDeliver()) moreCommands = true;
         } catch (error) { failure ??= error; }
@@ -1042,21 +1045,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       await recover("answer", after => nextSavedAnswer(dataset, after), {
         keyFor: answerKey,
         applies: entry => answerDecision(shownCard.current, entry),
-        deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
+        deliver: (entry, refresh) => deliverAnswer(entry, undefined, refresh),
         pending: hasPendingAnswer,
         prepare: signal => importPredecessorAnswer(dataset, undefined, signal),
       });
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
-        deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
+        deliver: (entry, refresh) => deliverPuzzleCommand("study", entry.command, undefined, refresh),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
         prepare: signal => importPuzzleCommand("study", dataset, undefined, signal),
       });
       await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
         applies: entry => openingDecision(shownCard.current, entry.intent),
-        deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
+        deliver: (entry, refresh) => deliverOpeningAction(entry, true, refresh),
         pending: entry => hasPendingOpeningAction(entry.intent),
       });
       // Reconciliation visits each parked entry once per sweep. If a scan
@@ -1071,7 +1074,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         cursors.failedLeave = undefined;
         if (!leave) return;
         if (sameHandoff(confirmedHandoff.current, leave)) {
-          await cleanHandoff(leave);
+          await cleanHandoff(leave, admission.signal);
           return;
         }
         if (sameHandoff(attemptedHandoff.current, leave)) return;
@@ -1080,7 +1083,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         const successor = await readView("study/opening-handoff?" + new URLSearchParams({ dataset, run: leave.run, revision: leave.revision }));
         if (!canDeliver()) return;
         if (typeof successor !== "boolean") throw new Error("Opening handoff status was incomplete.");
-        if (successor) await cleanHandoff(leave);
+        if (successor) await cleanHandoff(leave, admission.signal);
         else setQueuedNext({ leave });
       }
     } catch (error) {

@@ -229,6 +229,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const restoringSelection = useRef(false);
   const catalogBasis = useRef(null);
   const contextDataset = useRef(null);
+  const contextGeneration = useRef(0);
+  function setContextDataset(dataset) {
+    if (contextDataset.current !== dataset) contextGeneration.current++;
+    contextDataset.current = dataset;
+  }
   const manualReads = useRef(null);
   const catalogRetry = useRef(null);
   const currentView = useRef(view);
@@ -343,7 +348,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       contextRead = readViewWithRetry("context", request.signal).then(({ dataset }) => {
         request.signal.throwIfAborted();
         if (typeof dataset !== "string" || !dataset) throw new Error("Tempo could not identify its current dataset. Retry.");
-        contextDataset.current = dataset;
+        setContextDataset(dataset);
         if (currentView.current && currentView.current.dataset !== dataset) showRecoveredPlay(null, request.signal);
         if (catalogBasis.current && catalogBasis.current.dataset !== dataset) {
           catalogBasis.current = null;
@@ -377,12 +382,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }
     async function deliverAuthorized(lane, command, onAccepted, signal, eligible = () => true) {
       const dataset = command.intent.dataset;
-      const authorized = () => visible() && contextDataset.current === dataset && eligible();
-      try { return await deliverPackRecovery(lane, command, onAccepted, signal, authorized); }
-      catch (error) {
-        if (error.code === "stale_dataset" && contextDataset.current === dataset) contextDataset.current = null;
-        throw error;
-      }
+      const generation = contextGeneration.current;
+      const authorized = () => visible() && contextGeneration.current === generation && contextDataset.current === dataset && eligible();
+      return deliverPackRecovery(lane, command, onAccepted, signal, authorized);
     }
     async function deliverAddressed(command, onAccepted, signal, foreground = false) {
       const dataset = contextDataset.current ?? await readContext();
@@ -391,7 +393,13 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (foreground) throw new Error("This puzzle belongs to a different Tempo dataset.");
         return null;
       }
-      const reply = await deliverAuthorized("selected", command, onAccepted, signal);
+      const generation = contextGeneration.current;
+      let reply;
+      try { reply = await deliverAuthorized("selected", command, onAccepted, signal); }
+      catch (error) {
+        if (!signal.aborted && error.code === "stale_dataset" && contextGeneration.current === generation && contextDataset.current === dataset) setContextDataset(null);
+        throw error;
+      }
       if (!reply && foreground && !signal.aborted && contextDataset.current !== dataset) {
         throw new Error("This puzzle belongs to a different Tempo dataset.");
       }
@@ -438,8 +446,15 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
             await deliverCommand(event.command, onAccepted, event.key);
             decision = true;
           } catch (error) {
-            onFailure?.(error, event.command);
-            if (error.code === "stale_dataset") throw error;
+            // The command may have been claimed while its delivery was in flight.
+            // Its exact receipt remains authoritative, but only the current
+            // owner may publish or park the failure.
+            const ownsFailure = !input.signal.aborted && (!authorized || authorized()) &&
+              !skip?.(event.command, event.key);
+            if (ownsFailure) {
+              onFailure?.(error, event.command);
+              if (error.code === "stale_dataset") throw error;
+            }
             decision = false;
           }
         }
@@ -629,7 +644,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     function retryRecovery() {
       if (!visible() || recoveryRequest.current) return;
       retryParked = { dataset: sweep?.dataset, through: packFailureNumber };
-      contextDataset.current = null;
+      setContextDataset(null);
       sweep = undefined;
       complete = false;
       scheduleRecovery();
@@ -658,6 +673,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           retryParked = undefined;
         }
         const scan = sweep;
+        const generation = contextGeneration.current;
         const canPresent = () => !signal.aborted && restoreRecoveredSelection.current;
         const pendingDeferredClaim = () => scan.deferredPlay !== undefined &&
           claimedPlay?.dataset === dataset && claimedPlay.play === scan.deferredPlay &&
@@ -708,13 +724,14 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         }
         const done = await recoverPackActions("tactics", {
           dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
-          authorized: () => visible() && contextDataset.current === dataset && !pendingDeferredClaim(),
+          authorized: () => visible() && contextGeneration.current === generation && contextDataset.current === dataset && !pendingDeferredClaim(),
           onAccepted: reply => {
             if (!canPresent()) return;
             scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
             scan.recovered = reply;
           },
           onFailure: (error, command) => {
+            if (error.code === "stale_dataset" && !signal.aborted && contextGeneration.current === generation && contextDataset.current === dataset) setContextDataset(null);
             if (command) parkedPackCommands.set(packCommandKey(command), { error, number: ++packFailureNumber });
             scan.failure ??= error;
           },
@@ -768,7 +785,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         contextRequest.abort();
         contextRequest = new AbortController();
         contextRead = null;
-        contextDataset.current = null;
+        setContextDataset(null);
         playRequest.current?.abort();
         playRequest.current = null;
         startRequest.current?.abort();
