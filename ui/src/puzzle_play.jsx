@@ -150,7 +150,7 @@ export async function* iteratePuzzleRecovery(scope, input) {
   async function* saved(entry) {
     if (predecessor && indexedDB.cmp(predecessor.key, entry.key) === 0) {
       try { predecessor.checkDuplicate(entry.command); }
-      catch (error) { predecessor = null; yield { kind: "failure", error, command: entry.command }; return false; }
+      catch (error) { predecessor = null; yield { kind: "failure", error, command: entry.command, key: entry.key }; return false; }
       yield* clearPredecessor();
     }
     return yield { kind: "deliver", command: entry.command, key: entry.key };
@@ -160,7 +160,7 @@ export async function* iteratePuzzleRecovery(scope, input) {
     let command;
     try { command = await predecessor.save(signal); }
     catch (error) {
-      if (!signal.aborted) yield { kind: "failure", error, command: predecessor.command };
+      if (!signal.aborted) yield { kind: "failure", error, command: predecessor.command, key };
       predecessor = null;
       return false;
     }

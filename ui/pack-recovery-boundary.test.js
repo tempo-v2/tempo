@@ -9,10 +9,10 @@ import { createRoot } from "react-dom/client";
 import { Chess } from "chess.js";
 import { installBoardGeometry } from "./board-fixture.js";
 
-function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false) {
+function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false, holdFirstImport = false) {
   const held = Promise.withResolvers();
-  let release;
-  let hold = holdFirstScan || holdFirstKey;
+  let release, fail;
+  let hold = holdFirstScan || holdFirstKey || holdFirstImport;
   const entries = new Map();
   for (const [key, command] of initial) entries.set(JSON.stringify(key), { key, command });
   function compare(left, right) {
@@ -41,7 +41,11 @@ function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false) {
               request.onsuccess?.();
               if (--pending === 0) tx.oncomplete?.();
             };
-            if (hold && ((kind === "scan" && holdFirstScan) || (kind === "key" && holdFirstKey))) { hold = false; release = finish; held.resolve(); }
+            if (hold && ((kind === "scan" && holdFirstScan) || (kind === "key" && holdFirstKey) || (kind === "import" && holdFirstImport))) {
+              hold = false; release = finish;
+              fail = () => { tx.error = new Error("old admission failed"); tx.onabort?.(); };
+              held.resolve();
+            }
             else queueMicrotask(finish);
             return request;
           }
@@ -53,7 +57,7 @@ function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false) {
             get: key => call(() => entries.get(JSON.stringify(key))?.command),
             getKey: key => call(() => entries.has(JSON.stringify(key)) ? key : undefined, "key"),
             getAll: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.command), "scan"),
-            getAllKeys: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.key)),
+            getAllKeys: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.key), "import"),
             add: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
             put: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
             delete: key => call(() => entries.delete(JSON.stringify(key))),
@@ -65,7 +69,7 @@ function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false) {
       return request;
     },
   };
-  return { indexedDB, IDBKeyRange, held: held.promise, release: () => release?.() };
+  return { indexedDB, IDBKeyRange, held: held.promise, release: () => release?.(), fail: () => fail?.() };
 }
 
 
@@ -199,15 +203,16 @@ test("puzzle recovery yields a bounded page without mutating caller selection or
   }
 });
 
-for (const stage of ["waiting", "sent"]) test(`mounted Pack rechecks a selected claim when unrelated delivery is ${stage}`, {timeout:10000}, async t => {
+for (const stage of ["waiting", "sent", "import"]) test(`mounted Pack rechecks a selected claim when unrelated delivery is ${stage}`, {timeout:10000}, async t => {
   const dir=fileURLToPath(new URL(".",import.meta.url));
   const {outputFiles:[bundle]}=await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
   const {document,window}=parseHTML("<html><body><main></main></body></html>");
   window.matchMedia=()=>Object.assign(new window.EventTarget(),{matches:true});
   t.after(installBoardGeometry(window));
   const command={kind:"move",intent:{dataset:"A",play:9,step:0,played:"e2e4"}};
-  const journal=puzzleJournal([[['tactics','A','move',9,0,'e2e4'],command]],false,stage === "waiting");
-  const storage={getItem:()=>null,setItem(){},removeItem(){}};
+  const journal=puzzleJournal(stage === "import" ? [] : [[['tactics','A','move',9,0,'e2e4'],command]],false,stage === "waiting",stage === "import");
+  const sessions=new Map(stage === "import" ? [["tempo.lichess.v1.tactics",JSON.stringify(command)]] : []);
+  const storage={getItem:key=>sessions.get(key)??null,setItem:(key,value)=>sessions.set(key,value),removeItem:key=>sessions.delete(key)};
   const globals={window,document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,sessionStorage:storage,localStorage:storage,indexedDB:journal.indexedDB,IDBKeyRange:journal.IDBKeyRange,
     requestAnimationFrame:callback=>setTimeout(callback,0),cancelAnimationFrame:clearTimeout,getComputedStyle:()=>({getPropertyValue:()=>""}),ResizeObserver:class{observe(){} disconnect(){}}};
   const original=Object.fromEntries(Object.keys(globals).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
@@ -233,7 +238,7 @@ for (const stage of ["waiting", "sent"]) test(`mounted Pack rechecks a selected 
   const button=()=>[...document.querySelectorAll("button")].find(node=>node.textContent==="Resume p9");
   try {
     await act(async()=>root.render(createElement(module.exports.Notifications,null,createElement(module.exports.TacticPacks,{sounds:{play(){},cancel(){}}}))));
-    await Promise.race([stage === "waiting" ? journal.held : posted.promise,delay(2000).then(()=>{throw new Error("unrelated delivery did not reach the expected stage");})]);
+    await Promise.race([stage !== "sent" ? journal.held : posted.promise,delay(2000).then(()=>{throw new Error("unrelated delivery did not reach the expected stage");})]);
     for(let poll=0;poll<60&&!button();poll++) await act(async()=>{await delay(20)});
     assert.ok(button(),"in-progress selected play is available");
     await act(async()=>button().click());
@@ -241,11 +246,13 @@ for (const stage of ["waiting", "sent"]) test(`mounted Pack rechecks a selected 
     await Promise.race([posted.promise,delay(2000).then(()=>{throw new Error("delivery did not start");})]);
     assert.deepEqual(posts,[command.intent]);
     if (stage === "waiting") journal.release();
+    else if (stage === "import") journal.fail();
     await act(async()=>{await delay(50)});
     response.resolve();
     await act(async()=>{await delay(100)});
     const alerts=[...document.querySelectorAll('[role="alert"]')].filter(node=>node.textContent.includes("selected failed"));
     assert.equal(alerts.length,1,"selected failure must not also be parked as unrelated recovery");
+    assert.doesNotMatch(document.body.textContent,/Tempo could not access its saved puzzle commands/,"old import failure must not publish for the selected claim");
     assert.equal(posts.length,1,"selected and unrelated lanes do not duplicate the command");
   } finally {
     journal.release(); response.resolve();

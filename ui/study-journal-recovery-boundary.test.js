@@ -21,6 +21,7 @@ function indexedDbFixture(kind) {
   let openArmed = false;
   const releases = [];
   let aborts = 0;
+  let exactReads = 0, handoffReads = 0;
   const index = (db, store) => {
     const id = db + "/" + store;
     if (!stores.has(id)) stores.set(id, new Map());
@@ -77,10 +78,14 @@ function indexedDbFixture(kind) {
               }
               const match = range => [...map.values()].filter(row => cmp(row.key, range.first) >= (range.openFirst ? 1 : 0) && cmp(row.key, range.last) <= (range.openLast ? -1 : 0)).sort((a,b) => cmp(a.key,b.key));
               return {
-                get: key => requestFor(() => map.get(JSON.stringify(key))?.value,
+                get: key => {
+                  if (name === "tempo-study-answer-journal" && storeName === "metadata" && Array.isArray(key) && key[0] === "opening-line-next-v1") handoffReads++;
+                  return requestFor(() => map.get(JSON.stringify(key))?.value,
                   (kind === "answer" && name === "tempo-study-answer-journal" && storeName === "metadata" && key === "tempo.pending-answer.v2") ||
-                  (kind === "handoff" && mode === "readwrite" && name === "tempo-study-answer-journal" && storeName === "metadata" && Array.isArray(key) && key[0] === "opening-line-next-v1")),
-                getKey: key => requestFor(() => map.has(JSON.stringify(key)) ? key : undefined),
+                  (kind === "handoff" && mode === "readwrite" && name === "tempo-study-answer-journal" && storeName === "metadata" && Array.isArray(key) && key[0] === "opening-line-next-v1"));
+                },
+                getKey: key => requestFor(() => map.has(JSON.stringify(key)) ? key : undefined,
+                  kind === "park-cancel" && name === "tempo-study-answer-journal" && storeName === "pending" && ++exactReads === 2),
                 getAll: (range, count) => requestFor(() => match(range).slice(0,count).map(row => row.value), kind === "read-answer" && name === "tempo-study-answer-journal" && storeName === "pending" && range.first.length === 1),
                 getAllKeys: (range, count) => requestFor(() => match(range).slice(0,count).map(row => row.key), kind === "puzzle" && name === "tempo-puzzle-command-journal" && storeName === "pending"),
                 put: (value, key) => requestFor(() => { writes.push(() => map.set(JSON.stringify(key), {key,value})); }),
@@ -99,14 +104,14 @@ function indexedDbFixture(kind) {
       return request;
     },
   };
-  return { indexedDB, held: held.promise, isHeld: () => heldCount > 0, heldCount: () => heldCount, pauseNext: () => { hold = true; }, armOpen: () => { openArmed = true; }, release: (number = 1) => releases[number - 1]?.(), fail: () => fail?.(), aborts: () => aborts,
+  return { indexedDB, held: held.promise, isHeld: () => heldCount > 0, heldCount: () => heldCount, pauseNext: () => { hold = true; }, armOpen: () => { openArmed = true; }, release: (number = 1) => releases[number - 1]?.(), fail: () => fail?.(), aborts: () => aborts, handoffReads: () => handoffReads,
     pending: () => [...index(kind !== "puzzle" ? "tempo-study-answer-journal" : "tempo-puzzle-command-journal", "pending").values()].map(row => row.value),
     seed: (key,value) => index(kind !== "puzzle" ? "tempo-study-answer-journal" : "tempo-puzzle-command-journal", "pending").set(JSON.stringify(key),{key,value}),
     seedMetadata: (key,value) => index("tempo-study-answer-journal", "metadata").set(JSON.stringify(key),{key,value}),
     IDBKeyRange: { bound: (first,last,openFirst,openLast) => ({first,last,openFirst,openLast}) } };
 }
 
-for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-stale"],["answer","late-transient"],["answer","handoff"],["answer","handoff-aba"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "late-transient" ? "retries an obsolete transient failure in a fresh" : mode === "late-stale" ? "ignores a stale response from an obsolete" : mode === "handoff-aba" ? "fences foreground handoff failure across A to B to A during" : mode === "handoff" ? "fences an obsolete handoff cleanup during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
+for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-stale"],["answer","late-transient"],["answer","park-cancel"],["answer","handoff"],["answer","handoff-aba"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "park-cancel" ? "terminates interrupted parked reconciliation during" : mode === "late-transient" ? "retries an obsolete transient failure in a fresh" : mode === "late-stale" ? "ignores a stale response from an obsolete" : mode === "handoff-aba" ? "fences foreground handoff failure across A to B to A during" : mode === "handoff" ? "fences an obsolete handoff cleanup during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({ stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: dir }, bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false,
     plugins: mode !== "handoff-aba" ? [] : [{ name: "mounted Study scope observation", setup(builder) {
@@ -122,13 +127,16 @@ for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","stor
   window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   t.after(installBoardGeometry(window));
-  const fixture = indexedDbFixture(mode === "read-fence" ? "read-answer" : (mode === "late-stale" || mode === "late-transient") ? "plain-answer" : (mode === "handoff" || mode === "handoff-aba") ? "handoff" : mode === "late-open" ? "late-open-answer" : kind);
+  const fixture = indexedDbFixture(mode === "read-fence" ? "read-answer" : mode === "park-cancel" ? "park-cancel" : (mode === "late-stale" || mode === "late-transient") ? "plain-answer" : (mode === "handoff" || mode === "handoff-aba") ? "handoff" : mode === "late-open" ? "late-open-answer" : kind);
   if (mode === "handoff" || mode === "handoff-aba") fixture.seedMetadata(["opening-line-next-v1","A"], {dataset:"A",run:5,revision:1});
+  if (mode === "park-cancel") {
+    for (const attempt of [17,18]) fixture.seed(["A",attempt,"d2d4"], {version:1,dataset:"A",attempt,action:{kind:"play",move:"d2d4"}});
+  }
   if (mode === "peer" || mode === "read-fence" || mode === "late-stale" || mode === "late-transient") {
     if (kind === "answer") fixture.seed(["A",18,"d2d4"], {version:1,dataset:"A",attempt:18,action:{kind:"play",move:"d2d4"}});
     else fixture.seed(["study","A","move",7,0,"d2d4"], {kind:"move",intent:{dataset:"A",play:7,step:0,played:"d2d4"}});
   }
-  const local = new Map(kind === "answer" && mode !== "read-fence" && mode !== "late-stale" && mode !== "late-transient" && mode !== "handoff" && mode !== "handoff-aba" ? [["tempo.pending-answer.v2", JSON.stringify({ dataset: "A", attempt: 18, played: "e2e4" })]] : []);
+  const local = new Map(kind === "answer" && mode !== "read-fence" && mode !== "late-stale" && mode !== "late-transient" && mode !== "park-cancel" && mode !== "handoff" && mode !== "handoff-aba" ? [["tempo.pending-answer.v2", JSON.stringify({ dataset: "A", attempt: 18, played: "e2e4" })]] : []);
   const session = new Map(kind === "puzzle" ? [["tempo.lichess.v1.study", JSON.stringify({kind:"move", intent:{dataset:"A",play:7,step:0,played:"e2e4"}})]] : []);
   let legacyReads = 0;
   const storage = map => ({ getItem: key => {
@@ -192,6 +200,18 @@ for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","stor
       if (!fixture.isHeld()) await act(async () => window.dispatchEvent(new window.Event("focus")));
     }
     assert.ok(fixture.isHeld(), "migration was not held");
+    if (mode === "park-cancel") {
+      assert.equal(commands.length,2,"both uncertain commands were attempted once");
+      await act(async () => render(true));
+      await act(async () => render(false));
+      fixture.release();
+      await act(async () => { await delay(120); });
+      const first = fixture.handoffReads();
+      await act(async () => { await delay(120); });
+      assert.equal(fixture.handoffReads(),first,"completed reconciliation must not repeatedly read handoff metadata");
+      assert.equal(commands.length,2,"parked failures must not be retried without instruction");
+      return;
+    }
     if (mode === "handoff-aba") {
       fixture.pauseNext();
       let foreground;

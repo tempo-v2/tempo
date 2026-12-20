@@ -954,7 +954,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           cursor.entries = parked.entries();
           next = cursor.entries.next();
         }
-        if (next.done) break;
+        if (next.done) return { visited, exhausted: true };
         const [key, entry] = next.value;
         if (!remaining[entry.kind]) {
           cursor.next = next;
@@ -965,20 +965,25 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         visited += 1;
         try {
           const pending = await entry.pending();
-          if (!canDeliver()) { cursor.next = next; return visited - 1; }
+          if (!canDeliver()) { cursor.next = next; return { visited: visited - 1, exhausted: false }; }
           if (!pending) parked.delete(key);
           else if (retry && !entry.applies()) {
             try { await entry.deliver(refreshDatasetAfterRecovery); if (canDeliver()) refreshStudySummaries(); }
             catch { /* Failed delivery stays parked for another deliberate retry. */ }
           }
-        } catch (error) { failure ??= error; }
+        } catch (error) {
+          if (!canDeliver()) { cursor.next = next; return { visited: visited - 1, exhausted: false }; }
+          failure ??= error;
+        }
       }
-      return visited;
+      return { visited, exhausted: false };
     }
     async function reconcileParked() {
       const cursor = cursors.reconciliation ??= { entries: parked.entries(), remaining: parked.size };
-      const visited = await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
-      if (canDeliver()) cursor.remaining -= visited;
+      const progress = await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+      // Completed inspections advance the iterator even if a later inspection
+      // was interrupted. Retain that progress and retry only the held entry.
+      cursor.remaining = progress.exhausted ? 0 : Math.max(0, cursor.remaining - progress.visited);
     }
     const retryRequested = cursors.retryRequested;
     const reconcileFirst = cursors.reconcileFirst && !retryRequested;

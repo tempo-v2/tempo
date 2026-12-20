@@ -438,7 +438,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (event.kind === "progress") {
           input.page.after = event.key;
         } else if (event.kind === "failure") {
-          onFailure?.(event.error, event.command);
+          // An addressed import may fail after this command is claimed by a
+          // selected play. Only its current owner may publish or park it.
+          if (!event.command || !skip?.(event.command, event.key)) onFailure?.(event.error, event.command);
         } else if (event.kind === "candidate") {
           decision = skip?.(event.command, event.key) ? "skip" : "deliver";
         } else if (event.kind === "deliver") {
