@@ -219,7 +219,8 @@ pub fn record_rating(
     first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
     if crate::capture_recall::needs_confirmation(db, card)? {
-        if crate::capture_recall::defer_rating(db, card, rating, opening_retry::completion_basis(db)?)? {
+        if crate::capture_recall::defer_rating(db, card, rating, opening_retry::completion_basis(db)?,
+            !crate::capture_recall::waiting(db, card)?)? {
             queue_store::enqueue_capture_recall(db, card, now)?;
             return Ok((RepeatDisposition::Deferred, None));
         }

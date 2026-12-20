@@ -24,8 +24,8 @@ pub(crate) fn waiting(db: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
-pub(crate) fn defer_rating(db: &Connection, card: &str, rating: Rating, basis: i64) -> Result<bool> {
-    if matches!(rating, Rating::Good) && !waiting(db, card)?
+pub(crate) fn defer_rating(db: &Connection, card: &str, rating: Rating, basis: i64, ready: bool) -> Result<bool> {
+    if matches!(rating, Rating::Good) && ready
         && db.execute("DELETE FROM capture_recall WHERE card_id=?1", [card])? != 0
     {
         return Ok(false);
@@ -95,8 +95,8 @@ mod tests {
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
         assert_eq!(saved, crate::db::learning_snapshot(&db, "retained")?);
-        db.execute("UPDATE cards SET quarantined=1 WHERE id='retained'", [])?;
-        db.execute("UPDATE cards SET quarantined=0 WHERE id='retained'", [])?;
+        db.execute("UPDATE cards SET retired=1 WHERE id='retained'", [])?;
+        db.execute("UPDATE cards SET retired=0 WHERE id='retained'", [])?;
         assert!(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id='retained')",
             [], |row| row.get::<_,bool>(0),
