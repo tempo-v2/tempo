@@ -104,7 +104,8 @@ best-ranked arrow on that path.
 The analysis workspace chooses arrows from the ready result for the current
 position and legal moves; the shared Board renders them. The selected limit is
 saved in this browser, defaults to three, and can be changed in Settings.
-Hover or focus a move row to show that arrow alone. The arrows and move rows use the
+Hover or focus a move row to hide the other ranked move arrows. Other
+overlays, such as threats, remain visible. The arrows and move rows use the
 same position-scoped source results. Changing the arrow measure or flipping
 the board makes no requests. A pending or unavailable result draws no arrows
 for that measure. Returning to Browse removes the arrows and stops analysis reads.

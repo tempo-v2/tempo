@@ -72,6 +72,6 @@ export function MoveArrowControl({ measure, onMeasure }) {
     </label>
     {selected && <small>{gameScoreSelected
       ? "Thickest scores best for the side to move. A draw counts as half a win."
-      : "Thickest ranks highest."} Hover a move in the table to see its arrow alone.</small>}
+      : "Thickest ranks highest."} Hover a move in the table to hide the other ranked move arrows.</small>}
   </div>;
 }
