@@ -412,6 +412,21 @@ uses the displayed filtered order and its cursor. Practice start retains
 its exact puzzle, edition and request identity, and existing play recovery
 continues independently of browsing and archive status.
 
+The Game Puzzles controller keeps retained Move recovery separate from opening
+a practice play. Its visible-only Move sweep reads a bounded page and retains
+the indexed cursor across pages; failed delivery remains retryable, and failed
+receipt cleanup cannot force the next page back to the first eight commands. An
+unrelated retained Move cannot gate an explicit jump or fresh Start. A jump
+settles only its own addressed identity, so a late result cannot clear a newer
+jump. These changes do not alter the saved command or its receipt.
+
+A separate unresolved dependency remains: startup replays the first pending
+Start by request ID before it permits any explicit Start, even when the saved
+and requested puzzles differ. The existing v1 journal has no bounded
+puzzle-addressed lookup. A safe correction must preserve exact same-target
+replay, currently running old clients, and rollback recovery; until that
+boundary is corrected and verified, this release is blocked.
+
 ## Due puzzles
 
 Daily Study and Tactics → From your games offer unstarted and scheduled game
