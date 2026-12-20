@@ -31,23 +31,23 @@ fn apply<T>(tx: &Transaction<'_>, card: &str, operation: impl FnOnce() -> Result
 }
 
 pub(crate) fn publish_game_line(tx: &Transaction<'_>, game: &str, ply: usize, played: &str, exercise: &crate::full_line::PublishedExercise, answers: &[String], label: &str) -> Result<()> {
-    let card = crate::catalog::game_study_candidate(tx, game, ply.try_into()?)?.unwrap_or_else(|| crate::chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
-    apply(tx, &card, || crate::catalog::publish_game_discovery(tx, game, ply, played, exercise, answers, label))
+    let card = crate::catalog::game_publication_target(tx, game, ply)?;
+    apply(tx, card.as_str(), || crate::catalog::publish_game_discovery(tx, game, ply, played, exercise, answers, label))
 }
 pub(crate) fn publish_capture(tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str, answers: &[String]) -> Result<()> {
-    let card = crate::catalog::game_study_candidate(tx, game, ply.try_into()?)?.unwrap_or_else(|| crate::chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
-    apply(tx, &card, || crate::catalog::apply_simple_game_capture(tx, game, ply, fen, played, answers))
+    let card = crate::catalog::game_publication_target(tx, game, ply)?;
+    apply(tx, card.as_str(), || crate::catalog::apply_simple_game_capture(tx, game, ply, fen, played, answers))
 }
 pub(crate) fn qualify(tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str, answers: Option<&[String]>) -> Result<crate::catalog::GameTacticQualification> {
-    let card = crate::catalog::game_study_candidate(tx, game, ply.try_into()?)?.unwrap_or_else(|| crate::chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
-    apply(tx, &card, || crate::catalog::qualify_game_tactic(tx, game, ply, fen, played, answers))
+    let card = crate::catalog::game_publication_target(tx, game, ply)?;
+    apply(tx, card.as_str(), || crate::catalog::qualify_game_tactic(tx, game, ply, fen, played, answers))
 }
 pub(crate) fn bind(tx: &Transaction<'_>, card: &str, exercise: &crate::full_line::PublishedExercise) -> Result<()> {
     apply(tx, card, || crate::full_line_store::bind_existing_card(tx, exercise, card))
 }
 pub(crate) fn register_game_card(tx: &Transaction<'_>, puzzle: &str, version: &str) -> Result<String> {
-    let card = format!("full-line:{}", crate::chess::id(&[puzzle]));
-    apply(tx, &card, || crate::full_line_store::register_game_study_card(tx, puzzle, version))
+    let card = crate::full_line_store::game_study_target(puzzle);
+    apply(tx, card.as_str(), || crate::full_line_store::register_game_study_card(tx, puzzle, version))
 }
 pub(crate) fn restore_card(tx: &Transaction<'_>, card: &str) -> Result<usize> {
     apply(tx, card, || Ok(tx.execute("UPDATE cards SET retired=0 WHERE id=?1 AND quarantined=0", [card])?))
@@ -136,11 +136,53 @@ fn withdrawn_binding_fences_unissued_work_but_preserves_issued_identity() -> Res
     Ok(())
 }
 
+#[test]
+fn game_publication_owner_addresses_a_retained_noncanonical_card() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("owner-address.sqlite3"))?;
+    crate::games::test_puzzle_game(&db, "game", None)?;
+    card(&db, "owner-selected-card", true, false)?;
+    db.execute("INSERT INTO tactics(id,name,route,game_id,game_ply) VALUES('owner-selected-card','test','{}','game',7)", [])?;
+    db.execute("INSERT INTO learning VALUES('owner-selected-card',2.5,3.5,100,200)", [])?;
+    let tx = db.transaction()?;
+    let initial = capture_recall_backfill::turn(&tx)?;
+    let old = initial.covered[0].clone();
+    crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&old), true)?;
+    assert_eq!(crate::catalog::game_publication_target(&tx, "game", 7)?.as_str(), "owner-selected-card");
+    assert!(super::withdraw_game(&tx, "game", 7)?);
+    assert!(crate::capture_recall_queue::get(&tx, "owner-selected-card")?.is_none());
+    assert!(capture_recall::get(&tx, "owner-selected-card")?.is_some());
+    assert_eq!(tx.query_row("SELECT due_at FROM learning WHERE card_id='owner-selected-card'", [], |r| r.get::<_,i64>(0))?, 200);
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn game_publisher_uses_catalog_generated_target_without_interpreting_it() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("owner-generated.sqlite3"))?;
+    crate::games::test_puzzle_game(&db, "generated-game", None)?;
+    let id = crate::catalog::game_publication_target(&db, "generated-game", 7)?.as_str().to_owned();
+    let fen = "4k3/8/8/8/8/8/8/R6K w - - 0 1";
+    db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic','captured','white',?2,'pos','[\"a1a8\"]',1)", (&id,fen))?;
+    capture_recall::create_introduction(&db, &id, "old-version")?;
+    let original = capture_recall::get(&db, &id)?.unwrap();
+    let route = crate::chess::Route { fen: fen.to_owned(), moves: vec!["a1a8".to_owned()] };
+    let exercise = crate::full_line::PublishedExercise::from_source("exercise", &id, "new-version".into(), route)?;
+    let tx = db.transaction()?;
+    super::publish_game_line(&tx, "generated-game", 7, "a1a2", &exercise, &["a1a8".to_owned()], "Lesson")?;
+    let current = capture_recall::get(&tx, &id)?.unwrap();
+    assert_eq!(current.version, "new-version");
+    assert_ne!(current.generation, original.generation);
+    tx.commit()?;
+    Ok(())
+}
+
 }
 
 pub(crate) fn withdraw_game(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
-    let card = crate::catalog::game_study_candidate(tx, game, ply.try_into()?)?.unwrap_or_else(|| crate::chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
-    apply(tx, &card, || crate::catalog::withdraw_game_material_at(tx, game, ply))
+    let card = crate::catalog::game_publication_target(tx, game, ply)?;
+    apply(tx, card.as_str(), || crate::catalog::withdraw_game_material_at(tx, game, ply))
 }
 pub(crate) fn retire(tx: &Transaction<'_>, card: &str) -> Result<()> {
     apply(tx, card, || crate::catalog::retire_unverified_game_tactic(tx, card))

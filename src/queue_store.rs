@@ -263,6 +263,26 @@ pub(crate) fn is_capture_priority(after: Option<i64>) -> bool {
     after.is_some_and(|after| after < GAME_PUZZLE_MISS_PRIORITY)
 }
 
+fn refresh_capture_pending(db: &Connection, card: &str) -> Result<()> {
+    let captured = db.query_row(
+        "SELECT tactic_source='captured' FROM prepared_queue WHERE card_id=?1",
+        [card], |row| row.get::<_, Option<bool>>(0),
+    ).optional()?.flatten().unwrap_or(false);
+    if captured {
+        let changed = db.execute(
+            "UPDATE prepared_queue SET
+               capture_pending_after=(SELECT available_after FROM queue_pending WHERE card_id=?1),
+               capture_pending_accepted_at=(SELECT accepted_at FROM queue_pending WHERE card_id=?1),
+               capture_pending_obligation=(SELECT obligation FROM queue_pending WHERE card_id=?1)
+             WHERE card_id=?1 AND (capture_pending_after IS NOT (SELECT available_after FROM queue_pending WHERE card_id=?1)
+                OR capture_pending_accepted_at IS NOT (SELECT accepted_at FROM queue_pending WHERE card_id=?1)
+                OR capture_pending_obligation IS NOT (SELECT obligation FROM queue_pending WHERE card_id=?1))", [card],
+        )?;
+        if changed != 0 { mark_capture_readiness_dirty(db)?; }
+    }
+    Ok(())
+}
+
 /// Add only an unissued, unscheduled published capture. The first pending index
 /// entry supplies the front position, without renumbering any existing work.
 pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i64) -> Result<()> {
@@ -284,6 +304,7 @@ pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i
          WHERE queue_pending.obligation IS NULL AND queue_pending.immediate=0",
         params![card, now, GAME_PUZZLE_MISS_PRIORITY, daily_store::day_at(now)?],
     )?;
+    refresh_capture_pending(tx, card)?;
     Ok(())
 }
 
@@ -293,6 +314,7 @@ pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result
         "DELETE FROM queue_pending WHERE card_id=?1 AND available_after<?2",
         (card, GAME_PUZZLE_MISS_PRIORITY),
     )?;
+    refresh_capture_pending(db, card)?;
     Ok(())
 }
 
@@ -316,7 +338,7 @@ pub(crate) fn admit_game_puzzle_miss(
         return Ok(false);
     }
     seed_card(db, card, true)?;
-    Ok(db.execute(
+    let changed = db.execute(
         "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,immediate)
          SELECT card_id,kind,availability_version,?4,?3,?2,1 FROM prepared_queue
          WHERE card_id=?1 AND active=1 AND kind='tactic'
@@ -324,7 +346,9 @@ pub(crate) fn admit_game_puzzle_miss(
              available_after=excluded.available_after,accepted_at=excluded.accepted_at,
              obligation=excluded.obligation,immediate=excluded.immediate",
         params![card, miss.0, now, GAME_PUZZLE_MISS_PRIORITY],
-    )? == 1)
+    )? == 1;
+    if changed { refresh_capture_pending(db, card)?; }
+    Ok(changed)
 }
 
 fn save_repeat(
@@ -345,6 +369,7 @@ fn save_repeat(
              obligation=excluded.obligation",
         params![card, attempt, now, draw],
     )?;
+    refresh_capture_pending(db, card)?;
     if let Some(revision) = successor {
         daily_store::order::retain_retry_successor(db, revision)?;
     }
@@ -521,8 +546,7 @@ fn issue(
     // A stale prepared ordinary offer cannot bypass a newly admitted recall.
     if kind == "tactic" && entry.recall_generation.is_none() {
         let allowed: bool = db.query_row(
-            "SELECT p.tactic_source IS NOT 'captured' OR EXISTS(
-                 SELECT 1 FROM queue_capture_base_offer b WHERE b.card=p.card_id)
+            "SELECT p.tactic_source IS NOT 'captured' OR p.capture_base_enabled=1
              FROM prepared_queue p WHERE p.card_id=?1", [card], |row| row.get(0),
         )?;
         anyhow::ensure!(allowed, Preparing);
@@ -584,6 +608,7 @@ fn issue(
     }
     if !preserve_pending {
         db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+        refresh_capture_pending(db, card)?;
     }
     if entry.affects_kind_order {
         db.execute(
@@ -743,6 +768,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
         db.execute("DELETE FROM queue_issued", [])?;
         anyhow::ensure!(prepared(db)?, Preparing);
         let key = daily_store::day_at(now)?;
+        let mut skipped_captures = 0usize;
         loop {
             let head = if singleton.is_some() {
                 valid_order_head(db, &key)?
@@ -866,10 +892,38 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 daily_store::order::discard_game_entry(db, &entry)?;
                 continue;
             }
-            if entry.recall_generation.is_none() && !is_immediate_priority(entry.pending_after) {
-                daily_store::commit_slot(db, &entry.card, now)?;
-            }
-            let selected = issue(db, &entry, now, None, entry.recall_generation.is_some())?;
+            db.execute_batch("SAVEPOINT tactic_issue")?;
+            let attempt = (|| {
+                if entry.recall_generation.is_none() && !is_immediate_priority(entry.pending_after) {
+                    daily_store::commit_slot(db, &entry.card, now)?;
+                }
+                issue(db, &entry, now, None, entry.recall_generation.is_some())
+            })();
+            let selected = match attempt {
+                Ok(selected) => { db.execute_batch("RELEASE tactic_issue")?; selected }
+                Err(error) if error.is::<Preparing>() => {
+                    db.execute_batch("ROLLBACK TO tactic_issue; RELEASE tactic_issue")?;
+                    let captured: bool = db.query_row(
+                        "SELECT coalesce(tactic_source='captured',0) FROM prepared_queue WHERE card_id=?1",
+                        [&entry.card], |row| row.get(0),
+                    ).optional()?.unwrap_or(false);
+                    if !captured { return Err(error); }
+                    if entry.ordinal == daily_store::order::RECALL_ORDINAL {
+                        daily_store::order::advance(db, &key, &entry)?;
+                    } else {
+                        ensure!(db.execute(
+                            "UPDATE study_order_state SET cursor=cursor+1 WHERE singleton=1
+                             AND head=?1 AND cursor=?2 AND day=?3 AND basis=revision",
+                            (&entry.generation,&entry.ordinal,&key),
+                        )? == 1, Preparing);
+                    }
+                    if skipped_captures == 0 { mark_capture_readiness_dirty(db)?; }
+                    skipped_captures += 1;
+                    if skipped_captures >= 8 { return Err(RecoveredQueueSelection.into()); }
+                    continue;
+                }
+                Err(error) => { db.execute_batch("ROLLBACK TO tactic_issue; RELEASE tactic_issue")?; return Err(error); }
+            };
             daily_store::order::advance(db, &key, &entry)?;
             return Ok(Some(selected));
         }
@@ -880,6 +934,10 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
             Ok(selected)
         }
         Err(error) => {
+            if error.is::<RecoveredQueueSelection>() {
+                db.execute_batch("RELEASE queue_select")?;
+                return Err(error);
+            }
             db.execute_batch("ROLLBACK TO queue_select; RELEASE queue_select")?;
             if let Some(entry) = rejected_head {
                 daily_store::order::invalidate_head(db, &entry)?;
@@ -910,21 +968,6 @@ pub(crate) enum TacticSource {
     Games,
 }
 
-impl TacticSource {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Captured => "captured",
-            Self::Games => "games",
-        }
-    }
-}
-
-// Probe each day by equality so an old archive or future review backlog
-// cannot extend the interactive source selection.
-const GAME_PUZZLE_DAYS: &str = "WITH RECURSIVE days(day) AS (
-    VALUES(?1) UNION ALL SELECT date(day,'+1 day') FROM days WHERE day<?2
-)";
-
 // This command uses the current, transactionally maintained Queue projection.
 // It has no access to catalog payloads, Games state or the daily lane policy.
 pub(crate) fn select_tactic(
@@ -938,151 +981,108 @@ pub(crate) fn select_tactic(
     anyhow::ensure!(prepared(db)?, Preparing);
     let day = daily_store::day_at(now)?;
     let game_start = daily_store::game_puzzle_start(&day)?;
-    let expired: bool = match source {
-        TacticSource::Captured => db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM prepared_queue INDEXED BY prepared_tactic_source_expiry
-              WHERE tactic_source=?1 AND tactic_hold_until<=?2)",
-            (source.key(), &day),
-            |row| row.get(0),
-        )?,
-        TacticSource::Games => db.query_row(
-            &format!("{GAME_PUZZLE_DAYS}
-                SELECT EXISTS(SELECT 1 FROM days d WHERE EXISTS(
-                  SELECT 1 FROM prepared_queue INDEXED BY prepared_game_hold_expiry
-                  WHERE tactic_source='games' AND game_played_day=d.day AND tactic_hold_until<=?2))"),
-            (&game_start, &day),
-            |row| row.get(0),
-        )?,
-    };
-    anyhow::ensure!(!expired, Preparing);
     if matches!(source, TacticSource::Captured) {
-        let capture = db.query_row(
-            "WITH head AS MATERIALIZED (
-               SELECT card_id,available_after,accepted_at
-               FROM queue_pending INDEXED BY queue_pending_order WHERE available_after<?1
-               ORDER BY available_after,accepted_at,card_id LIMIT 1
-             )
-             SELECT q.card_id,p.availability_version,p.schedule_version,q.available_after,q.accepted_at
-             FROM head q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL AND p.due_at IS NULL
-               AND EXISTS(SELECT 1 FROM queue_capture_base_offer b WHERE b.card=p.card_id)",
-            [GAME_PUZZLE_MISS_PRIORITY],
-            |row| Ok(daily_store::order::Entry {
-                card: row.get(0)?,
-                kind: "tactic".to_owned(),
-                availability: row.get(1)?,
-                schedule: row.get(2)?,
-                affects_kind_order: false,
-                balance: None,
-                pending_after: Some(row.get(3)?),
-                pending_accepted_at: Some(row.get(4)?),
-                obligation: None,
-                opening_retry: None,
-                recall_generation: None,
-                generation: 0,
-                ordinal: 0,
-                opening_pass: None,
-                opening_prepared: None,
-                opening_singleton: None,
-            }),
-        ).optional()?;
-        if let Some(entry) = capture {
-            db.execute("DELETE FROM queue_issued", [])?;
-            return issue(db, &entry, now, None, false).map(Some);
-        }
         let recall = db.query_row(
-            "SELECT w.card,w.availability,w.schedule,w.recall_generation,s.head,s.cursor
+            "SELECT w.card,w.availability,w.schedule,w.recall_generation,s.head,s.cursor,
+                    w.pending_after,w.pending_accepted_at,w.obligation,w.affects_kind_order
              FROM queue_capture_recall_window_state s
-             JOIN study_order_state o ON o.singleton=1 AND o.revision=s.basis
+             JOIN study_order_state o ON o.singleton=1 AND o.revision=s.basis AND o.basis=o.revision AND o.head IS NOT NULL AND o.day=s.day
              JOIN queue_capture_recall_window w ON (w.generation,w.ordinal)=(s.head,s.cursor)
-             WHERE s.singleton=1 AND s.day=?1 AND s.cursor<s.size",
-            [&day], |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,
-                row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?)),
+             WHERE s.singleton=1 AND s.day=?1 AND s.cursor<s.size
+               AND s.change_generation=s.published_generation AND (s.next_due IS NULL OR s.next_due>?2)",
+            (&day,now), |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,
+                row.get::<_,Option<i64>>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?,
+                row.get::<_,Option<i64>>(6)?,row.get::<_,Option<i64>>(7)?,row.get::<_,Option<i64>>(8)?,row.get::<_,bool>(9)?)),
         ).optional()?;
-        if let Some((card,availability,schedule,recall_generation,head,cursor)) = recall {
+        if let Some((card,availability,schedule,recall_generation,head,cursor,pending_after,pending_accepted_at,obligation,affects_kind_order)) = recall {
             let entry = daily_store::order::Entry {
-                card, kind:"tactic".into(), availability, schedule, affects_kind_order:false,
-                balance:None, pending_after:None, pending_accepted_at:None, obligation:None,
-                opening_retry:None, recall_generation:Some(recall_generation),
+                card, kind:"tactic".into(), availability, schedule, affects_kind_order,
+                balance:None, pending_after, pending_accepted_at, obligation,
+                opening_retry:None, recall_generation,
                 generation:0, ordinal:0, opening_pass:None, opening_prepared:None, opening_singleton:None,
             };
-            let selected = match issue(db, &entry, now, None, true) {
-                Ok(selected) => selected,
+            db.execute_batch("SAVEPOINT captured_source_issue")?;
+            let attempted = (|| {
+                if entry.recall_generation.is_none() && !is_immediate_priority(entry.pending_after) {
+                    daily_store::commit_slot(db, &entry.card, now)?;
+                }
+                issue(db, &entry, now, None, entry.recall_generation.is_some())
+            })();
+            let selected = match attempted {
+                Ok(selected) => { db.execute_batch("RELEASE captured_source_issue")?; selected }
                 Err(error) if error.is::<Preparing>() => {
-                    invalidate_capture_recall_order(db)?;
+                    db.execute_batch("ROLLBACK TO captured_source_issue; RELEASE captured_source_issue")?;
+                    mark_capture_readiness_dirty(db)?;
                     return Err(RecoveredQueueSelection.into());
                 }
-                Err(error) => return Err(error),
+                Err(error) => { db.execute_batch("ROLLBACK TO captured_source_issue; RELEASE captured_source_issue")?; return Err(error); }
             };
             ensure!(db.execute(
                 "UPDATE queue_capture_recall_window_state SET cursor=cursor+1
                  WHERE singleton=1 AND head=?1 AND cursor=?2", (head,cursor),
             )? == 1, Preparing);
-            invalidate_capture_recall_order(db)?;
+            mark_capture_readiness_dirty(db)?;
             return Ok(Some(selected));
         }
     }
-    for (operator, due) in [("<=", Some(now)), ("IS", None)] {
-        let entry_from_row = |row: &rusqlite::Row<'_>| {
-            Ok(daily_store::order::Entry {
-                card: row.get(0)?,
-                kind: "tactic".to_owned(),
-                availability: row.get(1)?,
-                schedule: row.get(2)?,
-                affects_kind_order: due.is_some(),
-                balance: None,
-                pending_after: None,
-                pending_accepted_at: None,
-                obligation: None,
-                opening_retry: None,
-                recall_generation: None,
-                generation: 0,
-                ordinal: 0,
-                opening_pass: None,
-                opening_prepared: None,
-                opening_singleton: None,
-            })
-        };
-        let candidate = match source {
-            TacticSource::Captured => db.prepare_cached(&format!(
-                "SELECT card,availability,schedule
-                 FROM queue_capture_base_offer INDEXED BY queue_capture_base_due
-                 WHERE ?1='captured' AND reserved=0 AND due_at {operator} ?2
-                 ORDER BY due_at,card LIMIT 1",
-            ))?.query_row((source.key(), due), entry_from_row).optional()?,
-            TacticSource::Games => db.prepare_cached(&format!(
-                "{GAME_PUZZLE_DAYS}
-                 SELECT p.card_id,p.availability_version,p.schedule_version
-                 FROM days d CROSS JOIN prepared_queue p ON p.card_id=(
-                   SELECT card_id FROM prepared_queue INDEXED BY prepared_game_backlog
-                   WHERE tactic_source='games' AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
-                     AND game_played_day=d.day AND due_at {operator} ?3
-                   ORDER BY due_at,card_id LIMIT 1)
-                 ORDER BY p.due_at,p.card_id LIMIT 1",
-            ))?.query_row((&game_start, &day, due), entry_from_row).optional()?,
-        };
-        let Some(entry) = candidate else { continue };
-        db.execute("DELETE FROM queue_issued", [])?;
-        daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now, None, false)?;
-        // This did not consume the daily head. Its simulated successors must
-        // be rebuilt against the changed slot and real selection counter.
-        db.execute(
-            "UPDATE study_order_state SET revision=revision+1
-             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
-            [],
+    if matches!(source, TacticSource::Games) {
+        let head = db.query_row(
+            "SELECT w.card,w.availability,w.schedule,w.due,s.head,s.cursor
+             FROM queue_games_window_state s JOIN study_order_state o ON o.singleton=1 AND o.revision=s.basis AND o.basis=o.revision AND o.head IS NOT NULL AND o.day=s.day
+             JOIN daily_clock d ON d.singleton=1 AND d.personal_tactics=s.source_generation
+             JOIN queue_games_window w ON (w.generation,w.ordinal)=(s.head,s.cursor)
+             WHERE s.singleton=1 AND s.day=?1 AND s.cursor<s.size AND (s.next_due IS NULL OR s.next_due>?2)",
+            (&day,now), |row| Ok((row.get::<_,String>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?,row.get::<_,bool>(3)?,row.get::<_,i64>(4)?,row.get::<_,i64>(5)?)),
+        ).optional()?;
+        if let Some((card,availability,schedule,due,head,cursor)) = head {
+            let valid: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM prepared_queue WHERE card_id=?1 AND active=1 AND reserved=0
+                  AND tactic_source='games' AND tactic_hold_until IS NULL AND game_played_day BETWEEN ?2 AND ?3
+                  AND availability_version=?4 AND schedule_version=?5 AND
+                  CASE WHEN ?6 THEN due_at<=?7 ELSE due_at IS NULL END)",
+                (&card,&game_start,&day,availability,schedule,due,now), |row| row.get(0),
+            )?;
+            if !valid {
+                db.execute("UPDATE queue_games_window_state SET scan_pending=1,retry_at=0 WHERE singleton=1", [])?;
+                return Err(RecoveredQueueSelection.into());
+            }
+            let entry = daily_store::order::Entry { card,kind:"tactic".into(),availability,schedule,
+                affects_kind_order:due,balance:None,pending_after:None,pending_accepted_at:None,obligation:None,
+                opening_retry:None,recall_generation:None,generation:0,ordinal:0,opening_pass:None,
+                opening_prepared:None,opening_singleton:None };
+            db.execute_batch("SAVEPOINT games_source_issue")?;
+            let attempted = (|| {
+                daily_store::commit_slot(db, &entry.card, now)?;
+                issue(db, &entry, now, None, false)
+            })();
+            let selected = match attempted {
+                Ok(selected) => { db.execute_batch("RELEASE games_source_issue")?; selected }
+                Err(error) if error.is::<Preparing>() => {
+                    db.execute_batch("ROLLBACK TO games_source_issue; RELEASE games_source_issue")?;
+                    db.execute("UPDATE queue_games_window_state SET scan_pending=1,retry_at=0 WHERE singleton=1", [])?;
+                    return Err(RecoveredQueueSelection.into());
+                }
+                Err(error) => { db.execute_batch("ROLLBACK TO games_source_issue; RELEASE games_source_issue")?; return Err(error); }
+            };
+            ensure!(db.execute("UPDATE queue_games_window_state SET cursor=cursor+1,scan_pending=1,retry_at=0 WHERE singleton=1 AND head=?1 AND cursor=?2", (head,cursor))?==1,Preparing);
+            return Ok(Some(selected));
+        }
+        let ready: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_games_window_state s JOIN study_order_state o ON o.singleton=1 AND o.basis=o.revision AND o.head IS NOT NULL AND o.day=s.day
+             JOIN daily_clock d ON d.singleton=1 AND d.personal_tactics=s.source_generation
+             WHERE s.singleton=1 AND s.day=?1 AND s.basis=o.revision AND s.scan_pending=0
+               AND (s.next_due IS NULL OR s.next_due>?2))", (&day,now), |row|row.get(0),
         )?;
-        return Ok(Some(selected));
+        ensure!(ready, Preparing);
+        return Ok(None);
     }
     if matches!(source, TacticSource::Captured) {
-        let incomplete: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queue_capture_recall LIMIT 1)
-               AND NOT EXISTS(SELECT 1 FROM queue_capture_recall_window_state s
-                 JOIN study_order_state o ON o.singleton=1
-                 WHERE s.singleton=1 AND s.day=?1 AND s.basis=o.revision AND s.scan_pending=0)",
-            [&day], |row| row.get(0),
+        let ready: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_capture_recall_window_state s JOIN study_order_state o ON o.singleton=1 AND o.basis=o.revision AND o.head IS NOT NULL AND o.day=s.day
+             WHERE s.singleton=1 AND s.day=?1 AND s.basis=o.revision AND s.scan_pending=0
+               AND s.change_generation=s.published_generation AND (s.next_due IS NULL OR s.next_due>?2))", (&day,now), |row|row.get(0),
         )?;
-        ensure!(!incomplete, Preparing);
+        ensure!(ready, Preparing);
     }
     Ok(None)
 }
@@ -1098,6 +1098,12 @@ pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bo
 
 /// The day worker refreshes only the Queue projection, in bounded writes.
 pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
+    let (captured,games): (bool,bool) = db.query_row(
+        "SELECT coalesce(max(tactic_source='captured'),0),coalesce(max(tactic_source='games'),0) FROM (
+           SELECT tactic_source FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
+           WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32)",
+        [day], |row|Ok((row.get(0)?,row.get(1)?)),
+    )?;
     let released = db.execute(
         "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
             SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
@@ -1110,6 +1116,8 @@ pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
             "UPDATE daily_clock SET personal_tactics=personal_tactics+1 WHERE singleton=1",
             [],
         )?;
+        if captured { mark_capture_readiness_dirty(db)?; }
+        if games { db.execute("UPDATE queue_games_window_state SET scan_pending=1,retry_at=0 WHERE singleton=1", [])?; }
     }
     Ok(())
 }
@@ -1251,6 +1259,16 @@ pub(crate) fn invalidate_capture_recall_order(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Accepted completion invalidates only disposable captured readiness; it
+/// does not invalidate the currently usable ordinary Study order.
+pub(crate) fn mark_capture_readiness_dirty(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE queue_capture_recall_window_state SET change_generation=change_generation+1 WHERE singleton=1",
+        [],
+    )?;
+    Ok(())
+}
+
 /// A resolved route gate makes its suffix eligible again. A prepared pass
 /// already presents that suffix without waiting for another build.
 pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
@@ -1339,6 +1357,7 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             "SELECT kind,card_id FROM queue_issued WHERE work=?1", [work],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ).optional()?;
+        let refresh_card = issued.as_ref().map(|(_,card)| card.clone());
         let lease = if let Some((kind, card)) = issued {
             let mut game = false;
             let mut retry = false;
@@ -1382,6 +1401,7 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             }
         }
         db.execute("DELETE FROM queue_issued WHERE work=?1", [work])?;
+        if let Some(card) = refresh_card { refresh_capture_pending(db, &card)?; }
         Ok(())
     })();
     match result {
@@ -1430,6 +1450,7 @@ pub(crate) fn cancel_changes_order(db: &Connection, card: &str) -> Result<bool> 
 pub fn cancel(db: &Connection, card: &str) -> Result<()> {
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     db.execute("DELETE FROM queue_issued WHERE card_id=?1", [card])?;
+    refresh_capture_pending(db, card)?;
     Ok(())
 }
 
@@ -1521,8 +1542,9 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
     if ready {
         return Ok(true);
     }
-    // The projection insert and its two version updates use three changes per card.
-    const SEED_LIMIT: usize = 42;
+    // Captured rows can also restore one addressed eligibility and recall
+    // projection. Keep trigger-inclusive work within the writer budget.
+    const SEED_LIMIT: usize = 12;
     let ids = {
         let mut query = tx.prepare("SELECT id FROM cards WHERE id>?1 ORDER BY id LIMIT ?2")?;
         query
@@ -1531,6 +1553,7 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
     };
     for id in &ids {
         seed_card(&tx, id, crate::catalog::study_available(&tx, id)?)?;
+        restore_seeded_capture(&tx, id)?;
     }
     let complete = ids.len() < SEED_LIMIT;
     tx.execute(
@@ -1539,6 +1562,30 @@ fn seed_claimed(tx: rusqlite::Transaction<'_>) -> Result<bool> {
     )?;
     tx.commit()?;
     Ok(complete)
+}
+
+/// Background reseed restores the Queue-owned source facts for one addressed
+/// captured target. This is never called by accepted foreground commands.
+fn restore_seeded_capture(db: &Connection, card: &str) -> Result<()> {
+    let captured = db.query_row("SELECT tactic_source='captured' FROM prepared_queue WHERE card_id=?1",
+        [card], |row|row.get::<_,Option<bool>>(0)).optional()?.flatten().unwrap_or(false);
+    if !captured { return Ok(()) }
+    let covered: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM queue_capture_recall_coverage WHERE card=?1)",
+        [card], |row|row.get(0))?;
+    if !covered { return Ok(()) }
+    db.execute("UPDATE queue_capture_recall SET
+        availability=(SELECT availability_version FROM prepared_queue WHERE card_id=?1),
+        schedule=(SELECT schedule_version FROM prepared_queue WHERE card_id=?1)
+        WHERE card=?1 AND (availability IS NOT (SELECT availability_version FROM prepared_queue WHERE card_id=?1)
+          OR schedule IS NOT (SELECT schedule_version FROM prepared_queue WHERE card_id=?1))", [card])?;
+    db.execute("UPDATE prepared_queue SET
+        capture_base_enabled=NOT EXISTS(SELECT 1 FROM queue_capture_recall WHERE card=?1),
+        capture_pending_after=(SELECT available_after FROM queue_pending WHERE card_id=?1),
+        capture_pending_accepted_at=(SELECT accepted_at FROM queue_pending WHERE card_id=?1),
+        capture_pending_obligation=(SELECT obligation FROM queue_pending WHERE card_id=?1)
+        WHERE card_id=?1", [card])?;
+    mark_capture_readiness_dirty(db)?;
+    Ok(())
 }
 
 /// Materialize one addressed card so accepted retries do not depend on the
@@ -2635,6 +2682,23 @@ mod tests {
             _ => Authorization::Allow,
         }));
         sync_capture_recall(&db, &availability, true)?;
+        assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed), 0);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.flush_prepared_statement_cache();
+        let projection_denied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = projection_denied.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            let forbidden = match context.action {
+                AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+                | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. } =>
+                    matches!(table_name, "queue_capture_recall" | "queue_capture_recall_coverage" | "queue_capture_recall_window" | "queue_capture_recall_window_stage"),
+                _ => false,
+            };
+            if forbidden {
+                observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Authorization::Deny
+            } else { Authorization::Allow }
+        }));
         for card in ["other-a", "other-b", "other-c"] {
             crate::study_store::issue(&db, Some((card,"tactic")))?;
             let attempt = crate::study_store::state(&db)?.unwrap();
@@ -2644,6 +2708,8 @@ mod tests {
         }
         assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed), 0,
             "Accepted completion must not read Learning-private recall storage");
+        assert_eq!(projection_denied.load(std::sync::atomic::Ordering::Relaxed), 0,
+            "Unrelated accepted completion must not access captured projections");
         assert_eq!(crate::opening_retry::completion_basis(&db)?, 3);
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         Ok(())
@@ -2671,6 +2737,7 @@ mod tests {
         }
         daily_store::prepare_test_day(&mut db, now)?;
         daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::order::prepare_test_sources(&mut db, now)?;
         assert!(select_tactic(&db, now, TacticSource::Captured)?.is_none(),
             "Queue exhaustion cannot shorten the required distinct-card spacing");
         for card in ["other-a", "other-b", "other-c"] {
@@ -2678,6 +2745,7 @@ mod tests {
             if changed.capture_changed { invalidate_capture_recall_order(&db)?; }
         }
         daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::order::prepare_test_sources(&mut db, now)?;
         let first: String = db.query_row(
             "SELECT w.card FROM queue_capture_recall_window w JOIN queue_capture_recall_window_state s
              ON (w.generation,w.ordinal)=(s.head,s.cursor) WHERE s.singleton=1", [], |row| row.get(0),
@@ -2708,6 +2776,7 @@ mod tests {
         }));
         for _ in 0..70 {
             daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::order::prepare_test_sources(&mut db, now)?;
             let selected = select_tactic(&db, now, TacticSource::Captured)?
                 .ok_or_else(|| anyhow::anyhow!("A ready recall disappeared"))?;
             assert!(seen.insert(selected.card.clone()), "Recall repeated before completion");
@@ -2755,13 +2824,26 @@ pub(crate) fn sync_capture_recall(
          WHERE excluded.generation>queue_capture_recall_coverage.generation",
         (&obligation.card, &obligation.version, obligation.generation),
     )?;
+    db.execute(
+        "UPDATE prepared_queue SET capture_base_enabled=?2,
+          capture_pending_after=(SELECT available_after FROM queue_pending WHERE card_id=?1),
+          capture_pending_accepted_at=(SELECT accepted_at FROM queue_pending WHERE card_id=?1),
+          capture_pending_obligation=(SELECT obligation FROM queue_pending WHERE card_id=?1)
+         WHERE card_id=?1 AND tactic_source='captured'",
+        (&obligation.card, obligation.completion_requirement.is_none()),
+    )?;
     Ok(())
 }
 
 /// Release only the completed recall generation into ordinary Queue work.
 /// The caller commits Learning and its receipt in the same transaction.
 pub(crate) fn complete_capture_recall(db: &Connection, card: &str, generation: i64) -> Result<bool> {
-    crate::capture_recall_queue::delete(db, card, generation)
+    let changed = crate::capture_recall_queue::delete(db, card, generation)?;
+    if changed {
+        db.execute("UPDATE prepared_queue SET capture_base_enabled=1 WHERE card_id=?1 AND tactic_source='captured'", [card])?;
+        refresh_capture_pending(db, card)?;
+    }
+    Ok(changed)
 }
 
 /// Fence a withdrawn publication's unissued recall eligibility. The issued
@@ -2769,6 +2851,7 @@ pub(crate) fn complete_capture_recall(db: &Connection, card: &str, generation: i
 pub(crate) fn suspend_publication(db: &Connection, card: &str) -> Result<()> {
     db.execute("DELETE FROM queue_capture_recall WHERE card=?1", [card])?;
     db.execute("DELETE FROM queue_capture_recall_coverage WHERE card=?1", [card])?;
+    db.execute("UPDATE prepared_queue SET capture_base_enabled=0 WHERE card_id=?1 AND tactic_source='captured'", [card])?;
     Ok(())
 }
 
@@ -2785,10 +2868,15 @@ pub(crate) fn resume_confirmed_publication(
     )?;
     if newer { return Ok(false); }
     db.execute("DELETE FROM queue_capture_recall WHERE card=?1 AND generation<=?2", (card,generation))?;
-    Ok(db.execute(
+    let changed = db.execute(
         "INSERT INTO queue_capture_recall_coverage(card,version,generation) VALUES(?1,?2,?3)
          ON CONFLICT(card) DO UPDATE SET version=excluded.version,generation=excluded.generation
          WHERE excluded.generation>=queue_capture_recall_coverage.generation",
         (card,version,generation),
-    )? != 0)
+    )? != 0;
+    if changed {
+        db.execute("UPDATE prepared_queue SET capture_base_enabled=1 WHERE card_id=?1 AND tactic_source='captured'", [card])?;
+        refresh_capture_pending(db, card)?;
+    }
+    Ok(changed)
 }

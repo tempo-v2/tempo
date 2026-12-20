@@ -226,9 +226,10 @@ pub(crate) struct CompletionChanges {
 
 pub(crate) fn completed(db: &Connection, card: &str) -> Result<CompletionChanges> {
     let capture_pending: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM queue_capture_recall LIMIT 1)", [], |row| row.get(0),
+        "SELECT capture_pending>0 FROM study_completion_clock WHERE singleton=1", [], |row| row.get(0),
     )?;
-    if !has_pending(db)? && !capture_pending {
+    let opening_pending = has_pending(db)?;
+    if !opening_pending && !capture_pending {
         return Ok(CompletionChanges::default());
     }
     let before = recent(db)?;
@@ -246,6 +247,9 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<CompletionChanges
         db.execute("DELETE FROM study_recent_completion WHERE card=?1", [oldest])?;
     }
     let after = recent(db)?;
+    if !opening_pending {
+        return Ok(CompletionChanges { opening_changed: false, capture_changed: capture_pending });
+    }
     let mut common = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_spacing
            WHERE required_completions=?1 AND after_completion>=?2 AND after_completion<?3)",
@@ -254,15 +258,10 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<CompletionChanges
         "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_card_spacing
            WHERE required_completions=?1 AND card=?2 AND after_completion>=?3 AND after_completion<?4)",
     )?;
-    let mut capture_common = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM queue_capture_recall INDEXED BY queue_capture_recall_spacing
-           WHERE required=?1 AND after_completion>=?2 AND after_completion<?3)",
-    )?;
-    let mut capture_by_card = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM queue_capture_recall INDEXED BY queue_capture_recall_card_spacing
-           WHERE required=?1 AND card=?2 AND after_completion>=?3 AND after_completion<?4)",
-    )?;
-    let mut changes = CompletionChanges::default();
+    // Captured recall readiness is a background Queue preparation concern.
+    // Acceptance records completion and invalidates that order without reading
+    // optional projection rows on the accepted-answer path.
+    let mut changes = CompletionChanges { opening_changed: false, capture_changed: capture_pending };
     for required in MIN_COMPLETIONS..=MAX_COMPLETIONS.min(after.len()) {
         let prior = threshold(&before, "", required);
         let current = threshold(&after, "", required);
@@ -270,7 +269,6 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<CompletionChanges
         // to exclude itself. Issuance always checks the exact cutoff.
         if current > prior {
             if !changes.opening_changed { changes.opening_changed = common.query_row((required, prior, current), |row| row.get(0))?; }
-            if !changes.capture_changed { changes.capture_changed = capture_common.query_row((required, prior, current), |row| row.get(0))?; }
         }
         let exceptions: std::collections::BTreeSet<_> =
             before.iter().take(required).chain(after.iter().take(required))
@@ -280,7 +278,6 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<CompletionChanges
             let current = threshold(&after, except, required);
             if current > prior {
                 if !changes.opening_changed { changes.opening_changed = by_card.query_row((required, except, prior, current), |row| row.get(0))?; }
-                if !changes.capture_changed { changes.capture_changed = capture_by_card.query_row((required, except, prior, current), |row| row.get(0))?; }
             }
         }
         if changes.opening_changed && changes.capture_changed { break; }
@@ -304,16 +301,17 @@ mod tests {
             CREATE TABLE queue_capture_recall(generation INTEGER PRIMARY KEY,card TEXT UNIQUE,version TEXT,after_completion INTEGER,required INTEGER);
             CREATE INDEX queue_capture_recall_spacing ON queue_capture_recall(required,after_completion,generation);
             CREATE INDEX queue_capture_recall_card_spacing ON queue_capture_recall(required,card,after_completion,generation);
-            CREATE TABLE study_completion_clock(singleton INTEGER PRIMARY KEY,value INTEGER);
-            INSERT INTO study_completion_clock VALUES(1,0);
+            CREATE TABLE study_completion_clock(singleton INTEGER PRIMARY KEY,value INTEGER,capture_pending INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO study_completion_clock VALUES(1,0,0);
             CREATE TABLE study_recent_completion(card TEXT PRIMARY KEY,completed INTEGER UNIQUE);
             ")?;
         assert_eq!(completed(&db, "ignored")?, CompletionChanges::default());
         assert_eq!(completion_basis(&db)?, 0);
         db.execute("INSERT INTO queue_capture_recall VALUES(1,'target','v1',0,3)", [])?;
-        assert_eq!(completed(&db, "one")?, CompletionChanges::default());
-        assert_eq!(completed(&db, "one")?, CompletionChanges::default());
-        assert_eq!(completed(&db, "two")?, CompletionChanges::default());
+        db.execute("UPDATE study_completion_clock SET capture_pending=1", [])?;
+        assert!(completed(&db, "one")?.capture_changed);
+        assert!(completed(&db, "one")?.capture_changed);
+        assert!(completed(&db, "two")?.capture_changed);
         assert_eq!(completed(&db, "three")?, CompletionChanges { opening_changed: false, capture_changed: true });
         assert_eq!(completion_basis(&db)?, 4);
         assert_eq!(threshold(&recent(&db)?, "target", 3), 2);

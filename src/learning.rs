@@ -11,6 +11,12 @@ pub(crate) enum IndependentPracticeEligibility {
     Unavailable,
 }
 
+/// A predecessor Study attempt cannot establish a new capture recall: it was
+/// issued before the current obligation identity could be bound to it.
+pub(crate) fn unbound_study_requires_recall(captured: bool, confirmed_version: bool) -> bool {
+    captured && !confirmed_version
+}
+
 pub(crate) fn independent_practice_eligibility(capture_intake: bool, has_requirement: bool, pending: bool) -> IndependentPracticeEligibility {
     match (capture_intake, has_requirement, pending) {
         (_, _, true) | (true, false, false) => IndependentPracticeEligibility::RecallPending,

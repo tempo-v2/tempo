@@ -2327,7 +2327,7 @@ pub fn prepare_tactic(input: TacticInput<'_>) -> Result<TacticPlan> {
     let position_id = chess::position_id(&board);
     let encoded = serde_json::to_string(input.route)?;
     let id = match input.source {
-        Some((game, ply, _)) => chess::id(&["game-puzzle-v1", game, &ply.to_string()]),
+        Some((game, ply, _)) => game_tactic_id(game, ply),
         None => chess::id(&[
             "pgn-puzzle-v1",
             &position_id,
@@ -2401,6 +2401,20 @@ pub(crate) fn game_study_candidate(db: &Connection, game: &str, ply: i64) -> Res
         "SELECT id FROM tactics WHERE game_id=?1 AND game_ply=?2",
         (game, ply), |row| row.get(0),
     ).optional()?)
+}
+
+/// Catalog's authoritative address, including a retained noncanonical target.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct GamePublicationTarget(String);
+impl GamePublicationTarget {
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+}
+pub(crate) fn game_publication_target(db: &Connection, game: &str, ply: usize) -> Result<GamePublicationTarget> {
+    Ok(GamePublicationTarget(game_study_candidate(db, game, ply.try_into()?)?.unwrap_or_else(|| game_tactic_id(game, ply))))
+}
+
+fn game_tactic_id(game: &str, ply: usize) -> String {
+    chess::id(&["game-puzzle-v1", game, &ply.to_string()])
 }
 
 /// Current collection authority for one tactic's rebuildable Queue projection.

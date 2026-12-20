@@ -671,6 +671,16 @@ pub(crate) fn matching_card_binding(
     ).optional()?)
 }
 
+/// This owner's canonical address for an addressed game Study publication.
+pub(crate) struct GameStudyTarget(String);
+impl GameStudyTarget {
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+    fn into_string(self) -> String { self.0 }
+}
+pub(crate) fn game_study_target(puzzle: &str) -> GameStudyTarget {
+    GameStudyTarget(format!("full-line:{}", chess::id(&[puzzle])))
+}
+
 pub(crate) fn register_game_study_card(
     db: &Transaction<'_>, puzzle: &str, version: &str,
 ) -> Result<String> {
@@ -681,7 +691,7 @@ pub(crate) fn register_game_study_card(
     )?;
     let route = Route { fen, moves: serde_json::from_str(&moves)? };
     let initial = InitialCard {
-        id: format!("full-line:{}", chess::id(&[puzzle])),
+        id: game_study_target(puzzle).into_string(),
         title: "Game puzzle".to_owned(),
     };
     if published_version(db, &initial.id)?.is_none() {

@@ -32,8 +32,12 @@ case "${1:-develop}" in
     }
     check_boundary db::tests::spar_schema_104_preserves_retained_learning_receipts_and_games
     check_boundary capture_recall_consumer_tests::captured_introduction_requires_spaced_recall_through_both_consumers
+    check_boundary capture_recall_consumer_tests::retained_unbound_captured_attempt_cannot_schedule_or_clear_newer_work
+    check_boundary capture_recall_consumer_tests::unrelated_unbound_imported_tactic_keeps_normal_grade
+    check_boundary capture_recall::tests::issued_confirmation_is_fenced_by_a_newer_obligation
     check_boundary queue_store::tests::captured_recall_window_refills_past_sixty_four_without_consuming_study_head
     check_boundary queue_store::tests::accepted_completion_uses_queue_projection_without_learning_private_reads
+    check_boundary daily_store::tests::source_workers_never_use_the_other_sources_capabilities
     check_boundary opening_retry::tests::capture_obligations_advance_the_distinct_completion_clock
     check_boundary capture_recall_backfill_tests::backfill_pages_preserve_history_and_defer_unavailable_addresses
     check_boundary capture_recall_backfill_tests::republished_capture_replaces_only_the_old_obligation
@@ -41,6 +45,12 @@ case "${1:-develop}" in
     check_boundary publication_composition::tests::source_neutral_publication_rebinds_only_the_addressed_learning
     check_boundary publication_composition::tests::withdrawn_binding_fences_unissued_work_but_preserves_issued_identity
     check_boundary game_puzzles::tests::captured_game_practice_keeps_recall_until_study_confirmation
+    check_boundary game_source_capture::tests::captures_only_ready_ninety_day_games_in_due_then_unseen_order
+    check_boundary game_source_consumer_tests::games_next_uses_prepared_head_and_resumes_active_without_live_date_reads
+    check_boundary game_source_consumer_tests::failed_games_preparation_keeps_ordinary_study_available
+    check_boundary game_source_consumer_tests::missing_games_head_returns_preparing_without_scanning_live_game_dates
+    check_boundary game_source_consumer_tests::crossed_future_due_fences_unseen_until_new_head_is_prepared
+    check_boundary prepared_source_consumer_tests::games_next_with_missing_prepared_source_never_reads_live_candidates
     check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
     check_boundary spar::tests::repertoire_prefix_save_rechecks_current_disclosure_and_membership
     check_boundary spar::tests::report_marks_changed_repertoire_basis_unknown

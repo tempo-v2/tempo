@@ -24,8 +24,9 @@ fn completed_card(db: &Connection, card: &str) -> Result<()> {
     let changes = opening_retry::completed(db, card)?;
     if changes.opening_changed {
         queue_store::invalidate_opening_retry_order(db)?;
-    } else if changes.capture_changed {
-        queue_store::invalidate_capture_recall_order(db)?;
+    }
+    if changes.capture_changed {
+        queue_store::mark_capture_readiness_dirty(db)?;
     }
     Ok(())
 }
@@ -152,7 +153,8 @@ pub(crate) fn move_full_line_at(
             if !study || (crate::catalog::study_available(&tx, &card)?
                 && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
             {
-                let recall = if study {
+                let captured = study && matches!(crate::catalog::capture_intake_fact(&tx, &card)?, crate::catalog::CaptureIntakeFact::Captured);
+                let recall = if captured {
                     crate::capture_recall::issued(&tx, attempt)?
                 } else { None };
                 if let Some((generation, issued_card, version)) = recall {
@@ -174,7 +176,7 @@ pub(crate) fn move_full_line_at(
                                 let next = next.ok_or(Conflict::Attempt)?;
                                 let availability = crate::capture_recall::queue_availability(&next);
                                 queue_store::sync_capture_recall(&tx, &availability, true)?;
-                                queue_store::invalidate_capture_recall_order(&tx)?;
+                                queue_store::mark_capture_readiness_dirty(&tx)?;
                                 outcome.repeat = RepeatDisposition::Deferred;
                             }
                             (Phase::Confirmation, Rating::Good) => {
@@ -182,13 +184,22 @@ pub(crate) fn move_full_line_at(
                                 queue_store::complete_capture_recall(&tx, &card, generation)?;
                                 (outcome.repeat, outcome.due_day) =
                                     record_rating(&tx, &card, attempt, None, rating, now, None)?;
-                                queue_store::invalidate_capture_recall_order(&tx)?;
+                                queue_store::mark_capture_readiness_dirty(&tx)?;
                             }
                         }
                     }
                 } else {
-                    (outcome.repeat, outcome.due_day) =
-                        record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+                    let requires_recall = if captured {
+                        let confirmed = crate::capture_recall::issued_confirmation_is_current(&tx, attempt, &card, &issued.version)?;
+                        learning::unbound_study_requires_recall(captured, confirmed)
+                    } else { false };
+                    if requires_recall {
+                        crate::capture_recall_backfill::enqueue(&tx, &card)?;
+                        outcome.repeat = RepeatDisposition::Deferred;
+                    } else {
+                        (outcome.repeat, outcome.due_day) =
+                            record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+                    }
                 }
             }
             if study {
@@ -559,12 +570,19 @@ fn next_with_source(
             Some(target) => {
                 study_store::issue(&tx, Some((&target.card, &target.kind)))?;
                 study_store::bind_work(&tx, target.work)?;
-                if let Some(obligation) = crate::capture_recall::get(&tx, &target.card)? {
+                if matches!(crate::catalog::capture_intake_fact(&tx, &target.card)?, crate::catalog::CaptureIntakeFact::Captured) {
+                  if let Some(obligation) = crate::capture_recall::get(&tx, &target.card)? {
                     let attempt = study_store::state(&tx)?.ok_or(Conflict::Attempt)?;
                     let progress = full_line_store::review_progress(&tx, attempt)?.ok_or(Conflict::Attempt)?;
                     if progress.version == obligation.version {
                         crate::capture_recall::bind_issued(&tx, attempt, &obligation)?;
                     }
+                  } else {
+                    let attempt = study_store::state(&tx)?.ok_or(Conflict::Attempt)?;
+                    if let Some(progress) = full_line_store::review_progress(&tx, attempt)? {
+                        crate::capture_recall::bind_confirmed_issued(&tx, attempt, &target.card, &progress.version)?;
+                    }
+                  }
                 }
                 study_store::current(&tx)?
             }

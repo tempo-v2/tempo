@@ -23,10 +23,21 @@ CREATE TABLE capture_recall_confirmed (
     version TEXT NOT NULL,
     generation INTEGER NOT NULL CHECK(generation>0)
 ) STRICT, WITHOUT ROWID;
--- Immutable issued identity, intentionally not a foreign key to a mutable obligation.
+-- The application binds only its current issued attempt in the same writer
+-- transaction. No FK to Study attempts: SQLite prepares child reads when
+-- unrelated attempts are inserted, coupling ordinary Study to this table.
+-- Generations are likewise not FKs to mutable obligations.
 CREATE TABLE capture_recall_issued (
-    attempt INTEGER PRIMARY KEY REFERENCES attempts(id),
+    attempt INTEGER PRIMARY KEY,
     generation INTEGER NOT NULL,
     card TEXT NOT NULL,
     version TEXT NOT NULL
+) STRICT;
+-- An ordinary review issued after a particular successful recall. Absence is
+-- deliberately distinct from that affirmative issued identity.
+CREATE TABLE capture_recall_confirmed_issued (
+    attempt INTEGER PRIMARY KEY,
+    card TEXT NOT NULL,
+    version TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK(generation>0)
 ) STRICT;

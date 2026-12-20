@@ -29,6 +29,9 @@ mod game_feedback;
 mod game_ir;
 mod game_mates;
 mod game_puzzles;
+mod game_source_capture;
+#[cfg(test)]
+mod game_source_consumer_tests;
 mod game_opening_review;
 mod game_payload_migration;
 mod game_payload_store;
@@ -81,6 +84,8 @@ mod optional_read;
 mod position_notes;
 mod private_web;
 mod publication_composition;
+#[cfg(test)]
+mod prepared_source_consumer_tests;
 mod providers;
 mod queue;
 mod queue_store;

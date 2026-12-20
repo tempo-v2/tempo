@@ -128,6 +128,29 @@ pub(crate) fn confirmed(db: &Connection, card: &str, version: &str) -> Result<bo
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_confirmed WHERE card=?1 AND version=?2)", (card, version), |row| row.get(0))?)
 }
 
+/// Bind an affirmative exact confirmation to a newly issued ordinary review.
+pub(crate) fn bind_confirmed_issued(db: &Connection, attempt: i64, card: &str, version: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO capture_recall_confirmed_issued(attempt,card,version,generation)
+         SELECT ?1,card,version,generation FROM capture_recall_confirmed
+         WHERE card=?2 AND version=?3 AND NOT EXISTS(SELECT 1 FROM capture_recall WHERE card=?2)",
+        (attempt, card, version),
+    )?;
+    Ok(())
+}
+
+/// Only the exact confirmation known when issued can authorize an ordinary
+/// review; any newer pending obligation wins over the older attempt.
+pub(crate) fn issued_confirmation_is_current(db: &Connection, attempt: i64, card: &str, version: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capture_recall_confirmed_issued i JOIN capture_recall_confirmed c
+         ON (c.card,c.version,c.generation)=(i.card,i.version,i.generation)
+         WHERE i.attempt=?1 AND i.card=?2 AND i.version=?3
+         AND NOT EXISTS(SELECT 1 FROM capture_recall WHERE card=?2))",
+        (attempt, card, version), |row| row.get(0),
+    )?)
+}
+
 /// Learning's decision about one authoritative publication change. Queue is
 /// given only these typed facts, never Learning storage or lifecycle policy.
 #[derive(Debug, Eq, PartialEq)]
@@ -209,6 +232,21 @@ pub(crate) fn ready(obligation: &Obligation, recent: &[(String, i64)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn issued_confirmation_is_fenced_by_a_newer_obligation() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY) STRICT; CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards VALUES('a'); INSERT INTO attempts VALUES(1),(2);")?;
+        db.execute_batch(include_str!("capture_recall.sql"))?;
+        create_confirmation(&db, "a", "v1", 0, 3)?;
+        let prior = get(&db, "a")?.unwrap();
+        assert!(complete(&db, &prior)?);
+        bind_confirmed_issued(&db, 1, "a", "v1")?;
+        assert!(issued_confirmation_is_current(&db, 1, "a", "v1")?);
+        assert!(!issued_confirmation_is_current(&db, 2, "a", "v1")?, "an unbound predecessor cannot use later evidence");
+        create_confirmation(&db, "a", "v1", 1, 3)?;
+        assert!(!issued_confirmation_is_current(&db, 1, "a", "v1")?, "newer same-version work fences the older attempt");
+        Ok(())
+    }
     #[test]
     fn generation_fences_stale_completions_and_spacing_excludes_self() -> Result<()> {
         let db = Connection::open_in_memory()?;

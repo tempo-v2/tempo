@@ -110,6 +110,7 @@ struct Quantum {
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     opening_retry_scan: RefCell<Option<order::OpeningRetryScan>>,
     recall_scan: RefCell<Option<order::RecallScan>>,
+    source_recall_scan: RefCell<Option<order::RecallScan>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
     tactic_build: RefCell<Option<TacticBuild>>,
     tactic_add_build: RefCell<Option<TacticBuild>>,
@@ -2728,6 +2729,8 @@ enum Lane {
     AddNew,
     TacticAddNew,
     Order,
+    CaptureSource,
+    GamesSource,
     Rebuild,
     GameOpening,
     OpeningCorrectionCount,
@@ -2822,6 +2825,12 @@ async fn turn_controlled(
     }
     if matches!(lane, Lane::Order) {
         return order::prepare(&read, preparation, &key, read_deadline, deadline, quantum).await;
+    }
+    if matches!(lane, Lane::CaptureSource) {
+        return order::prepare_capture_source(&read, preparation, &key, now, read_deadline, deadline, quantum).await;
+    }
+    if matches!(lane, Lane::GamesSource) {
+        return order::prepare_games_source(&read, preparation, &key, now, read_deadline, deadline, quantum).await;
     }
     let tx = read.unchecked_transaction()?;
     let clock = clock(&tx)?;
@@ -2990,6 +2999,7 @@ async fn reclaim_preparation(
     }
     observe(preparation.write_resumable(deadline(), move |db| prune_new_stages(db, &stage_day, now)).await);
     observe(preparation.write_resumable(deadline(), |db| order::prune(db)).await);
+    observe(preparation.write_resumable(deadline(), |db| order::prune_sources(db)).await);
     observe(preparation.write_resumable(deadline(), move |db| order::prune_deferred(db, &deferred_day)).await);
     observe(preparation.write_resumable(deadline(), move |db| rebuild::prune(db, &stage_day_for_rebuild)).await);
 }
@@ -3039,6 +3049,8 @@ pub fn run(
         Lane::AddNew,
         Lane::TacticAddNew,
         Lane::Order,
+        Lane::CaptureSource,
+        Lane::GamesSource,
         Lane::Rebuild,
         Lane::GameOpening,
         Lane::OpeningCorrectionCount,
@@ -3101,6 +3113,8 @@ pub fn run(
                                 *retry = Instant::now() + game_retry.get();
                             } else if matches!(lane, Lane::Rebuild) {
                                 *retry = Instant::now() + Duration::from_millis(250);
+                            } else if matches!(lane, Lane::CaptureSource | Lane::GamesSource) {
+                                *retry = Instant::now() + Duration::from_secs(1);
                             } else if matches!(lane, Lane::OpeningCorrectionCount) {
                                 *retry = Instant::now() + quantum.correction_cursor.get()
                                     .retry_delay(Utc::now().timestamp());
@@ -3511,7 +3525,7 @@ mod tests {
             (Lane::Due, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::Due, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
             (Lane::Due, false, "openings") => &["canonical_route", "id", "start_at"],
-            (Lane::Due, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "game_recency_exempt", "kind", "reserved", "schedule_version", "scope_a", "slot_a", "tactic_hold_until", "tactic_source"],
+            (Lane::Due, false, "prepared_queue") => &["active", "availability_version", "capture_base_enabled", "card_id", "due_at", "game_played_day", "game_recency_exempt", "kind", "reserved", "schedule_version", "scope_a", "slot_a", "tactic_hold_until", "tactic_source"],
             (Lane::Due, false, "prepared_queue_state") => &["ready", "singleton"],
             (Lane::Due, false, "queue_issued") => &["card_id", "work"],
             (Lane::Due, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "immediate", "kind", "obligation", "opening_focus"],
@@ -3596,7 +3610,7 @@ mod tests {
             (Lane::Order, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::Order, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
             (Lane::Order, false, "openings") => &["canonical_route", "id", "start_at"],
-            (Lane::Order, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "tactic_hold_until", "tactic_source"],
+            (Lane::Order, false, "prepared_queue") => &["active", "availability_version", "capture_base_enabled", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "tactic_hold_until", "tactic_source"],
             (Lane::Order, false, "prepared_queue_state") => &["ready", "singleton"],
             (Lane::Order, false, "queue_issued") => &["card_id", "work"],
             (Lane::Order, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "immediate", "kind", "obligation", "opening_focus"],
@@ -3684,6 +3698,46 @@ mod tests {
     fn worker_sql_allowed(lane: Lane, writer: bool, event: AuthContext<'_>) -> bool {
         if !matches!(event.database_name, None | Some("main")) {
             return false;
+        }
+        if matches!(lane, Lane::CaptureSource | Lane::GamesSource) {
+            let captured = lane == Lane::CaptureSource;
+            return match event.action {
+                AuthAction::Read { table_name, column_name } => {
+                    let columns: &[&str] = match table_name {
+                        "study_order_state" => &["singleton","head","day","basis","revision"],
+                        "study_order_entry" if captured && writer => &["generation","ordinal"],
+                        "cards" if writer => &["id"],
+                        "daily_clock" if !captured => &["singleton","personal_tactics"],
+                        "prepared_queue" if captured && !writer => &["card_id","kind","tactic_source","active","tactic_hold_until","capture_base_enabled","capture_pending_after","capture_pending_accepted_at","capture_pending_obligation","reserved","due_at","availability_version","schedule_version"],
+                        "prepared_queue" if !captured && !writer => &["card_id","tactic_source","active","reserved","tactic_hold_until","game_played_day","due_at","availability_version","schedule_version"],
+                        "study_recent_completion" if captured && !writer => &["card","completed"],
+                        "queue_capture_recall" if captured && !writer => &["card","generation","version","after_completion","required","availability","schedule"],
+                        "queue_capture_recall_coverage" if captured && !writer => &["card","version","generation"],
+                        "queue_capture_recall_window_state" if captured => &["singleton","head","cursor","size","basis","day","scan_pending","change_generation","published_generation","next_generation","stage_generation","next_due"],
+                        "queue_capture_recall_window" if captured && writer => &["generation","ordinal","card"],
+                        "queue_capture_recall_window_stage" if captured && writer => &["generation"],
+                        "queue_games_window_state" if !captured => &["singleton","head","cursor","size","basis","day","scan_pending","retry_at","next_due","source_generation","next_generation","stage_generation"],
+                        "queue_games_window" if !captured && writer => &["generation","ordinal","card"],
+                        "queue_games_window_stage" if !captured && writer => &["generation","next_due"],
+                        _ => &[],
+                    };
+                    columns.contains(&column_name)
+                }
+                AuthAction::Update { table_name, column_name } if writer => match (captured,table_name) {
+                    (true,"queue_capture_recall_window_state") => ["next_generation","stage_generation","head","cursor","size","basis","day","scan_pending","published_generation","next_due"].contains(&column_name),
+                    (false,"queue_games_window_state") => ["next_generation","stage_generation","head","cursor","size","basis","day","scan_pending","retry_at","next_due","source_generation"].contains(&column_name),
+                    _ => false,
+                },
+                AuthAction::Delete { table_name: "study_order_entry" } if captured && writer => true,
+                AuthAction::Insert { table_name } if writer => match (captured,table_name) {
+                    (true,"study_order_entry" | "queue_capture_recall_window" | "queue_capture_recall_window_stage") => true,
+                    (false,"queue_games_window" | "queue_games_window_stage") => true,
+                    _ => false,
+                },
+                AuthAction::Function { function_name } => matches!(function_name,"count" | "coalesce"),
+                AuthAction::Select | AuthAction::Transaction { .. } => true,
+                _ => false,
+            };
         }
         if lane == Lane::Rebuild {
             // The manual rebuild combines the existing authored opening input
@@ -3959,6 +4013,59 @@ mod tests {
         let offered = guarded_worker_turn(path, writer, now, Lane::GameOpening, &mut None, &guard).await?;
         assert_worker_guard(&guard);
         Ok(offered)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_workers_never_use_the_other_sources_capabilities() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("source-boundaries.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let day = day_at(now)?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES('captured','tactic','captured','white',?1,'captured',json_array('e2e4'),1)", [&fen])?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply) VALUES('game','tactic','game','white',?1,'game',json_array('e2e4'),'game',0)", [&fen])?;
+        db.execute("INSERT INTO game_puzzle_day(card,played_day) VALUES('game',?1)", [&day])?;
+        for id in ["recall", "other-a", "other-b", "other-c"] {
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),1)", (id,&fen))?;
+        }
+        crate::capture_recall::create_introduction(&db, "captured", "v1")?;
+        crate::capture_recall::create_confirmation(&db, "recall", "v1", 0, 3)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let introduction = crate::capture_recall::get(&db,"captured")?.unwrap();
+        queue_store::sync_capture_recall(&db,&crate::capture_recall::queue_availability(&introduction),true)?;
+        let recall = crate::capture_recall::get(&db,"recall")?.unwrap();
+        queue_store::sync_capture_recall(&db,&crate::capture_recall::queue_availability(&recall),true)?;
+        for card in ["other-a", "other-b", "other-c"] { crate::opening_retry::completed(&db,card)?; }
+        {
+            let tx = db.transaction()?;
+            queue_store::prepend_capture(&tx,"captured",now)?;
+            tx.commit()?;
+        }
+        prepare_test_day(&mut db, now)?;
+        order::prepare_test(&mut db, now)?;
+        let is_priority: bool = db.query_row("SELECT capture_base_enabled=1 AND capture_pending_after < -1 FROM prepared_queue WHERE card_id='captured'", [], |row| row.get(0))?;
+        assert!(is_priority, "the fixture must contain a published capture introduction");
+        db.execute("UPDATE queue_capture_recall_window_state SET head=NULL", [])?;
+        db.execute("UPDATE queue_games_window_state SET head=NULL,retry_at=0", [])?;
+        let writer = Writer::start(db, None)?;
+        for (lane, table, expected) in [(Lane::CaptureSource, "queue_capture_recall_window", "captured"), (Lane::GamesSource, "queue_games_window", "game")] {
+            let guard = WorkerSqlGuard::default();
+            assert!(guarded_worker_turn(&path, &writer, now, lane, &mut None, &guard).await?, "{lane:?} must publish");
+            assert_worker_guard(&guard);
+            let reader = Database::read(&path)?;
+            let state = if lane == Lane::CaptureSource { "queue_capture_recall_window_state" } else { "queue_games_window_state" };
+            let sql = format!("SELECT w.card FROM {table} w JOIN {state} s ON w.generation=s.head WHERE w.ordinal=0");
+            assert_eq!(reader.query_row(&sql, [], |row| row.get::<_, String>(0))?, expected);
+            if lane == Lane::CaptureSource {
+                assert_eq!(reader.query_row("SELECT e.card FROM study_order_state s JOIN study_order_entry e ON e.generation=s.head WHERE e.ordinal=?1", [order::RECALL_ORDINAL], |row| row.get::<_,String>(0))?, "recall");
+            }
+            install_worker_guard(&reader, lane, WorkerSqlGuard::default(), false);
+            let forbidden = if lane == Lane::CaptureSource { "SELECT head FROM queue_games_window_state" } else { "SELECT head FROM queue_capture_recall_window_state" };
+            assert_eq!(reader.prepare(forbidden).err().and_then(|error| error.sqlite_error_code()), Some(rusqlite::ErrorCode::AuthorizationForStatementDenied));
+            reader.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
