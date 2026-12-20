@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { assertBoardStyleBoundary } from "./board-style-contract.js";
 import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
@@ -293,8 +294,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       ["200 games (50.0%)", "16 games (16.0%)"]);
     assert.equal(button("e4").querySelector(".analysis-result"), null);
     const applicationCss = await readFile(new URL("./src/style.css", import.meta.url), "utf8");
-    assert.doesNotMatch(applicationCss, /\.board-display\s+[^,{]+|\.cg-[\w-]+|\b(?:cg-board|cg-container|cg-helper|cg-auto-pieces)\b|\.tempo-(?:coordinates|theme|pieces)-[\w-]+/,
-      "the mounted consumer does not style the Board's private descendants");
+    assertBoardStyleBoundary(applicationCss);
     const renderedLine = document.querySelector(".cg-shapes line");
     const outlineReference = renderedLine?.getAttribute("filter");
     assert.match(outlineReference ?? "", /^url\(#tempo-arrow-outline-\d+-above\)$/, "the actual Board outlines the rendered arrow");

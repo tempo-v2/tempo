@@ -2,27 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { build } from "esbuild";
+import { assertBoardStyleBoundary } from "./board-style-contract.js";
 
 // Tempo may style the public Board root and its documented custom properties.
 // Its stylesheet must not depend on Board's renderer-owned descendant markup.
 test("mounted board styling stays inside the Board owner", async () => {
   const applicationCss = await readFile(new URL("./src/style.css", import.meta.url), "utf8");
-  const applicationRules = applicationCss.replace(/\/\*[\s\S]*?\*\//g, "");
-  const selectors = [...applicationRules.matchAll(/([^{}]+)\{/g)]
-    .flatMap(match => match[1].split(",")).map(selector => selector.trim());
-  for (const selector of selectors) {
-    assert.doesNotMatch(selector,
-      /\.cg-[\w-]+|\b(?:cg-board|cg-container|cg-helper|cg-auto-pieces)\b|\.tempo-board-[\w-]+|\.tempo-(?:coordinates|theme|pieces)-[\w-]+|(?:^|[\s>+~,(])coords?(?=$|[\s.#:[>+~,)])/,
-      `application selector must not access Board renderer internals: ${selector}`);
-    // The application may style the Board root itself, including simple
-    // interaction states, but may not select any descendant of that root.
-    const root = /\.(?:tempo-board|board-display)(?![\w-])/.exec(selector);
-    if (root) {
-      const tail = selector.slice(root.index + root[0].length);
-      assert.match(tail, /^(?::(?:focus|focus-visible|hover|active|disabled))*$/,
-        `application selector must stop at the Board root: ${selector}`);
-    }
-  }
+  assertBoardStyleBoundary(applicationCss);
 
   const { outputFiles: [css] } = await build({
     stdin: { contents: '@import "@tempo-v2/core-components/styles.css";', resolveDir: new URL(".", import.meta.url).pathname, loader: "css" },
