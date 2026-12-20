@@ -295,11 +295,12 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
   const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
   const catalogCache = useRef({ dataset, choices: new Map() });
-  const basis = current?.disclosure_basis;
-  if (catalogCache.current.dataset !== dataset || catalogCache.current.basis !== basis) {
-    catalogCache.current = { dataset, basis, choices: new Map() };
+  // Names belong to the profile. Only moves and saved lines depend on disclosure.
+  // Hide choices while confirming the profile, then reuse them only for the same dataset.
+  if (dataset && catalogCache.current.dataset !== dataset) {
+    catalogCache.current = { dataset, choices: new Map() };
   }
-  const catalogChoices = catalogCache.current.choices;
+  const catalogChoices = dataset ? catalogCache.current.choices : new Map();
   if (dataset && activeDataset === dataset && selected && !catalogChoices.has(repertoireKey(selected))) {
     catalogChoices.set(repertoireKey(selected), address(selected));
   }

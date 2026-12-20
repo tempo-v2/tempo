@@ -4319,6 +4319,11 @@ mod preview_tests {
             let hidden_check = json!({"kind":"withheld"});
             for selection in [&selected, &Value::Null] {
                 let at_reply = browse(&prefix, selection).await?;
+                let visible = at_reply["books"].as_array().unwrap();
+                assert!(visible.iter().any(|row| row["repertoire"]["example_line"] == "Nc3 and Nf6"));
+                if selection.is_null() {
+                    assert!(visible.iter().any(|row| row["repertoire"]["example_line"] == "Paging book"));
+                }
                 assert_eq!(at_reply["replies_withheld"], true);
                 assert_eq!(browse(&old_line[..5], selection).await?, at_reply);
                 assert_eq!(browse(&proposed, selection).await?, at_reply);

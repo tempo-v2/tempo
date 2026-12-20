@@ -97,7 +97,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -117,6 +117,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeFailure: "transport" },
     { label: "a malformed current book page retires the saved tape", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeFailure: "malformed" },
+    { label: "Browse keeps public choices across selection and disclosure refresh and accepts renamed labels", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: false, next: [], namedChoices: true },
     { label: "the mounted repertoire menu drops names from a replaced profile", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], profileSwitch: true },
     { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
@@ -139,7 +141,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const savedMoves = next ? moves : ["e2e4"];
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
         analysis: repliesWithheld ? { moves: ["e2e4", "e7e5", "f1c4"], ply: 3, sourceLine: { id: "cached-saved-line" } } : null,
-        selected: enterAtMatch ? null : savedBook })]]);
+        selected: enterAtMatch || namedChoices ? null : savedBook })]]);
       const reads = [];
       const writes = [];
       const globals = {
@@ -177,6 +179,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           }
           if (bookFailure === "malformed") {
             return Response.json({ kind: "page", disclosure_basis: "before-study", books: {} });
+          }
+          if (namedChoices) {
+            const choices = input.book ? [{ ...savedBook, example_line: "Renamed opening" }]
+              : [savedBook, { id: "other", color: "white", example_line: "Second opening" }];
+            return Response.json({
+              kind: "page", disclosure_basis: studyActive ? "protected" : "public", replies_withheld: studyActive,
+              books: choices.map(repertoire => ({ repertoire, matched, next: [], lines: [] })),
+            });
           }
           const lineAfter = input.line_after;
           let lines = studyActive ? [] : savedLines;
@@ -319,6 +329,26 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("1. e4"));
           await waitForBook(4);
           assert.ok(button("Back to game"), "a failed book lookup preserves user-entered analysis");
+        } else if (namedChoices) {
+          const labels = () => [...document.querySelector('[aria-label="Repertoire"]').options].map(item => item.textContent);
+          const expected = name => ["All repertoires", name + " (white)", "Second opening (white)"];
+          assert.deepEqual(labels(), expected("Saved opening"));
+          assert.ok(button("Edit Second opening at this position"));
+          studyActive = true;
+          await act(async () => click("Saved opening (white)"));
+          assert.deepEqual(labels(), expected("Saved opening"), "pending selection keeps both saved names");
+          await waitForBook(2);
+          assert.deepEqual(bookReads[1].book, { id: savedBook.id, color: savedBook.color });
+          assert.deepEqual(labels(), expected("Renamed opening"));
+          assert.match(document.body.textContent, /Saved replies are hidden/);
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.deepEqual(labels(), ["All repertoires"]);
+          await act(async () => confirmProfile(Response.json({ dataset })));
+          await waitForBook(3);
+          assert.deepEqual(labels(), expected("Renamed opening"), "confirmed same profile retains both names");
         } else if (profileSwitch) {
           const choices = () => document.querySelector('[aria-label="Repertoire"]').textContent;
           assert.match(choices(), /Saved opening/);
