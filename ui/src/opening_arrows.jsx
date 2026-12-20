@@ -34,7 +34,7 @@ function rankedMoves(measure, value, side) {
     .filter(([, score]) => Number.isFinite(score)).sort((a, b) => b[1] - a[1]);
 }
 
-export function moveArrows(measure, value, legal, side) {
+export function moveArrows(measure, value, legal, side, limit) {
   if (value?.kind !== "ready") return undefined;
 
   const shapes = [];
@@ -46,13 +46,13 @@ export function moveArrows(measure, value, legal, side) {
     const path = uci.slice(0, 4);
     if (paths.has(path)) continue;
     paths.add(path);
-    if (score !== previousScore) lineWidth = 20 - 3 * shapes.length;
+    if (score !== previousScore) lineWidth = 20 - 15 * shapes.length / Math.max(1, limit - 1);
     shapes.push({
       orig: path.slice(0, 2), dest: path.slice(2), brush: measures[measure].brush,
       modifiers: { lineWidth },
     });
     previousScore = score;
-    if (shapes.length === 5) break;
+    if (shapes.length === limit) break;
   }
   return shapes;
 }

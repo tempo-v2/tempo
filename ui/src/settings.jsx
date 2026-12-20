@@ -4,6 +4,7 @@ import { pieceGlideRange } from "./piece_glide.js";
 import { openingPause } from "./opening_playback.js";
 import { useNotifications } from "./notifications.jsx";
 import { QueueRebuild } from "./queue_rebuild.jsx";
+import { arrowLimitMax, saveArrowLimit, useArrowLimit } from "./arrow_limit.js";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
@@ -13,6 +14,7 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
     {onBackToOpenings && <button type="button" onClick={onBackToOpenings}>Back to opening analysis</button>}
     <h2>Board and playback</h2>
     <AppearanceSetting appearance={appearance} />
+    <ArrowLimitSetting />
     <label className="settings-toggle">
       <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
       Board sounds
@@ -25,6 +27,24 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
     <InstallationSettings />
     <ExplorerSettings focus={openExplorer} />
   </section>;
+}
+
+function ArrowLimitSetting() {
+  const limit = useArrowLimit();
+  const [error, setError] = useState("");
+  return <div>
+    <label>Maximum analysis move arrows{" "}
+      <select value={limit} onChange={event => {
+        try { saveArrowLimit(Number(event.target.value)); setError(""); }
+        catch (failure) { setError(failure.message); }
+      }}>
+        {Array.from({ length: arrowLimitMax }, (_, index) => index + 1).map(value =>
+          <option key={value} value={value}>{value}</option>)}
+      </select>
+    </label>
+    <small>Applies in this browser. The highest-ranked moves are shown.</small>
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
 }
 
 function AppearanceSetting({ appearance }) {

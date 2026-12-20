@@ -159,6 +159,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     sources: { stockfish: false, similar: false, maia: false, lichess: false, masters: false },
   };
   const savedBoards = [];
+  const arrowPreferences = new Map();
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -168,7 +169,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       getItem: () => JSON.stringify(session),
       setItem: (_key, value) => savedBoards.push(JSON.parse(value)),
     },
-    localStorage: { getItem: () => null },
+    localStorage: { getItem: key => arrowPreferences.get(key) ?? null, setItem: (key, value) => arrowPreferences.set(key, value) },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) {
@@ -275,6 +276,22 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     const stockfish = arrows();
     assert.ok(document.querySelector(".board-display .cg-shapes g line"), "outline selector matches the mounted board arrows");
     assert.equal(stockfish.length, 3);
+    await act(async () => {
+      window.localStorage.setItem("tempo-v2-analysis-arrow-limit", "1");
+      const event = new window.Event("storage");
+      event.key = "tempo-v2-analysis-arrow-limit";
+      window.dispatchEvent(event);
+    });
+    await frame();
+    assert.equal(arrows().length, 1, "saved limit controls the mounted board");
+    assert.equal(arrows()[0].file, stockfish[0].file, "the best-ranked move remains");
+    await act(async () => {
+      window.localStorage.setItem("tempo-v2-analysis-arrow-limit", "3");
+      const event = new window.Event("storage");
+      event.key = "tempo-v2-analysis-arrow-limit";
+      window.dispatchEvent(event);
+    });
+    await frame();
     assert.equal(stockfish[0].color, "#4f8a59");
     assert.ok(stockfish[0].width > stockfish[1].width);
     assert.equal(stockfish[1].width, stockfish[2].width, "equal scores have equal widths");
