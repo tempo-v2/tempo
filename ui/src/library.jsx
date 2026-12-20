@@ -1472,7 +1472,7 @@ export function Tactics({ openGame, sounds, captured, overlayOpen, libraryJump, 
         <button aria-pressed={gameTab === "study"} onClick={() => setGameTab("study")}>Scheduled Study</button>
       </div>
       {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
-        startAt={gamePuzzleJump} onJumpSettled={() => onGamePuzzleJump?.(null)} />}
+        startAt={gamePuzzleJump} onJumpSettled={settled => onGamePuzzleJump?.(current => current === settled ? null : current)} />}
     </>}
     {backlog && <Study key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
