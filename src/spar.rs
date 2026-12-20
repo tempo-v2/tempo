@@ -815,9 +815,9 @@ mod tests {
                 crate::tactic_capture::bind_solution(&tx, &puzzle)?;
                 crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
                 tx.commit()?;
-                let secret = "protected reply sentinel";
+                let display_name = "Renamed repertoire";
                 db.execute("UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id=?2 AND color=?3",
-                    (secret, &book, color))?;
+                    (display_name, &book, color))?;
                 let withheld = crate::study_disclosure::withheld_opening_positions(&db)?;
                 assert!(!withheld.is_empty());
                 let query = json!({"dataset":dataset,"book":{"id":book,"color":color},"moves":["e2e4"]});
@@ -825,9 +825,11 @@ mod tests {
                     Ok(serde_json::to_value(crate::opening_browser::read(&db,
                         serde_json::from_value(query.clone())?, positions, &|| false)?)?)
                 };
-                assert!(page(&[])?.to_string().contains(secret));
+                assert_eq!(page(&[])?["books"][0]["repertoire"]["example_line"], display_name);
                 let protected = page(&withheld)?;
-                assert!(!protected.to_string().contains(secret));
+                assert_eq!(protected["books"][0]["repertoire"]["example_line"], display_name);
+                assert_eq!(protected["books"][0]["lines"], json!([]));
+                assert!(protected["books"][0]["more_lines"].is_null());
                 assert_eq!(protected["books"][0]["matched"], 1);
                 assert_eq!(protected["books"][0]["next"], json!([]));
                 assert_eq!(protected["replies_withheld"], true);
@@ -848,7 +850,7 @@ mod tests {
                     })?;
                 assert_eq!(choices.len(), 1);
                 assert_eq!(choices[0].id, book);
-                assert_eq!(choices[0].example_line, secret);
+                assert_eq!(choices[0].example_line, display_name);
                 drop(metadata);
                 // User-entered legal moves remain available during the same blind attempt.
                 let mut manual = save.clone();

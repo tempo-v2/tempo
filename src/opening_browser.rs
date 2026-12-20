@@ -274,13 +274,6 @@ fn lines(
     Ok((result, Some(LineCursor { path: tail_path, id: tail_id, revision: 0 })))
 }
 
-fn disclosed_label(mut repertoire: catalog::Repertoire, withheld: &[String]) -> catalog::Repertoire {
-    if !withheld.is_empty() {
-        repertoire.example_line = "Repertoire".into();
-    }
-    repertoire
-}
-
 pub(crate) fn read(
     tx: &Connection,
     input: Input,
@@ -395,7 +388,7 @@ pub(crate) fn read(
             }
         }
         books.push(Book {
-            repertoire: disclosed_label(repertoire, withheld),
+            repertoire,
             matched,
             next,
             lines: examples,

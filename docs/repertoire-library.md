@@ -13,6 +13,9 @@ preserves the stored name and initializes its separate name revision to zero.
 Authored line names, repertoire identities, routes, opening reply revisions,
 and Learning facts have their own lifetimes. Repertoire selectors use the
 saved display name on their next read.
+Browse always shows that name in the selector, matches and edit buttons,
+even during a blind exercise. A name may itself mention a move. Protected
+replies and their continuation lines remain hidden.
 
 ## Interactive operations
 
