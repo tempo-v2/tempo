@@ -14,10 +14,10 @@ fn apply<T>(tx: &Transaction<'_>, card: &str, operation: impl FnOnce() -> Result
     if (before_version != version || before_active != active)
         && matches!(crate::catalog::capture_intake_fact(tx, card)?, crate::catalog::CaptureIntakeFact::Captured)
     {
-        // A newly available captured target may predate Learning enrollment,
+        // A changed captured target may predate Learning enrollment,
         // or have a dormant accepted-intake receipt. Queue addressed recovery
         // alongside publication so both cases resume after a finished scan.
-        if active { crate::capture_recall::require_publication_intake(tx, card)?; }
+        crate::capture_recall::require_publication_intake(tx, card)?;
         use crate::capture_recall::PublicationDecision;
         match crate::capture_recall::publication_intent(tx, card, version.as_deref(), active)? {
             PublicationDecision::Unchanged => {},
@@ -37,18 +37,20 @@ fn apply<T>(tx: &Transaction<'_>, card: &str, operation: impl FnOnce() -> Result
     Ok(result)
 }
 
-pub(crate) fn publish_game_line(tx: &Transaction<'_>, game: &str, ply: usize, played: &str, exercise: &crate::full_line::PublishedExercise, answers: &[String], label: &str) -> Result<()> {
+pub(crate) fn publish_game_line(tx: &Transaction<'_>, game: &str, ply: usize, played: &str, exercise: &crate::full_line::PublishedExercise, answers: &[String], label: &str) -> Result<String> {
     let card = crate::catalog::game_publication_target(tx, game, ply)?;
-    apply(tx, card.as_str(), || crate::catalog::publish_game_discovery(tx, game, ply, played, exercise, answers, label))
+    apply(tx, card.as_str(), || crate::catalog::publish_game_discovery(tx, game, ply, played, exercise, answers, label))?;
+    Ok(card.as_str().to_owned())
 }
 pub(crate) fn apply_planned_game_line(tx: &Transaction<'_>, publication: crate::catalog::GameLinePublication<'_, '_>) -> Result<String> {
     let card = publication.target();
     apply(tx, card.as_str(), || publication.apply())?;
     Ok(card.as_str().to_owned())
 }
-pub(crate) fn publish_capture(tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str, answers: &[String]) -> Result<()> {
+pub(crate) fn publish_capture(tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str, answers: &[String]) -> Result<String> {
     let card = crate::catalog::game_publication_target(tx, game, ply)?;
-    apply(tx, card.as_str(), || crate::catalog::apply_simple_game_capture(tx, game, ply, fen, played, answers))
+    apply(tx, card.as_str(), || crate::catalog::apply_simple_game_capture(tx, game, ply, fen, played, answers))?;
+    Ok(card.as_str().to_owned())
 }
 pub(crate) fn qualify(tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str, answers: Option<&[String]>) -> Result<crate::catalog::GameTacticQualification> {
     let card = crate::catalog::game_publication_target(tx, game, ply)?;
@@ -213,6 +215,35 @@ fn ordinary_game_publication_does_not_read_capture_learning() -> Result<()> {
     super::publish_game_line(&tx, "game", 7, "a1a2", &exercise, &["a1a8".into()], "Lesson")?;
     tx.commit()?;
     assert!(crate::catalog::study_available(&db, &id)?);
+    Ok(())
+}
+
+#[test]
+fn saved_game_publication_uses_retained_catalog_address() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("retained-game.sqlite3"))?;
+    crate::games::test_puzzle_game(&db, "game", Some("2026-12-06"))?;
+    let card = "retained-noncanonical";
+    let fen = "4k3/8/8/8/8/8/8/R6K w - - 0 1";
+    let route = crate::chess::Route { fen: fen.into(), moves: vec!["a1a8".into()] };
+    let old = crate::full_line::PublishedExercise::from_source("exercise", card, "old".into(), route.clone())?;
+    let new = crate::full_line::PublishedExercise::from_source("exercise", card, "new".into(), route.clone())?
+        .with_branches(vec![crate::full_line::Branch { moves: route.moves.clone(), endings: vec![], checkmate_finish: false }])?;
+    db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic','capture','white',?2,'position','[\"a1a8\"]',1)", (card,fen))?;
+    db.execute("INSERT INTO tactics(id,name,route,game_id,game_ply) VALUES(?1,'old',?2,'game',7)", (card,serde_json::to_string(&route)?))?;
+    let tx = db.transaction()?;
+    crate::full_line_store::bind_existing_card(&tx, &old, card)?;
+    let target = crate::catalog::verified_tactic_target(&tx, card, "old")?.unwrap();
+    capture_recall::create_confirmation_verified(&tx, &target, 0, 3)?;
+    let prior = capture_recall::get(&tx, card)?.unwrap();
+    crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&prior), true)?;
+    crate::game_tactic_publication::publish_saved_material(&tx, "game", 7, "a1a2", "Lesson", None, &new)?;
+    let current = capture_recall::get(&tx, card)?.unwrap();
+    assert_eq!(current.version, "new");
+    assert_ne!(current.generation, prior.generation);
+    assert_eq!(tx.query_row("SELECT played_day FROM game_puzzle_day WHERE card=?1", [card], |r| r.get::<_,String>(0))?, "2026-12-06");
+    assert_eq!(crate::capture_recall_queue::get(&tx, card)?.unwrap().generation, current.generation);
+    tx.commit()?;
     Ok(())
 }
 

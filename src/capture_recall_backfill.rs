@@ -110,6 +110,7 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
             if !settled {
                 let dormant = if crate::catalog::study_available(db, card)? { 2 } else { 1 };
                 db.execute("UPDATE capture_recall_required_intake SET dormant=?2 WHERE attempt=?1", (attempt,dormant))?;
+                if dormant == 1 { db.execute("UPDATE capture_recall_publication_intake SET dormant=0 WHERE card=?1 AND dormant=1", [card])?; }
             }
             if settled {
                 db.execute("DELETE FROM capture_recall_required_intake WHERE attempt=?1 AND card=?2", (attempt, card))?;
@@ -119,7 +120,7 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
                 crate::queue_store::finish_capture_intake_tracking(db, *attempt)?;
             }
         }
-        db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=1 WHERE singleton=1 AND EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant=0 LIMIT 1)", [])?;
+        db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=1 WHERE singleton=1", [])?;
         return Ok(Turn { examined: required.len(), scan_done, deferred, covered, confirmed });
     }
     let publications: Vec<String> = if next_lane != 2 {
@@ -132,21 +133,23 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
         let mut confirmed = Vec::new();
         let mut deferred = 0;
         for card in &publications {
-            if crate::catalog::study_available(db, card)? {
-                let mut query = db.prepare_cached("SELECT attempt,version IS NOT NULL FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_card WHERE card=?1 AND dormant!=0 ORDER BY attempt LIMIT ?2")?;
-                let attempts = query.query_map((card, PAGE as i64), |r| Ok((r.get::<_,i64>(0)?, r.get::<_,bool>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            {
+                let active = crate::catalog::study_available(db, card)?;
+                let mut query = db.prepare_cached("SELECT attempt,version IS NOT NULL FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_card WHERE card=?1 AND dormant!=0 AND (?3 OR dormant=2) ORDER BY attempt LIMIT ?2")?;
+                let attempts = query.query_map((card, PAGE as i64, active), |r| Ok((r.get::<_,i64>(0)?, r.get::<_,bool>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 drop(query);
                 for (attempt, tracked) in attempts {
                     db.execute("UPDATE capture_recall_required_intake SET dormant=0 WHERE attempt=?1 AND dormant!=0", [attempt])?;
-                    if tracked { crate::queue_store::track_capture_intake(db, attempt)?; }
+                    if tracked && crate::catalog::study_available(db, card)? { crate::queue_store::track_capture_intake(db, attempt)?; }
                 }
             }
-            let blocked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_card WHERE card=?1)", [card], |r| r.get(0))?;
+            let active = crate::catalog::study_available(db, card)?;
+            let blocked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_card WHERE card=?1 AND (dormant!=1 OR ?2))", (card, active), |r| r.get(0))?;
             let (settled, obligation, prior_confirmation) = if blocked { (false, None, None) } else { admit(db, card, true)? };
             if !settled { deferred += 1; }
             if let Some(obligation) = obligation { covered.push(obligation); }
             if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
-            if settled || !crate::catalog::study_available(db, card)? {
+            if !blocked && (settled || !crate::catalog::study_available(db, card)?) {
                 db.execute("DELETE FROM capture_recall_publication_intake WHERE card=?1", [card])?;
             } else {
                 db.execute("UPDATE capture_recall_publication_intake SET dormant=1 WHERE card=?1", [card])?;
@@ -193,26 +196,41 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
             return Err(error);
         }
     };
-    let mut deferred = 0;
-    let mut covered = Vec::new();
-    let mut confirmed = Vec::new();
-    for card in &cards {
-        let (settled, obligation, prior_confirmation) = admit(db, card, false)?;
-        if !settled { deferred += 1; }
-        if let Some(obligation) = obligation { covered.push(obligation); }
-        if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
-        if !scan_done {
-            db.execute("UPDATE capture_recall_backfill_state SET cursor=?1 WHERE singleton=1", [card])?;
+    db.execute_batch("SAVEPOINT optional_capture_scan")?;
+    let result = (|| -> Result<Turn> {
+        let mut deferred = 0;
+        let mut covered = Vec::new();
+        let mut confirmed = Vec::new();
+        for card in &cards {
+            let (settled, obligation, prior_confirmation) = admit(db, card, false)?;
+            if !settled { deferred += 1; }
+            if let Some(obligation) = obligation { covered.push(obligation); }
+            if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
+            if !scan_done {
+                db.execute("UPDATE capture_recall_backfill_state SET cursor=?1 WHERE singleton=1", [card])?;
+            }
+        }
+        let done = scan_done || cards.len() < PAGE;
+        if done && !scan_done {
+            db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
+        }
+        if next_lane != 0 {
+            db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=0 WHERE singleton=1", [])?;
+        }
+        Ok(Turn { examined: cards.len(), scan_done: done, deferred, covered, confirmed })
+    })();
+    match result {
+        Ok(turn) => { db.execute_batch("RELEASE optional_capture_scan")?; Ok(turn) }
+        Err(error) => {
+            db.execute_batch("ROLLBACK TO optional_capture_scan; RELEASE optional_capture_scan")?;
+            let waiting: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant=0 LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_publication_intake INDEXED BY capture_recall_publication_ready WHERE dormant=0 LIMIT 1)", [], |r| r.get(0))?;
+            if waiting && next_lane != 0 {
+                db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=0 WHERE singleton=1", [])?;
+                return turn(db);
+            }
+            Err(error)
         }
     }
-    let done = scan_done || cards.len() < PAGE;
-    if done && !scan_done {
-        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
-    }
-    if next_lane != 0 {
-        db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=0 WHERE singleton=1", [])?;
-    }
-    Ok(Turn { examined: cards.len(), scan_done: done, deferred, covered, confirmed })
 }
 
 /// Independently paced intake. A failed optional turn never holds the Study

@@ -227,7 +227,7 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
         card = Some(shared);
         "duplicate"
     } else {
-        let id = chess::id(&["game-puzzle-v1", game, &finding.ply.to_string()]);
+        let id = catalog::game_publication_target(tx, game, finding.ply)?.as_str().to_owned();
         let routes = &finding.proof.routes;
         ensure!(!routes.is_empty(), "Mate finding has no solution");
         ensure!(
@@ -257,7 +257,7 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
             "Mate in 2"
         };
         let answers: Vec<_> = routes.iter().map(|route| route[0].clone()).collect();
-        crate::publication_composition::publish_game_line(
+        let id = crate::publication_composition::publish_game_line(
             tx,
             game,
             finding.ply,
@@ -371,7 +371,10 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         crate::game_puzzles::withdraw_material(tx, game, finding.ply)?;
         ("covered", None)
     } else {
-        let card = existing.clone().unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &finding.ply.to_string()]));
+        let card = match existing.clone() {
+            Some(card) => card,
+            None => catalog::game_publication_target(tx, game, finding.ply)?.as_str().to_owned(),
+        };
         let exercise = if existing.is_some() {
             crate::full_line_store::game_exercise_for_card(tx, &card)?.context("Missing deduplicated mate solution")?
         } else {

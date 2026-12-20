@@ -2777,7 +2777,10 @@ pub(crate) fn publish_game_discovery(
         )
         .optional()?;
     if let Some(id) = existing {
-        ensure!(id == plan.id, "Conflicting game tactic identity");
+        ensure!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND kind='tactic' AND fen=?2)",
+            (&id, &exercise.route().fen), |row| row.get::<_, bool>(0),
+        )?, "Published tactic position changed");
         archive_game_tactic_content(db, &id)?;
         clear_game_line_claim(db, &id)?;
         revise_game_line(db, &id, exercise, answers, label)?;

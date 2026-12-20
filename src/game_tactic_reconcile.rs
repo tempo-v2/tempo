@@ -152,7 +152,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 .iter()
                 .map(|branch| branch.moves[0].clone())
                 .collect::<Vec<_>>();
-            crate::publication_composition::publish_game_line(tx, game, ply, &played, &exercise, &answers, label)?;
+            let card = crate::publication_composition::publish_game_line(tx, game, ply, &played, &exercise, &answers, label)?;
             tx.execute(
                 "INSERT INTO game_mate_cards VALUES(?1,?2,?3)",
                 params![position, card, exercise.route().moves.len().div_ceil(2)],
@@ -213,8 +213,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 .iter()
                 .map(|branch| branch.moves[0].clone())
                 .collect::<Vec<_>>();
-            crate::publication_composition::publish_game_line(tx, game, ply, &played, &exercise, &answers, label)?;
-            let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+            let card = crate::publication_composition::publish_game_line(tx, game, ply, &played, &exercise, &answers, label)?;
             catalog::publish_game_puzzle_day(tx, &card, games::archived_source_day(tx, game)?)?;
             if *mate {
                 tx.execute(
@@ -330,7 +329,7 @@ pub(crate) fn link_accepted_study(
     fen: &str,
     played: &str,
 ) -> Result<()> {
-    let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+    let card = catalog::game_publication_target(tx, game, ply)?.as_str().to_owned();
     let recipe = catalog::game_material_recipe(tx, game, ply, fen, played)?;
     let Some(catalog::GameMaterialRecipe { label, theme, .. }) = recipe else {
         return Ok(());

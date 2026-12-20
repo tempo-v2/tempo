@@ -702,7 +702,8 @@ pub(crate) fn prepare_submission(
         return Ok(None);
     }
     if matches!(work.kind, FindingKind::Line(_)) {
-        return prepare_line(&board, &candidate, best, engine, followups, deadline);
+        let card = catalog::game_publication_target(db, &work.game, work.ply)?;
+        return prepare_line(&board, &candidate, card.as_str(), best, engine, followups, deadline);
     }
     let root = candidate
         .forks
@@ -724,7 +725,7 @@ pub(crate) fn prepare_submission(
         ScoredFork::Unproved => return Ok(Some(PreparedMaterial::Unproved)),
         ScoredFork::Proved(payoff) => payoff,
     };
-    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    let card = catalog::game_publication_target(db, &work.game, work.ply)?.as_str().to_owned();
     if !safe_material_route(&board, &payoff.movements, &payoff.endings, deadline)? {
         return Ok(Some(PreparedMaterial::Unproved));
     }
@@ -739,6 +740,7 @@ pub(crate) fn prepare_submission(
 fn prepare_line(
     board: &Chess,
     candidate: &Candidate,
+    card: &str,
     best: &str,
     engine: &str,
     followups: &[ScoredPosition],
@@ -766,7 +768,6 @@ fn prepare_line(
             CaptureComparison::Decision(decision) => return Ok(Some(decision)),
         };
     ensure!(followups.is_empty(), InvalidEvidence(anyhow::anyhow!("Unexpected tactic follow-up")));
-    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     if !safe_material_route(
         board,
         &proof.payoff.movements,
@@ -1096,7 +1097,7 @@ pub(crate) fn publish(
         );
         return Ok((outcome.to_owned(), admissions));
     }
-    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    let card = catalog::game_publication_target(tx, &work.game, work.ply)?.as_str().to_owned();
     let capture_answers = match prepared {
         Some(PreparedMaterial::CaptureAnswers(answers)) => Some(answers.as_slice()),
         _ => None,

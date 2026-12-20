@@ -24,7 +24,7 @@ pub(crate) enum IntakeStatus { Complete, Pending }
 
 pub(crate) fn intake_status(db: &Connection) -> Result<IntakeStatus> {
     let pending: bool = db.query_row(
-        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant!=1 LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_publication_intake LIMIT 1) FROM capture_recall_backfill_state WHERE singleton=1",
+        "SELECT NOT scan_done OR EXISTS(SELECT 1 FROM capture_recall_backfill_pending INDEXED BY capture_recall_backfill_unresolved WHERE reason='active_unresolved' LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_required_intake INDEXED BY capture_recall_required_intake_ready WHERE dormant IN (0,2) LIMIT 1) OR EXISTS(SELECT 1 FROM capture_recall_publication_intake LIMIT 1) FROM capture_recall_backfill_state WHERE singleton=1",
         [], |row| row.get(0),
     )?;
     Ok(if pending { IntakeStatus::Pending } else { IntakeStatus::Complete })

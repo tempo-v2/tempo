@@ -486,7 +486,6 @@ fn astra_unscanned_terminal_miss_spaces() -> Result<()> {
             assert!(capture_recall::complete(&db, &confirmed)?);
             assert!(capture_recall::create_confirmation(&db, &card, &confirmed.version, 0, 3)?);
         }
-        let before = capture_recall::get(&db, &card)?.map(|value| value.generation);
         db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
         drop(db);
         let mut db = Database::open(&path)?;
@@ -579,5 +578,75 @@ fn astra_completions_before_intake_count() -> Result<()> {
         }
         assert_eq!(crate::opening_retry::completion_basis(&db)?-before,3);
     }
+    Ok(())
+}
+
+#[test]
+fn fourth_retained_tactic_lease_cannot_issue_a_new_unspaced_obligation() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let mut db=Database::init(&dir.path().join("lease.sqlite"))?;
+    let now=Utc::now().timestamp();
+    while !queue_store::seed_batch(&mut db)? {}
+    daily_store::prepare_test_day(&mut db,now)?;
+    let dataset=crate::db::dataset(&db)?;
+    let command=tactic_capture::Command::<tactic_import::Input>{
+        dataset:dataset.clone(),request:"00000000-0000-4000-8000-000000000001".into(),
+        input:serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?};
+    let key=command.key("capture-pgn-v1")?;
+    let plan=tactic_import::fixture(command.input)?;
+    let accepted=key.apply_with(&mut db,&plan,|tx,card|queue_store::prepend_capture(tx,card,now))?;
+    let card=accepted["id"].as_str().unwrap().to_owned();
+    daily_store::order::prepare_test(&mut db,now)?;
+    daily_store::order::prepare_test_sources(&mut db,now)?;
+    let lease=queue_store::select(&db,now)?.context("retained queue lease")?;
+    assert_eq!(lease.card,card);
+    assert!(study_store::state(&db)?.is_none());
+    let initial=capture_recall::get(&db,&card)?.unwrap();
+    let newer=capture_recall::begin_confirmation(&db,&initial,0,3)?.unwrap();
+    queue_store::sync_capture_recall(&db,&capture_recall::queue_availability(&newer),true)?;
+    assert!(crate::opening_retry::recent(&db)?.is_empty());
+    if let Ok(Some(next))=review::next(&mut db, Next{after:None,dataset:Some(dataset.clone())}) {
+        assert_ne!(study_store::test_attempt_card(&db, next.attempt)?, card, "stale lease cannot issue an unspaced card");
+        if let Activity::FullLine {puzzle,..}=next.activity {
+            for (step,played) in [(0,"h2h4"),(2,"h4h5")] {
+                review::move_full_line_at(&mut db,full_line::Move{dataset:dataset.clone(),play:puzzle.play,step,played:Some(played.into())},review::FullLineSurface::Study,now)?;
+            }
+        }
+    }
+    assert!(crate::db::prior_review(&db,&card)?.is_none(),"stale retained lease allowed full solve and FSRS with zero distinct other cards");
+    Ok(())
+}
+
+#[test]
+fn active_capture_attempt_resumes_and_cannot_clear_newer_recall() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Database::init(&dir.path().join("active-lease.sqlite"))?;
+    let now = Utc::now().timestamp();
+    while !queue_store::seed_batch(&mut db)? {}
+    daily_store::prepare_test_day(&mut db, now)?;
+    let dataset = crate::db::dataset(&db)?;
+    let command = tactic_capture::Command::<tactic_import::Input> {
+        dataset: dataset.clone(), request: "00000000-0000-4000-8000-000000000001".into(),
+        input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+    };
+    let key = command.key("capture-pgn-v1")?;
+    let plan = tactic_import::fixture(command.input)?;
+    let accepted = key.apply_with(&mut db, &plan, |tx, card| queue_store::prepend_capture(tx, card, now))?;
+    let card = accepted["id"].as_str().unwrap().to_owned();
+    daily_store::order::prepare_test(&mut db, now)?;
+    daily_store::order::prepare_test_sources(&mut db, now)?;
+    let first = review::next(&mut db, Next { after: None, dataset: Some(dataset.clone()) })?.context("issued capture")?;
+    let Activity::FullLine { puzzle, .. } = first.activity else { anyhow::bail!("capture board") };
+    let old = capture_recall::get(&db, &card)?.unwrap();
+    let newer = capture_recall::begin_confirmation(&db, &old, 0, 3)?.unwrap();
+    queue_store::sync_capture_recall(&db, &capture_recall::queue_availability(&newer), true)?;
+    let resumed = review::next(&mut db, Next { after: None, dataset: Some(dataset.clone()) })?.context("resume active capture")?;
+    assert_eq!(resumed.attempt, first.attempt);
+    for (step, played) in [(0,"h2h4"),(2,"h4h5")] {
+        review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step, played:Some(played.into()) }, review::FullLineSurface::Study, now)?;
+    }
+    review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:2, played:Some("h4h5".into()) }, review::FullLineSurface::Study, now)?;
+    assert_eq!(capture_recall::get(&db, &card)?.unwrap().generation, newer.generation);
+    assert!(crate::db::prior_review(&db, &card)?.is_none());
     Ok(())
 }

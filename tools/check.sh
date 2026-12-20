@@ -49,6 +49,7 @@ case "${1:-develop}" in
     check_boundary queue_store::tests::accepted_intake_tracking_records_distinct_completions_and_replays_safely
     check_boundary queue_store::tests::captured_empty_waits_for_enrollment_but_ready_work_does_not
     check_boundary queue_store::tests::study_counts_report_required_intake_and_isolate_optional_failure
+    check_boundary queue_store::tests::dormant_intake_growth_does_not_slow_real_counts_or_captured_next
     check_boundary study_card_actions::tests::captured_delete_and_replace_withdraw_only_the_addressed_queue_obligation
     check_boundary study_card_actions::tests::unrelated_tactic_rename_does_not_access_captured_queue_projections
     check_boundary daily_store::tests::source_workers_never_use_the_other_sources_capabilities
@@ -60,8 +61,12 @@ case "${1:-develop}" in
     check_boundary capture_recall_backfill_tests::superseded_solved_intents_do_not_starve_other_intake
     check_boundary capture_recall_backfill_tests::astra_replaced_solved_intent_makes_progress
     check_boundary capture_recall_backfill_tests::astra_accepted_intake_survives_scan_cursor_failure
+    check_boundary capture_recall_backfill_tests::failed_mid_scan_does_not_block_accepted_intake
+    check_boundary capture_recall_backfill_tests::one_new_required_receipt_per_turn_does_not_starve_historical_scan
     check_boundary capture_recall_consumer_tests::astra_unscanned_terminal_miss_spaces
     check_boundary capture_recall_consumer_tests::astra_completions_before_intake_count
+    check_boundary capture_recall_consumer_tests::fourth_retained_tactic_lease_cannot_issue_a_new_unspaced_obligation
+    check_boundary capture_recall_consumer_tests::active_capture_attempt_resumes_and_cannot_clear_newer_recall
     check_boundary capture_recall_backfill_tests::solved_intent_sleeps_when_retired_and_resumes_on_publication
     check_boundary capture_recall_backfill_tests::solved_intake_rejects_partial_or_out_of_range_facts_atomically
     check_boundary capture_recall_backfill_tests::unresolved_active_publication_sleeps_without_writes_until_new_publication
@@ -71,6 +76,7 @@ case "${1:-develop}" in
     check_boundary publication_composition::tests::game_publication_owner_addresses_a_retained_noncanonical_card
     check_boundary publication_composition::tests::game_publisher_uses_catalog_generated_target_without_interpreting_it
     check_boundary publication_composition::tests::ordinary_game_publication_does_not_read_capture_learning
+    check_boundary publication_composition::tests::saved_game_publication_uses_retained_catalog_address
     check_boundary publication_composition::tests::withdrawn_binding_fences_unissued_work_but_preserves_issued_identity
     check_boundary capture_publication::tests::planned_lesson_rebinds_retained_capture_and_addresses_feedback
     check_boundary game_puzzles::tests::captured_game_practice_keeps_recall_until_study_confirmation

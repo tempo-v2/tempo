@@ -992,7 +992,7 @@ pub(crate) fn prepare(
         ),
         Motif::Capture => unreachable!("Capture uses the capture answer contract"),
     };
-    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    let card = catalog::game_publication_target(db, &work.game, work.ply)?.as_str().to_owned();
     if !super::safe_material_route(&board, &payoff.movements, &payoff.endings, deadline)? {
         return Ok(empty());
     }
@@ -1190,7 +1190,7 @@ fn finish_retained_collection(
         crate::game_tactic_reconcile::link_accepted_study(tx, game, *ply, fen, &found.played)?;
         return Ok("kept");
     }
-    let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+    let card = catalog::game_publication_target(tx, game, *ply)?.as_str().to_owned();
     let key = crate::full_line_store::current_game_exercise_key(tx, &card)?;
     let (namespace, id) = key.split_once(':').context("Invalid game exercise key")?;
     let exercise = crate::full_line::PublishedExercise::from_source(
@@ -1263,7 +1263,7 @@ fn finish_shared(
     };
     let demonstration = lesson.demonstrations.first();
     permit.require()?;
-    let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+    let card = catalog::game_publication_target(tx, game, *ply)?.as_str().to_owned();
     let route = chess::Route { fen: fen.clone(), moves: lesson.branches[0].moves.clone() };
     let version = chess::id(&[
         "shared-game-tactic-2", &serde_json::to_string(&lesson.branches)?,
@@ -1323,7 +1323,7 @@ fn finish(
     } else {
         lesson
     };
-    let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+    let card = catalog::game_publication_target(tx, game, *ply)?.as_str().to_owned();
     let outcome = if held {
         "kept"
     } else {

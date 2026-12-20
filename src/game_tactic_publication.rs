@@ -42,12 +42,11 @@ pub(crate) fn publish_qualified_game_tactic(
         .map(|branch| branch.moves[0].clone())
         .collect();
     ensure!(!answers.is_empty(), "A game tactic requires accepted moves");
-    let card = existing_study_card
-        .map(str::to_owned)
-        .unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
-    if existing_study_card.is_none() {
-        crate::publication_composition::publish_game_line(tx, game, ply, played, exercise, &answers, label)?;
-    }
+    let card = if let Some(card) = existing_study_card {
+        card.to_owned()
+    } else {
+        crate::publication_composition::publish_game_line(tx, game, ply, played, exercise, &answers, label)?
+    };
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, label, Some(theme), played, exercise, mate)?;
     let found = answers.iter().any(|answer| answer == played);
@@ -85,8 +84,7 @@ pub(crate) fn publish_saved_material(
         .iter()
         .map(|branch| branch.moves[0].clone())
         .collect();
-    let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
-    crate::publication_composition::publish_game_line(tx, game, ply, played, exercise, &answers, motif)?;
+    let card = crate::publication_composition::publish_game_line(tx, game, ply, played, exercise, &answers, motif)?;
     let day = crate::games::archived_source_day(tx, game)?;
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, motif, theme, played, exercise, false)?;

@@ -687,6 +687,37 @@ fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
     let Some(lease) = current(db)? else {
         return Ok(None);
     };
+    if lease.kind == "tactic" {
+        let (captured,base_enabled,generation,schedule_current): (bool,bool,Option<i64>,bool) = db.query_row(
+            "SELECT coalesce(p.tactic_source='captured',0),p.capture_base_enabled,q.recall_generation,p.schedule_version=q.schedule
+             FROM queue_issued q JOIN prepared_queue p ON p.card_id=q.card_id WHERE q.work=?1",
+            [lease.work], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        if captured {
+            let valid = if !schedule_current { false } else if let Some(generation) = generation {
+                if let Some(offer) = crate::capture_recall_queue::get(db,&lease.card)? {
+                    let recent=opening_retry::recent(db)?;
+                    let spaced=recent.iter().filter(|(other,_)|other!=&lease.card)
+                        .nth(usize::from(offer.required)-1)
+                        .is_some_and(|(_,sequence)|*sequence>offer.after_completion);
+                    let covered:bool=db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM queue_capture_recall_coverage c JOIN prepared_queue p ON p.card_id=c.card
+                         WHERE c.card=?1 AND (c.version,c.generation)=(?2,?3)
+                           AND (p.availability_version,p.schedule_version)=(?4,?5) AND p.active=1 AND p.tactic_hold_until IS NULL)",
+                        (&lease.card,&offer.version,generation,offer.availability,offer.schedule),|row|row.get(0),
+                    )?;
+                    offer.generation==generation && spaced && covered
+                } else { false }
+            } else { base_enabled };
+            if !valid {
+                ensure!(db.execute("DELETE FROM queue_issued WHERE work=?1",[lease.work])?==1,Preparing);
+                refresh_capture_pending(db,&lease.card)?;
+                mark_capture_readiness_dirty(db)?;
+                return Err(RecoveredQueueSelection.into());
+            }
+        }
+        return Ok(Some(lease));
+    }
     if lease.kind != "opening" || lease.opening_pass.is_some() {
         return Ok(Some(lease));
     }
@@ -2823,6 +2854,47 @@ mod tests {
             .ok_or_else(||anyhow::anyhow!("ready capture must not wait for enrollment status"))?;
         assert_eq!(crate::study_store::test_attempt_card(&db,ready.attempt)?,card);
         db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
+    fn dormant_intake_growth_does_not_slow_real_counts_or_captured_next() -> Result<()> {
+        use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+        let dir=tempfile::tempdir()?;
+        let mut db=Database::init(&dir.path().join("dormant-intake-budget.sqlite"))?;
+        let now=chrono::Utc::now().timestamp();
+        while !seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db,now)?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        db.execute("UPDATE capture_recall_backfill_state SET scan_done=1",[])?;
+        fn measure(db:&mut Connection)->Result<(usize,usize)> {
+            let steps=Arc::new(AtomicUsize::new(0));
+            let seen=steps.clone();
+            db.progress_handler(100,Some(move || {seen.fetch_add(100,Ordering::Relaxed); false}));
+            let counts=crate::review::counts(db)?.unwrap();
+            assert_eq!(counts["recall_updating"],false);
+            let counts_steps=steps.swap(0,Ordering::Relaxed);
+            let next=crate::review::next_requested(db,(crate::study::Next {after:None,dataset:None},Some(TacticSource::Captured)))?;
+            assert!(next.is_none());
+            let next_steps=steps.load(Ordering::Relaxed);
+            db.progress_handler(0,None::<fn()->bool>);
+            Ok((counts_steps,next_steps))
+        }
+        let small=measure(&mut db)?;
+        let tx=db.transaction()?;
+        {
+            let mut insert=tx.prepare("INSERT INTO capture_recall_required_intake(attempt,card,dormant) VALUES(?1,?2,1)")?;
+            for i in 1..=30000 {insert.execute((i,format!("dormant-{i}")))?;}
+        }
+        tx.commit()?;
+        let large=measure(&mut db)?;
+        assert!(large.0<=small.0+1000 && large.0<=20000,"counts VM steps grew from {small:?} to {large:?}");
+        assert!(large.1<=small.1+1000 && large.1<=20000,"Captured Next VM steps grew from {small:?} to {large:?}");
+        db.execute("INSERT INTO capture_recall_required_intake(attempt,card,dormant) VALUES(40000,'active',2)",[])?;
+        assert_eq!(crate::review::counts(&mut db)?.unwrap()["recall_updating"],true);
+        let error=crate::review::next_requested(&mut db,(crate::study::Next {after:None,dataset:None},Some(TacticSource::Captured))).err().ok_or_else(||anyhow::anyhow!("active unresolved intake must prepare"))?;
+        assert!(error.is::<Preparing>());
         Ok(())
     }
 

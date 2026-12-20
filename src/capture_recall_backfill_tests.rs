@@ -187,6 +187,7 @@ fn solved_intent_sleeps_when_retired_and_resumes_on_publication() -> Result<()> 
     crate::opening_retry::completed(&db, "while-inactive")?;
     assert_eq!(crate::opening_retry::completion_basis(&db)?, basis);
     assert_eq!(capture_recall::intake_status(&db)?, capture_recall::IntakeStatus::Complete);
+    capture_recall_backfill::turn(&db)?; // Settle the bounded scheduling rotation.
     let before = db.total_changes();
     capture_recall_backfill::turn(&db)?;
     assert_eq!(db.total_changes(), before);
@@ -277,7 +278,8 @@ fn astra_accepted_intake_survives_scan_cursor_failure() -> Result<()> {
 #[test]
 fn unresolved_active_publication_sleeps_without_writes_until_new_publication() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let db = Database::init(&tmp.path().join("unresolved.sqlite3"))?;
+    let mut db = Database::init(&tmp.path().join("unresolved.sqlite3"))?;
+    db.execute("INSERT INTO tactics(id,name,route) VALUES('x','x','')", [])?;
     card(&db, "x", false, false)?;
     db.execute("UPDATE capture_recall_backfill_state SET scan_done=1", [])?;
     capture_recall::require_solved_intake(&db, 901, "x", "v1", 0, 3)?;
@@ -287,9 +289,59 @@ fn unresolved_active_publication_sleeps_without_writes_until_new_publication() -
     let before = db.total_changes();
     for _ in 0..4 { capture_recall_backfill::turn(&db)?; }
     assert_eq!(db.total_changes(), before);
+    let tx = db.transaction()?;
+    crate::publication_composition::retire_authored_tactic(&tx, "x")?;
+    tx.commit()?;
+    for _ in 0..6 { capture_recall_backfill::turn(&db)?; }
+    assert_eq!(capture_recall::intake_status(&db)?, capture_recall::IntakeStatus::Complete);
+    let before = db.total_changes();
+    for _ in 0..4 { capture_recall_backfill::turn(&db)?; }
+    assert_eq!(db.total_changes(), before);
+    let tx = db.transaction()?;
+    crate::publication_composition::restore_card(&tx, "x")?;
+    tx.commit()?;
     publish(&db, "x")?;
     capture_recall::require_publication_intake(&db, "x")?;
     for _ in 0..6 { capture_recall_backfill::turn(&db)?; }
     assert_eq!(capture_recall::get(&db, "x")?.unwrap().phase, Phase::Confirmation);
+    Ok(())
+}
+
+#[test]
+fn failed_mid_scan_does_not_block_accepted_intake() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let tmp = tempfile::tempdir()?;
+    let db = Database::init(&tmp.path().join("scan-failure.sqlite3"))?;
+    card(&db, "a-unavailable", false, false)?;
+    for n in 0..4 {
+        let id = format!("required-{n}");
+        card(&db, &id, true, false)?;
+        capture_recall::require_solved_intake(&db, n+1, &id, "v1", 0, 3)?;
+    }
+    db.execute("UPDATE capture_recall_intake_scheduler SET next_lane=2", [])?;
+    db.authorizer(Some(|ctx:AuthContext<'_>| match ctx.action {
+        AuthAction::Insert { table_name } if table_name == "capture_recall_backfill_pending" => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let result = capture_recall_backfill::turn(&db)?;
+    assert_eq!(result.covered.len(), 4);
+    assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 0);
+    assert_eq!(db.query_row("SELECT cursor FROM capture_recall_backfill_state", [], |r| r.get::<_,String>(0))?, "");
+    Ok(())
+}
+
+#[test]
+fn one_new_required_receipt_per_turn_does_not_starve_historical_scan() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::init(&tmp.path().join("arrival-fairness.sqlite3"))?;
+    card(&db, "a-history", true, false)?;
+    for n in 0..8 {
+        let id = format!("receipt-{n}");
+        card(&db, &id, true, false)?;
+        db.execute("UPDATE cards SET tactic_captured=0 WHERE id=?1", [&id])?;
+        capture_recall::require_solved_intake(&db, n+1, &id, "v1", 0, 3)?;
+        capture_recall_backfill::turn(&db)?;
+    }
+    assert!(capture_recall::get(&db, "a-history")?.is_some());
     Ok(())
 }
