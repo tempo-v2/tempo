@@ -1,3 +1,4 @@
+mod capture_recall_assessment;
 mod activity;
 mod application;
 mod book_miss;

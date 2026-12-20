@@ -517,7 +517,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
                 close(&tx, &issued, now)?;
             }
             if item.editable {
-                catalog::retire_authored_tactic(&tx, &target.card)?;
+                crate::publication_composition::retire_authored_tactic(&tx, &target.card)?;
                 queue_store::cancel(&tx, &target.card)?;
             } else {
                 queue_store::hold_card(&tx, &target.card, "tactic", None)?;
@@ -881,7 +881,7 @@ pub(crate) fn apply_tactic_edit(
             if let Some(issued) = issued {
                 close(&tx, &issued, now)?;
             }
-            catalog::retire_authored_tactic(&tx, &previous.target.card)?;
+            crate::publication_composition::retire_authored_tactic(&tx, &previous.target.card)?;
             queue_store::cancel(&tx, &previous.target.card)?;
             let target = metadata(&tx, &puzzle.id)?.ok_or(Rejected::Stale)?.target;
             study_marks::replace(
@@ -1859,6 +1859,116 @@ mod tests {
                     .get::<_, String>(0))?,
                 edited.card
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_tactic_rename_does_not_access_captured_queue_projections() -> Result<()> {
+        use rusqlite::hooks::{AuthAction,AuthContext,Authorization};
+        let files=tempfile::tempdir()?;
+        let path=files.path().join("unrelated-rename.sqlite3");
+        let mut db=db::Database::init(&path)?;
+        let route=chess::Route {fen:chess::fen(&chess::position("")?),moves:vec!["e2e4".into()]};
+        let tx=db.transaction()?;
+        let puzzle=catalog::apply_authored_tactic(&tx,&catalog::prepare_tactic(catalog::TacticInput {
+            name:"Original",route:&route,answers:&route.moves,source:None,
+        })?,None)?;
+        tactic_capture::bind_solution(&tx,&puzzle)?;
+        tx.commit()?;
+        let target=metadata(&db,&puzzle.id)?.unwrap().target;
+        let edit=TacticEdit {dataset:db::dataset(&db)?,request:"c84def9e-0012-4141-ad4e-000000000011".into(),
+            target,name:"Renamed".into(),pgn:"1. e4 *".into()};
+        let (key,change)=edit.prepare(&db,None,None)?.expect("new edit");
+        let TacticEditChange::Rename {name,route}=change else {anyhow::bail!("expected rename")};
+        drop(db);
+        let mut db=db::Database::open(&path)?;
+        let denied=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed=denied.clone();
+        db.authorizer(Some(move |ctx:AuthContext<'_>| {
+            let forbidden=match ctx.action {
+                AuthAction::Read {table_name,..} | AuthAction::Insert {table_name} | AuthAction::Delete {table_name} | AuthAction::Update {table_name,..} =>
+                    matches!(table_name,"queue_capture_recall" | "queue_capture_recall_coverage" | "queue_capture_recall_window" | "queue_capture_recall_window_state" | "queue_capture_recall_window_stage" | "queue_games_window"),
+                _=>false,
+            };
+            if forbidden {observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed); Authorization::Deny} else {Authorization::Allow}
+        }));
+        assert!(matches!(apply_tactic_edit(&mut db,(key,TacticEditChange::Rename {name,route}))?,Receipt::Renamed {..}));
+        assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed),0);
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
+    fn captured_delete_and_replace_withdraw_only_the_addressed_queue_obligation() -> Result<()> {
+        for replace in [false,true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("captured-retire.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let now = chrono::Utc::now().timestamp();
+            let command = tactic_capture::Command::<tactic_import::Input> {
+                dataset: db::dataset(&db)?, request: "00000000-0000-4000-8000-000000000010".into(),
+                input: serde_json::from_value(serde_json::json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+            };
+            let key = command.key("capture-pgn-v1")?;
+            let plan = tactic_import::fixture(command.input)?;
+            let accepted = key.apply_with(&mut db,&plan,|tx,card|queue_store::prepend_capture(tx,card,now))?;
+            let card = accepted["id"].as_str().unwrap().to_owned();
+            let intro = crate::capture_recall::get(&db,&card)?.unwrap();
+            let recall = crate::capture_recall::begin_confirmation(&db,&intro,0,3)?.unwrap();
+            queue_store::sync_capture_recall(&db,&crate::capture_recall::queue_availability(&recall),true)?;
+            assert_eq!(db.query_row("SELECT capture_pending FROM study_completion_clock WHERE singleton=1",[],|r|r.get::<_,i64>(0))?,1);
+            let target = metadata(&db,&card)?.unwrap().target;
+            if replace {
+                use rusqlite::hooks::{AuthAction,AuthContext,Authorization};
+                db.execute("UPDATE capture_recall_backfill_state SET scan_done=1,next_lane=1",[])?;
+                let make_edit = || -> Result<TacticEdit> { Ok(TacticEdit { dataset:db::dataset(&db::Database::read(&path)?)?, request:"c84def9e-0012-4141-ad4e-000000000010".into(),
+                    target:target.clone(), name:"Replacement".into(), pgn:"1. d4 d5 2. c4 *".into() }) };
+                let read = db::Database::read(&path)?;
+                let snapshot = read.unchecked_transaction()?;
+                let (key,change) = make_edit()?.prepare(&snapshot,None,None)?.expect("new edit");
+                let TacticEditChange::Replace(parsed) = change else { anyhow::bail!("expected replacement") };
+                let prepared = parsed.verified_fixture()?;
+                drop(snapshot); drop(read); drop(db);
+                db = db::Database::open(&path)?;
+                let denied=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed=denied.clone();
+                db.authorizer(Some(move |ctx:AuthContext<'_>| {
+                    let forbidden=match ctx.action {
+                        AuthAction::Read {table_name,..} | AuthAction::Insert {table_name}
+                        | AuthAction::Delete {table_name} | AuthAction::Update {table_name,..} =>
+                            matches!(table_name,"capture_recall_backfill_pending" | "capture_recall_backfill_state"),
+                        _=>false,
+                    };
+                    if forbidden { observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed); Authorization::Deny } else { Authorization::Allow }
+                }));
+                let receipt=apply_tactic_edit(&mut db,(key,TacticEditChange::Replace(prepared)))?;
+                let Receipt::Replaced {target:replacement} = &receipt else { anyhow::bail!("expected replacement receipt") };
+                let replay=make_edit()?.prepare(&db,None,None)?.err().ok_or_else(||anyhow::anyhow!("missing replay receipt"))?;
+                assert_eq!(serde_json::to_value(&receipt)?,serde_json::to_value(replay)?);
+                assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed),0);
+                db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+                let replacement_card=replacement.card.clone();
+                assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_publication_intake WHERE card=?1)",[&replacement_card],|r|r.get::<_,bool>(0))?);
+                let mut found=false;
+                for _ in 0..4 {
+                    let tx=db.transaction()?;
+                    let turn=crate::capture_recall_backfill::turn(&tx)?;
+                    found |= turn.covered.iter().any(|item|item.card==replacement_card);
+                    tx.commit()?;
+                    if found { break; }
+                }
+                assert!(found,"post-scan required intake must recover the replacement");
+            } else {
+                let command=intent(&db,900,Action::RemoveTactic {target})?;
+                assert!(matches!(apply_at(&mut db,command,now)?,Receipt::Removed));
+            }
+            assert!(crate::capture_recall::get(&db,&card)?.is_some(), "withdrawal retains Learning obligation");
+            for table in ["queue_capture_recall","queue_capture_recall_coverage"] {
+                let sql=format!("SELECT count(*) FROM {table} WHERE card=?1");
+                assert_eq!(db.query_row(&sql,[&card],|r|r.get::<_,i64>(0))?,0,"{table}");
+            }
+            assert_eq!(db.query_row("SELECT capture_pending FROM study_completion_clock WHERE singleton=1",[],|r|r.get::<_,i64>(0))?,0);
         }
         Ok(())
     }

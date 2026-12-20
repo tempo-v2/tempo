@@ -109,7 +109,6 @@ struct Quantum {
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     opening_retry_scan: RefCell<Option<order::OpeningRetryScan>>,
-    recall_scan: RefCell<Option<order::RecallScan>>,
     source_recall_scan: RefCell<Option<order::RecallScan>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
     tactic_build: RefCell<Option<TacticBuild>>,

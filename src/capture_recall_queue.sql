@@ -1,6 +1,6 @@
 -- Disposable Queue projection of Learning's versioned recall obligations.
 CREATE TABLE queue_capture_recall (
-    card TEXT PRIMARY KEY REFERENCES cards(id),
+    card TEXT PRIMARY KEY,
     generation INTEGER NOT NULL UNIQUE,
     version TEXT NOT NULL,
     after_completion INTEGER NOT NULL CHECK(after_completion>=0),

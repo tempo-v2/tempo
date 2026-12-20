@@ -45,17 +45,40 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Obligation> {
         after_completion: row.get(4)?, required: row.get(5)? })
 }
 
+fn remember_address(db: &Connection, card: &str, version: &str) -> Result<()> {
+    db.execute("INSERT INTO capture_recall_address(card,version) VALUES(?1,?2) ON CONFLICT(card) DO UPDATE SET version=excluded.version", (card,version))?;
+    Ok(())
+}
+
 /// Insert an introduction marker before an exercise is issued. Its placeholder
 /// spacing has no meaning until the first terminal assessment.
-pub(crate) fn create_introduction(db: &Connection, card: &str, version: &str) -> Result<bool> {
+pub(crate) fn create_introduction_verified(db: &Connection, target: &crate::catalog::VerifiedTacticTarget) -> Result<bool> {
+    let (card, version) = (target.card(), target.version());
+    remember_address(db, card, version)?;
     ensure!(!card.is_empty() && !version.is_empty(), "Invalid recall obligation");
     Ok(db.execute("INSERT OR IGNORE INTO capture_recall(card,version,phase,after_completion,required) VALUES(?1,?2,'introduction',0,3)", (card, version))? == 1)
 }
 
 /// Create a confirmation from already introduced retained data.
-pub(crate) fn create_confirmation(db: &Connection, card: &str, version: &str, after: i64, required: u8) -> Result<bool> {
+pub(crate) fn create_confirmation_verified(db: &Connection, target: &crate::catalog::VerifiedTacticTarget, after: i64, required: u8) -> Result<bool> {
+    let (card, version) = (target.card(), target.version());
+    remember_address(db, card, version)?;
     ensure!(!card.is_empty() && !version.is_empty() && after >= 0 && (3..=15).contains(&required), "Invalid recall obligation");
     Ok(db.execute("INSERT OR IGNORE INTO capture_recall(card,version,phase,after_completion,required) VALUES(?1,?2,'confirmation',?3,?4)", (card, version, after, required))? == 1)
+}
+
+fn insert_confirmation(db: &Connection, card: &str, version: &str, after: i64, required: u8) -> Result<bool> {
+    ensure!(after >= 0 && (3..=15).contains(&required), "Invalid recall spacing");
+    Ok(db.execute("INSERT OR IGNORE INTO capture_recall(card,version,phase,after_completion,required) VALUES(?1,?2,'confirmation',?3,?4)", (card,version,after,required))? == 1)
+}
+#[cfg(test)]
+pub(crate) fn create_introduction(db:&Connection, card:&str, version:&str)->Result<bool> {
+    remember_address(db,card,version)?;
+    Ok(db.execute("INSERT OR IGNORE INTO capture_recall(card,version,phase,after_completion,required) VALUES(?1,?2,'introduction',0,3)",(card,version))?==1)
+}
+#[cfg(test)]
+pub(crate) fn create_confirmation(db:&Connection, card:&str, version:&str, after:i64, required:u8)->Result<bool> {
+    remember_address(db,card,version)?; insert_confirmation(db,card,version,after,required)
 }
 
 pub(crate) fn get(db: &Connection, card: &str) -> Result<Option<Obligation>> {
@@ -70,7 +93,7 @@ fn replace_confirmation(db: &Connection, current: &Obligation, after: i64, requi
     let result: Result<Option<Obligation>> = (|| {
         let removed = db.execute("DELETE FROM capture_recall WHERE generation=?1 AND card=?2 AND version=?3", (current.generation, &current.card, &current.version))?;
         if removed == 0 { return Ok(None); }
-        create_confirmation(db, &current.card, &current.version, after, required)?;
+        insert_confirmation(db, &current.card, &current.version, after, required)?;
         get(db, &current.card)
     })();
     match result {
@@ -93,13 +116,15 @@ pub(crate) fn restart(db: &Connection, current: &Obligation, after: i64, require
 
 /// Fence a superseded publication without altering issued identities or grades.
 /// The caller owns the transaction and projects the returned generation to Queue.
-pub(crate) fn replace_version(db: &Connection, current: &Obligation, version: &str, after: i64, required: u8) -> Result<Option<Obligation>> {
+pub(crate) fn replace_version(db: &Connection, current: &Obligation, target: &crate::catalog::VerifiedTacticTarget, after: i64, required: u8) -> Result<Option<Obligation>> {
+    let version = target.version();
+    ensure!(target.card() == current.card, "Recall target changed");
     ensure!(!version.is_empty() && after >= 0 && (3..=15).contains(&required), "Invalid recall version transition");
     let removed = db.execute("DELETE FROM capture_recall WHERE generation=?1 AND card=?2 AND version=?3", (current.generation, &current.card, &current.version))?;
     if removed == 0 { return Ok(None); }
     match current.phase {
-        Phase::Introduction => { create_introduction(db, &current.card, version)?; }
-        Phase::Confirmation => { create_confirmation(db, &current.card, version, after, required)?; }
+        Phase::Introduction => { create_introduction_verified(db, target)?; }
+        Phase::Confirmation => { create_confirmation_verified(db, target, after, required)?; }
     }
     get(db, &current.card)
 }
@@ -126,6 +151,28 @@ pub(crate) fn complete(db: &Connection, current: &Obligation) -> Result<bool> {
 /// Exact published version previously confirmed by a blind Study solution.
 pub(crate) fn confirmed(db: &Connection, card: &str, version: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_confirmed WHERE card=?1 AND version=?2)", (card, version), |row| row.get(0))?)
+}
+
+/// Record required addressed intake alongside an accepted predecessor answer.
+/// This is authoritative command intent, independent of disposable backfill.
+pub(crate) fn require_intake(db: &Connection, attempt: i64, card: &str) -> Result<()> {
+    ensure!(attempt > 0 && !card.is_empty(), "Invalid retained Study intake");
+    let existing: Option<String> = db.query_row(
+        "SELECT card FROM capture_recall_required_intake WHERE attempt=?1", [attempt], |row| row.get(0),
+    ).optional()?;
+    if let Some(existing) = existing {
+        ensure!(existing == card, "Conflicting retained Study intake");
+    } else {
+        db.execute("INSERT INTO capture_recall_required_intake(attempt,card) VALUES(?1,?2)", (attempt, card))?;
+    }
+    Ok(())
+}
+
+/// Durable addressed intent accepted alongside a Capture or Replace receipt.
+pub(crate) fn require_publication_intake(db: &Connection, card: &str) -> Result<()> {
+    ensure!(!card.is_empty(), "Invalid publication intake");
+    db.execute("INSERT OR IGNORE INTO capture_recall_publication_intake(card) VALUES(?1)", [card])?;
+    Ok(())
 }
 
 /// Bind an affirmative exact confirmation to a newly issued ordinary review.
@@ -182,12 +229,13 @@ pub(crate) fn publication_intent(db: &Connection, card: &str, new_version: Optio
     Ok(PublicationDecision::NeedsSpacing(PublicationIntent { card: card.to_owned(), version: version.to_owned(), current: None }))
 }
 
-pub(crate) fn accept_publication(db: &Connection, intent: &PublicationIntent, completion_basis: i64, required: u8) -> Result<crate::recall_availability::QueueAvailability> {
+pub(crate) fn accept_publication(db: &Connection, intent: &PublicationIntent, target: &crate::catalog::VerifiedTacticTarget, completion_basis: i64, required: u8) -> Result<crate::recall_availability::QueueAvailability> {
+    ensure!(target.card() == intent.card && target.version() == intent.version, "Recall publication target changed");
     if let Some(current) = &intent.current {
-        return replace_version(db, current, &intent.version, completion_basis, required)?
+        return replace_version(db, current, target, completion_basis, required)?
             .map(|obligation| queue_availability(&obligation)).ok_or_else(|| anyhow::anyhow!("Learning publication transition changed"));
     }
-    ensure!(create_confirmation(db, &intent.card, &intent.version, completion_basis, required)?, "Learning publication transition changed");
+    ensure!(create_confirmation_verified(db, target, completion_basis, required)?, "Learning publication transition changed");
     Ok(queue_availability(&get(db, &intent.card)?.ok_or_else(|| anyhow::anyhow!("Learning publication transition missing"))?))
 }
 
@@ -213,29 +261,13 @@ pub(crate) fn independent_practice_facts(db: &Connection, card: &str) -> Result<
     )?)
 }
 
-/// At most `limit` ordered addresses for one threshold and completion cutoff.
-pub(crate) fn candidates(db: &Connection, required: u8, cutoff: i64, after: (i64,i64), limit: usize) -> Result<Vec<Obligation>> {
-    ensure!((3..=15).contains(&required) && (1..=16).contains(&limit), "Invalid recall page");
-    let mut query = db.prepare_cached("SELECT generation,card,version,phase,after_completion,required FROM capture_recall INDEXED BY capture_recall_spacing WHERE phase='confirmation' AND required=?1 AND after_completion<?2 AND (after_completion,generation)>(?3,?4) ORDER BY after_completion,generation LIMIT ?5")?;
-    let rows = query.query_map((required, cutoff, after.0, after.1, limit as i64), row)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-/// Recent completions are distinct cards, newest first, from Queue's bounded
-/// completion evidence. Exclude the target before applying the saved threshold.
-pub(crate) fn ready(obligation: &Obligation, recent: &[(String, i64)]) -> bool {
-    obligation.phase == Phase::Confirmation && recent.iter().filter(|(card, _)| card != &obligation.card)
-        .nth(usize::from(obligation.required) - 1)
-        .is_some_and(|(_, sequence)| *sequence > obligation.after_completion)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn issued_confirmation_is_fenced_by_a_newer_obligation() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY) STRICT; CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards VALUES('a'); INSERT INTO attempts VALUES(1),(2);")?;
+        db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY,kind TEXT NOT NULL DEFAULT 'tactic',retired INTEGER NOT NULL DEFAULT 0,quarantined INTEGER NOT NULL DEFAULT 0) STRICT; CREATE TABLE lichess_cards(card TEXT PRIMARY KEY,version TEXT NOT NULL) STRICT; INSERT INTO lichess_cards VALUES('a','v2'); CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards(id) VALUES('a'); INSERT INTO attempts VALUES(1),(2);")?;
         db.execute_batch(include_str!("capture_recall.sql"))?;
         create_confirmation(&db, "a", "v1", 0, 3)?;
         let prior = get(&db, "a")?.unwrap();
@@ -248,21 +280,17 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn generation_fences_stale_completions_and_spacing_excludes_self() -> Result<()> {
+    fn generation_fences_stale_completions() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY) STRICT; CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards VALUES('a'); INSERT INTO attempts VALUES(1);")?;
+        db.execute_batch("CREATE TABLE cards(id TEXT PRIMARY KEY,kind TEXT NOT NULL DEFAULT 'tactic',retired INTEGER NOT NULL DEFAULT 0,quarantined INTEGER NOT NULL DEFAULT 0) STRICT; CREATE TABLE lichess_cards(card TEXT PRIMARY KEY,version TEXT NOT NULL) STRICT; INSERT INTO lichess_cards VALUES('a','v2'); CREATE TABLE attempts(id INTEGER PRIMARY KEY) STRICT; INSERT INTO cards(id) VALUES('a'); INSERT INTO attempts VALUES(1);")?;
         db.execute_batch(include_str!("capture_recall.sql"))?;
         assert!(create_introduction(&db, "a", "v1")?);
         assert!(!create_introduction(&db, "a", "v1")?);
         let intro = get(&db, "a")?.unwrap();
-        assert!(!ready(&intro, &[("b".into(),13),("c".into(),12),("d".into(),11)]));
         let first = begin_confirmation(&db, &intro, 10, 3)?.unwrap();
         bind_issued(&db, 1, &intro)?;
         assert_eq!(issued(&db, 1)?, Some((intro.generation, "a".into(), "v1".into())));
         assert!(!complete(&db, &intro)?);
-        assert!(!ready(&first, &[("a".into(),14),("b".into(),13),("c".into(),12)]));
-        assert!(ready(&first, &[("a".into(),15),("b".into(),14),("c".into(),13),("d".into(),12)]));
-        assert_eq!(candidates(&db, 3, 11, (0,0), 16)?.len(), 1);
         let newer = restart(&db, &first, 20, 3)?.unwrap();
         assert_ne!(first.generation, newer.generation);
         assert!(!complete(&db, &first)?);
@@ -274,7 +302,8 @@ mod tests {
         assert!(matches!(publication_intent(&db, "a", Some("v1"), false)?, PublicationDecision::Unavailable));
         assert!(matches!(publication_intent(&db, "a", Some("v1"), true)?, PublicationDecision::Confirmed { .. }));
         let PublicationDecision::NeedsSpacing(intent) = publication_intent(&db, "a", Some("v2"), true)? else { panic!("changed version must require recall") };
-        let revised = accept_publication(&db, &intent, 30, 3)?;
+        let target = crate::catalog::verified_tactic_target(&db, "a", "v2")?.unwrap();
+        let revised = accept_publication(&db, &intent, &target, 30, 3)?;
         assert_eq!(revised.version, "v2");
         assert!(!complete(&db, &newer)?);
         assert_eq!(get(&db, "a")?.unwrap().generation, revised.generation);

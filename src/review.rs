@@ -43,7 +43,15 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         Rating::Again
     };
     let now = Utc::now().timestamp();
-    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
+    let captured = matches!(crate::catalog::capture_intake_fact(&tx, &issued.card)?, crate::catalog::CaptureIntakeFact::Captured);
+    let repeat = if captured {
+        // Single-move captured attempts are retained predecessor work; they
+        // have no issued recall identity and cannot establish spaced recall.
+        crate::capture_recall::require_intake(&tx, input.attempt, &issued.card)?;
+        RepeatDisposition::Deferred
+    } else {
+        record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?.0
+    };
     finish_attempt(&tx, input.attempt, now)?;
     completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
@@ -157,35 +165,19 @@ pub(crate) fn move_full_line_at(
                 let recall = if captured {
                     crate::capture_recall::issued(&tx, attempt)?
                 } else { None };
-                if let Some((generation, issued_card, version)) = recall {
-                    let current = crate::capture_recall::get(&tx, &card)?;
-                    if let Some(obligation) = current.filter(|o| o.generation == generation
-                        && o.card == issued_card && o.card == card
-                        && o.version == version && o.version == issued.version)
-                    {
-                        use crate::capture_recall::Phase;
-                        match (obligation.phase, rating) {
-                            (Phase::Introduction, _) | (Phase::Confirmation, Rating::Again) => {
-                                use rand::Rng;
-                                let basis = opening_retry::completion_basis(&tx)?;
-                                let required = rand::rng().random_range(3..=15);
-                                let next = match obligation.phase {
-                                    Phase::Introduction => crate::capture_recall::begin_confirmation(&tx, &obligation, basis, required)?,
-                                    Phase::Confirmation => crate::capture_recall::restart(&tx, &obligation, basis, required)?,
-                                };
-                                let next = next.ok_or(Conflict::Attempt)?;
-                                let availability = crate::capture_recall::queue_availability(&next);
-                                queue_store::sync_capture_recall(&tx, &availability, true)?;
-                                queue_store::mark_capture_readiness_dirty(&tx)?;
-                                outcome.repeat = RepeatDisposition::Deferred;
-                            }
-                            (Phase::Confirmation, Rating::Good) => {
-                                anyhow::ensure!(crate::capture_recall::complete(&tx, &obligation)?, Conflict::Attempt);
-                                queue_store::complete_capture_recall(&tx, &card, generation)?;
-                                (outcome.repeat, outcome.due_day) =
-                                    record_rating(&tx, &card, attempt, None, rating, now, None)?;
-                                queue_store::mark_capture_readiness_dirty(&tx)?;
-                            }
+                if recall.is_some() {
+                    let basis = opening_retry::completion_basis(&tx)?;
+                    match crate::capture_recall_assessment::assess(&tx, attempt, &card, &issued.version, rating, basis)? {
+                        crate::capture_recall_assessment::Assessment::Stale => {},
+                        crate::capture_recall_assessment::Assessment::Deferred(availability) => {
+                            queue_store::sync_capture_recall(&tx, &availability, true)?;
+                            queue_store::mark_capture_readiness_dirty(&tx)?;
+                            outcome.repeat = RepeatDisposition::Deferred;
+                        }
+                        crate::capture_recall_assessment::Assessment::Confirmed { generation } => {
+                            queue_store::complete_capture_recall(&tx, &card, generation)?;
+                            (outcome.repeat, outcome.due_day) = record_rating(&tx, &card, attempt, None, rating, now, None)?;
+                            queue_store::mark_capture_readiness_dirty(&tx)?;
                         }
                     }
                 } else {
@@ -194,7 +186,7 @@ pub(crate) fn move_full_line_at(
                         learning::unbound_study_requires_recall(captured, confirmed)
                     } else { false };
                     if requires_recall {
-                        crate::capture_recall_backfill::enqueue(&tx, &card)?;
+                        crate::capture_recall::require_intake(&tx, attempt, &card)?;
                         outcome.repeat = RepeatDisposition::Deferred;
                     } else {
                         (outcome.repeat, outcome.due_day) =

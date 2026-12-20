@@ -154,7 +154,8 @@ impl Key {
         if crate::db::prior_review(&tx, &puzzle.id)?.is_none() {
             let version = full_line_store::published_version(&tx, &puzzle.id)?
                 .ok_or_else(|| anyhow::anyhow!("Captured puzzle has no published solution"))?;
-            crate::capture_recall::create_introduction(&tx, &puzzle.id, &version)?;
+            let target = catalog::verified_tactic_target(&tx, &puzzle.id, &version)?.ok_or_else(|| anyhow::anyhow!("Captured target unavailable"))?;
+            crate::capture_recall::create_introduction_verified(&tx, &target)?;
         }
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
         tx.execute(
@@ -165,7 +166,7 @@ impl Key {
         if let Some(obligation) = crate::capture_recall::get(&tx, &puzzle.id)? {
             crate::queue_store::sync_capture_recall(&tx, &crate::capture_recall::queue_availability(&obligation), true)?;
         } else {
-            crate::capture_recall_backfill::enqueue(&tx, &puzzle.id)?;
+            crate::capture_recall::require_publication_intake(&tx, &puzzle.id)?;
         }
         tx.commit()?;
         Ok(reply)
@@ -199,7 +200,7 @@ pub(crate) fn retain_source(
         "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND tactic_captured=1)",
         [card], |row| row.get::<_, bool>(0),
     )? {
-        crate::capture_recall_backfill::enqueue(tx, card)?;
+        crate::capture_recall::require_publication_intake(tx, card)?;
     }
     Ok(())
 }

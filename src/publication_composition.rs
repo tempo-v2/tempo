@@ -22,7 +22,8 @@ fn apply<T>(tx: &Transaction<'_>, card: &str, operation: impl FnOnce() -> Result
             }
             PublicationDecision::NeedsSpacing(intent) => {
                 let basis = crate::opening_retry::completion_basis(tx)?;
-                let obligation = crate::capture_recall::accept_publication(tx, &intent, basis, rand::rng().random_range(3..=15))?;
+                let target = crate::catalog::verified_tactic_target(tx, card, version.as_deref().ok_or_else(|| anyhow::anyhow!("Missing published version"))?)?.ok_or_else(|| anyhow::anyhow!("Published target unavailable"))?;
+                let obligation = crate::capture_recall::accept_publication(tx, &intent, &target, basis, rand::rng().random_range(3..=15))?;
                 crate::queue_store::sync_capture_recall(tx, &obligation, true)?;
             }
         }
@@ -33,6 +34,11 @@ fn apply<T>(tx: &Transaction<'_>, card: &str, operation: impl FnOnce() -> Result
 pub(crate) fn publish_game_line(tx: &Transaction<'_>, game: &str, ply: usize, played: &str, exercise: &crate::full_line::PublishedExercise, answers: &[String], label: &str) -> Result<()> {
     let card = crate::catalog::game_publication_target(tx, game, ply)?;
     apply(tx, card.as_str(), || crate::catalog::publish_game_discovery(tx, game, ply, played, exercise, answers, label))
+}
+pub(crate) fn apply_planned_game_line(tx: &Transaction<'_>, publication: crate::catalog::GameLinePublication<'_, '_>) -> Result<String> {
+    let card = publication.target();
+    apply(tx, card.as_str(), || publication.apply())?;
+    Ok(card.as_str().to_owned())
 }
 pub(crate) fn publish_capture(tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str, answers: &[String]) -> Result<()> {
     let card = crate::catalog::game_publication_target(tx, game, ply)?;
@@ -58,14 +64,15 @@ pub(crate) fn finish_deferred(tx: &Transaction<'_>, card: &str, qualified: bool)
 pub(crate) fn release_fork(tx: &Transaction<'_>, card: &str, previous: &str, exercise: &crate::full_line::PublishedExercise, label: &str) -> Result<bool> {
     apply(tx, card, || crate::catalog::release_rechecked_fork(tx, card, previous, exercise, label))
 }
-pub(crate) fn revise_fork(tx: &Transaction<'_>, card: &str, exercise: &crate::full_line::PublishedExercise, label: &str) -> Result<()> {
-    apply(tx, card, || crate::catalog::revise_game_fork(tx, card, exercise, label))
-}
 pub(crate) fn replace_fork(tx: &Transaction<'_>, card: &str, ply: usize, fen: String, answers: &[String]) -> Result<()> {
     apply(tx, card, || crate::catalog::replace_game_fork_with_capture(tx, card, ply, fen, answers))
 }
 pub(crate) fn release_retained(tx: &Transaction<'_>, card: &str) -> Result<()> {
     apply(tx, card, || crate::catalog::release_retained_game_tactic(tx, card))
+}
+
+pub(crate) fn retire_authored_tactic(tx: &Transaction<'_>, card: &str) -> Result<()> {
+    apply(tx, card, || crate::catalog::retire_authored_tactic(tx, card))
 }
 
 #[cfg(test)]
@@ -183,7 +190,4 @@ fn game_publisher_uses_catalog_generated_target_without_interpreting_it() -> Res
 pub(crate) fn withdraw_game(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
     let card = crate::catalog::game_publication_target(tx, game, ply)?;
     apply(tx, card.as_str(), || crate::catalog::withdraw_game_material_at(tx, game, ply))
-}
-pub(crate) fn retire(tx: &Transaction<'_>, card: &str) -> Result<()> {
-    apply(tx, card, || crate::catalog::retire_unverified_game_tactic(tx, card))
 }

@@ -244,7 +244,7 @@ fn apply_qualified(
         &candidate.played,
         Some(answers),
     )?;
-    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    let card = catalog::game_publication_target(tx, &work.game, work.ply)?.as_str().to_owned();
     let reactivated = if let Some(target) = target.filter(|target| target.retired) {
         crate::publication_composition::release_retained(tx, &target.card)?;
         true

@@ -1282,8 +1282,7 @@ fn apply_line_lesson(
         return Ok("kept");
     };
     permit.require()?;
-    publication.apply()?;
-    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    let card = crate::publication_composition::apply_planned_game_line(tx, publication)?;
     let best = &solution.route().moves[0];
     match feedback {
         LessonFeedback::ForkTargets(targets) => game_tactic_feedback::publish(
@@ -1593,6 +1592,8 @@ pub(crate) fn retire_unsafe_material(tx: &Transaction<'_>) -> Result<()> {
     })
 }
 
+/// Finite stopped schema-62 conversion. Recall storage does not exist at this
+/// point; the later schema-107 backfill enrolls the resulting current content.
 pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(100);
     let mut query = tx.prepare(
@@ -1668,7 +1669,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
         if fork {
             match fork_lesson(&card, &board, &finding.forks, best, deadline) {
                 Ok((exercise, label, targets)) => {
-                    crate::publication_composition::revise_fork(tx, &card, &exercise, label)?;
+                    catalog::revise_game_fork(tx, &card, &exercise, label)?;
                     game_tactic_feedback::publish(
                         tx,
                         &card,
@@ -1686,7 +1687,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
                 Err(error) => return Err(error),
             }
         } else {
-            crate::publication_composition::qualify(tx, &game, ply, &fen, &played, Some(&[best.to_owned()]))?;
+            catalog::qualify_game_tactic(tx, &game, ply, &fen, &played, Some(&[best.to_owned()]))?;
             game_tactic_feedback::publish(tx, &card, &fen, best, "", &played, &evidence, &[])?;
         }
     }
@@ -1695,8 +1696,14 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn withdraw_from_future_study(db: &Transaction<'_>, card: &str) -> Result<()> {
-    crate::publication_composition::retire(db, card)?;
-    queue_store::cancel(db, card)
+    // This helper is called only by the stopped schema-62 conversion above.
+    catalog::retire_unverified_game_tactic(db, card)?;
+    // Reclaim only the predecessor Queue rows. Current Queue cancellation
+    // depends on schema-107 projections, which do not exist during this
+    // finite stopped conversion; they are seeded by the later migration.
+    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    db.execute("DELETE FROM queue_issued WHERE card_id=?1", [card])?;
+    Ok(())
 }
 
 fn addressed_material_finding(
@@ -2231,6 +2238,38 @@ mod tests {
         study_store,
         tactic_qualification::Score,
     };
+
+    #[test]
+    fn planned_lesson_rebinds_retained_capture_and_addresses_feedback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Database::init(&dir.path().join("planned-lesson.sqlite3"))?;
+        crate::games::test_puzzle_game(&db, "game", None)?;
+        let card = "retained-noncanonical";
+        let fen = "4k3/8/8/8/8/8/8/R6K w - - 0 1";
+        let old_route = chess::Route { fen: fen.into(), moves: vec!["a1a7".into()] };
+        let old = PublishedExercise::from_source("lesson", card, "old".into(), old_route.clone())?;
+        let new_route = chess::Route { fen: fen.into(), moves: vec!["a1a8".into()] };
+        let new = PublishedExercise::from_source("lesson", card, "new".into(), new_route)?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic','capture','white',?2,'position','[\"a1a7\"]',1)", (card,fen))?;
+        db.execute("INSERT INTO tactics(id,name,route,game_id,game_ply) VALUES(?1,'old',?2,'game',7)", (card,serde_json::to_string(&old_route)?))?;
+        let tx = db.transaction()?;
+        crate::full_line_store::bind_existing_card(&tx, &old, card)?;
+        tx.execute("INSERT INTO game_line_tactic_publication(card,version,preference) VALUES(?1,'old',100)", [card])?;
+        crate::capture_recall::create_confirmation(&tx, card, "old", 0, 3)?;
+        let prior = crate::capture_recall::get(&tx, card)?.unwrap();
+        crate::queue_store::sync_capture_recall(&tx, &crate::capture_recall::queue_availability(&prior), true)?;
+        let work = Work { kind: FindingKind::Fork, game: "game".into(), ply: 7, token: "fixture".into(), fen: fen.into(), depth: 14 };
+        let evidence = fixture_evidence(&work, "a1a8")?;
+        let prepared = PreparedMaterial::Lesson { solution: new, label: "revised", class: GameLineClass::Fork, feedback: LessonFeedback::Arrows(vec![]) };
+        assert_eq!(apply_line_lesson(&tx, &work, "a1a2", &evidence, Some(&prepared), PublicationPermit::Granted)?, "published");
+        let current = crate::capture_recall::get(&tx, card)?.unwrap();
+        assert_eq!(current.version, "new");
+        assert_ne!(current.generation, prior.generation);
+        assert_eq!(crate::capture_recall_queue::get(&tx, card)?.unwrap().generation, current.generation);
+        assert!(tx.query_row("SELECT EXISTS(SELECT 1 FROM game_tactic_feedback WHERE card=?1)", [card], |r| r.get::<_,bool>(0))?);
+        tx.commit()?;
+        Ok(())
+    }
 
     #[test]
     fn stockfish_census_walks_retained_pages_without_gating_qualification() -> Result<()> {

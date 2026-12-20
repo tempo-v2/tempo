@@ -348,6 +348,30 @@ pub(crate) fn repertoire_label(db: &Connection, id: &str, color: &str) -> Result
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CaptureIntakeFact { Captured, Other }
 
+/// An owner-validated exact active tactic publication. Only Catalog constructs
+/// this value; consumers receive the target without accessing Catalog storage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VerifiedTacticTarget {
+    card: String,
+    version: String,
+}
+
+impl VerifiedTacticTarget {
+    pub(crate) fn card(&self) -> &str { &self.card }
+    pub(crate) fn version(&self) -> &str { &self.version }
+}
+
+pub(crate) fn verified_tactic_target(db: &Connection, card: &str, version: &str) -> Result<Option<VerifiedTacticTarget>> {
+    let active_tactic: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND kind='tactic' AND retired=0 AND quarantined=0)",
+        [card], |row| row.get(0),
+    )?;
+    if !active_tactic || crate::full_line_store::published_version(db, card)?.as_deref() != Some(version) {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedTacticTarget { card: card.to_owned(), version: version.to_owned() }))
+}
+
 pub(crate) fn capture_intake_fact(db: &Connection, card: &str) -> Result<CaptureIntakeFact> {
     let captured = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1 AND kind='tactic' AND tactic_captured=1)",
@@ -2945,6 +2969,11 @@ pub(crate) fn plan_game_line_publication<'turn, 'db>(
 }
 
 impl GameLinePublication<'_, '_> {
+    /// Catalog owns the identity of both retained and newly created targets.
+    pub(crate) fn target(&self) -> GamePublicationTarget {
+        GamePublicationTarget(self.replace.clone().unwrap_or_else(|| game_tactic_id(self.game, self.ply)))
+    }
+
     pub(crate) fn apply(self) -> Result<()> {
         let Self {
             db,

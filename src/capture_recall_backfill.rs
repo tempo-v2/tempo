@@ -3,7 +3,7 @@
 //! command or startup waits for this worker.
 use anyhow::{Context, Result};
 use rand::Rng;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 const PAGE: usize = 4;
 
@@ -40,12 +40,16 @@ fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_rec
         defer(db, card, true)?;
         return Ok((false, None, None));
     };
+    let Some(target) = crate::catalog::verified_tactic_target(db, card, &version)? else {
+        defer(db, card, true)?;
+        return Ok((false, None, None));
+    };
     let already = crate::capture_recall::get(db, card)?;
     if let Some(existing) = already {
         if existing.version != version {
             let basis = crate::opening_retry::completion_basis(db)?;
             let required = rand::rng().random_range(3..=15);
-            crate::capture_recall::replace_version(db, &existing, &version, basis, required)?
+            crate::capture_recall::replace_version(db, &existing, &target, basis, required)?
                 .context("capture recall changed during version transition")?;
         }
     } else if crate::capture_recall::confirmed(db, card, &version)? {
@@ -57,9 +61,9 @@ fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_rec
     } else if crate::db::prior_review(db, card)?.is_some() {
         let after = crate::opening_retry::completion_basis(db)?;
         let required = rand::rng().random_range(3..=15);
-        crate::capture_recall::create_confirmation(db, card, &version, after, required)?;
+        crate::capture_recall::create_confirmation_verified(db, &target, after, required)?;
     } else {
-        crate::capture_recall::create_introduction(db, card, &version)?;
+        crate::capture_recall::create_introduction_verified(db, &target)?;
     }
     db.execute("DELETE FROM capture_recall_backfill_pending WHERE card=?1", [card])?;
     let current = crate::capture_recall::get(db, card)?.context("capture recall intake lost its addressed obligation")?;
@@ -69,10 +73,48 @@ fn admit(db: &Connection, card: &str) -> Result<(bool, Option<crate::capture_rec
 /// At most four indexed card addresses per turn. The caller must atomically
 /// commit the result, including any Queue projection of admitted obligations.
 pub(crate) fn turn(db: &Connection) -> Result<Turn> {
-    let (cursor, scan_done): (String, bool) = db.query_row(
-        "SELECT cursor,scan_done FROM capture_recall_backfill_state WHERE singleton=1", [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    let (cursor, scan_done, next_lane): (String, bool, u8) = db.query_row(
+        "SELECT cursor,scan_done,next_lane FROM capture_recall_backfill_state WHERE singleton=1", [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let required: Vec<(i64, String)> = if next_lane == 0 {
+        let mut query = db.prepare_cached("SELECT attempt,card FROM capture_recall_required_intake ORDER BY attempt LIMIT ?1")?;
+        let rows = query.query_map([PAGE as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else { Vec::new() };
+    if !required.is_empty() {
+        let mut covered = Vec::new();
+        let mut confirmed = Vec::new();
+        let mut deferred = 0;
+        for (attempt, card) in &required {
+            let (settled, obligation, prior_confirmation) = admit(db, card)?;
+            if !settled { deferred += 1; }
+            if let Some(obligation) = obligation { covered.push(obligation); }
+            if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
+            db.execute("DELETE FROM capture_recall_required_intake WHERE attempt=?1 AND card=?2", (attempt, card))?;
+        }
+        db.execute("UPDATE capture_recall_backfill_state SET next_lane=1 WHERE singleton=1", [])?;
+        return Ok(Turn { examined: required.len(), scan_done, deferred, covered, confirmed });
+    }
+    let publications: Vec<String> = if next_lane != 2 {
+        let mut query = db.prepare_cached("SELECT card FROM capture_recall_publication_intake ORDER BY card LIMIT ?1")?;
+        let rows = query.query_map([PAGE as i64], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else { Vec::new() };
+    if !publications.is_empty() {
+        let mut covered = Vec::new();
+        let mut confirmed = Vec::new();
+        let mut deferred = 0;
+        for card in &publications {
+            let (settled, obligation, prior_confirmation) = admit(db, card)?;
+            if !settled { deferred += 1; }
+            if let Some(obligation) = obligation { covered.push(obligation); }
+            if let Some(prior_confirmation) = prior_confirmation { confirmed.push(prior_confirmation); }
+            db.execute("DELETE FROM capture_recall_publication_intake WHERE card=?1", [card])?;
+        }
+        db.execute("UPDATE capture_recall_backfill_state SET next_lane=2 WHERE singleton=1", [])?;
+        return Ok(Turn { examined: publications.len(), scan_done, deferred, covered, confirmed });
+    }
     let cards: Vec<String> = if !scan_done {
         let mut q = db.prepare_cached(
             "SELECT id FROM cards INDEXED BY capture_recall_backfill_cards
@@ -104,17 +146,8 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
     if done && !scan_done {
         db.execute("UPDATE capture_recall_backfill_state SET scan_done=1 WHERE singleton=1", [])?;
     }
+    db.execute("UPDATE capture_recall_backfill_state SET next_lane=0 WHERE singleton=1", [])?;
     Ok(Turn { examined: cards.len(), scan_done: done, deferred, covered, confirmed })
-}
-
-/// New authoritative publication/activation events enqueue their exact
-/// address; retry rotation ensures unavailable cards cannot starve others.
-pub(crate) fn enqueue(db: &Connection, card: &str) -> Result<()> {
-    let captured: Option<bool> = db.query_row(
-        "SELECT tactic_captured=1 AND kind='tactic' FROM cards WHERE id=?1", [card], |r| r.get(0),
-    ).optional()?;
-    if captured == Some(true) { defer(db, card, crate::catalog::study_available(db, card)?)?; }
-    Ok(())
 }
 
 /// Independently paced intake. A failed optional turn never holds the Study
@@ -132,12 +165,13 @@ pub(crate) async fn run(writer: crate::writer::Writer, mut shutdown: tokio::sync
                 for (card, version, generation) in &turn.confirmed {
                     crate::queue_store::resume_confirmed_publication(tx, card, version, *generation)?;
                 }
-                Ok((turn.scan_done, turn.examined))
+                Ok((turn.scan_done, turn.examined, turn.deferred))
             })
         }).await;
         let delay = match result {
-            Ok(Ok((false, _))) => Duration::from_millis(250),
-            Ok(Ok((true, _))) => Duration::from_secs(15),
+            Ok(Ok((false, _, _))) => Duration::from_millis(250),
+            Ok(Ok((true, examined, deferred))) if examined > deferred => Duration::from_millis(250),
+            Ok(Ok((true, _, _))) => Duration::from_secs(15),
             Ok(Err(error)) => {
                 if !error.is::<crate::writer::Unavailable>() {
                     eprintln!("Captured recall intake could not advance: {error:#}");

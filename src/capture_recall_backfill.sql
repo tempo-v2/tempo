@@ -6,11 +6,15 @@ CREATE TABLE capture_recall_backfill_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     cursor TEXT NOT NULL,
     scan_done INTEGER NOT NULL CHECK(scan_done IN (0,1)),
-    next_retry INTEGER NOT NULL CHECK(next_retry>=0)
+    next_retry INTEGER NOT NULL CHECK(next_retry>=0),
+    next_lane INTEGER NOT NULL CHECK(next_lane BETWEEN 0 AND 2)
 ) STRICT;
-INSERT INTO capture_recall_backfill_state VALUES(1,'',0,0);
+INSERT INTO capture_recall_backfill_state VALUES(1,'',0,0,0);
 CREATE TABLE capture_recall_backfill_pending (
-    card TEXT PRIMARY KEY REFERENCES cards(id),
+    -- The worker resolves and validates this address when it drains the
+    -- marker. An FK would make unrelated Catalog card writes read optional
+    -- backfill state during SQLite statement preparation.
+    card TEXT PRIMARY KEY,
     retry INTEGER NOT NULL UNIQUE CHECK(retry>=0),
     reason TEXT NOT NULL CHECK(reason IN ('inactive','active_unresolved'))
 ) STRICT, WITHOUT ROWID;

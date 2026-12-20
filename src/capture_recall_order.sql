@@ -1,7 +1,7 @@
 -- Queue projection coverage is addressed by card and publication version.
 -- Absence is an uncovered captured card, never evidence of completion.
 CREATE TABLE queue_capture_recall_coverage (
-    card TEXT PRIMARY KEY REFERENCES cards(id),
+    card TEXT PRIMARY KEY,
     version TEXT NOT NULL,
     generation INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -23,7 +23,7 @@ END;
 CREATE TABLE queue_capture_recall_window (
     generation INTEGER NOT NULL,
     ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
-    card TEXT NOT NULL REFERENCES cards(id),
+    card TEXT NOT NULL,
     availability INTEGER NOT NULL,
     schedule INTEGER NOT NULL,
     recall_generation INTEGER,
@@ -61,7 +61,7 @@ CREATE TABLE queue_capture_recall_window_stage (
 CREATE TABLE queue_games_window (
     generation INTEGER NOT NULL,
     ordinal INTEGER NOT NULL CHECK(ordinal>=0),
-    card TEXT NOT NULL REFERENCES cards(id),
+    card TEXT NOT NULL,
     availability INTEGER NOT NULL,
     schedule INTEGER NOT NULL,
     due INTEGER NOT NULL CHECK(due IN (0,1)),

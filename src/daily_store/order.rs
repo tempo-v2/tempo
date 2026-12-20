@@ -108,7 +108,9 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
     }) {
         return Ok(regular);
     }
-    if let Some(entry) = read_entry(db, generation, RECALL_ORDINAL)? {
+    if let Some(entry) = read_entry(db, generation, RECALL_ORDINAL)?
+        && super::focus::active_request(db, key)?.is_none()
+    {
         return Ok(Some(entry));
     }
     if let Some(entry) = read_entry(db, generation, GAME_ORDINAL)? {
@@ -660,8 +662,6 @@ async fn capture_resumable(
     );
     let retry_scan_pending = add_opening_retry_offers(db, &day, revision, None, &mut pending, &mut remaining,
         capture_deadline, stop, quantum).await?;
-    let recall_scan_pending = add_recall_offers(db, &day.key, revision, None, &mut pending, &mut remaining,
-        capture_deadline, stop, quantum).await?;
     pending.make_contiguous().sort_unstable_by(|a, b|
         (a.after, a.entry.pending_accepted_at, &a.entry.card)
             .cmp(&(b.after, b.entry.pending_accepted_at, &b.entry.card))
@@ -681,7 +681,7 @@ async fn capture_resumable(
         missing_witnesses: Vec::new(),
         paused_witnesses: Vec::new(),
         transient_witness_failure: false,
-        retry_scan_pending: retry_scan_pending || recall_scan_pending,
+        retry_scan_pending,
         focus_deadline: None,
         review,
         intro,
@@ -933,7 +933,7 @@ async fn add_recall_offers(
     quantum: &super::Quantum,
 ) -> Result<bool> {
     let recent = crate::opening_retry::recent(db)?;
-    let scan_slot = if source_generation.is_some() { &quantum.source_recall_scan } else { &quantum.recall_scan };
+    let scan_slot = &quantum.source_recall_scan;
     if recent.len() < 3 { scan_slot.replace(None); return Ok(false); }
     let mut cursor = scan_slot.borrow().as_ref()
         .filter(|scan| scan.revision==revision && scan.day==day && scan.source_generation==source_generation)
@@ -1668,6 +1668,7 @@ fn insert_capture_recall_window(db: &Connection, generation: i64, entries: &[Ent
     Ok(())
 }
 
+#[cfg(test)]
 fn stage_with_capture(db: &mut Connection, generation: i64, entries: &[Entry], captures: &[Entry], scan_pending: bool, source_generation: i64, capture_next_due: Option<i64>, games: &[crate::game_source_capture::Candidate], games_pending: bool, game_next_due: Option<i64>) -> Result<()> {
     let tx = db.transaction()?;
     insert_entries(&tx, generation, entries)?;

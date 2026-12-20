@@ -102,7 +102,7 @@ fn republished_capture_replaces_only_the_old_obligation() -> Result<()> {
     capture_recall::bind_issued(&tx, attempt, &old)?;
     tx.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES('x','v2','start','[]')", [])?;
     tx.execute("UPDATE lichess_cards SET version='v2' WHERE card='x'", [])?;
-    capture_recall_backfill::enqueue(&tx, "x")?;
+    capture_recall::require_publication_intake(&tx, "x")?;
     tx.commit()?;
     let tx = db.transaction()?;
     let next = capture_recall_backfill::turn(&tx)?;
@@ -130,7 +130,7 @@ fn confirmed_same_version_is_not_reintroduced_by_intake_retry() -> Result<()> {
     crate::queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(obligation), true)?;
     assert!(capture_recall::complete(&tx, obligation)?);
     crate::queue_store::suspend_publication(&tx, "x")?;
-    capture_recall_backfill::enqueue(&tx, "x")?;
+    capture_recall::require_publication_intake(&tx, "x")?;
     tx.commit()?;
     let tx = db.transaction()?;
     let retry = capture_recall_backfill::turn(&tx)?;
@@ -144,5 +144,27 @@ fn confirmed_same_version_is_not_reintroduced_by_intake_retry() -> Result<()> {
     assert!(capture_recall::get(&tx, "x")?.is_none());
     assert!(capture_recall::confirmed(&tx, "x", "v1")?);
     tx.commit()?;
+    Ok(())
+}
+
+#[test]
+fn intake_lanes_rotate_with_continuous_addressed_work() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut db = Database::init(&tmp.path().join("intake-fairness.sqlite3"))?;
+    for index in 1..=12 {
+        let id = format!("card-{index:02}");
+        card(&db, &id, true, false)?;
+        capture_recall::require_intake(&db, index, &id)?;
+        capture_recall::require_publication_intake(&db, &id)?;
+    }
+    for _ in 0..3 {
+        let tx = db.transaction()?;
+        let turn = capture_recall_backfill::turn(&tx)?;
+        assert!(turn.examined > 0);
+        tx.commit()?;
+    }
+    assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_required_intake", [], |r| r.get::<_,i64>(0))?, 8);
+    assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_publication_intake", [], |r| r.get::<_,i64>(0))?, 8);
+    assert!(!db.query_row("SELECT cursor FROM capture_recall_backfill_state WHERE singleton=1", [], |r| r.get::<_,String>(0))?.is_empty(), "historical scan cannot starve behind accepted commands");
     Ok(())
 }

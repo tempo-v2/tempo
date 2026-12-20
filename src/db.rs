@@ -2286,6 +2286,29 @@ mod tests {
     }
 
     #[test]
+    fn schema_60_populated_capture_feedback_migration_preserves_history() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("populated-pre62.sqlite3");
+        let db = Database::predecessor(&path, 60)?;
+        crate::games::test_puzzle_game(&db, "retained-game", None)?;
+        db.execute("INSERT INTO tactics(id,name,route,game_id,game_ply) VALUES('retained-card','Retained','{}','retained-game',0)", [])?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,played_move,source_game_id,source_ply) VALUES('retained-card','tactic','Retained','white','fixture','p','[\"e2e4\"]','e2e3','retained-game',0)", [])?;
+        db.execute("INSERT INTO learning VALUES('retained-card',2.5,3.5,100,200)", [])?;
+        db.execute("INSERT INTO attempts(id,card_id,result) VALUES(77,'retained-card','{}')", [])?;
+        let original_dataset = dataset(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        assert_eq!(dataset(&db)?, original_dataset);
+        assert_eq!(db.query_row("SELECT json_array(stability,difficulty,last_at,due_at) FROM learning WHERE card_id='retained-card'", [], |row| row.get::<_,String>(0))?, "[2.5,3.5,100,200]");
+        assert_eq!(db.query_row("SELECT result FROM attempts WHERE id=77", [], |row| row.get::<_,String>(0))?, "{}");
+        assert_eq!(db.query_row("SELECT retired FROM tactics WHERE id='retained-card'", [], |row| row.get::<_,bool>(0))?, true, "unverified pre-62 game tactic takes the migration retirement branch");
+        Ok(())
+    }
+
+    #[test]
     fn schema_60_opening_due_projection_preserves_addressed_work() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("study.sqlite3");

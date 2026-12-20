@@ -1249,16 +1249,6 @@ pub(crate) fn invalidate_opening_retry_order(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Fence captured-recall offers without changing opening retry policy.
-pub(crate) fn invalidate_capture_recall_order(db: &Connection) -> Result<()> {
-    db.execute(
-        "UPDATE study_order_state SET revision=revision+1
-         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
-        [],
-    )?;
-    Ok(())
-}
-
 /// Accepted completion invalidates only disposable captured readiness; it
 /// does not invalidate the currently usable ordinary Study order.
 pub(crate) fn mark_capture_readiness_dirty(db: &Connection) -> Result<()> {
@@ -2716,6 +2706,119 @@ mod tests {
     }
 
     #[test]
+    fn recall_projection_requires_an_addressed_tactic_queue_row() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let db=Database::init(&dir.path().join("capture-address.sqlite"))?;
+        let fact=crate::recall_availability::QueueAvailability {card:"missing".into(),version:"v1".into(),generation:1,
+            completion_requirement:Some(crate::recall_availability::CompletionRequirement {after_completion:0,required:3})};
+        assert!(sync_capture_recall(&db,&fact,true).is_err());
+        for table in ["queue_capture_recall","queue_capture_recall_coverage"] {
+            let sql=format!("SELECT count(*) FROM {table}");
+            assert_eq!(db.query_row(&sql,[],|r|r.get::<_,i64>(0))?,0,"{table}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_tactic_import_does_not_access_capture_queue_projections() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        for table in ["queue_capture_recall", "queue_capture_recall_coverage", "queue_capture_recall_window", "queue_games_window"] {
+            let path=dir.path().join(format!("{table}.sqlite"));
+            drop(Database::init(&path)?);
+            let input=serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?;
+            let plan=crate::tactic_import::fixture(input)?;
+            let mut db=Database::open(&path)?;
+            let denied=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed=denied.clone();
+            db.authorizer(Some(move |ctx:AuthContext<'_>| {
+                let forbidden=match ctx.action {
+                    AuthAction::Read {table_name,..} | AuthAction::Insert {table_name} | AuthAction::Delete {table_name} | AuthAction::Update {table_name,..} => table_name==table,
+                    _=>false,
+                };
+                if forbidden { observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed); Authorization::Deny } else { Authorization::Allow }
+            }));
+            let puzzle=crate::tactic_import::apply_authored(&mut db,&plan)
+                .map_err(|e|anyhow::anyhow!("Unrelated tactic import accessed {table}: {e:#}"))?;
+            assert_eq!(crate::catalog::capture_intake_fact(&db,&puzzle.id)?,crate::catalog::CaptureIntakeFact::Other);
+            assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed),0,"{table}");
+            db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_study_build_and_next_do_not_read_captured_candidates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ordinary-no-capture-scan.sqlite");
+        let mut db = Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        for card in ["capture", "ordinary"] {
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured) VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),?3)", (card,&fen,card=="capture"))?;
+        }
+        db.execute("INSERT INTO learning VALUES('ordinary',2.5,3.5,?1,?2)", (now-172800,now-86400))?;
+        crate::capture_recall::create_confirmation(&db,"capture","v1",0,3)?;
+        while !seed_batch(&mut db)? {}
+        let obligation = crate::capture_recall::get(&db,"capture")?.unwrap();
+        sync_capture_recall(&db,&crate::capture_recall::queue_availability(&obligation),true)?;
+        for card in ["other-a","other-b","other-c"] { crate::opening_retry::completed(&db,card)?; }
+        daily_store::prepare_test_day(&mut db,now)?;
+        drop(db);
+        let mut db = Database::open(&path)?;
+        let denied=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed=denied.clone();
+        db.authorizer(Some(move |ctx:AuthContext<'_>| match ctx.action {
+            AuthAction::Read {table_name:"queue_capture_recall" | "queue_capture_recall_coverage",..} => {
+                observed.fetch_add(1,std::sync::atomic::Ordering::Relaxed); Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        daily_store::order::prepare_test(&mut db,now)?;
+        let next=crate::review::next_at(&mut db,crate::study::Next {after:None,dataset:None},now)?
+            .ok_or_else(||anyhow::anyhow!("ordinary ready card must remain available"))?;
+        assert_eq!(crate::study_store::test_attempt_card(&db,next.attempt)?,"ordinary");
+        assert_eq!(denied.load(std::sync::atomic::Ordering::Relaxed),0);
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        Ok(())
+    }
+
+    #[test]
+    fn focused_study_does_not_issue_prepared_captured_recall() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Database::init(&dir.path().join("focused-recall.sqlite"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        while !seed_batch(&mut db)? {}
+        let command=crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset:crate::db::dataset(&db)?,request:"00000000-0000-4000-8000-000000000020".into(),
+            input:serde_json::from_value(serde_json::json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+        };
+        let key=command.key("capture-pgn-v1")?;
+        let plan=crate::tactic_import::fixture(command.input)?;
+        let receipt=key.apply_with(&mut db,&plan,|tx,card|prepend_capture(tx,card,now))?;
+        let card=receipt["id"].as_str().unwrap().to_owned();
+        let introduction=crate::capture_recall::get(&db,&card)?.unwrap();
+        let obligation=crate::capture_recall::begin_confirmation(&db,&introduction,0,3)?.unwrap();
+        sync_capture_recall(&db,&crate::capture_recall::queue_availability(&obligation),true)?;
+        cancel_capture_introduction(&db,&card)?;
+        for card in ["other-a","other-b","other-c"] { crate::opening_retry::completed(&db,card)?; }
+        daily_store::prepare_test_day(&mut db,now)?;
+        db.execute("INSERT INTO opening_study_focus(request,day,repertoire,color,line,active) VALUES('focus',?1,'missing','white',NULL,1)",[&day])?;
+        daily_store::order::prepare_test(&mut db,now)?;
+        daily_store::order::prepare_test_sources(&mut db,now)?;
+        let mixed: String = db.query_row("SELECT e.card FROM study_order_state s JOIN study_order_entry e ON e.generation=s.head WHERE e.ordinal=?1",[daily_store::order::RECALL_ORDINAL],|row|row.get(0))?;
+        assert_eq!(mixed,card);
+        let dataset=crate::db::dataset(&db)?;
+        let request=crate::study::Next {after:None,dataset:Some(dataset)};
+        assert!(crate::review::next(&mut db,request)?.is_none(), "focused Study must not issue a captured tactic");
+        let request=crate::study::Next {after:None,dataset:None};
+        let captured=crate::review::next_requested(&mut db,(request,Some(TacticSource::Captured)))?
+            .ok_or_else(|| anyhow::anyhow!("Captured practice must retain the ready recall"))?;
+        assert_eq!(crate::study_store::test_attempt_card(&db,captured.attempt)?,card);
+        Ok(())
+    }
+
+    #[test]
     fn captured_recall_window_refills_past_sixty_four_without_consuming_study_head() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Database::init(&dir.path().join("capture-window.sqlite"))?;
@@ -2742,7 +2845,7 @@ mod tests {
             "Queue exhaustion cannot shorten the required distinct-card spacing");
         for card in ["other-a", "other-b", "other-c"] {
             let changed = crate::opening_retry::completed(&db, card)?;
-            if changed.capture_changed { invalidate_capture_recall_order(&db)?; }
+            if changed.capture_changed { mark_capture_readiness_dirty(&db)?; }
         }
         daily_store::order::prepare_test(&mut db, now)?;
         daily_store::order::prepare_test_sources(&mut db, now)?;
@@ -2758,7 +2861,7 @@ mod tests {
         assert!(stale.is::<Preparing>(), "Stale source window must not issue its older generation");
         for card in ["other-a", "other-b", "other-c"] {
             let changed = crate::opening_retry::completed(&db, card)?;
-            if changed.capture_changed { invalidate_capture_recall_order(&db)?; }
+            if changed.capture_changed { mark_capture_readiness_dirty(&db)?; }
         }
         let mut seen = std::collections::BTreeSet::new();
         let forbidden_writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
