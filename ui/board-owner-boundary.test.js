@@ -814,3 +814,64 @@ test('stopped mouseup propagation cannot orphan a drawing', async () => {
     }
   }
 });
+
+for (const scenario of ['legal', 'rejected', 'drawing', 'touch']) test(`matched release refreshes translated board bounds for ${scenario} endpoint`, async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const accepted = [], rejected = [], drawings = [];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 30));
+  const mouse = (target, type, x, y, buttons) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button: 0, buttons, shiftKey: scenario === 'drawing' });
+    target.dispatchEvent(event);
+  };
+  const touch = (target, type, x, y) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: 7, target }, ending = type === 'touchend';
+    Object.assign(event, { isTrusted: true, touches: ending ? [] : [point],
+      targetTouches: ending ? [] : [point], changedTouches: [point] }); target.dispatchEvent(event);
+  };
+  try {
+    await React.act(async () => root.render(React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white',
+      check: false, mode: 'legal', positionIdentity: scenario, positionRevision: 1,
+      destinations: new Map([['e2', scenario === 'rejected' ? ['e3'] : ['e3', 'e4']]]),
+      drawingEnabled: true, drawnShapes: [], onDrawingChange: event => drawings.push(event),
+      onMove: event => accepted.push(event), onRejectedMove: event => rejected.push(event) })));
+    const surface = document.querySelector('cg-board');
+    let top = 0;
+    surface.getBoundingClientRect = () => ({ x: 0, y: top, left: 0, top, right: 400, bottom: top + 400, width: 400, height: 400 });
+    await React.act(async () => {
+      if (scenario === 'touch') { touch(surface, 'touchstart', 225, 325); touch(surface, 'touchmove', 225, 275); }
+      else { mouse(surface, 'mousedown', 225, 325, 1); mouse(surface, 'mousemove', 225, 275, 1); }
+      await frame(); top = 50;
+      if (scenario === 'touch') touch(surface, 'touchend', 225, 275); else mouse(surface, 'mouseup', 225, 275, 0);
+      await frame();
+    });
+    if (scenario === 'legal' || scenario === 'touch') {
+      assert.deepEqual(accepted, [{ from: 'e2', to: 'e4', positionIdentity: scenario, positionRevision: 1 }]);
+      assert.deepEqual(rejected, []);
+    } else if (scenario === 'rejected') {
+      assert.deepEqual(accepted, [], 'old bounds cannot accept the stale legal move');
+      assert.deepEqual(rejected, [{ from: 'e2', to: 'e4', positionIdentity: 'rejected', positionRevision: 1 }]);
+    } else {
+      assert.equal(drawings.length, 1);
+      assert.equal(drawings[0].shapes[0].orig, 'e2');
+      assert.equal(drawings[0].shapes[0].dest, 'e4', 'drawing uses translated board bounds');
+    }
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
