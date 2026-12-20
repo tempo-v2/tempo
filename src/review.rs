@@ -173,14 +173,17 @@ pub(crate) fn move_full_line_at(
                     match crate::capture_recall_assessment::assess(&tx, attempt, &card, &issued.version, rating, basis)? {
                         crate::capture_recall_assessment::Assessment::Stale => {},
                         crate::capture_recall_assessment::Assessment::Deferred(availability) => {
-                            queue_store::sync_capture_recall(&tx, &availability, true)?;
-                            queue_store::mark_capture_readiness_dirty(&tx)?;
+                            project_capture_assessment(&tx, attempt, &card, || {
+                                queue_store::sync_capture_recall(&tx, &availability, true)
+                            })?;
                             outcome.repeat = RepeatDisposition::Deferred;
                         }
                         crate::capture_recall_assessment::Assessment::Confirmed { generation } => {
-                            queue_store::complete_capture_recall(&tx, &card, generation)?;
+                            project_capture_assessment(&tx, attempt, &card, || {
+                                anyhow::ensure!(queue_store::complete_capture_recall(&tx, &card, generation)?, "Missing recall projection");
+                                Ok(())
+                            })?;
                             (outcome.repeat, outcome.due_day) = record_rating(&tx, &card, attempt, None, rating, now, None)?;
-                            queue_store::mark_capture_readiness_dirty(&tx)?;
                         }
                     }
                 } else {
@@ -214,6 +217,23 @@ pub(crate) fn move_full_line_at(
     let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
     Ok(full_line::MoveReply { view, before_fen })
+}
+
+fn project_capture_assessment(
+    tx: &Transaction<'_>, attempt: i64, card: &str,
+    project: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    tx.execute_batch("SAVEPOINT capture_assessment_projection")?;
+    if project().is_err() {
+        tx.execute_batch("ROLLBACK TO capture_assessment_projection; RELEASE capture_assessment_projection")?;
+        queue_store::fence_capture_projection(tx, card)?;
+        crate::capture_recall::require_intake(tx, attempt, card)?;
+        queue_store::track_capture_intake(tx, attempt)?;
+    } else {
+        tx.execute_batch("RELEASE capture_assessment_projection")?;
+        queue_store::mark_capture_readiness_dirty(tx)?;
+    }
+    Ok(())
 }
 
 fn settle_game_puzzle(

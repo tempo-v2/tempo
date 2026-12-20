@@ -3293,6 +3293,16 @@ pub(crate) fn complete_capture_recall(db: &Connection, card: &str, generation: i
     Ok(changed)
 }
 
+/// Fence an addressed captured target when its disposable projection cannot
+/// be updated. A later intake restores it from authoritative Learning facts.
+pub(crate) fn fence_capture_projection(db: &Connection, card: &str) -> Result<()> {
+    ensure!(db.execute(
+        "UPDATE prepared_queue SET capture_base_enabled=0,schedule_version=schedule_version+1
+         WHERE card_id=?1 AND tactic_source='captured'", [card],
+    )? == 1, "Missing captured Queue address");
+    mark_capture_readiness_dirty(db)
+}
+
 /// Fence a withdrawn publication's unissued recall eligibility. The issued
 /// lease and Learning obligation remain owned by their respective components.
 pub(crate) fn suspend_publication(db: &Connection, card: &str) -> Result<()> {

@@ -83,8 +83,32 @@ fn captured_introduction_requires_spaced_recall_through_both_consumers() -> Resu
             again
         } else { next };
         let Activity::FullLine { puzzle, .. } = next.activity else { anyhow::bail!("recall must use full line") };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        if failure.is_none() && captured_source {
+            db.execute("DELETE FROM queue_capture_recall WHERE card=?1", [&card])?;
+        } else if failure.is_none() {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Update { table_name: "queue_capture_recall_window_state", .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
         for (step, played) in [(0,"h2h4"),(2,"h4h5")] {
             review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step, played:Some(played.into()) }, review::FullLineSurface::Study, now)?;
+        }
+        if failure.is_none() {
+            let changes = db.total_changes();
+            review::move_full_line_at(&mut db, full_line::Move { dataset:dataset.clone(), play:puzzle.play, step:2, played:Some("h4h5".into()) }, review::FullLineSurface::Study, now)?;
+            assert_eq!(db.total_changes(), changes, "accepted recall replay has no effects");
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            for _ in 0..8 {
+                let tx = db.transaction()?;
+                let turn = crate::capture_recall_backfill::turn(&tx)?;
+                for work in turn.covered { queue_store::sync_capture_recall(&tx, &capture_recall::queue_availability(&work), true)?; }
+                for (card, version, generation) in turn.confirmed { queue_store::resume_confirmed_publication(&tx, &card, &version, generation)?; }
+                tx.commit()?;
+            }
+            assert!(db.query_row("SELECT capture_base_enabled FROM prepared_queue WHERE card_id=?1", [&card], |r| r.get::<_,bool>(0))?);
         }
         assert!(capture_recall::get(&db, &card)?.is_none(), "exact successful recall clears obligation");
         assert!(crate::db::prior_review(&db, &card)?.is_some(), "only confirmed recall starts FSRS");

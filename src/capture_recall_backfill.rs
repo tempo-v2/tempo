@@ -116,7 +116,7 @@ pub(crate) fn turn(db: &Connection) -> Result<Turn> {
                 db.execute("DELETE FROM capture_recall_required_intake WHERE attempt=?1 AND card=?2", (attempt, card))?;
                 db.execute("UPDATE capture_recall_publication_intake SET dormant=0 WHERE card=?1 AND dormant=1", [card])?;
             }
-            if version.is_some() && (settled || !crate::catalog::study_available(db, card)?) {
+            if settled || !crate::catalog::study_available(db, card)? {
                 crate::queue_store::finish_capture_intake_tracking(db, *attempt)?;
             }
         }
