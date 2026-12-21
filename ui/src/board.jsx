@@ -1,3 +1,4 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import { BoardGlyphs } from "./move_glyphs.jsx";
 import React, { useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@tempo-v2/core-components";
@@ -208,10 +209,10 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
   // An actual previous move belongs to the opponent when it is now the
   // learner's turn. Presentation orientation never changes that identity.
   const opponentArrow = lastMove && turn === learnerColor && {
-    orig: lastMove[0], dest: lastMove[1], brush: "red",
+    orig: lastMove[0], dest: lastMove[1], brush: arrowBrush.opponent,
   };
   const visibleShapes = opponentArrow && !shapes?.some(shape =>
-    shape.orig === opponentArrow.orig && shape.dest === opponentArrow.dest && shape.brush === "red")
+    shape.orig === opponentArrow.orig && shape.dest === opponentArrow.dest && shape.brush === arrowBrush.opponent)
     ? [opponentArrow, ...(shapes ?? [])] : shapes;
   function cancelPromotion() {
     setPromotion(null);
@@ -258,7 +259,7 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
         {threatNumbers?.length > 0 && <ThreatNumbers numbers={threatNumbers} orientation={displayOrientation} />}
       </> : undefined}
       orientation={displayOrientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={visibleShapes}
-      drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
+      drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? arrowBrush.annotation : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
       drawingWhileLocked={Boolean(onDrawingChange)}
       onDrawingChange={onDrawingChange ? event => {

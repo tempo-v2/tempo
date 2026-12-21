@@ -1,3 +1,4 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import React, { createContext, useContext, useState, useSyncExternalStore } from "react";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 
@@ -112,7 +113,7 @@ export function useThreatOverlay({ fen, turn, scope, active, shortcutScope }) {
   const status = ready ? `${side} threat · ${value.steps.map(step => step.san).join(" → ")}`
     : messages[value.kind];
   const shapes = ready ? value.steps.map(step => ({
-    orig: step.uci.slice(0, 2), dest: step.uci.slice(2, 4), brush: "red",
+    orig: step.uci.slice(0, 2), dest: step.uci.slice(2, 4), brush: arrowBrush.threat,
     modifiers: { lineWidth: threatWidth(step.before, step.after, opponent), hilite: "#f7c873" },
   })) : [];
   const numbers = ready ? shapes.map((shape, index) => ({

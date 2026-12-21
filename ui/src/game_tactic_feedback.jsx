@@ -1,3 +1,4 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import { MoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useState } from "react";
 import { Chess } from "chess.js";
@@ -41,7 +42,7 @@ export function decodeTacticFeedback(value, fen, answer) {
       playedBest: value.game.first_move === value.best,
       differentBest: value.best !== answer,
       glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
-      shapes: value.best === answer ? value.arrows.map(([orig, dest]) => ({ orig, dest, brush: "blue" })) : [] };
+      shapes: value.best === answer ? value.arrows.map(([orig, dest]) => ({ orig, dest, brush: arrowBrush.tacticalTarget })) : [] };
   } catch {
     return null;
   }
