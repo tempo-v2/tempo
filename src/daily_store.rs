@@ -10013,16 +10013,49 @@ mod tests {
         let selected = queue_store::select(&db, now)?.unwrap();
         assert_eq!(selected.kind, "opening");
         let tomorrow = day_at(now + 86_400)?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+            VALUES('unrelated-capture','tactic','Capture control','white',?1,'capture-control',json_array('e2e4'),1)",
+            [chess::fen(&chess::position("")?)])?;
+        crate::capture_recall::restart(&db, "unrelated-capture", 0)?;
+        queue_store::enqueue_capture_recall(&db, "unrelated-capture", now)?;
+        // SQLite prepares tactic-only trigger bodies before testing their
+        // conditions. Permit only the precise Store projection expansion;
+        // poison actual projection mutation to prove the opening hold is independent.
+        db.execute_batch("CREATE TRIGGER forbid_capture_candidate_insert BEFORE INSERT ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Opening hold changed a captured confirmation'); END;
+            CREATE TRIGGER forbid_capture_candidate_update BEFORE UPDATE ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Opening hold changed a captured confirmation'); END;
+            CREATE TRIGGER forbid_capture_candidate_delete BEFORE DELETE ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Opening hold changed a captured confirmation'); END;")?;
         db.flush_prepared_statement_cache();
-        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
-            AuthAction::Read {
-                table_name: "prepared_queue",
-                column_name: "tactic_source",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
+        db.authorizer(Some(|event: AuthContext<'_>| {
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(event) {
+                return if allowed { Authorization::Allow } else {
+                    eprintln!("Unexpected hold projection capability: {event:?}");
+                    Authorization::Deny
+                };
+            }
+            match event.action {
+                AuthAction::Read {
+                    table_name: "prepared_queue",
+                    column_name: "tactic_source",
+                }
+                | AuthAction::Read { table_name: "capture_recall_candidates" | "capture_recall_candidate_input", .. }
+                | AuthAction::Insert { table_name: "capture_recall_candidates" }
+                | AuthAction::Update { table_name: "capture_recall_candidates", .. }
+                | AuthAction::Delete { table_name: "capture_recall_candidates" } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }
         }));
+        assert!(db.prepare("SELECT tactic_source FROM prepared_queue").is_err());
+        assert!(db.prepare("SELECT card_id FROM capture_recall_candidate_input").is_err());
+        assert!(db.prepare("DELETE FROM capture_recall_candidates").is_err());
         assert!(has_unseen_opening_commitment(&db)?);
         queue_store::hold_card(&db, &selected.card, "opening", Some(&tomorrow))?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(db.query_row("SELECT card_id,started_at_completion FROM capture_recall_candidates",
+            [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?)))?, ("unrelated-capture".into(),Some(0)));
+        assert!(crate::capture_recall::waiting(&db, "unrelated-capture")?);
         Ok(())
     }
 
