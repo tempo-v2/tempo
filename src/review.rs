@@ -794,6 +794,9 @@ mod tests {
             use AuthAction::*;
             use Authorization::{Allow, Deny};
 
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(context) {
+                return if allowed { Allow } else { Deny };
+            }
             // Schema maintenance is part of the addressed write capability.
             // Permit only the trigger relations and columns used by issuance.
             if let Some(trigger) = context.accessor.filter(|name| *name != "study_order_entry") {

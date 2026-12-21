@@ -44,6 +44,7 @@ const CAPTURE_RECALL_SCHEMA: i32 = 107;
 pub(crate) const SCHEMA: i32 = 108;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
+const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
 const CAPTURE_RECALL_RESERVATION: &str = include_str!("capture_recall_reservation.sql");
 const CAPTURE_RECALL_BACKFILL: &str = include_str!("capture_recall_backfill.sql");
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
@@ -289,8 +290,21 @@ impl Database {
                     DELETE FROM queue_pending WHERE card_id=new.card_id;
                     DELETE FROM queue_issued WHERE card_id=new.card_id;
                  END;
+                 DROP TRIGGER IF EXISTS main.capture_recall_unhold;
                  DROP VIEW IF EXISTS main.capture_recall_outstanding;
-                 DROP VIEW IF EXISTS main.capture_recall_ready;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_marker_insert;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_marker_update;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_marker_delete;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_pending_insert;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_pending_update;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_pending_delete;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_availability_insert;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_availability_update;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_availability_delete;
+                 DROP VIEW IF EXISTS main.capture_recall_candidate_input;
+                 DROP TABLE IF EXISTS main.capture_recall_candidates;
+                 DROP VIEW IF EXISTS main.capture_recall_start;
+                 DROP VIEW IF EXISTS main.capture_recall_ready_before;
                  DROP VIEW main.capture_recall_waiting;
                  DROP VIEW main.capture_recall_eligible;
                  DROP TABLE main.capture_recall;",
@@ -413,6 +427,12 @@ impl Database {
         };
         if version < CAPTURE_RECALL_SCHEMA { db.execute_batch(&recall_fixture)?; }
         db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        if version >= 67 {
+            db.execute_batch(&CAPTURE_RECALL_CANDIDATES.replace("CREATE TABLE", "CREATE TEMP TABLE")
+                .replace("CREATE INDEX capture_recall_candidate_order", "CREATE INDEX temp.capture_recall_candidate_order")
+                .replace("CREATE VIEW", "CREATE TEMP VIEW")
+                .replace("CREATE TRIGGER", "CREATE TEMP TRIGGER"))?;
+        }
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
              CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
@@ -872,6 +892,7 @@ impl Database {
         if version >= SCHEMA {
             db.execute_batch(CAPTURE_RECALL_READY)?;
             db.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&db)?;
             db.execute_batch(include_str!("learning_settings.sql"))?;
             db.execute_batch(include_str!("learning_assessment_revision.sql"))?;
             db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
@@ -901,6 +922,37 @@ impl Database {
     }
 
     /// The caller holds the same exclusive file lock as the running service.
+    fn install_capture_recall_candidates(db: &Connection) -> Result<()> {
+        // A ready but abandoned confirmation may be offered through ordinary
+        // backlog order. Waiting confirmations must retain a reservation so
+        // the ordinary indexed backlog never scans arbitrarily many of them.
+        // Schema 107 could delete the priority reservation of a recaptured
+        // waiting confirmation when held. Its marker retained the owed work.
+        // Recover exactly those unheld, unreserved waiting identities on the
+        // stopped migration, using the predecessor's ordinary recall basis.
+        db.execute(
+            "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+             SELECT p.card_id,p.kind,p.availability_version,0,0 FROM capture_recall_waiting w
+             JOIN prepared_queue p ON p.card_id=w.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+               AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
+               AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
+             ORDER BY p.card_id", [],
+        )?;
+        let orphaned_waiting: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capture_recall_waiting w
+             JOIN prepared_queue p ON p.card_id=w.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+             AND (p.reserved=0 OR NOT (
+                 EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
+                 OR EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version))))",
+            [], |row| row.get(0),
+        )?;
+        ensure!(!orphaned_waiting, "Retained waiting capture confirmation lacks its reservation");
+        db.execute_batch(CAPTURE_RECALL_CANDIDATES)?;
+        Ok(())
+    }
+
     pub fn migrate_games(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
@@ -917,6 +969,7 @@ impl Database {
         if previous == CAPTURE_RECALL_SCHEMA {
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -929,6 +982,7 @@ impl Database {
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -942,6 +996,7 @@ impl Database {
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -956,6 +1011,7 @@ impl Database {
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -980,6 +1036,7 @@ impl Database {
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -1028,6 +1085,7 @@ impl Database {
         tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -2196,7 +2254,8 @@ mod tests {
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
         db.execute_batch(
-            "DROP VIEW temp.capture_recall_ready;
+            "DROP VIEW temp.capture_recall_start;
+             DROP VIEW temp.capture_recall_ready_before;
              DROP VIEW temp.capture_recall_waiting;
              DROP VIEW temp.capture_recall_eligible;
              DROP TABLE temp.capture_recall;"

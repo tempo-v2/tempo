@@ -93,6 +93,7 @@ case "${1:-develop}" in
     check_boundary opening_replacement::tests::conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary capture_recall::tests::captured_confirmation_requires_three_other_cards_and_preserves_prior_learning
+    check_boundary capture_recall::tests::migration_restores_retained_waiting_capture_reservation
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
     check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix
@@ -230,6 +231,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::schema_69_game_puzzle_recency_filters_study_and_the_game_backlog
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
+    check_boundary queue_store::tests::captured_recall_selection_bounds_withdrawn_held_and_waiting_backlogs
     check_boundary queue_store::tests::restart_refresh_changes_only_the_order_and_preserves_issued_work
     check_boundary preview_tests::startup_refresh_preserves_active_study_and_answer_replay
     check_boundary db::interactive::opening_authoring::tests::catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work

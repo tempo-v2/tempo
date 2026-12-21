@@ -316,6 +316,11 @@ pub(crate) fn complete_capture_recall(db: &Connection, card: &str) -> Result<()>
 /// A hold or independently accepted first grade supersedes an unissued introduction.
 pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result<()> {
     db.execute(
+        "UPDATE queue_pending SET available_after=0 WHERE card_id=?1 AND available_after<?2
+         AND EXISTS(SELECT 1 FROM capture_recall_start WHERE card_id=?1)",
+        (card, GAME_PUZZLE_MISS_PRIORITY),
+    )?;
+    db.execute(
         "DELETE FROM queue_pending WHERE card_id=?1 AND available_after<?2",
         (card, GAME_PUZZLE_MISS_PRIORITY),
     )?;
@@ -962,13 +967,20 @@ pub(crate) fn select_tactic(
                SELECT card_id,available_after,accepted_at,obligation
                FROM queue_pending INDEXED BY queue_pending_order WHERE available_after<?1
                ORDER BY available_after,accepted_at,card_id LIMIT 1
+             ), reviewed AS MATERIALIZED (
+               SELECT card_id FROM capture_recall_candidates INDEXED BY capture_recall_candidate_order
+               WHERE started_at_completion IS NULL ORDER BY card_id LIMIT 1
+             ), mature AS MATERIALIZED (
+               SELECT card_id FROM capture_recall_candidates INDEXED BY capture_recall_candidate_order
+               WHERE started_at_completion IS NOT NULL AND started_at_completion<(
+                 SELECT before_completion FROM capture_recall_ready_before)
+                 AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w
+                                WHERE w.card_id=capture_recall_candidates.card_id)
+               ORDER BY started_at_completion,card_id LIMIT 1
              ), recall AS MATERIALIZED (
                SELECT q.card_id,q.available_after,q.accepted_at,q.obligation
-               FROM capture_recall_ready r
-               CROSS JOIN queue_pending q ON q.card_id=r.card_id
-               CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-               WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
-               ORDER BY r.started_at_completion,r.card_id LIMIT 1
+               FROM queue_pending q WHERE q.card_id=coalesce(
+                 (SELECT card_id FROM reviewed),(SELECT card_id FROM mature))
              ), candidates AS (
                SELECT * FROM head UNION ALL SELECT * FROM recall
              )
@@ -1704,6 +1716,9 @@ mod tests {
         if !matches!(event.database_name, None | Some("main")) {
             return false;
         }
+        if let Some(allowed) = crate::capture_recall::candidate_projection_access(event) {
+            return matches!(operation, QueueOperation::Address) && allowed;
+        }
         // Both operations use Queue's projections and addressed Catalog
         // identities. Opening day preparation also reads bounded authored routes,
         // Learning availability and published rank state. SQLite checks foreign
@@ -1948,6 +1963,11 @@ mod tests {
     fn tactic_selection_access(context: AuthContext<'_>) -> Authorization {
         use AuthAction::{Delete, Function, Insert, Read, Recursive, Select, Update};
 
+        if let Some(allowed) = crate::capture_recall::candidate_projection_access(context) {
+            return if allowed && matches!(context.database_name, None | Some("main")) {
+                Authorization::Allow
+            } else { Authorization::Deny };
+        }
         // The query reads Queue-owned projections, plus Catalog identity and
         // kind for the addressed slot and SQLite foreign-key checks.
         let allowed = match context.action {
@@ -1957,10 +1977,11 @@ mod tests {
             } => {
                 let columns: &[&str] = match table_name {
                     "cards" => &["id", "kind"],
-                    "capture_recall" if matches!(context.accessor, Some("capture_recall_ready" | "capture_recall_waiting")) => &["card_id", "after_completion"],
+                    "capture_recall" if context.accessor == Some("capture_recall_waiting") => &["card_id", "after_completion"],
                     "capture_recall_waiting" => &["card_id"],
-                    "capture_recall_ready" => &["card_id", "started_at_completion"],
-                    "study_recent_completion" if matches!(context.accessor, Some("capture_recall_ready" | "capture_recall_waiting")) => &["card", "completed"],
+                    "capture_recall_candidates" => &["card_id", "started_at_completion"],
+                    "capture_recall_ready_before" => &["before_completion"],
+                    "study_recent_completion" if context.accessor == Some("capture_recall_waiting") => &["card", "completed"],
                     "daily_clock" => &["current_day", "due_generation"],
                     "daily_day" => &[
                         "commitments",
@@ -2029,7 +2050,7 @@ mod tests {
             | Select
             | Recursive
             | Function {
-                function_name: "date" | "count",
+                function_name: "date" | "count" | "coalesce",
             } => true,
             _ => false,
         };
@@ -2154,6 +2175,121 @@ mod tests {
         eprintln!(
             "Tactic selector VM steps, capture and game: {small:?} before growth, {large:?} after growth"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn captured_recall_selection_bounds_withdrawn_held_and_waiting_backlogs() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+        let (_directory, mut db, now) = fixture()?;
+        tactic(&db, "zz", None)?;
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id='zz'", [])?;
+        crate::capture_recall::admit_reviewed(&db, "zz")?;
+        enqueue_capture_recall(&db, "zz", now)?;
+        tactic(&db, "a-withdrawn", None)?;
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id='a-withdrawn'", [])?;
+        crate::capture_recall::admit_reviewed(&db, "a-withdrawn")?;
+        enqueue_capture_recall(&db, "a-withdrawn", now)?;
+        db.execute("UPDATE cards SET retired=1 WHERE id='a-withdrawn'", [])?;
+        prepare(&mut db, now)?;
+        let measure = |db: &mut Connection, expected: &str| -> Result<usize> {
+            let tx = db.transaction()?;
+            tx.flush_prepared_statement_cache();
+            tx.authorizer(Some(tactic_selection_access));
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            tx.progress_handler(1, Some(move || { count.fetch_add(1, Relaxed); false }));
+            let selected = select_tactic(&tx, now, TacticSource::Captured);
+            tx.progress_handler(0, None::<fn() -> bool>);
+            tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            assert_eq!(selected?.expect("ready confirmation").card, expected);
+            let steps = steps.load(Relaxed);
+            tx.rollback()?;
+            Ok(steps)
+        };
+        let small = measure(&mut db, "zz")?;
+        db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+            INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured,retired)
+            SELECT printf('b-retained-%05d',i),'tactic','unused','white','unused','unused','[]',1,(i%2=0) FROM n;
+            INSERT INTO capture_recall(card_id) SELECT id FROM cards WHERE id LIKE 'b-retained-%';
+            INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+                SELECT card_id,kind,availability_version,0,0 FROM prepared_queue
+                WHERE card_id LIKE 'b-retained-%' AND active=1;
+            INSERT INTO study_card_holds SELECT card_id,NULL FROM prepared_queue
+                WHERE card_id LIKE 'b-retained-%' AND active=1;")?;
+        let large = measure(&mut db, "zz")?;
+        assert!(large <= small + 32, "inactive/held recalls increased selector VM work from {small} to {large}");
+
+        // Controlled negative: the old ready-view-first join performs a
+        // linear scan of retained ready markers before applying availability.
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = steps.clone();
+        db.progress_handler(1, Some(move || { count.fetch_add(1, Relaxed); false }));
+        let old: String = db.query_row(
+            "SELECT q.card_id FROM capture_recall r INDEXED BY capture_recall_spacing
+             CROSS JOIN queue_pending q ON q.card_id=r.card_id
+             CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+             WHERE (r.after_completion IS NULL OR r.after_completion<(
+                SELECT before_completion FROM capture_recall_ready_before))
+               AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=r.card_id)
+               AND p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+             ORDER BY r.after_completion,r.card_id LIMIT 1", [], |row| row.get(0),
+        )?;
+        db.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(old, "zz");
+        let old_steps = steps.load(Relaxed);
+        assert!(old_steps > large + 10_000, "old unbounded scan took {old_steps} steps");
+        // Relevant changes: restore the withdrawn card and release a held
+        // card. They regain their exact ordered reservation immediately.
+        db.execute("UPDATE cards SET retired=0 WHERE id='a-withdrawn'", [])?;
+        measure(&mut db, "a-withdrawn")?;
+        db.execute("UPDATE cards SET retired=1 WHERE id='a-withdrawn'", [])?;
+        db.execute("DELETE FROM study_card_holds WHERE card='b-retained-00001'", [])?;
+        measure(&mut db, "b-retained-00001")?;
+        // A waiting marker remains reserved but cannot be selected until
+        // Learning's bounded readiness facts admit it.
+        crate::capture_recall::restart(&db, "b-retained-00001", 12)?;
+        // Exercise the same one-shot PGN priority command and hold command as
+        // production. Cancel the introduction priority, not the owed recall.
+        let next_day = crate::learning::next_study_day(now)?.1;
+        let tx = db.transaction()?;
+        prepend_capture(&tx, "b-retained-00001", now)?;
+        assert!(tx.query_row("SELECT available_after<?1 FROM queue_pending WHERE card_id='b-retained-00001'",
+            [GAME_PUZZLE_MISS_PRIORITY], |row| row.get::<_,bool>(0))?);
+        hold_card(&tx, "b-retained-00001", "tactic", Some(&next_day))?;
+        assert_eq!(tx.query_row("SELECT available_after FROM queue_pending WHERE card_id='b-retained-00001'",
+            [], |row| row.get::<_,i64>(0))?, 0);
+        tx.commit()?;
+        release_tactic_holds(&db, &next_day)?;
+        assert!(crate::capture_recall::waiting(&db, "b-retained-00001")?);
+        measure(&mut db, "zz")?;
+        // A previously held marker can also lack its pending row. On release,
+        // restore its addressed waiting reservation without making it ready.
+        db.execute("DELETE FROM queue_pending WHERE card_id='b-retained-00003'", [])?;
+        crate::capture_recall::restart(&db, "b-retained-00003", 15)?;
+        db.execute("DELETE FROM study_card_holds WHERE card='b-retained-00003'", [])?;
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_candidates WHERE card_id='b-retained-00003')",
+            [], |row| row.get::<_,bool>(0))?);
+        // Exactly three older-sorted candidates can be excluded by Learning's
+        // own-card check even after entering the mature range.
+        for (card, sequence) in [("a-own-1",13),("a-own-2",14),("a-own-3",15)] {
+            tactic(&db, card, None)?;
+            db.execute("UPDATE cards SET tactic_captured=1 WHERE id=?1", [card])?;
+            crate::capture_recall::restart(&db, card, 12)?;
+            enqueue_capture_recall(&db, card, now)?;
+            db.execute("INSERT INTO study_recent_completion VALUES(?1,?2)", (card, sequence))?;
+        }
+        // NULL-start reviewed confirmation still precedes the mature sequence.
+        measure(&mut db, "zz")?;
+        crate::capture_recall::restart(&db, "zz", 15)?;
+        let mature = measure(&mut db, "b-retained-00001")?;
+        // Turn the held backlog into active waiting confirmations. The mature
+        // range must seek to its bound rather than visit these pending rows.
+        db.execute("UPDATE capture_recall SET after_completion=15 WHERE card_id LIKE 'b-retained-%' AND card_id<>'b-retained-00001'", [])?;
+        db.execute("DELETE FROM study_card_holds WHERE card LIKE 'b-retained-%'", [])?;
+        let many_waiting = measure(&mut db, "b-retained-00001")?;
+        assert!(many_waiting <= mature + 32, "waiting backlog increased VM work from {mature} to {many_waiting}");
+        eprintln!("Captured recall VM steps {small} before, {large} after growth, {old_steps} old path");
         Ok(())
     }
 

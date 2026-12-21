@@ -27,9 +27,23 @@ It never receives card kind, source, queue origin or exercise metadata.
 The first reviewed pack card uses that same scheduler; there is no random
 first interval. Capture confirmation and addressed opening miss/Again work
 remain separate practice obligations, not additional interval algorithms.
-Queue consumes the Learning-owned confirmation availability views (ready card
-identity and its accepted start sequence, or waiting card identity), not the
-confirmation table or a duplicate three-completion readiness calculation.
+Queue consumes Learning-owned confirmation start identities, an authoritative
+ready-before range, and addressed waiting facts. Store maintains an indexed
+projection of outstanding confirmations with current active, unheld, matching
+Queue reservations. Marker, reservation and availability changes refresh only
+the addressed row, while inactive and held confirmation markers remain intact.
+Captured selection probes the NULL start and mature sequence ranges by index;
+only the latest three distinct completion identities can fail the addressed
+waiting check inside the mature range. Therefore at most four mature candidate
+checks are needed, irrespective of retained inactive, held or waiting work.
+No Queue consumer reads the private confirmation table or reconstructs the
+three-completion rule. Ordinary unreserved capture backlog entries cannot be
+waiting confirmations. Holding a pending PGN-priority confirmation removes its
+priority while retaining the owed reservation; release restores a missing
+waiting reservation from an older held record. During stopped migration, any
+active unheld waiting marker left without pending or issued work by the older
+hold path receives its addressed ordinary recall reservation. Conflicting
+reservation versions fail atomically rather than admitting invalid work.
 The guarded tactic selector denies direct reads of the capture confirmation
 table and spacing clock. The Due/Order worker consumes the capture confirmation
 table only through the published waiting view. Opening retry preparation still

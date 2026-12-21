@@ -3675,6 +3675,31 @@ mod tests {
         if !matches!(event.database_name, None | Some("main")) {
             return false;
         }
+        // Day expiry owns addressed hold release and its exact Store
+        // projection/reservation triggers. No other lane gains these writes.
+        if lane == Lane::Day && writer {
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(event) {
+                return allowed;
+            }
+            if matches!(event.action,
+                AuthAction::Read { table_name: "prepared_queue", column_name: "tactic_hold_until" }
+                | AuthAction::Update { table_name: "prepared_queue", column_name: "tactic_hold_until" }
+                | AuthAction::Update { table_name: "daily_clock", column_name: "personal_tactics" }) {
+                return true;
+            }
+            if event.accessor == Some("capture_recall_waiting") {
+                return matches!(event.action,
+                    AuthAction::Select
+                    | AuthAction::Function { function_name: "count" }
+                    | AuthAction::Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }
+                    | AuthAction::Read { table_name: "study_recent_completion", column_name: "card" | "completed" });
+            }
+            if event.accessor == Some("queue_pending_reserve") {
+                return matches!(event.action,
+                    AuthAction::Read { table_name: "queue_pending" | "prepared_queue", column_name: "card_id" }
+                    | AuthAction::Update { table_name: "prepared_queue", column_name: "reserved" });
+            }
+        }
         if lane == Lane::Rebuild {
             // The manual rebuild combines the existing authored opening input
             // with the prepared-order operations and never changes allowance.

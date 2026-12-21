@@ -395,6 +395,9 @@ mod tests {
     fn catalog_restore_guard(context: AuthContext<'_>) -> Authorization {
         use AuthAction::{Delete, Function, Insert, Read, Select, Transaction, Update};
 
+        if let Some(allowed) = crate::capture_recall::candidate_projection_access(context) {
+            return if allowed { Authorization::Allow } else { Authorization::Deny };
+        }
         let permitted = match context.accessor {
             None => match context.action {
                 Select

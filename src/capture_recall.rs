@@ -68,6 +68,63 @@ pub(crate) fn readiness_changed(
     Ok(false)
 }
 
+/// The exact Store projection capability used by consumer SQL guards.
+/// Direct reads/writes have no matching accessor, and remain denied.
+#[cfg(test)]
+pub(crate) fn candidate_projection_access(context: rusqlite::hooks::AuthContext<'_>) -> Option<bool> {
+    use rusqlite::hooks::AuthAction::{Delete, Insert, Read, Select};
+    let accessor = context.accessor?;
+    let allowed = match accessor {
+        "capture_recall_unhold" => matches!(context.action,
+            Select
+                | Read { table_name: "prepared_queue", column_name: "card_id" | "kind" | "availability_version" | "active" | "tactic_source" | "tactic_hold_until" }
+                | Read { table_name: "capture_recall_waiting", column_name: "card_id" }
+                | Read { table_name: "queue_issued", column_name: "card_id" }
+                | Insert { table_name: "queue_pending" }),
+        "capture_recall_start" => matches!(context.action,
+            Select | Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }),
+        "capture_recall_ready_before" => matches!(context.action,
+            Select | Read { table_name: "study_recent_completion", column_name: "completed" }),
+        "capture_recall_candidate_input" => matches!(context.action,
+            Select
+                | Read { table_name: "capture_recall_start", column_name: "card_id" | "started_at_completion" }
+                | Read { table_name: "queue_pending", column_name: "card_id" | "availability" }
+                | Read { table_name: "prepared_queue", column_name: "card_id" | "availability_version" | "active" | "tactic_source" | "tactic_hold_until" }),
+        "capture_candidate_marker_insert" | "capture_candidate_marker_update" => matches!(context.action,
+            Select
+                | Read { table_name: "capture_recall", column_name: "card_id" }
+                | Read { table_name: "capture_recall_candidate_input", column_name: "card_id" | "started_at_completion" }
+                | Read { table_name: "capture_recall_candidates", column_name: "card_id" }
+                | Insert { table_name: "capture_recall_candidates" }
+                | Delete { table_name: "capture_recall_candidates" }),
+        "capture_candidate_pending_insert" | "capture_candidate_pending_update" => matches!(context.action,
+            Select
+                | Read { table_name: "queue_pending", column_name: "card_id" }
+                | Read { table_name: "capture_recall_candidate_input", column_name: "card_id" | "started_at_completion" }
+                | Read { table_name: "capture_recall_candidates", column_name: "card_id" }
+                | Insert { table_name: "capture_recall_candidates" }
+                | Delete { table_name: "capture_recall_candidates" }),
+        "capture_candidate_availability_insert" | "capture_candidate_availability_update" => matches!(context.action,
+            Select
+                | Read { table_name: "prepared_queue", column_name: "card_id" }
+                | Read { table_name: "capture_recall_candidate_input", column_name: "card_id" | "started_at_completion" }
+                | Read { table_name: "capture_recall_candidates", column_name: "card_id" }
+                | Insert { table_name: "capture_recall_candidates" }
+                | Delete { table_name: "capture_recall_candidates" }),
+        "capture_candidate_marker_delete" => matches!(context.action,
+            Read { table_name: "capture_recall" | "capture_recall_candidates", column_name: "card_id" }
+                | Delete { table_name: "capture_recall_candidates" }),
+        "capture_candidate_pending_delete" => matches!(context.action,
+            Read { table_name: "queue_pending" | "capture_recall_candidates", column_name: "card_id" }
+                | Delete { table_name: "capture_recall_candidates" }),
+        "capture_candidate_availability_delete" => matches!(context.action,
+            Read { table_name: "prepared_queue" | "capture_recall_candidates", column_name: "card_id" }
+                | Delete { table_name: "capture_recall_candidates" }),
+        _ => return None,
+    };
+    Some(allowed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +137,36 @@ mod tests {
              VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),1)",
             (card, fen),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn migration_restores_retained_waiting_capture_reservation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("orphaned-confirmation.sqlite3");
+        let db = Database::predecessor(&path, 107)?;
+        capture(&db, "waiting")?;
+        restart(&db, "waiting", 12)?;
+        // Reproduce a schema107 waiting capture whose one-shot priority was
+        // cancelled by a hold before it was released.
+        queue_store::enqueue_capture_recall(&db, "waiting", 10)?;
+        db.execute("UPDATE queue_pending SET available_after=-2000000 WHERE card_id='waiting'", [])?;
+        db.execute("INSERT INTO study_card_holds VALUES('waiting','2026-12-20')", [])?;
+        db.execute("DELETE FROM queue_pending WHERE card_id='waiting'", [])?;
+        queue_store::release_tactic_holds(&db, "2026-12-21")?;
+        assert!(waiting(&db, "waiting")?);
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id='waiting')", [], |row| row.get::<_,bool>(0))?);
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert!(waiting(&db, "waiting")?);
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_candidates WHERE card_id='waiting' AND started_at_completion=12)",
+            [], |row| row.get::<_,bool>(0))?);
+        assert_eq!(db.query_row(
+            "SELECT q.available_after,q.accepted_at,q.obligation,p.reserved,q.availability=p.availability_version
+             FROM queue_pending q JOIN prepared_queue p USING(card_id) WHERE q.card_id='waiting'",
+            [], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,Option<i64>>(2)?,row.get::<_,bool>(3)?,row.get::<_,bool>(4)?)),
+        )?, (0,0,None,true,true));
         Ok(())
     }
 
