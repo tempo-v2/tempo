@@ -34,6 +34,9 @@ The guarded tactic selector denies direct reads of the capture confirmation
 table and spacing clock. The Due/Order worker consumes the capture confirmation
 table only through the published waiting view. Opening retry preparation still
 uses the shared, bounded completion facts through its owned interface.
+Queue reservation restoration uses only Learning’s published outstanding
+confirmation identity; Catalog cannot query that view or confirmation storage
+directly. The exact Store trigger can re-reserve a reactivated capture.
 
 Changing retention is an explicit admin command, not a Study query. The
 writer checks the dataset and settings revision, returning HTTP 409 on a

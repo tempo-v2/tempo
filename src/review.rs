@@ -798,6 +798,13 @@ mod tests {
             // Permit only the trigger relations and columns used by issuance.
             if let Some(trigger) = context.accessor.filter(|name| *name != "study_order_entry") {
                 let allowed = match trigger {
+                    "capture_recall_waiting" => matches!(
+                        context.action,
+                        Select
+                            | Function { function_name: "count" }
+                            | Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }
+                            | Read { table_name: "study_recent_completion", column_name: "card" | "completed" }
+                    ),
                     "queue_issued_release" | "queue_issued_reserve" | "queue_pending_release" => {
                         match context.action {
                             Read {
@@ -923,6 +930,7 @@ mod tests {
                             | "mix_balance"
                     ),
                     "daily_clock" => column_name == "due_generation",
+                    "capture_recall_waiting" => column_name == "card_id" && context.accessor.is_none(),
                     "prepared_queue" => matches!(
                         column_name,
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
@@ -981,6 +989,9 @@ mod tests {
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
             "SELECT max(after_completion) FROM main.opening_route_miss",
+            "SELECT max(after_completion) FROM main.capture_recall",
+            "SELECT max(completed) FROM main.study_recent_completion",
+            "SELECT card_id FROM main.capture_recall_waiting LIMIT 1",
         ] {
             db.execute_batch(&format!(
                 "CREATE TEMP VIEW study_order_entry AS
