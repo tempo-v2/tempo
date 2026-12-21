@@ -293,7 +293,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.equal(board().getAttribute("aria-disabled"), "false", "local exploration stays available");
           assert.deepEqual(drafts, []);
         } else if (deleteLine) {
-          await act(async () => click("Delete moves from Disclosed saved example…"));
+          await act(async () => click("Delete from a move onward in Disclosed saved example…"));
           const preview = () => document.querySelector('[aria-label="Delete moves from repertoire"]');
           const choose = async () => act(async () => {
             const move = [...preview().querySelectorAll("button")].find(button => button.textContent === "2. Nf3");
@@ -306,7 +306,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.deepEqual(editCommands, []);
           await act(async () => click("Cancel"));
           assert.equal(preview(), null);
-          await act(async () => click("Delete moves from Disclosed saved example…"));
+          await act(async () => click("Delete from a move onward in Disclosed saved example…"));
           await choose();
           await act(async () => click("Confirm deletion"));
           await waitForBook(2);
@@ -317,8 +317,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.deepEqual(requests, ["/api/context", "/api/openings/browse", "/api/openings/edit", "/api/openings/browse"]);
         } else if (deleteAnalysis) {
           await act(async () => click("Edit repertoire at this position"));
-          assert.ok(button("Delete moves from Disclosed saved example…"), "analysis keeps the disclosed saved-line action");
-          await act(async () => click("Delete moves from Disclosed saved example…"));
+          assert.ok(button("Delete from a move onward in Disclosed saved example…"), "analysis keeps the disclosed saved-line action");
+          await act(async () => click("Delete from a move onward in Disclosed saved example…"));
           assert.ok(document.querySelector('[aria-label="Delete moves from repertoire"]'));
           await act(async () => click("Cancel"));
           assert.deepEqual(editCommands, []);
