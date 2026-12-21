@@ -2398,10 +2398,13 @@ mod tests {
         }
         save(12, 9, Some(&root))?;
 
+        // These learned replies are contextual recall, with real future
+        // schedules under either the predecessor or current retention target.
+        let due = crate::learning::due_at(5.0, now, crate::learning_store::retention(db)?)?;
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards
              WHERE json_extract(answers,'$[0]') IN ('e7e5','b8c6','f8c5')",
-            (now - 86400, now + 86400),
+            (now, due),
         )?;
         db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
         while !queue_store::seed_batch(db)? {}
@@ -2649,9 +2652,14 @@ mod tests {
                  VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
                 [&valid_fen],
             )?;
+            // Both targets must remain genuinely due under the predecessor
+            // schedule and the migrated 97% policy, independently of witness hydration.
+            let last = now - 7 * 86_400;
+            let due = crate::learning::due_at(5.0, last, crate::learning_store::retention(&db)?)?;
+            assert!(due < now);
             db.execute(
-                "INSERT INTO learning SELECT id,5,3,?1,?1 FROM active_cards",
-                [now - 86400],
+                "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards",
+                (last, due),
             )?;
             db.execute("UPDATE queue_state SET last_kind='tactic' WHERE singleton=1", [])?;
             test_day(&mut db)?;
@@ -2686,7 +2694,9 @@ mod tests {
                 next_at(&mut db, Next { after: None, dataset: None }, now),
                 Err(error) if error.is::<Preparing>(),
             ));
-            daily_store::order::prepare_test(&mut db, now)?;
+            // The migration dirties due membership as well as order. Let the
+            // ordinary worker rebuild both before checking witness isolation.
+            daily_store::prepare_test_day(&mut db, now)?;
             let tactic = next_at(&mut db, Next { after: None, dataset: None }, now)?.unwrap();
             assert_eq!(tactic.kind, "tactic");
             answer(
@@ -2829,7 +2839,8 @@ mod tests {
                     old_order.0,
                     old_order.1,
                     None,
-                    old_order.3 + 1,
+                    // The old witness fence and the schema-108 schedule fence each advance revision.
+                    old_order.3 + 2,
                     old_order.4,
                     old_order.5,
                     old_order.6,
@@ -3243,6 +3254,7 @@ mod tests {
             )?)
         };
         let retained_order = old_order(&db)?;
+        let accepted_memory = db::learning_snapshot(&db, &card)?.expect("accepted Learning");
         assert_eq!(retained_order.1, Some(retained_order.3));
         assert_eq!(retained_order.2, Some(retained_order.3));
         db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
@@ -3251,13 +3263,16 @@ mod tests {
         let mut db = db::Database::init(&path)?;
         assert_eq!(
             old_order(&db)?,
-            (retained_order.0, None, None, retained_order.3 + 1)
+            // Historical grouping fence plus schema-108 retention schedule fence.
+            (retained_order.0, None, None, retained_order.3 + 2)
         );
         assert!(
             daily_store::order::head(&db, &day)
                 .unwrap_err()
                 .is::<daily_store::Preparing>()
         );
+        assert_eq!(db::learning_snapshot(&db, &card)?,
+            Some(accepted_memory.with_retention(crate::learning_store::retention(&db)?)?));
         let before = db.total_changes();
         assert_eq!(
             opening_command_at(&mut db, serde_json::from_value(answer)?, now)?,
@@ -3343,13 +3358,31 @@ mod tests {
             )?, 1);
         }
         let now = Utc::now().timestamp();
-        db.execute(
-            "INSERT INTO learning SELECT id,5,3,?1,
-            CASE WHEN id=?5 OR json_extract(answers,'$[0]')='f3g5' THEN ?2 ELSE ?3 END
-            FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
-              AND (NOT ?4 OR json_extract(answers,'$[0]')<>'d2d4')",
-            (now - 172800, now - 86400, now + 86400, chain, &c3),
-        )?;
+        // The retained schema-73 fixture needs genuine due and future FSRS
+        // memory because the migration recalculates due dates from last_at.
+        // Preserve the other fixtures' exact staged membership arrangement.
+        if fixture == ItalianFixture::Schema73 {
+            let old_target = crate::learning_store::retention(&db)?;
+            let due_last = now - 7 * 86_400;
+            let due = crate::learning::due_at(5.0, due_last, old_target)?;
+            let future = crate::learning::due_at(5.0, now, old_target)?;
+            db.execute(
+                "INSERT INTO learning SELECT id,5,3,
+                CASE WHEN id=?6 OR json_extract(answers,'$[0]')='f3g5' THEN ?1 ELSE ?2 END,
+                CASE WHEN id=?6 OR json_extract(answers,'$[0]')='f3g5' THEN ?3 ELSE ?4 END
+                FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
+                  AND (NOT ?5 OR json_extract(answers,'$[0]')<>'d2d4')",
+                (due_last, now, due, future, chain, &c3),
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO learning SELECT id,5,3,?1,
+                CASE WHEN id=?5 OR json_extract(answers,'$[0]')='f3g5' THEN ?2 ELSE ?3 END
+                FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
+                  AND (NOT ?4 OR json_extract(answers,'$[0]')<>'d2d4')",
+                (now - 172800, now - 86400, now + 86400, chain, &c3),
+            )?;
+        }
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
         if fixture == ItalianFixture::PendingTail {

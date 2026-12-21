@@ -2048,6 +2048,13 @@ mod tests {
         catalog::publish_game_puzzle_day(&tx, &card, game_day.pred_opt())?;
         tx.commit()?;
         add_tactic(&db, "ordinary", now - 200)?;
+        // The ordinary control must stay due after retention migration, so
+        // its retained Learning state must imply the date instead of using
+        // the helper's sixty-second artificial interval.
+        let last = now - 2 * 86_400;
+        let due = learning::due_at(1.0, last, crate::learning_store::retention(&db)?)?;
+        assert!(due < now);
+        db.execute("UPDATE learning SET last_at=?1,due_at=?2 WHERE card_id='ordinary'", (last,due))?;
 
         let target = metadata(&db, &card)?.unwrap().target;
         study_marks::mark(&db, &target.card, &target.version)?;
