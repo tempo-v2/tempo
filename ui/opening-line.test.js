@@ -949,7 +949,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await render(false);
       assert.equal(document.querySelector(".ui-toast-message"), null, "the modal holds the page toast");
       await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
-      assert.equal(document.querySelectorAll(".cg-shapes line").length, 2,
+      assert.equal(document.querySelectorAll(".cg-shapes g path[filter]").length, 2,
         "both the repertoire move and the game departure appear on the board");
       await render(true);
       deferFeedback = true;
@@ -965,7 +965,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
       assert.equal(document.querySelector('[alt="Only move"]'), null);
       assert.equal(document.querySelector('p.feedback'), null);
-      assert.equal(document.querySelectorAll(".cg-shapes line").length, 1, "the stale departure arrow is cleared");
+      assert.equal(document.querySelectorAll(".cg-shapes g path[filter]").length, 1, "the stale departure arrow is cleared");
       assert.equal(signals.length, 2, "the invalidated card does not start replacement reads");
     } finally {
       deferred.resolve();

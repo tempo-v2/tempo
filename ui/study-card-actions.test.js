@@ -929,7 +929,7 @@ test("marked notes draw and save by position with exact recovery and revision co
   });
   const boardShapes = async () => {
     await new Promise(resolve => requestAnimationFrame(resolve));
-    return [...document.querySelectorAll(".cg-shapes > g circle, .cg-shapes > g line")].map(shape => shape.localName);
+    return [...document.querySelectorAll(".cg-shapes > g circle, .cg-shapes > g path[filter]")].map(shape => shape.localName);
   };
   try {
     await act(async () => { root.render(createElement(module.exports.MarkedCards, { dataset: "test-dataset" })); });
@@ -969,7 +969,7 @@ test("marked notes draw and save by position with exact recovery and revision co
     await click("Marked puzzle");
     assert.deepEqual(await boardShapes(), ["circle"]);
     await click("Next position");
-    assert.deepEqual(await boardShapes(), ["line"]);
+    assert.deepEqual(await boardShapes(), ["path"]);
     await draw("e4", "a3");
     await click("Save notes");
     assert.equal(submissions[3].action.revision, 2);
