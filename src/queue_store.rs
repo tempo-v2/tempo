@@ -24,6 +24,15 @@ pub(crate) fn invalidate_saved_order(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Rescheduling changes due membership, without advancing the frozen new-card
+/// admission basis or touching issued work. Old staged due plans are fenced.
+pub(crate) fn review_schedule_changed(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM review_schedule_rebase", [])?;
+    db.execute("INSERT INTO review_schedule_rebase SELECT current_day,sequence FROM daily_clock WHERE current_day IS NOT NULL", [])?;
+    crate::daily_store::opening_catalog_changed(db)?;
+    invalidate_saved_order(db)
+}
+
 #[cfg(test)]
 mod settings_tests {
     use super::*;

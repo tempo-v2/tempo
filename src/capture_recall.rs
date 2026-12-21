@@ -94,6 +94,7 @@ mod tests {
         drop(db);
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
+        let saved = Some(saved.unwrap().with_retention(crate::learning_store::retention(&db)?)?);
         assert_eq!(saved, crate::db::learning_snapshot(&db, "retained")?);
         db.execute("UPDATE cards SET retired=1 WHERE id='retained'", [])?;
         db.execute("UPDATE cards SET retired=0 WHERE id='retained'", [])?;

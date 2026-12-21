@@ -30,6 +30,9 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary learning::tests::high_retention_uses_one_day_floor_and_shorter_intervals
+    check_boundary learning_store::tests::settings_change_reschedules_both_sources_and_real_next_uses_new_due_basis
+    check_boundary learning_store::tests::schema_107_reschedules_existing_memory_without_changing_last_review
     check_boundary db::tests::spar_schema_104_preserves_retained_learning_receipts_and_games
     check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
     check_boundary spar::tests::repertoire_prefix_save_rechecks_current_disclosure_and_membership

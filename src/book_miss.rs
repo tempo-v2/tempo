@@ -1339,7 +1339,7 @@ mod tests {
             None,
         )?;
         for card in &cards {
-            crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 60, None)?;
+            crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 60)?;
         }
         db.execute("UPDATE learning SET due_at=?1", [now + 864000])?;
         let before = serde_json::to_value(crate::opening_learning_store::memory(&db, &cards[0])?)?;
@@ -1394,7 +1394,7 @@ mod tests {
             let now = Utc::now().timestamp();
             let cards = study_fixture(&mut db, now, 0)?;
             for card in &cards {
-                crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 60, None)?;
+                crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 60)?;
             }
             db.execute("UPDATE learning SET due_at=?1", [now + 864000])?;
             if prior {
@@ -1549,7 +1549,7 @@ mod tests {
     fn start_grouped_opening(db: &mut Connection, now: i64, cards: &[String]) -> Result<Value> {
         use crate::{daily_store, learning::Rating};
         for card in &cards[..2] {
-            crate::review::record_rating(db, card, 1, None, Rating::Good, now - 86400, None)?;
+            crate::review::record_rating(db, card, 1, None, Rating::Good, now - 86400)?;
         }
         db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 60))?;
         db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[1], now + 86400))?;
@@ -1629,7 +1629,7 @@ mod tests {
                 route: chess::parse_gap_pgn("1. d4 d5 2. c4 *")?.main, start_at: 0,
             }, None)?;
             let parent: String = db.query_row("SELECT id FROM cards WHERE answers=json_array('d2d4')", [], |r| r.get(0))?;
-            crate::review::record_rating(&db, &parent, 1, None, Rating::Good, now - 86400, None)?;
+            crate::review::record_rating(&db, &parent, 1, None, Rating::Good, now - 86400)?;
             db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&parent, now + 86400))?;
             let target = db.query_row("SELECT id FROM cards WHERE answers=json_array('c2c4')", [], |r| r.get(0))?;
             (target, "1. d4 d5 2. Nf3", "1. d4 d5 2. Nc3")
@@ -1875,7 +1875,7 @@ mod tests {
         let mut db = db::Database::init(&path)?;
         let now = Utc::now().timestamp();
         let cards = study_fixture(&mut db, now, 0)?;
-        review::record_rating(&db, &cards[0], 1, None, Rating::Good, now - 86400, None)?;
+        review::record_rating(&db, &cards[0], 1, None, Rating::Good, now - 86400)?;
         db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 120))?;
         daily_store::prepare_test_day(&mut db, now)?;
         let current = next_opening(&mut db, now)?;

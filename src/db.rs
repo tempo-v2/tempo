@@ -40,7 +40,8 @@ const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
 const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
 const SPAR_SCHEMA: i32 = 105;
 const SPAR_REVIEW_SCHEMA: i32 = 106;
-pub(crate) const SCHEMA: i32 = 107;
+const CAPTURE_RECALL_SCHEMA: i32 = 107;
+pub(crate) const SCHEMA: i32 = 108;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_BACKFILL: &str = include_str!("capture_recall_backfill.sql");
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
@@ -370,7 +371,7 @@ impl Database {
         } else {
             recall_fixture
         };
-        db.execute_batch(&recall_fixture)?;
+        if version < CAPTURE_RECALL_SCHEMA { db.execute_batch(&recall_fixture)?; }
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
              CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
@@ -823,12 +824,25 @@ impl Database {
         if version >= SPAR_REVIEW_SCHEMA {
             db.execute_batch(include_str!("spar/review.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= CAPTURE_RECALL_SCHEMA {
             db.execute_batch(CAPTURE_RECALL)?;
             db.execute_batch(CAPTURE_RECALL_BACKFILL)?;
         }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("learning_settings.sql"))?;
+            db.execute_batch(include_str!("learning_assessment_revision.sql"))?;
+            db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
+        // Current test consumers can seed real historical files without adding
+        // new persisted schema to those predecessors.
+        #[cfg(test)]
+        if version < SCHEMA {
+            db.execute_batch(&include_str!("learning_settings.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+            db.execute("UPDATE temp.learning_settings SET retention_percent=90", [])?;
+            db.execute_batch(&include_str!("review_schedule_rebase.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        }
         Ok(db)
     }
 
@@ -857,9 +871,20 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == CAPTURE_RECALL_SCHEMA {
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == SPAR_REVIEW_SCHEMA {
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -868,6 +893,9 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -877,6 +905,9 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -896,6 +927,9 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -939,6 +973,9 @@ impl Database {
         tx.execute_batch(include_str!("spar/review.sql"))?;
         tx.execute_batch(CAPTURE_RECALL)?;
         tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)
@@ -1716,6 +1753,14 @@ pub(crate) struct LearningSnapshot {
 }
 
 /// Preserve full floating-point round trips when comparing retained JSON receipts.
+#[cfg(test)]
+impl LearningSnapshot {
+    pub(crate) fn with_retention(mut self, retention: crate::learning::Retention) -> Result<Self> {
+        self.due_at = crate::learning::due_at(self.stability.parse()?, self.last_at, retention)?;
+        Ok(self)
+    }
+}
+
 pub(crate) fn learning_snapshot(db: &Connection, card: &str) -> Result<Option<LearningSnapshot>> {
     use rusqlite::OptionalExtension;
     Ok(db
@@ -1866,7 +1911,7 @@ mod tests {
     fn spar_schema_104_preserves_retained_learning_receipts_and_games() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("spar-predecessor.sqlite");
-        let mut db = Database::create(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
+        let mut db = Database::predecessor(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
         let dataset = dataset(&db)?;
         let fen = crate::chess::fen(&crate::chess::position("")?);
         db.execute(
@@ -1901,7 +1946,7 @@ mod tests {
         );
         let preserved = |db: &Connection| -> Result<String> {
             Ok(db.query_row("SELECT json_object(
-                'learning',(SELECT json_group_array(json_array(card_id,stability,difficulty,last_at,due_at)) FROM learning),
+                'learning',(SELECT json_group_array(json_array(card_id,stability,difficulty,last_at)) FROM learning),
                 'attempts',(SELECT json_group_array(json_array(id,card_id,submission,result)) FROM attempts),
                 'games',(SELECT json_group_array(id) FROM games),
                 'issued',(SELECT count(*) FROM queue_issued),'prepared',(SELECT count(*) FROM prepared_queue))",[],|r|r.get(0))?)
@@ -2243,7 +2288,7 @@ mod tests {
             ),
             ("2", "published", roots),
         );
-        assert_eq!(learning_snapshot(&db, &card)?.unwrap().due_at, 900);
+        assert_eq!(learning_snapshot(&db, &card)?.unwrap().due_at, 86_500);
         let old = crate::tactic_worker_protocol::Work {
             kind: crate::tactic_worker_protocol::FindingKind::Fork,
             game: "game".into(),

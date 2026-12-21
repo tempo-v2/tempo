@@ -711,6 +711,19 @@ impl SaveNewOpeningSettings {
     }
 }
 
+store_capability!(LearningSettings, Query<(), crate::learning_store::Settings>, queries::learning_settings, database);
+impl LearningSettings {
+    pub(super) async fn read(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+store_capability!(SaveLearningSettings, Command<crate::learning_store::Settings, crate::learning_store::Settings>, commands::save_learning_settings, writer);
+impl SaveLearningSettings {
+    pub(super) async fn save(&self, input: crate::learning_store::Settings) -> ApiResult {
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    }
+}
+
 store_capability!(Tactics, Query<String, Vec<catalog::Tactic>>, queries::tactics, database);
 
 impl Tactics {

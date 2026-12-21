@@ -17,6 +17,33 @@ reviews published opening and tactic cards using Good, Again, and FSRS.
 | Publish tactic | Tactics validates every move of the supplied PGN and publishes the solver position and accepted moves. Stable content identity makes imports and worker replay idempotent. |
 | Review | Study issues one durable attempt with a fixed answer set for the published card. The first legal answer or reveal accepts one Good/Again, writes FSRS and the repeat placement atomically, and saves a replayable receipt. Next is a separate operation. Source details are read separately after acceptance. |
 
+### Global review scheduling
+
+Learning uses a single card-agnostic FSRS policy. The Settings page owns the
+global target retention preference (whole percent, 70–99; new installations and
+schema 108 use 97). The scheduler receives the rating, prior stability,
+difficulty and last assessment time, acceptance time, and target retention.
+It never receives card kind, source, queue origin or exercise metadata.
+The first reviewed pack card uses that same scheduler; there is no random
+first interval. Capture confirmation and addressed opening miss/Again work
+remain separate practice obligations, not additional interval algorithms.
+
+Changing retention is an explicit admin command, not a Study query. The
+writer checks the dataset and settings revision, recalculates due dates from
+the saved stability and last assessment time, and commits only the changed
+dates, preference and Queue's dirty due/order basis together. No assessment,
+memory state, receipt, hold, or new-card allowance is rewritten. The due
+snapshot gets a separate current-day schedule watermark; its frozen new-card
+and availability watermark is unchanged. Old staged builds are fenced by
+coverage. Active attempts retain their identity and can still accept.
+
+The command has a 1 KiB HTTP input, ordinary two-second writer admission
+deadline, at most 10,000 Learning rows and a 750 ms SQLite/application
+budget before commit. Exceeding the bound rolls back rather than saving a
+partially applied target. Schema 108 performs the initial reschedule in a
+stopped migration. The same Learning function calculates dates in either
+path. A due date-only change does not advance an opening assessment revision.
+
 Position IDs hash a canonical orthodox position with side to move,
 castling rights and legal en passant. Games and the scanner share that
 representation with Openings. A saved feedback report is addressed by game

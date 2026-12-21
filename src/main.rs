@@ -34,6 +34,7 @@ mod job_store;
 mod jobs;
 mod json_view;
 mod learning;
+mod learning_store;
 mod lichess_catalog;
 mod lichess_play;
 mod maia_model;
@@ -1338,6 +1339,15 @@ async fn new_opening_settings(State(api): State<application::NewOpeningSettings>
     api.new_opening_settings().await
 }
 
+async fn learning_settings(State(api): State<application::LearningSettings>) -> ViewResult {
+    api.read().await
+}
+async fn save_learning_settings(
+    State(api): State<application::SaveLearningSettings>,
+    Json(input): Json<learning_store::Settings>,
+) -> ApiResult {
+    api.save(input).await
+}
 async fn game_sync_settings(State(api): State<application::GameSyncSettings>) -> ViewResult {
     api.game_sync_settings().await
 }
@@ -2671,6 +2681,7 @@ fn browser_routes(app: &App) -> Router<App> {
             "/api/settings/game-sync",
             get(game_sync_settings).post(save_game_sync_settings),
         )
+        .route("/api/settings/learning", get(learning_settings).post(save_learning_settings).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/api/settings/new-openings",
             get(new_opening_settings).post(save_new_opening_settings),

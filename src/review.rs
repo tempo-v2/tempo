@@ -39,7 +39,7 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         Rating::Again
     };
     let now = Utc::now().timestamp();
-    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
+    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now)?;
     finish_attempt(&tx, input.attempt, now)?;
     completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
@@ -128,11 +128,6 @@ pub(crate) fn move_full_line_at(
                 let attempt = issued.review.ok_or(Conflict::Attempt)?;
                 (full_line_store::reviewed_card(&tx, attempt)?, attempt)
             };
-            let first_due = if first && matches!(rating, Rating::Good) {
-                Some(learning::first_pack_due(now, learning::draw_pack_days())?)
-            } else {
-                None
-            };
             let study = matches!(surface, FullLineSurface::Study);
             // Complete the issued board and its receipt even when a card has
             // since been withdrawn or rebound to a different publication.
@@ -140,7 +135,7 @@ pub(crate) fn move_full_line_at(
                 && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
             {
                 (outcome.repeat, outcome.due_day) =
-                    record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+                    record_rating(&tx, &card, attempt, None, rating, now)?;
             }
             if study {
                 completed_card(&tx, &card)?;
@@ -191,9 +186,9 @@ fn settle_game_puzzle(
         return Ok(());
     }
     if first_grade {
-        let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
+        let (day, _) = save_rating(tx, &card, rating, now)?;
         queue_store::cancel_capture_introduction(tx, &card)?;
-        outcome.due_day = Some(learning::day_at(due_at)?);
+        outcome.due_day = day;
     }
     outcome.game_study = Some(if missed {
         let miss = queue_store::GamePuzzleMiss::for_play(play)?;
@@ -216,7 +211,6 @@ pub fn record_rating(
     _previous: Option<&str>,
     rating: Rating,
     now: i64,
-    first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
     if crate::capture_recall::needs_confirmation(db, card)? {
         if crate::capture_recall::defer_rating(db, card, rating, opening_retry::completion_basis(db)?,
@@ -226,7 +220,7 @@ pub fn record_rating(
         }
         queue_store::complete_capture_recall(db, card)?;
     }
-    let (repeat, day) = apply_rating(db, card, attempt, None, rating, now, first_due, None)?;
+    let (repeat, day) = apply_rating(db, card, attempt, None, rating, now, None)?;
     Ok((repeat_view(repeat), day))
 }
 
@@ -253,7 +247,6 @@ pub fn external_again(
         None,
         Rating::Again,
         now,
-        None,
         Some(write_budget),
     )?
     .0)
@@ -267,10 +260,9 @@ fn apply_rating(
     opening_work: Option<i64>,
     rating: Rating,
     now: i64,
-    first_due: Option<(i64, String)>,
     _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
-    let (day, _) = save_rating(db, card, rating, now, first_due)?;
+    let (day, _) = save_rating(db, card, rating, now)?;
     let repeat = if matches!(rating, Rating::Again) {
         match opening_work {
             Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
@@ -285,7 +277,7 @@ fn apply_rating(
 /// The automatic miss owns a prepared urgent obligation. Save the same
 /// Learning transition without scheduling a second, normally spaced repeat.
 pub(crate) fn game_opening_again(db: &Connection, card: &str, now: i64) -> Result<()> {
-    save_rating(db, card, Rating::Again, now, None)?;
+    save_rating(db, card, Rating::Again, now)?;
     Ok(())
 }
 
@@ -294,19 +286,11 @@ fn save_rating(
     card: &str,
     rating: Rating,
     now: i64,
-    first_due: Option<(i64, String)>,
 ) -> Result<(Option<String>, i64)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
-    anyhow::ensure!(
-        first_due.is_none() || first_review,
-        "First review already exists"
-    );
-    let mut schedule = learning::schedule(rating, prior, now)?;
-    let day = first_due.map(|(due, day)| {
-        schedule.due_at = due;
-        day
-    });
+    let schedule = learning::schedule(rating, prior, now, crate::learning_store::retention(db)?)?;
+    let day = Some(learning::day_at(schedule.due_at)?);
     let due_at = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
     if first_review {
@@ -339,7 +323,7 @@ fn opening_assessment(
         completed_card(db, &assessment.card)?;
     }
     let repeat = if let (Rating::Again, Some(route)) = (assessment.rating, &assessment.route) {
-        save_rating(db, &assessment.card, assessment.rating, now, None)?;
+        save_rating(db, &assessment.card, assessment.rating, now)?;
         opening_retry::record(
             db, route, &assessment.card, &assessment.version, assessment.epoch,
             assessment.attempt, assessment.checkpoint, opening_retry::completion_basis(db)?,
@@ -348,7 +332,7 @@ fn opening_assessment(
         RepeatDisposition::Deferred
     } else {
         let (repeat, _) = apply_rating(
-            db, &assessment.card, assessment.attempt, assessment.work, assessment.rating, now, None, None,
+            db, &assessment.card, assessment.attempt, assessment.work, assessment.rating, now, None,
         )?;
         repeat_view(repeat)
     };

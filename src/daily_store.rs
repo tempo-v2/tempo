@@ -836,13 +836,14 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
          )
          SELECT card_id,due_at,schedule_version,scope_{bank},slot_{bank},
            (?1='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=page.card_id))
-           AND schedule_version<=?6 AND availability_version<=?6
+           AND schedule_version<=?9 AND availability_version<=?6
            AND (tactic_source IS NOT 'games' OR game_recency_exempt=1 OR game_played_day BETWEEN ?8 AND ?7)
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?7))
            AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=page.card_id)
          FROM page ORDER BY due_at,card_id"
     ))?;
     let game_start = game_puzzle_start(&day.key)?;
+    let schedule_water: i64 = db.query_row("SELECT coalesce((SELECT sequence FROM review_schedule_rebase WHERE day=?1),?2)", (&day.key,day.high_water), |r| r.get(0))?;
     let mut streams = [std::collections::VecDeque::new(), std::collections::VecDeque::new()];
     let mut bytes = 0;
     for (kind, stream) in ["opening", "tactic"].into_iter().zip(&mut streams) {
@@ -850,7 +851,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
         loop {
             quantum.checkpoint().await;
             let mut rows = stmt.query((
-                kind, day.cutoff, after.0, &after.1, BATCH, day.high_water, &day.key, &game_start,
+                kind, day.cutoff, after.0, &after.1, BATCH, day.high_water, &day.key, &game_start, schedule_water,
             ))?;
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
@@ -3474,6 +3475,7 @@ mod tests {
             (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::Due, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
             (Lane::Due, false, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Due, false, "review_schedule_rebase") => &["day", "sequence"],
             (Lane::Due, false, "daily_clock") => &["authoring", "coverage", "current_day", "due_generation", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::Due, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
             (Lane::Due, false, "daily_due") => &["card_id", "day", "generation", "kind", "ordinal", "schedule_version"],
