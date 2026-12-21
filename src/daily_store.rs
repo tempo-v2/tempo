@@ -8911,10 +8911,13 @@ mod tests {
                 first_card: crate::lichess_play::first_card,
             }, now)?;
             if step == 2 {
-                assert!(matches!(result.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::Scheduled)));
+                assert!(matches!(result.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::ReviewQueued)));
             }
         }
-        assert!(crate::db::prior_review(&db, &learned)?.is_some());
+        // A capture solved through a linked game still requires confirmation.
+        // Its three-other-card spacing is independent of the daily allowance.
+        assert!(crate::db::prior_review(&db, &learned)?.is_none());
+        assert!(crate::capture_recall::waiting(&db, &learned)?);
 
         assert_eq!(state(&db)?, before_capture);
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id=?1", [&latest])?;
@@ -8923,6 +8926,7 @@ mod tests {
         assert_eq!(open_study(&mut db)?.unwrap().attempt, active.attempt);
         let issued = answer_and_next(&mut db, active, "e2e4")?.unwrap();
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, latest);
+        assert!(crate::capture_recall::waiting(&db, &learned)?);
         let after_ordinary = state(&db)?;
         assert_eq!(after_ordinary.0, before_capture.0);
 
@@ -8944,12 +8948,20 @@ mod tests {
         let issued = finish(&mut db, issued, ["h2h4", "h4h5"])?;
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, older);
         assert_eq!(state(&db)?, after_ordinary);
+        assert!(crate::capture_recall::waiting(&db, &learned)?);
         withdraw(&mut db, "shared-older")?;
         assert!(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE card_id=?1)",
             [&older], |row| row.get::<_, bool>(0),
         )?);
         let issued = finish(&mut db, issued, ["a2a4", "a4a5"])?;
+        assert!(!crate::capture_recall::waiting(&db, &learned)?);
+        assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, learned);
+        // A spaced recall advances Queue's selection counter. A newly inserted
+        // capture leaves that counter alone. Both consume zero new-card quota.
+        assert_eq!(state(&db)?, (after_ordinary.0 + 1, after_ordinary.1, after_ordinary.2));
+        let issued = finish(&mut db, issued, ["f2f4", "f4f5"])?;
+        assert!(crate::db::prior_review(&db, &learned)?.is_some());
         let expected = if active_card == "ordinary-new" { "ordinary-review" } else { "ordinary-new" };
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, expected);
         Ok(())
