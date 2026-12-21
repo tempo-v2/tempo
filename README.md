@@ -35,7 +35,8 @@ clock; the Due/Order worker permits physical table reads only when SQLite
 expands the published waiting view.
 
 Changing retention is an explicit admin command, not a Study query. The
-writer checks the dataset and settings revision, recalculates due dates from
+writer checks the dataset and settings revision, returning HTTP 409 on a
+conflicting save, recalculates due dates from
 the saved stability and last assessment time, and commits only the changed
 dates, preference and Queue's dirty due/order basis together. No assessment,
 memory state, receipt, hold, or new-card allowance is rewritten. The due
@@ -44,9 +45,10 @@ and availability watermark is unchanged. Old staged builds are fenced by
 coverage. Active attempts retain their identity and can still accept.
 
 The command has a 1 KiB HTTP input, ordinary two-second writer admission
-deadline, at most 10,000 Learning rows and a 750 ms SQLite/application
-budget before commit. Exceeding the bound rolls back rather than saving a
-partially applied target. Schema 108 performs the initial reschedule in a
+deadline and a 750 ms SQLite/application budget before commit. Learning
+scans its index in batches of at most 256 rows, retaining only one batch in
+memory. Larger datasets are subject to the same elapsed budget. Exceeding
+the bound rolls back rather than saving a partially applied target. Schema 108 performs the initial reschedule in a
 stopped migration. The same Learning function calculates dates in either
 path. A due date-only change does not advance an opening assessment revision.
 

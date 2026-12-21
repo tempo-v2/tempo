@@ -148,6 +148,11 @@ impl IntoResponse for ApiError {
         if let Some(rejection) = self.0.downcast_ref::<axum::extract::rejection::JsonRejection>() {
             return (rejection.status(), rejection.body_text()).into_response();
         }
+        if let Some(conflict) = self.0.downcast_ref::<learning_store::SettingsConflict>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":conflict.code(), "error":conflict.to_string()
+            }))).into_response();
+        }
         if let Some(conflict) = self.0.downcast_ref::<queue_store::SettingsConflict>() {
             return (StatusCode::CONFLICT, Json(json!({
                 "code":"daily_queue_settings_conflict", "error":conflict.to_string(), "current":conflict.0
@@ -2901,6 +2906,55 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn learning_settings_route_fences_stale_dataset_and_revision() -> Result<()> {
+        use axum::body::{Body, to_bytes};
+        async fn call<S>(mut routes: S, request: Request) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let response = routes.call(request).await?;
+            let status = response.status();
+            let value = serde_json::from_slice(&to_bytes(response.into_body(),4096).await?)?;
+            Ok((status,value))
+        }
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("settings.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let writer = writer::Writer::start(db,None)?;
+        let routes = router(root.path(),0,Arc::new(Runtime::new(database,writer,None)));
+        let send = |input: Option<Value>| {
+            let routes = routes.clone();
+            async move {
+                let mut request = Request::builder().uri("/api/settings/learning").header("host","127.0.0.1:0");
+                let body = match input {
+                    Some(input) => {
+                        request = request.method("POST").header("content-type","application/json");
+                        Body::from(input.to_string())
+                    }
+                    None => Body::empty()
+                };
+                call(routes,request.body(body)?).await
+            }
+        };
+        assert_eq!(send(None).await?, (StatusCode::OK,json!({"dataset":dataset,"revision":0,"retention_percent":97})));
+        let command = json!({"dataset":dataset,"revision":0,"retention_percent":99});
+        let expected = (StatusCode::OK,json!({"dataset":dataset,"revision":1,"retention_percent":99}));
+        assert_eq!(send(Some(command.clone())).await?,expected);
+        assert_eq!(send(Some(command)).await?,expected);
+        for (input,code) in [
+            (json!({"dataset":dataset,"revision":0,"retention_percent":95}),"learning_settings_conflict"),
+            (json!({"dataset":"other","revision":1,"retention_percent":99}),"learning_settings_dataset_changed"),
+        ] {
+            let (status,body) = send(Some(input)).await?;
+            assert_eq!(status,StatusCode::CONFLICT);
+            assert_eq!(body["code"],code);
+        }
+        assert_eq!(send(None).await?,expected);
+        Ok(())
+    }
 
     #[test]
     fn explorer_setup_requires_the_registered_database_file() -> Result<()> {

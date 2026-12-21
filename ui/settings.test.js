@@ -376,7 +376,7 @@ test("mounted retention Setting saves a single global percent and fences a stale
     if (options.method !== "POST") return Response.json(saved);
     const input = JSON.parse(options.body);
     commands.push(input);
-    if (input.revision !== saved.revision) return Response.json({ error: "Retention setting changed; reload before saving." }, { status: 409 });
+    if (input.revision !== saved.revision) return Response.json({ code: "learning_settings_conflict", error: "Retention setting changed; reload before saving." }, { status: 409 });
     saved = { ...input, revision: saved.revision + 1 };
     return Response.json(saved);
   });

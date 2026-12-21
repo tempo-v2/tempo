@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 // Explicit administrative operation; reject atomically rather than holding
 // the interactive writer indefinitely. No catalog or Study history is read.
-const MAX_ROWS: usize = 10_000;
+const BATCH_ROWS: usize = 256;
 pub(crate) const LIVE_BUDGET: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,31 @@ pub(crate) struct Settings {
     revision: i64,
     retention_percent: Retention,
 }
+
+#[derive(Debug)]
+pub(crate) enum SettingsConflict {
+    Dataset,
+    Revision,
+}
+
+impl SettingsConflict {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Dataset => "learning_settings_dataset_changed",
+            Self::Revision => "learning_settings_conflict",
+        }
+    }
+}
+
+impl std::fmt::Display for SettingsConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dataset => f.write_str("Dataset changed; reload retention setting."),
+            Self::Revision => f.write_str("Retention setting changed; reload before saving."),
+        }
+    }
+}
+impl std::error::Error for SettingsConflict {}
 
 pub(crate) fn retention(db: &Connection) -> Result<Retention> {
     let percent = db.query_row("SELECT retention_percent FROM learning_settings WHERE singleton=1", [], |r| r.get::<_,u8>(0))?;
@@ -33,10 +58,10 @@ pub(crate) fn settings(db: &Connection) -> Result<Settings> {
 
 pub(crate) fn save(db: &Connection, input: Settings, deadline: Instant) -> Result<(Settings, bool)> {
     let saved = settings(db)?;
-    ensure!(input.dataset == saved.dataset, "Dataset changed; reload retention setting.");
+    ensure!(input.dataset == saved.dataset, SettingsConflict::Dataset);
     // An identical replay is harmless; a stale different save cannot revert a newer value.
     if input.retention_percent == saved.retention_percent { return Ok((saved,false)); }
-    ensure!(input.revision == saved.revision, "Retention setting changed; reload before saving.");
+    ensure!(input.revision == saved.revision, SettingsConflict::Revision);
     reschedule(db, input.retention_percent, Some(deadline))?;
     db.execute("UPDATE learning_settings SET retention_percent=?1,revision=revision+1 WHERE singleton=1", [u8::from(input.retention_percent)])?;
     ensure!(Instant::now() < deadline, "Rescheduling exceeded its budget; no changes were saved.");
@@ -50,16 +75,26 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
 }
 
 fn reschedule(db: &Connection, retention: Retention, deadline: Option<Instant>) -> Result<()> {
-    let mut read = db.prepare("SELECT card_id,stability,last_at,due_at FROM learning ORDER BY card_id LIMIT ?1")?;
-    let rows = read.query_map([if deadline.is_some() { (MAX_ROWS+1) as i64 } else { i64::MAX }], |r|
-        Ok((r.get::<_,String>(0)?,r.get::<_,f32>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    ensure!(deadline.is_none() || rows.len() <= MAX_ROWS, "Too many reviewed cards for an interactive reschedule.");
+    let mut first = db.prepare("SELECT card_id,stability,last_at,due_at FROM learning ORDER BY card_id LIMIT ?1")?;
+    let mut following = db.prepare("SELECT card_id,stability,last_at,due_at FROM learning WHERE card_id>?1 ORDER BY card_id LIMIT ?2")?;
     let mut update = db.prepare("UPDATE learning SET due_at=?2 WHERE card_id=?1")?;
-    for (card, stability, last, old_due) in rows {
+    let mut after = None::<String>;
+    loop {
         ensure!(deadline.is_none_or(|d| Instant::now() < d), "Rescheduling exceeded its budget; no changes were saved.");
-        let due = learning::due_at(stability, last, retention)?;
-        if due != old_due { update.execute((&card,due))?; }
+        let read_row = |r: &rusqlite::Row<'_>| {
+            Ok((r.get::<_,String>(0)?,r.get::<_,f32>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))
+        };
+        let rows = match &after {
+            Some(card) => following.query_map((card, BATCH_ROWS), read_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            None => first.query_map([BATCH_ROWS], read_row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        for (card, stability, last, old_due) in &rows {
+            ensure!(deadline.is_none_or(|d| Instant::now() < d), "Rescheduling exceeded its budget; no changes were saved.");
+            let due = learning::due_at(*stability, *last, retention)?;
+            if due != *old_due { update.execute((card,due))?; }
+        }
+        if rows.len() < BATCH_ROWS { break; }
+        after = rows.last().map(|row| row.0.clone());
     }
     Ok(())
 }
@@ -127,6 +162,52 @@ mod tests {
             let prior = crate::db::prior_review(db,&chosen)?.unwrap();
             let actual_due: i64 = db.query_row("SELECT due_at FROM learning WHERE card_id=?1",[chosen],|r|r.get(0))?;
             assert_eq!(actual_due,learning::due_at(prior.stability,prior.last_at,accepted.retention_percent)?);
+            Ok(())
+        }).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settings_reschedule_more_than_ten_thousand_cards_and_rollback_on_timeout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("large-retention.sqlite");
+        let mut db = Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        crate::daily_store::prepare_test_day(&mut db,now)?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        db.execute("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<10001)
+            INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                SELECT printf('card-%05d',n),'tactic','fixture','white',?1,printf('pos-%05d',n),'[]' FROM ids", [&fen])?;
+        db.execute("INSERT INTO learning SELECT id,10.0,3.0,?1,?2 FROM cards", (now,now+86400))?;
+        let saved = settings(&db)?;
+        let writer = Writer::start(db,None)?;
+        let command = crate::db::interactive::commands::save_learning_settings(writer.clone());
+        let mut change = saved.clone();
+        change.retention_percent = Retention::try_from(90).unwrap();
+        let started = Instant::now();
+        let accepted = command.execute(change).await?;
+        eprintln!("Rescheduled 10001 reviewed cards in {:?}", started.elapsed());
+        let expected = learning::due_at(10.,now,accepted.retention_percent)?;
+        let revision = accepted.revision;
+        let watermark = writer.foreground(move |db| {
+            assert_eq!(db.query_row("SELECT count(*) FROM learning WHERE due_at=?1 AND last_at=?2 AND stability=10 AND difficulty=3", (expected,now), |r|r.get::<_,i64>(0))?,10001);
+            // The earlier indexed rows are updated before the slow row stalls.
+            // SQLite's progress interrupt must roll the whole command back.
+            db.execute_batch("CREATE TEMP TRIGGER slow_schedule BEFORE UPDATE OF due_at ON learning
+                WHEN new.card_id='card-00257' BEGIN
+                  SELECT (WITH RECURSIVE slow(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM slow WHERE n<1000000000) SELECT sum(n) FROM slow);
+                END;")?;
+            Ok(db.query_row("SELECT sequence FROM review_schedule_rebase",[],|r|r.get::<_,i64>(0))?)
+        }).await?;
+        let mut rejected = accepted;
+        rejected.retention_percent = Retention::try_from(99).unwrap();
+        let failure = command.execute(rejected).await.unwrap_err();
+        assert!(failure.downcast_ref::<crate::writer::Unavailable>().is_some(), "{failure:#}");
+        writer.foreground(move |db| {
+            assert_eq!(settings(db)?.revision,revision);
+            assert_eq!(db.query_row("SELECT sequence FROM review_schedule_rebase",[],|r|r.get::<_,i64>(0))?,watermark);
+            assert_eq!(u8::from(settings(db)?.retention_percent),90);
+            assert_eq!(db.query_row("SELECT count(*) FROM learning WHERE due_at=?1 AND last_at=?2 AND stability=10 AND difficulty=3", (expected,now), |r|r.get::<_,i64>(0))?,10001);
             Ok(())
         }).await?;
         Ok(())
