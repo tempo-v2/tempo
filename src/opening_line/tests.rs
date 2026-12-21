@@ -498,12 +498,14 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         let mut f = Fixture::new()?;
         let cards = f.route(&GP)?;
         let first = f.start(&cards[3])?;
-        let accepted = f.play(&first, "e2e4")?;
+        let prefix = f.play(&first, "e2e4")?;
+        let prompt = f.advance(&prefix)?;
+        let accepted = f.play(&prompt, "g1f3")?;
         assert_eq!(
             accepted["opening"]["feedback"]["moves"],
-            json!(["e2e4", "e7e5"])
+            json!(["g1f3", "b8c6"])
         );
-        assert_ne!(accepted["fen"], first["fen"]);
+        assert_ne!(accepted["fen"], prompt["fen"]);
 
         let schedules = f.schedules()?;
         let coverage = f.count("opening_session_coverage")?;
@@ -513,7 +515,7 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         } else {
             f.db.execute(
                 "UPDATE cards SET answer_version='changed' WHERE id=?1",
-                [&cards[1]],
+                [&cards[2]],
             )?;
         }
         let changed = f.command(command.clone())?;
@@ -521,8 +523,9 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         assert_eq!(changed.finished, Some((1, false)));
         assert_eq!(view["opening"]["phase"], "changed");
         assert_eq!(view["opening"]["index"], accepted["opening"]["index"]);
-        assert_eq!(view["opening"]["revision"], 2);
-        assert_eq!(view["fen"], first["fen"]);
+        assert_eq!(view["opening"]["revision"], 4);
+        assert_eq!(view["fen"], prompt["fen"]);
+        assert_eq!(view["opening"]["last_move"], "e7e5");
         assert!(view["opening"]["feedback"].is_null());
         assert!(view["opening"]["assessment"].is_null());
         assert_eq!(view["legal"], json!([]));

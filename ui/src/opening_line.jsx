@@ -81,7 +81,7 @@ export function decodeOpeningLine(body, dataset) {
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
-      (line.last_move !== undefined && (!isMove(line.last_move) || (!prompt && !correction))) ||
+      (line.last_move !== undefined && (!isMove(line.last_move) || (!prompt && !correction && !changed))) ||
       !Array.isArray(body.legal) || !body.legal.every(isMove)) throw invalid();
   try {
     const board = new Chess(body.fen);

@@ -634,7 +634,7 @@ fn project(
     .then(|| step.movement.clone());
     // Presentation of an already played move from the immutable issued run.
     // An older exercise may lack its initial arrival; do not consult live repertoire.
-    let last_move = if matches!(state.phase, Phase::Prompt | Phase::Correction) {
+    let last_move = if matches!(state.phase, Phase::Prompt | Phase::Correction | Phase::Changed) {
         match state.index.checked_sub(1) {
             Some(previous) => run.exercise.steps[previous].opponent.clone(),
             None => run.exercise.initial_opponent_move.clone(),

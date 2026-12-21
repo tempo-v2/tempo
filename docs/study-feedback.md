@@ -50,7 +50,7 @@ cues and the Study actions menu for commands.
   previous move has no opponent arrow. The cue changes with each displayed
   move, uses no separate timer, and does not affect commands. Opening Study
   retains the initial arrival move with newly issued content and projects the
-  previous issued opponent move at deeper prompts or corrections. A predecessor
+  previous issued opponent move at deeper prompts, corrections or invalidated positions. A predecessor
   run without initial arrival metadata may omit the first arrow. Neutral
   browsing without a selected repertoire has no learner-side opponent cue.
 - Opening Study keeps the board, Study heading and counts, and repertoire name.

@@ -914,7 +914,10 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     promptReply.legal = resumedPosition.moves({ verbose: true }).map(move => move.lan);
     Object.assign(promptReply.opening, { phase: "prompt", role: "recall", index: 1,
       revision: 5, feedback: null, last_move: "e7e5" });
-    for (const reply of [acceptedReply, promptReply]) {
+    const invalidatedReply = structuredClone(promptReply);
+    invalidatedReply.legal = [];
+    Object.assign(invalidatedReply.opening, { phase: "changed", role: null, revision: 6 });
+    for (const reply of [acceptedReply, promptReply, invalidatedReply]) {
       const retainedRoot = createRoot(document.querySelector("main"));
       try {
         await act(async () => retainedRoot.render(board({
