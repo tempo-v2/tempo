@@ -436,7 +436,13 @@ request may restore an idle initial view but cannot replace a later
 selection. Failures remain journaled and can be retried independently; failed
 receipt cleanup cannot starve subsequent requests. A fresh foreground Start
 does not wait on unrelated recovery, and a late jump only settles its own
-address. The old browser journal remains readable by predecessor clients and
+address. Leaving a board relinquishes its selection immediately. The collection
+admits at most two outstanding foreground Start deliveries, including departed
+selections, in addition to its single retained Start recovery delivery. These
+limits and exact request IDs survive view unmount and remount. A physical slot
+stays occupied until its delivery finishes. When both foreground
+slots are occupied, new selection waits for a free slot before journaling.
+The recovery sweep skips any request with an active foreground delivery. The old browser journal remains readable by predecessor clients and
 rollback releases.
 
 ## Due puzzles

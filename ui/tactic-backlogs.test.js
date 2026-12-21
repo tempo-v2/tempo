@@ -143,6 +143,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let restoreFailures = 0;
     let holdTargetStart = false;
     let releaseTargetStart;
+    let holdFoundStart = false;
+    let releaseFoundStart;
     const requests = [];
     const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -183,6 +185,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             return Response.json(alternativeFinish ? alternativeView : exchangeView);
           }
           assert.equal(body.puzzle, found.puzzle);
+          if (holdFoundStart) return new Promise(resolve => { releaseFoundStart = () => resolve(Response.json(gameView)); });
           return Response.json(gameView);
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
@@ -384,6 +387,53 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.deepEqual(successors[0], successors[1]);
     assert.equal(button("View source game"), undefined, "The next puzzle remains blind");
 
+    // Depart a held foreground Start, then choose a fresh row. Its physical
+    // request remains in flight without owning the collection or new board.
+    await click("Back to game puzzles");
+    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
+    await click("Reveal answer");
+    holdTargetStart = true;
+    requests.splice(0);
+    await click("Next puzzle");
+    const departed = requests.find(request => request.path === "/api/tactics/game-puzzles/start");
+    assert.equal(departed.body.puzzle, following.puzzle);
+    await click("Back to game puzzles");
+    await flush();
+    const freshRow = document.querySelector(".puzzle-row");
+    assert.ok(freshRow && !freshRow.disabled, "departed foreground Start cannot block a fresh row");
+    holdFoundStart = true;
+    await act(async () => freshRow.click());
+    await flush();
+    const freshStart = requests.filter(request => request.path === "/api/tactics/game-puzzles/start").at(-1);
+    assert.equal(freshStart.body.puzzle, found.puzzle);
+    assert.ok(!document.querySelector(".puzzle-row") || document.querySelector(".puzzle-row").disabled,
+      "two outstanding foreground deliveries exhaust the physical admission bound");
+    holdTargetStart = false;
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.match(document.body.textContent, /Opening puzzle/, "old settlement cannot clear the newer pending selection");
+    assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.request === departed.body.request).length, 1, "recovery never duplicates a live departed Start delivery");
+    holdFoundStart = false;
+    await act(async () => { releaseFoundStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.ok(button("Reveal answer"));
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, found.puzzle,
+      "the later selected board survives old completion");
+
+    await click("Reveal answer");
+    holdTargetStart = true;
+    await click("Next puzzle");
+    await click("Back to game puzzles");
+    await flush();
+    holdTargetStart = false;
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    const afterDeparture = document.querySelector(".puzzle-row");
+    assert.ok(afterDeparture && !afterDeparture.disabled,
+      "late departure settlement leaves the collection rows enabled without another render trigger");
+    await act(async () => afterDeparture.click());
+    await flush();
+    assert.ok(button("Reveal answer"));
+
+
     await act(async () => root.render(null));
     storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
     storage.setItem("tempo.lichess.v1.game-puzzles", JSON.stringify({ kind: "move", intent: {
@@ -583,6 +633,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === following.puzzle));
     await act(async () => changeJump(nextJump));
+    await flush();
+    assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === found.puzzle), "superseding jump proceeds while the earlier foreground delivery is held");
     await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
     holdTargetStart = false;
     await flush();
@@ -603,6 +656,28 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("Retry"), "an uncertain new Start remains retryable while the old board is blind");
     await click("Retry");
     assert.deepEqual(starts()[beforeFailure + 1], failedStart, "blind-board retry preserves the original request");
+
+    await act(async () => root.render(null));
+    globals.indexedDB.clear();
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    requests.splice(0);
+    holdTargetStart = true;
+    await act(async () => root.render(createElement(Host)));
+    await flush();
+    const beforeRemount = starts()[0];
+    assert.equal(beforeRemount.body.puzzle, following.puzzle);
+    await act(async () => root.render(null));
+    holdTargetStart = false;
+    await act(async () => root.render(createElement(Host)));
+    await flush();
+    assert.equal(starts().filter(request => request.body.request === beforeRemount.body.request).length, 1,
+      "remount cannot replay a physically outstanding foreground Start");
+    assert.equal(starts().length, 2, "new mount can select a fresh request in the remaining physical slot");
+    const remounted = starts()[1];
+    assert.notEqual(remounted.body.request, beforeRemount.body.request);
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, following.puzzle);
+
 
 
   } finally {
