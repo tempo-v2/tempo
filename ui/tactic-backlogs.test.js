@@ -140,6 +140,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let releaseUnrelated;
     let holdSavedStart = null;
     let releaseSavedStart;
+    let restoreFailures = 0;
     let holdTargetStart = false;
     let releaseTargetStart;
     const requests = [];
@@ -187,6 +188,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
             : { gain: 4, moves: ["d1d5", "e6d5"] });
         case "/api/tactics/plays/73":
+          if (restoreFailures > 0) {
+            restoreFailures--;
+            return Response.json({ error: "Saved play temporarily unavailable", code: "view_unavailable" }, { status: 503 });
+          }
           return Response.json(gameView);
         case "/api/tactics/plays/move":
           if (body.play === 999) {
@@ -475,6 +480,25 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === found.puzzle), "the selected row starts while unrelated recovery is held");
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
+
+    // An accepted play pointer uses a distinct addressed restore and retry.
+    await act(async () => root.render(null));
+    globals.indexedDB.clear();
+    restoreFailures = 2;
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    requests.splice(0);
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+    assert.ok(button("Retry saved play"), "a failed restore exposes its exact retry independently");
+    await click("Retry saved play");
+    assert.ok(button("Reveal answer"));
+    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/73").length, 3);
+    assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start").length, 0,
+      "restoring an accepted play never creates a new Start");
 
     // Start IDs from the v1 journal remain immutable and recover independently.
     // A held, unrelated pending Start cannot block a selected exact target or

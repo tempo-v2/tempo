@@ -178,6 +178,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const [startState, setStartState] = useState(null);
   const [startRecovery, setStartRecovery] = useState(0);
   const [recoveryIssue, setRecoveryIssue] = useState(null);
+  const [restoreIssue, setRestoreIssue] = useState(null);
+  const [restoreRetry, setRestoreRetry] = useState(null);
   const startCursor = useRef(null);
   const startFailure = useRef(null);
   const startRecoveryRunning = useRef(false);
@@ -237,6 +239,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     hasSelection.current = true;
     foregroundRequest.current = null;
     setStartState(null);
+    setRestoreIssue(null);
     retrySavedStarts();
     try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
     setPlay(null);
@@ -288,6 +291,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     if (superseding) retrySavedStarts();
     const current = () => mounted.current && selection.current === generation &&
       (!jump || requested.current === jump);
+    setRestoreIssue(null);
     setStartState({ pending: true });
     try {
       const saved = await savePuzzleCommand(scope, command);
@@ -406,19 +410,21 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   useEffect(() => visibleRead(async signal => {
     const generation = selection.current;
+    let saved;
     try {
       if (requested.current?.dataset === dataset) return;
-      const saved = JSON.parse(sessionStorage.getItem(storageKey));
+      saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
         await loadPlay(saved.play, saved.entry, signal, generation);
+        if (!signal.aborted && selection.current === generation) setRestoreIssue(null);
       }
     } catch (error) {
       if (signal.aborted || selection.current !== generation) return;
       if (error.code === "stale_dataset") onDatasetChanged();
-      else setRecoveryIssue(error.message);
+      else setRestoreIssue({ message: error.message, saved });
     }
-  }), [dataset]);
+  }), [dataset, restoreRetry]);
 
   useEffect(() => {
     if (!nextEntry || !visible?.page) return;
@@ -516,6 +522,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
     </p>}
+    {restoreIssue && <p role="alert">{restoreIssue.message} <button
+      onClick={() => setRestoreRetry({ saved: restoreIssue.saved })}>Retry saved play</button></p>}
     {recoveryIssue && <p role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></p>}
     {moveIssue && <p role="alert">{moveIssue} <button onClick={() => {
       moveCursor.current = null;
