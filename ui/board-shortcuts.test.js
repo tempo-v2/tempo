@@ -153,11 +153,11 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assert.equal(await key(replay(), "ArrowLeft"), true);
     assert.equal(replay().dataset.fen, positions[0]);
 
-    function Editor() {
+    function Editor({ neutral = false }) {
       const [ply, seek] = useState(0);
       const history = game.history({ verbose: true }).slice(1);
       return h(WorkspaceBoard, {
-        identity: "editor", orientation: "black", game: new Chess(positions[ply - 1] ?? fen),
+        identity: "editor", orientation: "black", learnerColor: neutral ? undefined : "black", game: new Chess(positions[ply - 1] ?? fen),
         history, ply, seek, onMove: () => assert.fail("A shortcut submitted a move"),
         analysis: { data: { legal: new Map([["g8f6", {}]]), sources: { stockfish: { value: { kind: "empty" } } } }, arrows: [] },
       }, h("a", { href: "/analysis" }, "External analysis"));
@@ -178,6 +178,10 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assertOpponentArrow(board(), "g1f3");
     await key(board(), "f");
     assert.equal(board().dataset.orientation, "black");
+    await render(h(Editor, { neutral: true }));
+    assertOpponentArrow(board());
+    await render(h(Editor));
+    assertOpponentArrow(board(), "g1f3");
 
     function Annotations() {
       const [ply, onPly] = useState(0);

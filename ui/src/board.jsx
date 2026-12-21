@@ -56,6 +56,7 @@ function presentBoard(view, previous) {
   if (!view?.fen) return { view, fen: null, steps: [], glide: null, previewed: false };
   const fen = new Chess(view.fen).fen();
   const playback = boardSteps(view.playback, fen);
+  const lastMove = view.lastMove ?? playback?.steps.at(-1)?.lastMove;
   const sameBoard = previous?.fen && previous.view.identity === view.identity;
   const contiguous = sameBoard && view.revision === previous.view.revision + 1;
   if (!sameBoard || view.playback?.reset && contiguous) {
@@ -63,7 +64,7 @@ function presentBoard(view, previous) {
     return {
       view, fen: arrival?.before ?? fen, steps: arrival?.steps ?? [],
       key: JSON.stringify([view.identity, view.revision]),
-      lastMove: arrival?.steps.length ? null : view.lastMove, glide: null, previewed: false,
+      lastMove: arrival?.steps.length ? null : lastMove, glide: null, previewed: false,
     };
   }
   let steps = [];
@@ -76,9 +77,9 @@ function presentBoard(view, previous) {
     // response lacks valid playback. A confirmed wrong move restores locally.
     if (!view.restore && view.instant) {
       return { view, fen, key: JSON.stringify([view.identity, view.revision]),
-        lastMove: view.lastMove, steps, glide: null, previewed: false };
+        lastMove, steps, glide: null, previewed: false };
     }
-    steps.push({ fen, lastMove: view.lastMove ?? null });
+    steps.push({ fen, lastMove: lastMove ?? null });
   }
   return { ...previous, view, steps, previewed: false };
 }

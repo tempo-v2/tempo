@@ -548,7 +548,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   return <section className="opening-line-editor" aria-label={authorized ? "Edit repertoire line" : undefined}>
     {authorized && <><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}</>}
     <div className="split analysis-workspace opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
-      <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
+      <WorkspaceBoard game={board} focusTimeline orientation={line.color} learnerColor={line.color} identity={line.id} analysis={analysis}
         threatActive={!comparingEdit}
         history={history} ply={ply} seek={setCursor}
         onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore} />
@@ -749,7 +749,7 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
       }}>Back to original line</button>
     </div></>}
     <AnalysisWorkspace board={authorized && <div inert={editing || undefined}>
-        <WorkspaceBoard game={game} focusTimeline orientation={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
+        <WorkspaceBoard game={game} focusTimeline orientation={line.color} learnerColor={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
           threatActive={!editing}
           onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
         {pgnImport}

@@ -903,6 +903,35 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     }
     assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
 
+    // Fresh mount of a saved accepted decision and then a saved deeper prompt.
+    // The final position is shown immediately, with its actual previous move.
+    const resumedPosition = new Chess(retained.fen);
+    resumedPosition.move("e5");
+    const acceptedReply = structuredClone(retained);
+    acceptedReply.fen = resumedPosition.fen();
+    acceptedReply.opening.feedback.moves.push("e7e5");
+    const promptReply = structuredClone(acceptedReply);
+    promptReply.legal = resumedPosition.moves({ verbose: true }).map(move => move.lan);
+    Object.assign(promptReply.opening, { phase: "prompt", role: "recall", index: 1,
+      revision: 5, feedback: null, last_move: "e7e5" });
+    for (const reply of [acceptedReply, promptReply]) {
+      const retainedRoot = createRoot(document.querySelector("main"));
+      try {
+        await act(async () => retainedRoot.render(board({
+          card: decodeOpeningLine(reply, dataset), actionsOpen: true, playbackDelayMs: 100,
+          send: () => assert.fail("retained display cannot submit a move"),
+          sounds: { cancel() {}, play: () => assert.fail("retained display does not replay audio"), activation() {} },
+        })));
+        await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+        const displayedBoard = document.querySelector(".board-display");
+        assert.equal(displayedBoard.dataset.fen, resumedPosition.fen());
+        assertOpponentArrow(displayedBoard, "e7e5");
+      } finally {
+        await act(async () => retainedRoot.unmount());
+      }
+    }
+
+
     const oldMiss = structuredClone(retained);
     oldMiss.opening.assessment = 21;
     Object.assign(oldMiss.opening.feedback, { correct: false, shown: "e2e4", rating: "Again" });

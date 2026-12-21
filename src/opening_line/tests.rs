@@ -355,6 +355,18 @@ fn expired_untouched_black_exercise_omits_its_initial_opponent_animation() -> Re
     let first = f.start("black-target")?;
     assert_eq!(first["opening"]["revision"], 0);
     assert_eq!(first["opening"]["arrival"]["moves"], json!(["e2e4"]));
+    assert_eq!(first["opening"]["last_move"], "e2e4");
+    let writes = f.db.total_changes();
+    let resumed = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+    assert_eq!(resumed["opening"]["last_move"], "e2e4");
+    assert!(resumed["opening"].get("arrival").is_none());
+    assert_eq!(f.db.total_changes(), writes);
+    // A predecessor exercise without arrival metadata stays resumable.
+    f.db.execute("UPDATE opening_session_run SET exercise=json_remove(exercise,'$.initial_opponent_move')", [])?;
+    let legacy = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+    assert!(legacy["opening"].get("last_move").is_none());
+    assert_eq!(legacy["fen"], first["fen"]);
+    assert_eq!(legacy["legal"], first["legal"]);
     f.now += 86_400;
     let writes = f.db.total_changes();
     let expired = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
@@ -389,6 +401,15 @@ fn unknown_prefix_is_shown_without_an_assessment_or_recall_coverage() -> Result<
     assert_eq!(f.count("learning")?, 3);
     let next = f.advance(&shown)?;
     assert_eq!(next["opening"]["role"], "recall");
+    assert_eq!(next["opening"]["last_move"], "e7e5");
+    let writes = f.db.total_changes();
+    let resumed = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+    assert_eq!(resumed["opening"]["last_move"], "e7e5");
+    assert_eq!(resumed["fen"], next["fen"]);
+    assert_eq!(f.db.total_changes(), writes);
+    let correction = f.send(&next, json!({"kind":"reveal"}))?;
+    assert_eq!(correction["opening"]["phase"], "correction");
+    assert_eq!(correction["opening"]["last_move"], "e7e5");
     Ok(())
 }
 

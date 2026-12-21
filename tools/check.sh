@@ -559,6 +559,8 @@ case "${1:-develop}" in
     check_boundary preview_tests::study_current_and_opening_label_have_independent_admission
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary opening_line::tests::prepared_opening_and_receipt_do_not_depend_on_card_titles
+    check_boundary opening_line::tests::expired_untouched_black_exercise_omits_its_initial_opponent_animation
+    check_boundary opening_line::tests::unknown_prefix_is_shown_without_an_assessment_or_recall_coverage
     check_boundary opening_line::tests::singleton_context_caps_authoritative_payload_on_issue_and_resume
     check_boundary preview_tests::tactical_study_acceptance_and_resume_do_not_read_catalog_titles
     check_boundary db::interactive::study::name_deadline_witness::tactical_current_reads_no_catalog_title_columns

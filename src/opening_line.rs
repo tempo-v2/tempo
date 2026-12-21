@@ -103,6 +103,8 @@ struct Exercise {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     first_ply: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_opponent_move: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint: Option<(usize, i64)>,
     steps: Vec<session::Step>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -345,6 +347,7 @@ fn hydrate(
             source,
             source_epoch: None,
             first_ply,
+            initial_opponent_move: template.arrival.as_ref().and_then(|route| route.moves.last().cloned()),
             checkpoint: None,
             steps,
             repertoire_retries,
@@ -629,6 +632,16 @@ fn project(
     let guide = (state.phase == Phase::Correction
         || state.phase == Phase::Prompt && matches!(state.role, Some(Role::Teach | Role::Show)))
     .then(|| step.movement.clone());
+    // Presentation of an already played move from the immutable issued run.
+    // An older exercise may lack its initial arrival; do not consult live repertoire.
+    let last_move = if matches!(state.phase, Phase::Prompt | Phase::Correction) {
+        match state.index.checked_sub(1) {
+            Some(previous) => run.exercise.steps[previous].opponent.clone(),
+            None => run.exercise.initial_opponent_move.clone(),
+        }
+    } else {
+        None
+    };
     let feedback = state.feedback.as_ref().map(|f| OpeningFeedback {
         before: f.before.clone(),
         moves: f.moves.clone(),
@@ -666,6 +679,7 @@ fn project(
                 repertoire_nudge: state.repertoire_nudge.then_some(true),
                 assessment: run.assessment,
                 guide,
+                last_move,
                 arrival,
             },
         },
