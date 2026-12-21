@@ -22,6 +22,7 @@ fn assess(db: &Connection, assessment: &Assessment, now: i64) -> Result<study::R
         assessment.rating,
         db::prior_review(db, &assessment.card)?,
         now,
+        learning::Retention::try_from(97).unwrap(),
     )?;
     db::save_review(db, &assessment.card, now, schedule)?;
     Ok(study::RepeatDisposition::None)

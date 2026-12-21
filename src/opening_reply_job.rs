@@ -1529,7 +1529,7 @@ mod tests {
         let mut db = Database::init(&path)?;
         assert_eq!(Database::version(&db)?, db::SCHEMA);
         assert_eq!(db::dataset(&db)?, dataset);
-        assert_eq!(db::learning_snapshot(&db, &withdrawn)?, learning);
+        assert_eq!(db::learning_snapshot(&db, &withdrawn)?, Some(learning.unwrap().with_retention(crate::learning_store::retention(&db)?)?));
         assert!(
             matches!(read_status(&db, &command)?, Status::Saved { receipt: stored } if stored == receipt)
         );

@@ -33,6 +33,19 @@ command!(
     |db, input| queue_store::save_new_opening_settings(db, input)
 );
 command!(
+    save_learning_settings,
+    crate::learning_store::Settings,
+    crate::learning_store::Settings,
+    |db, input| {
+        let deadline = std::time::Instant::now() + crate::learning_store::LIVE_BUDGET;
+        crate::writer::bounded_transaction(db, deadline, |tx| {
+            let (saved, changed) = crate::learning_store::save(tx, input, deadline)?;
+            if changed { queue_store::review_schedule_changed(tx)?; }
+            Ok(saved)
+        })
+    }
+);
+command!(
     pack_start,
     lichess_play::Start,
     crate::study::FullLineView,

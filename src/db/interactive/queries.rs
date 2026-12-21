@@ -197,6 +197,13 @@ query!(
     |db, ()| queue_store::new_opening_settings(db)
 );
 query!(
+    learning_settings,
+    (),
+    crate::learning_store::Settings,
+    OpeningSettings,
+    |db, ()| db::Database::with_read_snapshot(db, |tx| crate::learning_store::settings(tx))
+);
+query!(
     tactics,
     String,
     Vec<catalog::Tactic>,

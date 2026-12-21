@@ -40,8 +40,12 @@ const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
 const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
 const SPAR_SCHEMA: i32 = 105;
 const SPAR_REVIEW_SCHEMA: i32 = 106;
-pub(crate) const SCHEMA: i32 = 107;
+const CAPTURE_RECALL_SCHEMA: i32 = 107;
+pub(crate) const SCHEMA: i32 = 108;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
+const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
+const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
+const CAPTURE_RECALL_RESERVATION: &str = include_str!("capture_recall_reservation.sql");
 const CAPTURE_RECALL_BACKFILL: &str = include_str!("capture_recall_backfill.sql");
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
@@ -254,8 +258,59 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
-        // These disposable fixtures rewind before schema 100. Later cache and
-        // Spar tables must also be absent when rehearsing prior migrations.
+        // These disposable fixtures rewind before schema 100. Restore the
+        // exact earlier trigger definitions before removing the later views
+        // that depend on the completion clock. TEMP predecessor setup stays
+        // scoped to its connection and is not part of the persisted rewind.
+        let had_retention: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='learning_settings' AND type='table')",
+            [], |row| row.get(0),
+        )?;
+        if had_retention {
+            db.execute_batch(
+                "DROP TABLE main.learning_settings;
+                 DROP TABLE main.review_schedule_rebase;
+                 DROP TRIGGER main.opening_learning_revision_update;
+                 CREATE TRIGGER opening_learning_revision_update AFTER UPDATE ON learning
+                 WHEN EXISTS(SELECT 1 FROM cards WHERE id=new.card_id AND kind='opening') BEGIN
+                   INSERT INTO opening_learning_revision VALUES(new.card_id,1)
+                   ON CONFLICT(card) DO UPDATE SET revision=revision+1;
+                 END;",
+            )?;
+        }
+        let had_capture: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='capture_recall' AND type='table')",
+            [], |row| row.get(0),
+        )?;
+        if had_capture {
+            db.execute_batch(
+                "DROP TRIGGER main.queue_work_invalidate;
+                 CREATE TRIGGER queue_work_invalidate AFTER UPDATE OF availability_version,active ON prepared_queue
+                 WHEN new.active=0 OR new.availability_version<>old.availability_version BEGIN
+                    DELETE FROM queue_pending WHERE card_id=new.card_id;
+                    DELETE FROM queue_issued WHERE card_id=new.card_id;
+                 END;
+                 DROP TRIGGER IF EXISTS main.capture_recall_unhold;
+                 DROP VIEW IF EXISTS main.capture_recall_outstanding;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_marker_insert;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_marker_update;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_marker_delete;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_pending_insert;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_pending_update;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_pending_delete;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_availability_insert;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_availability_update;
+                 DROP TRIGGER IF EXISTS main.capture_candidate_availability_delete;
+                 DROP VIEW IF EXISTS main.capture_recall_candidate_input;
+                 DROP TABLE IF EXISTS main.capture_recall_candidates;
+                 DROP VIEW IF EXISTS main.capture_recall_start;
+                 DROP VIEW IF EXISTS main.capture_recall_ready_before;
+                 DROP VIEW main.capture_recall_waiting;
+                 DROP VIEW main.capture_recall_eligible;
+                 DROP TABLE main.capture_recall;",
+            )?;
+        }
+        // Later cache and Spar tables must also be absent before schema 100.
         db.execute_batch(
             "DROP TABLE IF EXISTS stockfish_cache;
              DROP TABLE IF EXISTS spar_review_observations;
@@ -370,7 +425,14 @@ impl Database {
         } else {
             recall_fixture
         };
-        db.execute_batch(&recall_fixture)?;
+        if version < CAPTURE_RECALL_SCHEMA { db.execute_batch(&recall_fixture)?; }
+        db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        if version >= 67 {
+            db.execute_batch(&CAPTURE_RECALL_CANDIDATES.replace("CREATE TABLE", "CREATE TEMP TABLE")
+                .replace("CREATE INDEX capture_recall_candidate_order", "CREATE INDEX temp.capture_recall_candidate_order")
+                .replace("CREATE VIEW", "CREATE TEMP VIEW")
+                .replace("CREATE TRIGGER", "CREATE TEMP TRIGGER"))?;
+        }
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
              CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
@@ -823,12 +885,28 @@ impl Database {
         if version >= SPAR_REVIEW_SCHEMA {
             db.execute_batch(include_str!("spar/review.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= CAPTURE_RECALL_SCHEMA {
             db.execute_batch(CAPTURE_RECALL)?;
             db.execute_batch(CAPTURE_RECALL_BACKFILL)?;
         }
+        if version >= SCHEMA {
+            db.execute_batch(CAPTURE_RECALL_READY)?;
+            db.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&db)?;
+            db.execute_batch(include_str!("learning_settings.sql"))?;
+            db.execute_batch(include_str!("learning_assessment_revision.sql"))?;
+            db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
+        // Current test consumers can seed real historical files without adding
+        // new persisted schema to those predecessors.
+        #[cfg(test)]
+        if version < SCHEMA {
+            db.execute_batch(&include_str!("learning_settings.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+            db.execute("UPDATE temp.learning_settings SET retention_percent=90", [])?;
+            db.execute_batch(&include_str!("review_schedule_rebase.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        }
         Ok(db)
     }
 
@@ -844,6 +922,39 @@ impl Database {
     }
 
     /// The caller holds the same exclusive file lock as the running service.
+    fn install_capture_recall_candidates(db: &Connection) -> Result<()> {
+        // A ready but abandoned confirmation may be offered through ordinary
+        // backlog order. Waiting confirmations must retain a reservation so
+        // the ordinary indexed backlog never scans arbitrarily many of them.
+        // Schema 107 could delete the priority reservation of a recaptured
+        // waiting confirmation when held. Its marker retained the owed work.
+        // Recover exactly those unheld, unreserved waiting identities on the
+        // stopped migration, using the predecessor's ordinary recall basis.
+        db.execute(
+            "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+             SELECT p.card_id,p.kind,p.availability_version,0,0 FROM capture_recall_waiting w
+             JOIN prepared_queue p ON p.card_id=w.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+               AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
+               AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
+             ORDER BY p.card_id", [],
+        )?;
+        let orphaned_waiting: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM capture_recall_waiting w
+             JOIN prepared_queue p ON p.card_id=w.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+             AND (p.reserved=0
+                 OR (NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
+                     AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id))
+                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability<>p.availability_version)
+                 OR EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability<>p.availability_version)))",
+            [], |row| row.get(0),
+        )?;
+        ensure!(!orphaned_waiting, "Retained waiting capture confirmation lacks a coherent reservation");
+        db.execute_batch(CAPTURE_RECALL_CANDIDATES)?;
+        Ok(())
+    }
+
     pub fn migrate_games(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
@@ -857,9 +968,26 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == CAPTURE_RECALL_SCHEMA {
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
+            tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == SPAR_REVIEW_SCHEMA {
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
+            tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -868,6 +996,12 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
+            tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -877,6 +1011,12 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
+            tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -896,6 +1036,12 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
+            tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -939,6 +1085,12 @@ impl Database {
         tx.execute_batch(include_str!("spar/review.sql"))?;
         tx.execute_batch(CAPTURE_RECALL)?;
         tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
+            tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
+            Self::install_capture_recall_candidates(&tx)?;
+            crate::learning_store::migrate(&tx)?;
+            tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
+            crate::queue_store::review_schedule_changed(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)
@@ -1716,6 +1868,14 @@ pub(crate) struct LearningSnapshot {
 }
 
 /// Preserve full floating-point round trips when comparing retained JSON receipts.
+#[cfg(test)]
+impl LearningSnapshot {
+    pub(crate) fn with_retention(mut self, retention: crate::learning::Retention) -> Result<Self> {
+        self.due_at = crate::learning::due_at(self.stability.parse()?, self.last_at, retention)?;
+        Ok(self)
+    }
+}
+
 pub(crate) fn learning_snapshot(db: &Connection, card: &str) -> Result<Option<LearningSnapshot>> {
     use rusqlite::OptionalExtension;
     Ok(db
@@ -1866,7 +2026,7 @@ mod tests {
     fn spar_schema_104_preserves_retained_learning_receipts_and_games() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("spar-predecessor.sqlite");
-        let mut db = Database::create(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
+        let mut db = Database::predecessor(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
         let dataset = dataset(&db)?;
         let fen = crate::chess::fen(&crate::chess::position("")?);
         db.execute(
@@ -1901,7 +2061,7 @@ mod tests {
         );
         let preserved = |db: &Connection| -> Result<String> {
             Ok(db.query_row("SELECT json_object(
-                'learning',(SELECT json_group_array(json_array(card_id,stability,difficulty,last_at,due_at)) FROM learning),
+                'learning',(SELECT json_group_array(json_array(card_id,stability,difficulty,last_at)) FROM learning),
                 'attempts',(SELECT json_group_array(json_array(id,card_id,submission,result)) FROM attempts),
                 'games',(SELECT json_group_array(id) FROM games),
                 'issued',(SELECT count(*) FROM queue_issued),'prepared',(SELECT count(*) FROM prepared_queue))",[],|r|r.get(0))?)
@@ -2024,7 +2184,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games() -> Result<()> {
+    fn schema_86_adds_priority_gaps_and_rebases_study_without_reconverting_games() -> Result<()> {
         use crate::{
             chess, daily_store, games, queue_store, review,
             study::{AnswerAction, AnswerIntentV1, Next},
@@ -2046,11 +2206,13 @@ mod tests {
                  VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
                 (card, &fen),
             )?;
-            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?3)", (card, now - 7*86400, now - 1))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
         Database::add_game_study_queue_fixture(&db)?;
         Database::install_opening_retry(&db, true)?;
+        db.execute_batch(&CAPTURE_RECALL.replace("CREATE TABLE", "CREATE TEMP TABLE").replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,
@@ -2093,6 +2255,13 @@ mod tests {
         let retained_basis = order_basis(&db)?;
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
+        db.execute_batch(
+            "DROP VIEW temp.capture_recall_start;
+             DROP VIEW temp.capture_recall_ready_before;
+             DROP VIEW temp.capture_recall_waiting;
+             DROP VIEW temp.capture_recall_eligible;
+             DROP TABLE temp.capture_recall;"
+        )?;
         Database::remove_opening_retry_fixture(&db)?;
         Database::remove_game_study_queue_fixture(&db)?;
 
@@ -2132,16 +2301,24 @@ mod tests {
 
         Database::migrate_games(&path)?;
         let db = Connection::open(&path)?;
+        // The first changed Due row dirties the coherent order, then migration
+        // explicitly clears its publication and staged bases.
+        let rebased_basis = (retained_basis.0, retained_basis.1 + 2, None, None);
         assert_eq!(
             (Database::version(&db)?, order_basis(&db)?),
-            (SCHEMA, retained_basis)
+            (SCHEMA, rebased_basis)
         );
         drop(db);
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
         assert_eq!(priority_tables(&db)?, 4);
-        assert_eq!(order_basis(&db)?, retained_basis);
-        assert_eq!(prepared_target(&db)?, retained_target);
+        assert_eq!(order_basis(&db)?, rebased_basis);
+        assert!(daily_store::order::head(&db, &day).unwrap_err().is::<daily_store::Preparing>());
+        assert_eq!(
+            db.query_row("SELECT card FROM study_order_entry WHERE generation=?1 AND ordinal=?2",
+                (retained_target.0, retained_target.1), |row| row.get::<_, String>(0))?,
+            retained_target.2
+        );
         assert_eq!(serde_json::to_value(study_store::current(&db)?)?, active);
         let before_replay = db.total_changes();
         assert_eq!(
@@ -2149,6 +2326,9 @@ mod tests {
             accepted
         );
         assert_eq!(db.total_changes(), before_replay);
+        daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(prepared_target(&db)?.2, retained_target.2);
+        let prepared_basis = order_basis(&db)?;
         assert_eq!(games::book_game(&db, &game)?, replay);
         assert_eq!(games::coverage_archive_revision(&db)?, 0);
         archive(
@@ -2156,7 +2336,7 @@ mod tests {
             "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. d4 d5 1-0",
         )?;
         assert_eq!(games::coverage_archive_revision(&db)?, 1);
-        assert_eq!(order_basis(&db)?, retained_basis);
+        assert_eq!(order_basis(&db)?, prepared_basis);
         Ok(())
     }
 
@@ -2243,7 +2423,7 @@ mod tests {
             ),
             ("2", "published", roots),
         );
-        assert_eq!(learning_snapshot(&db, &card)?.unwrap().due_at, 900);
+        assert_eq!(learning_snapshot(&db, &card)?.unwrap().due_at, 86_500);
         let old = crate::tactic_worker_protocol::Work {
             kind: crate::tactic_worker_protocol::FindingKind::Fork,
             game: "game".into(),
@@ -2325,7 +2505,11 @@ mod tests {
         let db = Database::init(&path)?;
         assert_eq!(Database::version(&db)?, SCHEMA);
         assert_eq!(dataset(&db)?, previous_dataset);
-        assert_eq!(work(&db)?, before);
+        let mut expected: serde_json::Value = serde_json::from_str(&before)?;
+        // Rescheduling Learning advances the Queue schedule version while the
+        // earlier addressed opening obligation remains the effective due date.
+        expected[8] = serde_json::json!(expected[8].as_i64().unwrap() + 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&work(&db)?)?, expected);
         let due = || -> Result<(i64, Option<i64>)> {
             Ok(db.query_row(
                 "SELECT due_at,opening_due_at FROM prepared_queue WHERE card_id='opening'",
