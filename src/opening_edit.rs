@@ -156,7 +156,9 @@ pub struct Prepared {
     line: String,
     repertoire: String,
     revision: i64,
-    next: catalog::OpeningPlan,
+    color: String,
+    next: Option<catalog::OpeningPlan>,
+    trim: bool,
     positions: Vec<String>,
     removed: BTreeSet<String>,
 }
@@ -165,7 +167,7 @@ impl Prepared {
     pub(crate) fn repertoire_scope(&self) -> catalog::RepertoireScope {
         catalog::RepertoireScope {
             id: self.repertoire.clone(),
-            color: self.next.color.clone(),
+            color: self.color.clone(),
         }
     }
 }
@@ -177,7 +179,7 @@ pub(crate) enum RouteEditDelivery {
 
 pub(crate) fn route_edit_receipt(mut receipt: Value, scope: catalog::RepertoireScope) -> Value {
     if let Some(fields) = receipt.as_object_mut() {
-        fields.insert("kind".into(), "route_edited".into());
+        fields.entry("kind").or_insert_with(|| "route_edited".into());
         fields.insert("repertoire".into(), serde_json::json!(scope));
     }
     receipt
@@ -205,9 +207,21 @@ impl Edit {
         db: &Connection,
         stopped: &dyn Fn() -> bool,
     ) -> Result<RouteEditDelivery> {
+        self.prepare_or_replay_mode(db, stopped, false)
+    }
+
+    pub(crate) fn prepare_or_replay_trim(
+        self, db: &Connection, stopped: &dyn Fn() -> bool,
+    ) -> Result<RouteEditDelivery> {
+        self.prepare_or_replay_mode(db, stopped, true)
+    }
+
+    fn prepare_or_replay_mode(
+        self, db: &Connection, stopped: &dyn Fn() -> bool, trim: bool,
+    ) -> Result<RouteEditDelivery> {
         let snapshot = db.unchecked_transaction()?;
         ensure!(db::dataset(&snapshot)? == self.dataset, Rejected::OtherDataset);
-        let command = self.command_id("saved-line-route-edit-v2")?;
+        let command = self.command_id(if trim { "saved-line-trim-v1" } else { "saved-line-route-edit-v2" })?;
         if let Some(receipt) = opening_replacement::receipt(&snapshot, &command)? {
             let scope = snapshot.query_row(
                 "SELECT repertoire_id,color FROM saved_opening_versions WHERE id=?1",
@@ -216,17 +230,17 @@ impl Edit {
             )?;
             return Ok(RouteEditDelivery::Replay(route_edit_receipt(receipt, scope)));
         }
-        Ok(RouteEditDelivery::Prepared(self.prepare_route_until(&snapshot, stopped)?))
+        Ok(RouteEditDelivery::Prepared(self.prepare_route_until(&snapshot, stopped, trim).map_err(reject_unavailable_route)?))
     }
 
     #[cfg(test)]
     fn prepare_route(self, db: &Connection) -> Result<Prepared> {
-        self.prepare_route_until(db, &|| false)
+        self.prepare_route_until(db, &|| false, false)
     }
 
-    fn prepare_route_until(self, db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Prepared> {
+    fn prepare_route_until(self, db: &Connection, stopped: &dyn Fn() -> bool, trim: bool) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
-        let command = self.command_id("saved-line-route-edit-v2")?;
+        let command = self.command_id(if trim { "saved-line-trim-v1" } else { "saved-line-route-edit-v2" })?;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
                 "SELECT repertoire_id,name,color,
@@ -260,20 +274,30 @@ impl Edit {
             !chess::route_crosses_positions(&input.route, &withheld, &check)?,
             study_disclosure::OpeningAnswerWithheld
         );
-        ensure!(
-            self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
-            Rejected::Invalid("Keep the starting moves of this continuation.".into())
-        );
-        reject_reply_change(&input, &self.moves, stopped)?;
+        if trim {
+            ensure!(self.moves.len() < input.route.moves.len() && input.route.moves.starts_with(&self.moves),
+                Rejected::Invalid("Select the first saved move to delete.".into()));
+        } else {
+            ensure!(
+                self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
+                Rejected::Invalid("Keep the starting moves of this continuation.".into())
+            );
+            reject_reply_change(&input, &self.moves, stopped)?;
+        }
         let (old, mut positions) = catalog::prepare_opening_save_until(&input, stopped)?;
+        let first_practice = input.start_at + usize::from(
+            (input.start_at % 2 == 0) != (chess::color_name(chess::position(&input.route.fen)?.turn()) == input.color));
         input.route.moves = self.moves;
-        let (next, next_positions) = catalog::prepare_opening_save_until(&input, stopped)
-            .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
-        study_disclosure::check_opening_positions(&next_positions, &withheld)?;
-        positions.extend(next_positions);
-        let replies: BTreeMap<_, _> = next
-            .cards
-            .iter()
+        let next = if trim && input.route.moves.len() <= first_practice {
+            None
+        } else {
+            let (next, next_positions) = catalog::prepare_opening_save_until(&input, stopped)
+                .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
+            study_disclosure::check_opening_positions(&next_positions, &withheld)?;
+            positions.extend(next_positions);
+            Some(next)
+        };
+        let replies: BTreeMap<_, _> = next.iter().flat_map(|plan| &plan.cards)
             .map(|card| (card.position.as_str(), card.id(&repertoire)))
             .collect();
         let mut removed = BTreeSet::new();
@@ -299,7 +323,9 @@ impl Edit {
             line: self.line_id,
             repertoire,
             revision: self.revision,
+            color: input.color,
             next,
+            trim,
             positions,
             removed,
         })
@@ -330,12 +356,20 @@ fn reject_reply_change(
     Ok(())
 }
 
+fn reject_unavailable_route(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<catalog::RouteUnavailable>() {
+        Rejected::Invalid("A saved route needed for this edit is unavailable. Refresh the repertoire and reopen the line.".into()).into()
+    } else {
+        error
+    }
+}
+
 pub fn apply(db: &mut Connection, edit: Prepared) -> Result<Value> {
     commit(db, edit).map_err(|error| {
         if error.is::<catalog::OverBudget>() || error.is::<opening_replacement::OverBudget>() {
             Rejected::OverBudget.into()
         } else {
-            error
+            reject_unavailable_route(error)
         }
     })
 }
@@ -357,25 +391,19 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             )?,
         Rejected::Stale
     );
-    let (destination, _) = catalog::opening_destination(&tx, &edit.next, Some(&edit.repertoire))?;
-    ensure!(
-        destination != edit.line,
-        Rejected::Invalid("Change at least one move before saving.".into())
-    );
-    let target = tx
-        .query_row(
+    let mut existing = None;
+    if let Some(next) = &edit.next {
+        let (destination, _) = catalog::opening_destination(&tx, next, Some(&edit.repertoire))?;
+        ensure!(destination != edit.line,
+            Rejected::Invalid("Change at least one move before saving.".into()));
+        let target = tx.query_row(
             "SELECT archived,name FROM saved_opening_versions WHERE id=?1",
-            [&destination],
-            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    if let Some((archived, name)) = &target {
-        ensure!(
-            *archived,
-            Rejected::Invalid(format!(
-                "Those moves already belong to the saved line “{name}”."
-            ))
-        );
+            [&destination], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
+        ).optional()?;
+        if let Some((false, name)) = target {
+            ensure!(edit.trim, Rejected::Invalid(format!("Those moves already belong to the saved line “{name}”.")));
+            existing = Some(destination);
+        }
     }
     let before = tx.total_changes();
     let mut retire = Vec::new();
@@ -408,10 +436,17 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     let remaining = catalog::ONLINE_WRITE_LIMIT
         .checked_sub(used + 1)
         .ok_or(Rejected::OverBudget)?;
-    let id =
-        opening_authoring::apply_line(&tx, &edit.next, Some(&edit.repertoire), Some(remaining))?.id;
+    let id = match (existing, &edit.next) {
+        (Some(id), _) => id,
+        (None, Some(next)) => opening_authoring::apply_line(&tx, next, Some(&edit.repertoire), Some(remaining))?.id,
+        (None, None) => edit.line.clone(),
+    };
     let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
-    let receipt = json!({"id":id,"revision":revision,"requeued":0});
+    let mut receipt = json!({"id":id,"revision":revision,"requeued":0});
+    if edit.trim {
+        receipt["kind"] = json!("route_trimmed");
+        receipt["archived"] = json!(edit.next.is_none());
+    }
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
@@ -543,7 +578,7 @@ mod tests {
             let blocked = command(&db, &sibling, revision, "e2e4 e7e5")?;
             assert!(matches!(
                 apply(&mut db, blocked),
-                Err(error) if error.is::<catalog::RouteUnavailable>()
+                Err(error) if matches!(error.downcast_ref::<Rejected>(), Some(Rejected::Invalid(_)))
             ));
             assert_eq!(opening_replacement::revision(&db, &root)?, before);
             db.execute("UPDATE openings SET canonical_route=?2 WHERE id=?1", (&root, original))?;
@@ -579,6 +614,11 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn learning_row(db: &Connection, card: &str) -> Result<(f64, f64, i64, i64)> {
+        Ok(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id=?1", [card],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?)
     }
 
     #[test]
@@ -624,6 +664,8 @@ mod tests {
         drop(old);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
+        let retained = learning_row(&db, &ids[0])?;
+        assert_eq!((retained.0, retained.1, retained.2), (3.0, 2.0, 100));
         let state = |db: &Connection, id: &str| {
             db.query_row(
                 "SELECT quarantined,opening_retired FROM cards WHERE id=?1",
@@ -663,14 +705,7 @@ mod tests {
                 assert_eq!(accepted.answers, "[\"b1c3\"]");
             }
         }
-        assert_eq!(
-            db.query_row(
-                "SELECT due_at FROM learning WHERE card_id=?1",
-                [&ids[0]],
-                |r| r.get::<_, i64>(0)
-            )?,
-            200
-        );
+        assert_eq!(learning_row(&db, &ids[0])?, retained);
         Ok(())
     }
 
@@ -693,6 +728,8 @@ mod tests {
         drop(old);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
+        let retained = learning_row(&db, &old_card)?;
+        assert_eq!((retained.0, retained.1, retained.2), (4.5, 3.2, 100));
         let rev = opening_replacement::revision(&db, &id)?;
         let unchanged = command(&db, &id, rev, "e2e4 e7e5 g1f3 b8c6 f1c4")?;
         assert!(apply(&mut db, unchanged).is_err());
@@ -714,7 +751,8 @@ mod tests {
         assert_eq!(replaced.name, "Italian");
         assert_eq!(replaced.route.moves.last().unwrap(), "f1b5");
         assert_eq!(replaced.revision, receipt["revision"].as_i64().unwrap());
-        assert!(db.query_row("SELECT c.opening_retired=1 AND l.last_at=100 AND l.due_at=900000 FROM cards c JOIN learning l ON l.card_id=c.id WHERE c.id=?1",[&old_card],|r|r.get::<_,bool>(0))?);
+        assert!(db.query_row("SELECT opening_retired=1 FROM cards WHERE id=?1", [&old_card], |r| r.get::<_,bool>(0))?);
+        assert_eq!(learning_row(&db, &old_card)?, retained);
         let conflict = command(&db, next, replaced.revision, "d2d4 d7d5");
         assert!(matches!(
             conflict.err().unwrap().downcast_ref::<Rejected>(),
@@ -748,15 +786,16 @@ mod tests {
         let new = chess::parse_gap_pgn("1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 a6 6. Be3 e6 7. f3 b5 8. Qd2 Nbd7 9. O-O-O Bb7 10. g4 h6 11. h4 b4 12. Na4 Qa5 13. b3 Nc5 14. a3 Nxa4 15. bxa4 Qxa4 16. axb4 *")?.main.moves.join(" ");
         let probe = command(&db, &id, rev, &new)?;
         {
-            // Negative control: granting the catalog a second full allowance
-            // after retirement consumes more than 128 physical row changes.
+            // Negative control: removing the shared write allowance from
+            // retirement and publication permits more than 128 physical writes.
             let tx = db.transaction()?;
             let before = tx.total_changes();
             tx.execute("UPDATE openings SET archived=1 WHERE id=?1", [&id])?;
             for card in &probe.removed {
-                opening_authoring::retire_reply(&tx, card, before)?;
+                opening_catalog::retire_reply(&tx, card)?;
+                crate::queue_store::cancel(&tx, card)?;
             }
-            catalog::apply_opening(&tx, &probe.next, Some(&id), true)?;
+            catalog::apply_opening(&tx, probe.next.as_ref().unwrap(), Some(&id), false)?;
             assert!(tx.total_changes() - before > catalog::ONLINE_WRITE_LIMIT as u64);
             tx.rollback()?;
         }
@@ -771,6 +810,44 @@ mod tests {
         assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
         assert_eq!(opening_replacement::revision(&db, &id)?, rev);
         assert_eq!(catalog::openings(&db, "")?[0].id, id);
+
+        // The new trim path must share the writer's single physical allowance,
+        // even when all authored learner replies would be retired.
+        let card = probe.removed.iter().next().expect("retiring a learner reply");
+        db.execute("INSERT INTO learning VALUES(?1,4.5,3.2,100,900000)", [card])?;
+        let retained = learning_row(&db, card)?;
+        let receipts: i64 = db.query_row("SELECT count(*) FROM gap_save_receipt", [], |r| r.get(0))?;
+        let trim = Edit { dataset: db::dataset(&db)?, line_id: id.clone(), revision: rev, moves: vec![] };
+        let RouteEditDelivery::Prepared(plan) = trim.prepare_or_replay_trim(&db, &|| false)? else {
+            anyhow::bail!("No trim receipt should exist before editing");
+        };
+        let before = db.total_changes();
+        let rejection = apply(&mut db, plan).unwrap_err();
+        assert!(matches!(rejection.downcast_ref::<Rejected>(), Some(Rejected::OverBudget)));
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        assert_eq!(opening_replacement::revision(&db, &id)?, rev);
+        assert_eq!(catalog::openings(&db, "")?[0].id, id);
+        assert_eq!(db.query_row("SELECT count(*) FROM gap_save_receipt", [], |r| r.get::<_, i64>(0))?, receipts);
+        assert_eq!(learning_row(&db, card)?, retained);
+        assert!(!db.query_row("SELECT opening_retired FROM cards WHERE id=?1", [card], |r| r.get::<_, bool>(0))?);
+
+        let shorter = &old.moves[..old.moves.len() - 2];
+        let dataset = db::dataset(&db)?;
+        let request = || Edit { dataset: dataset.clone(), line_id: id.clone(), revision: rev, moves: shorter.to_vec() };
+        let RouteEditDelivery::Prepared(plan) = request().prepare_or_replay_trim(&db, &|| false)? else {
+            anyhow::bail!("New trim should prepare");
+        };
+        let before = db.total_changes();
+        let receipt = apply(&mut db, plan)?;
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        let before = db.total_changes();
+        let RouteEditDelivery::Replay(replayed) = request().prepare_or_replay_trim(&db, &|| false)? else {
+            anyhow::bail!("Accepted trim should replay");
+        };
+        assert_eq!(replayed["id"], receipt["id"]);
+        assert_eq!(replayed["revision"], receipt["revision"]);
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(learning_row(&db, card)?, retained);
         Ok(())
     }
 

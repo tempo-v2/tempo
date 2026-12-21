@@ -112,6 +112,43 @@ for that measure. Returning to Browse removes the arrows and stops analysis read
 
 ## Authoring and recovery
 
+### Delete moves from a saved line
+
+Browse exposes **Delete from a move onward** beside each disclosed saved line in a selected
+repertoire. Select the first move to remove and review both the retained prefix
+and the deleted suffix before confirming. The selected line is the scope of
+this command. Other lines and their shared replies stay published. A prefix
+without any authored learner reply archives the entire line; a prefix already
+saved in the same repertoire reuses that line. The old version remains archived.
+
+The Browse response carries the current selected repertoire's edit revision and
+the visible line's authoring start. Confirmation sends `trim_route` through the
+existing `/api/openings/edit` operation with dataset, immutable line identity,
+revision and the retained canonical prefix. Catalog validates that it is a
+strict prefix of that exact saved route, and the writer checks revision and
+active membership again before archiving the line, retiring unshared replies,
+and publishing the prefix. Existing route-edit limits apply: 1,024 plies,
+2,048 shared-reply support probes, 128 online writes, and the ten-second command
+deadline. Study disclosure is checked before both preparation and acceptance.
+The operation uses the existing route-edit receipt and browser journal with a
+separate command identity and the previewed archival outcome. A matching
+receipt must confirm that outcome before the journal settles. A lost response
+can be retried using the original payload with zero additional effects. A
+retry waiting for journal admission keeps its own live presentation and may
+share the exact request only once it is dispatched. A queued retry also joins
+the accepted receipt if its peer settles before journal admission. The journal
+publishes a dataset-scoped conclusive trim outcome to the mounted Browse
+controller independently of the original preview or route navigation. That
+controller discards obsolete saved-line reads and saved playback and refreshes
+its authorized position even if the originating view was remounted. When another
+browser window removes or replaces a valid retained trim, Browse invalidates
+its addressed page and saved playback without inferring acceptance or displaying
+a success notice from storage. A stale
+or unavailable edit leaves the catalog unchanged and requests a refreshed
+Browse view. The browser discards unconfirmed deletion previews on hide or a
+changed profile, repertoire, disclosure basis or edit revision. Analysis
+sources never gate confirmation.
+
 The handoff provides the chosen complete route and exact continuation start
 to the existing Openings form. In Browse, Add played line uses all entered
 moves, even with the board rewound. It is available when the selected

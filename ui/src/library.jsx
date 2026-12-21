@@ -1,8 +1,6 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
-import {
-  AnalyzeLine, EditOpening, renderComparisonEditor, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
-  useLineEditStatus, usePendingLineEdit,
-} from "./edit_opening.jsx";
+import { AnalyzeLine, EditOpening, renderComparisonEditor } from "./edit_opening.jsx";
+import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection, useLineEditStatus, usePendingLineEdit } from "./line_edit_journal.js";
 import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import { StockfishContinuation } from "./stockfish_continuation.jsx";
 import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, useWorkspacePgnImport } from "./opening_workspace.jsx";
@@ -912,7 +910,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setLineEditError("");
     try {
       const result = await deliverLineEdit(pendingEdit);
-      if (mounted.current && result.kind !== "pending") finishRecoveredEdit(result, pendingEdit);
+      if (mounted.current && result.kind !== "pending" && result.kind !== "retained") finishRecoveredEdit(result, pendingEdit);
     } catch (problem) {
       if (mounted.current) setLineEditError(problem.message);
     } finally { if (mounted.current) setRetryingEdit(false); }

@@ -1,10 +1,11 @@
 import { mergeAnalysisBranches } from "./analysis_pgn.js";
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
+import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, subscribeTrimSettlement, usePendingLineEdit } from "./line_edit_journal.js";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
@@ -47,7 +48,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   const [reload, retry] = useState(0);
   const [extra, setExtra] = useState(null);
   const pending = useRef(null);
-  const current = result?.key === key && result.handoff === handoff ? result : null;
+  const current = result?.key === key && result.handoff === handoff && result.reload === reload ? result : null;
   useEffect(() => {
     if (!dataset) return;
     setExtra(null);
@@ -111,17 +112,17 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
           throw new Error("The saved lines could not be verified. Retry book lookup.");
         }
         setResult(prior => {
-          if (append && (prior?.key !== key || prior.handoff !== handoff || prior.disclosure_basis !== basis)) return prior;
+          if (append && (prior?.key !== key || prior.handoff !== handoff || prior.reload !== reload || prior.disclosure_basis !== basis)) return prior;
           if (page.after) reply.books = [...prior.books, ...reply.books];
           if (page.line_after && reply.books[0]) {
             reply.books[0].lines = [...prior.books[0].lines, ...reply.books[0].lines];
           }
-          return { ...reply, key, handoff };
+          return { ...reply, key, handoff, reload };
         });
       } catch (error) {
         if (!signal.aborted && !controller.signal.aborted) {
           const replies_withheld = error.code === "opening_answer_withheld";
-          setResult({ key, handoff, error: error.message, replies_withheld });
+          setResult({ key, handoff, reload, error: error.message, replies_withheld });
         }
       } finally {
         if (pending.current === request) pending.current = null;
@@ -147,8 +148,13 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
       controller.abort();
       document.removeEventListener("visibilitychange", hide);
     };
-  }, [extra, key, handoff]);
-  return { current, retry: () => { setResult(null); retry(n => n + 1); }, setExtra, busy: Boolean(extra) };
+  }, [extra, key, handoff, reload]);
+  return { current, retry: () => {
+    pending.current?.controller.abort();
+    setExtra(null);
+    setResult(null);
+    retry(n => n + 1);
+  }, setExtra, busy: Boolean(extra) };
 }
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
@@ -170,6 +176,77 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
     onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
 }
 
+function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
+  const recovery = usePendingLineEdit(dataset);
+  const retained = recovery.entry?.command.kind === "trim_route" ? recovery.entry : null;
+  const [cut, setCut] = useState("");
+  const [error, setError] = useState("");
+  const mounted = useRef(false);
+  const moveChoice = useRef(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useLayoutEffect(() => {
+    if (target && !retained) {
+      moveChoice.current?.focus({ preventScroll: true });
+      moveChoice.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [target, retained]);
+  const moves = target ? position({ fen: rootFen, moves: target.line.moves }).history({ verbose: true }) : [];
+  const firstPractice = target ? target.line.start_at + Number((target.line.start_at % 2 ? "black" : "white") !== target.book.color) : 0;
+  const archive = cut !== "" && Number(cut) <= firstPractice;
+  async function confirm() {
+    if (busy || document.hidden || (!retained && (!target || cut === "" || recovery.kind !== "empty"))) return;
+    const entry = retained ?? {
+      name: target.line.name, expectedRepertoire: address(target.book), expectedArchived: archive, command: {
+        kind: "trim_route", dataset, line_id: target.line.id, revision: target.revision,
+        moves: target.line.moves.slice(0, Number(cut)),
+      },
+    };
+    setError("");
+    try {
+      await onConfirm(entry, () => mounted.current && !document.hidden);
+    } catch (problem) {
+      if (mounted.current) setError(problem.message);
+    }
+  }
+
+  if (!target && !retained) {
+    if (recovery.kind === "cleanup") return <p role="alert">A saved line edit needs recovery cleanup.{" "}
+      <button type="button" onClick={() => retryLineEditCleanup(dataset)}>Retry recovery cleanup</button></p>;
+    if (recovery.kind === "unavailable") return <p role="alert">Saved line edit recovery is unavailable.{" "}
+      <button type="button" onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>;
+    return null;
+  }
+  return <section aria-label="Delete moves from repertoire" className="opening-delete-preview">
+    <h2>Delete moves from repertoire</h2>
+    {retained ? <p>Resume the pending deletion from {retained.name}.</p> : target && <>
+      <p>{target.line.name} · {target.book.color}</p>
+      <fieldset>
+        <legend>First move to delete</legend>
+        <div className="controls" aria-label="Saved line moves">
+          {moves.map((move, index) => <button key={index} type="button" ref={index === 0 ? moveChoice : undefined}
+            aria-pressed={cut === String(index)} disabled={busy} onClick={() => setCut(String(index))}>{moveLabel(move)}</button>)}
+        </div>
+      </fieldset>
+      {cut !== "" && <dl>
+        <dt>Keep</dt><dd>{archive ? "None — archive the saved line" : moves.slice(0, Number(cut)).map(moveLabel).join(" ")}</dd>
+        <dt>Delete from this line</dt><dd>{moves.slice(Number(cut)).map(moveLabel).join(" ")}</dd>
+      </dl>}
+      <p>Other saved lines are kept. Moves shared with those lines stay in the repertoire.</p>
+    </>}
+    {error && <p role="alert">{error}</p>}
+    {recovery.kind === "cleanup" && <button type="button" onClick={() => retryLineEditCleanup(dataset)}>Retry recovery cleanup</button>}
+    {!retained && target && recovery.kind !== "empty" && <p role="status">Resolve the previous saved line edit before deleting moves.</p>}
+    <div className="controls">
+      <button type="button" className="primary" disabled={busy || (!retained && (!target || cut === "" || recovery.kind !== "empty"))}
+        onClick={confirm}>{busy ? "Saving…" : retained ? "Retry deletion" : "Confirm deletion"}</button>
+      {!retained && <button type="button" disabled={busy} onClick={onCancel}>Cancel</button>}
+    </div>
+  </section>;
+}
+
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [parkedTape, setParkedTape] = useState(null);
@@ -181,6 +258,15 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   const [replacementPrompt, setReplacementPrompt] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleteNotice, setDeleteNotice] = useState("");
+  const [pendingDeletions, setPendingDeletions] = useState(() => new Set());
+  const pendingDeletionRef = useRef(new Set());
+  const deletionDataset = useRef(null);
+  useLayoutEffect(() => {
+    deletionDataset.current = activeDataset;
+    return () => { deletionDataset.current = null; };
+  }, [activeDataset]);
   const [handoff, setHandoff] = useState(() => start ? { request: start, origin: fresh, state: "checking" } : null);
   const notationInput = useRef(null);
   if (start && handoff?.request !== start) {
@@ -191,6 +277,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const checkingHandoff = handoff?.state === "checking" && handoff.request === start;
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
+    setDeleteNotice("");
     // Every local session edit replaces fresh, including a reset back to the starting position.
     if (activeDataset || (session === fresh && !notation)) {
       if (activeDataset) primaryPgn.current = null;
@@ -329,6 +416,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   useEffect(() => {
     const hide = () => {
       if (!document.hidden) return;
+      setDeleteTarget(null);
       const exported = externalTape.current;
       externalTape.current = null;
       setParkedLocalComparison(null);
@@ -454,6 +542,40 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const noNewMove = replyWithheld || !dataset || (completeBranches?.length > 1
     ? !branchesReady || Boolean(selected && (!current || current.error))
     : !shown.length || Boolean(selected && (!current || current.error || matched === shown.length || continuationStart >= shown.length)));
+  const deletable = line => dataset && selected && !replyWithheld && !current?.error &&
+    Number.isSafeInteger(chosen?.revision) && Number.isInteger(line.start_at);
+  const activeDeletion = deleteTarget && deleteTarget.dataset === dataset && deleteTarget.book.id === selected?.id &&
+    deleteTarget.book.color === selected?.color && !replyWithheld && current?.disclosure_basis === deleteTarget.disclosureBasis &&
+    chosen?.revision === deleteTarget.revision ? deleteTarget : null;
+  if (deleteTarget && !activeDeletion) setDeleteTarget(null);
+  function requestDeletion(line) {
+    setDeleteNotice("");
+    setDeleteTarget({ dataset, book: selected, revision: chosen.revision, line, disclosureBasis: current.disclosure_basis });
+  }
+  const refreshAfterTrim = useEffectEvent(({ dataset: addressedDataset, message }) => {
+    if (activeDataset !== addressedDataset) return;
+    setDeleteTarget(null);
+    setDeleteNotice(message ?? "");
+    primaryPgn.current = null;
+    externalTape.current = null;
+    setParkedTape(null);
+    setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+    retry();
+  });
+  useLayoutEffect(() => subscribeTrimSettlement(detail => refreshAfterTrim(detail)), []);
+
+  async function confirmDeletion(entry, originActive) {
+    const addressedDataset = entry.command.dataset;
+    if (deletionDataset.current !== addressedDataset || pendingDeletionRef.current.has(addressedDataset)) return;
+    pendingDeletionRef.current.add(addressedDataset);
+    setPendingDeletions(new Set(pendingDeletionRef.current));
+    try {
+      await deliverLineEdit(entry, originActive);
+    } finally {
+      pendingDeletionRef.current.delete(addressedDataset);
+      if (deletionDataset.current !== null) setPendingDeletions(new Set(pendingDeletionRef.current));
+    }
+  }
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
     .sort((a, b) => b.matched - a.matched);
@@ -486,6 +608,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       </div>
       <div>
         <div inert={comparingEdit || undefined}>
+        {deleteNotice && <p role="status">{deleteNotice}</p>}
+        {dataset && <DeleteLineMoves key={dataset + ":" + (activeDeletion?.line.id ?? "recovery")} dataset={dataset}
+          target={activeDeletion} busy={pendingDeletions.has(dataset)} onCancel={() => setDeleteTarget(null)}
+          onConfirm={confirmDeletion} />}
         {resumableDraft && <button type="button"
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
@@ -504,6 +630,17 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {chosen && <>
+            {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
+            <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
+              <button type="button" onClick={() => analyze(line)}>{line.name}</button>
+              {deletable(line) && <button type="button" onClick={() => requestDeletion(line)}>Delete from a move onward in {line.name}…</button>}
+              {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
+                onClick={() => studyOpening(line)}>Study line</button>}
+            </li>)}</ul>
+            {chosen.more_lines && <button type="button" disabled={busy}
+              onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
+        </>}
         {onSparLine && dataset && selected && chosen?.spar_basis &&
           shown.length > 0 && shown.length <= 64 && matched >= shown.length &&
           shown.every((move,index)=>move===queryMoves[index]) &&
@@ -522,7 +659,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             movement: history[ply - 1].lan,
           } })}>Review marking {moveLabel(history[ply - 1])} outside repertoire</button>}
         {!analysis && <>
-          {!entered.length && <p>Play both sides on the board. Your saved lines narrow as you enter the moves.</p>}
+          {!entered.length && <p>Choose a repertoire to browse or delete saved lines. Play moves on the board to narrow the matches.</p>}
           {chosen && <>
             {departureMove && <p role="status"><strong>{chosen.next.length ? "First move out of book" : "Book ends here"}</strong>
               {" · "}{moveLabel(departureMove)}{" · "}{departureMove.color === selected.color[0] ? "Your move" : "Opponent’s move"}</p>}
@@ -536,23 +673,14 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               {replacementLabel || `Add played line through ${moveLabel(history.at(-1))}`}
             </button>}
           </div>
-          {chosen ? <>
-            {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
-            <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
-              <button type="button" onClick={() => analyze(line)}>{line.name}</button>
-              {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
-                onClick={() => studyOpening(line)}>Study line</button>}
-            </li>)}</ul>
-            {chosen.more_lines && <button type="button" disabled={busy}
-              onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
-          </> : <>
+          {!chosen && <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
             {!replyWithheld && !matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
             {!replyWithheld && !matchingGroups.length && !priorGroups.length && current && !current.error &&
               <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves."}</p>}
             <ul>{(matchingGroups.length ? matchingGroups : priorGroups).map(group => <li key={repertoireKey(group.repertoire)}>
               <button type="button" onClick={() => select(group.repertoire)}>
-                {group.repertoire.example_line} ({group.repertoire.color})
+                Browse or delete saved lines · {group.repertoire.example_line} ({group.repertoire.color})
               </button>
               {matchingBooks.includes(group) && <button type="button" onClick={() => analyze(null, group.repertoire)}>
                 Edit {group.repertoire.example_line} at this position

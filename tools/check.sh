@@ -428,6 +428,11 @@ case "${1:-develop}" in
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
     check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
+    check_boundary preview_tests::browse_trim_removes_selected_suffix_and_keeps_other_lines
+    check_boundary preview_tests::browse_trim_unavailable_prefix_is_conclusive_without_effects
+    check_boundary opening_edit::tests::trimmed_migrated_conflicts_retire_exact_replies_and_keep_their_holds
+    check_boundary opening_edit::tests::edit_migrated_line_preserves_shared_replies_and_replays_once
+    check_boundary opening_edit::tests::denied_combined_edit_never_spends_more_than_its_physical_row_budget
     check_boundary opening_disclosure_tests::library_page_and_additive_save_withhold_active_opening_reply
     check_boundary opening_disclosure_tests::library_paging_rejects_an_old_basis_before_a_safe_later_cursor
     check_boundary opening_disclosure_tests::direct_route_edit_withholds_guesses_and_replays_accepted_receipts

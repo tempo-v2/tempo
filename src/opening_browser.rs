@@ -60,6 +60,7 @@ struct Line {
     id: String,
     name: String,
     moves: Vec<String>,
+    start_at: usize,
 }
 
 #[derive(Serialize)]
@@ -69,6 +70,7 @@ pub(crate) struct Book {
     next: Vec<String>,
     lines: Vec<Line>,
     more_lines: Option<LineCursor>,
+    revision: Option<i64>,
     spar_basis: Option<String>,
 }
 
@@ -263,11 +265,11 @@ fn lines(
         if result.len() == limit {
             break;
         }
-        let name = db.query_row(
-            "SELECT name FROM published_opening_payloads WHERE id=?1",
-            [&id], |r| r.get(0),
+        let (name, start_at) = db.query_row(
+            "SELECT name,start_at FROM published_opening_payloads WHERE id=?1",
+            [&id], |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        result.push(Line { id: id.clone(), name, moves: route.moves });
+        result.push(Line { id: id.clone(), name, moves: route.moves, start_at });
         tail_path = path;
         tail_id = id;
     }
@@ -356,13 +358,15 @@ pub(crate) fn read(
         let mut next = Vec::new();
         let mut examples = Vec::new();
         let mut more_lines = None;
+        let mut revision = None;
         if let Some(ply) = matched.filter(|&ply| selected || ply == route.moves.len()) {
             let key = path_key(&route.moves[..ply])?;
             if selected {
-                let revision =
+                let current_revision =
                     catalog::game_review_revision(tx, &repertoire.id, &repertoire.color)?;
+                revision = Some(current_revision);
                 if let Some(cursor) = &input.line_after {
-                    if cursor.revision != revision || !cursor_visible(cursor, &route.fen, withheld, stopped)? {
+                    if cursor.revision != current_revision || !cursor_visible(cursor, &route.fen, withheld, stopped)? {
                         return Ok(View::Changed);
                     }
                 }
@@ -381,7 +385,7 @@ pub(crate) fn read(
                     stopped,
                 )?;
                 if let Some(cursor) = &mut more_lines {
-                    cursor.revision = revision;
+                    cursor.revision = current_revision;
                 }
             } else {
                 (examples, _) = lines(tx, &repertoire, &route.fen, &key, None, 1, withheld, stopped)?;
@@ -393,6 +397,7 @@ pub(crate) fn read(
             next,
             lines: examples,
             more_lines,
+            revision,
             spar_basis: if selected { Some(spar_basis(tx, &address, withheld)?) } else { None },
         });
     }
