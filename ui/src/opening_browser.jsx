@@ -541,7 +541,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     : !shown.length || Boolean(selected && (!current || current.error || matched === shown.length || continuationStart >= shown.length)));
   const deletable = line => dataset && selected && !replyWithheld && !current?.error &&
     Number.isSafeInteger(chosen?.revision) && Number.isInteger(line.start_at);
-  const openedLine = chosen?.lines.find(line => line.id === analysis?.sourceLine?.id);
   const activeDeletion = deleteTarget && deleteTarget.dataset === dataset && deleteTarget.book.id === selected?.id &&
     deleteTarget.book.color === selected?.color && !replyWithheld && current?.disclosure_basis === deleteTarget.disclosureBasis &&
     chosen?.revision === deleteTarget.revision ? deleteTarget : null;
@@ -611,6 +610,17 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {chosen && <>
+            {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
+            <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
+              <button type="button" onClick={() => analyze(line)}>{line.name}</button>
+              {deletable(line) && <button type="button" onClick={() => requestDeletion(line)}>Delete moves from {line.name}…</button>}
+              {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
+                onClick={() => studyOpening(line)}>Study line</button>}
+            </li>)}</ul>
+            {chosen.more_lines && <button type="button" disabled={busy}
+              onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
+        </>}
         {onSparLine && dataset && selected && chosen?.spar_basis &&
           shown.length > 0 && shown.length <= 64 && matched >= shown.length &&
           shown.every((move,index)=>move===queryMoves[index]) &&
@@ -643,17 +653,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               {replacementLabel || `Add played line through ${moveLabel(history.at(-1))}`}
             </button>}
           </div>
-          {chosen ? <>
-            {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
-            <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
-              <button type="button" onClick={() => analyze(line)}>{line.name}</button>
-              {deletable(line) && <button type="button" onClick={() => requestDeletion(line)}>Delete moves from {line.name}…</button>}
-              {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
-                onClick={() => studyOpening(line)}>Study line</button>}
-            </li>)}</ul>
-            {chosen.more_lines && <button type="button" disabled={busy}
-              onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
-          </> : <>
+          {!chosen && <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
             {!replyWithheld && !matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
             {!replyWithheld && !matchingGroups.length && !priorGroups.length && current && !current.error &&
@@ -672,7 +672,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </>}
         {analysis && <>
           <div className="controls">
-            {openedLine && deletable(openedLine) && <button type="button" onClick={() => requestDeletion(openedLine)}>Delete moves from this line…</button>}
             {onStudyOpening && dataset && selected && analysis.sourceLine && <button type="button"
               onClick={() => studyOpening(analysis.sourceLine)}>Study line {analysis.sourceLine.name}</button>}
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>

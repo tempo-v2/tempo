@@ -97,7 +97,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -109,6 +109,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves, san: departedSan, selected: true, matched: departedMoves.length, next: [], repliesWithheld: true },
     { label: "Browse previews and deletes an exact saved suffix only after confirmation", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteLine: true },
+    { label: "Browse edit-position analysis keeps the saved-line deletion controls", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteAnalysis: true },
     { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], savedTape: true },
     { label: "a changed disclosure basis clears older Browse pages before a fresh lookup", dataset: "A",
@@ -173,7 +175,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       let studyActive = Boolean(repliesWithheld);
       let bookFailure = null;
       const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
-      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine ? [{
+      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine || deleteAnalysis ? [{
         id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"], start_at: 0,
       }] : [];
       t.mock.method(globalThis, "fetch", (path, request) => {
@@ -313,6 +315,13 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.match(document.body.textContent, /Moves deleted from Disclosed saved example/);
           assert.equal(journal.size, 0);
           assert.deepEqual(requests, ["/api/context", "/api/openings/browse", "/api/openings/edit", "/api/openings/browse"]);
+        } else if (deleteAnalysis) {
+          await act(async () => click("Edit repertoire at this position"));
+          assert.ok(button("Delete moves from Disclosed saved example…"), "analysis keeps the disclosed saved-line action");
+          await act(async () => click("Delete moves from Disclosed saved example…"));
+          assert.ok(document.querySelector('[aria-label="Delete moves from repertoire"]'));
+          await act(async () => click("Cancel"));
+          assert.deepEqual(editCommands, []);
         } else if (savedTape) {
           await act(async () => click("Disclosed saved example"));
           assert.ok(button("2… Nc6"), "the fresh example displays the saved continuation");
