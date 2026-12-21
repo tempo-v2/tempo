@@ -94,6 +94,9 @@ case "${1:-develop}" in
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary capture_recall::tests::captured_confirmation_requires_three_other_cards_and_preserves_prior_learning
     check_boundary capture_recall::tests::migration_restores_retained_waiting_capture_reservation
+    check_boundary capture_recall::tests::migration_rejects_stale_pending_despite_matching_issued_confirmation
+    check_boundary capture_recall::tests::migration_rejects_stale_issued_despite_matching_pending_confirmation
+    check_boundary capture_recall::tests::migration_preserves_matching_mixed_confirmation_reservations
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
     check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix

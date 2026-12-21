@@ -170,6 +170,70 @@ mod tests {
         Ok(())
     }
 
+    // A waiting confirmation may have both a pending and an issued record.
+    // Each independently shares the authoritative prepared availability.
+    fn migration_checks_waiting_reservations(pending_delta: i64, issued_delta: i64) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mixed-confirmation.sqlite3");
+        let db = Database::predecessor(&path, 107)?;
+        capture(&db, "waiting")?;
+        restart(&db, "waiting", 12)?;
+        db.execute("INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+            SELECT card_id,kind,availability_version+?1,0,10 FROM prepared_queue WHERE card_id='waiting'",
+            [pending_delta])?;
+        db.execute("INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at)
+            SELECT card_id,kind,availability_version+?1,schedule_version,11 FROM prepared_queue WHERE card_id='waiting'",
+            [issued_delta])?;
+        // Exercise transaction rollback after an earlier legitimate repair.
+        capture(&db, "orphan")?;
+        restart(&db, "orphan", 12)?;
+        let reservations = |db: &Connection| -> Result<String> {
+            Ok(db.query_row("SELECT json_array(
+                (SELECT json_group_array(json_array(card_id,availability,available_after,accepted_at)) FROM queue_pending ORDER BY card_id),
+                (SELECT json_group_array(json_array(work,card_id,availability,schedule,issued_at)) FROM queue_issued ORDER BY card_id),
+                (SELECT json_group_array(json_array(card_id,after_completion)) FROM capture_recall ORDER BY card_id),
+                (SELECT json_group_array(json_array(card_id,reserved,availability_version)) FROM prepared_queue ORDER BY card_id))",
+                [], |row| row.get(0))?)
+        };
+        let before = reservations(&db)?;
+        drop(db);
+        let result = Database::migrate_games(&path);
+        if pending_delta != 0 || issued_delta != 0 {
+            assert!(result.as_ref().is_err_and(|error| error.to_string().contains("lacks a coherent reservation")),
+                "stale pending delta {pending_delta}, issued delta {issued_delta} must reject migration, got {result:?}");
+            let db = Connection::open(&path)?;
+            assert_eq!(Database::version(&db)?, 107);
+            assert_eq!(reservations(&db)?, before, "failed migration must roll back the orphan repair too");
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='capture_recall_candidates')",
+                [], |row| row.get::<_,bool>(0))?);
+        } else {
+            result?;
+            let db = Database::init(&path)?;
+            assert_eq!(Database::version(&db)?, 108);
+            assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 2);
+            assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |row| row.get::<_,i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_candidates", [], |row| row.get::<_,i64>(0))?, 2);
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM capture_recall_candidates WHERE card_id='waiting' AND started_at_completion=12)",
+                [], |row| row.get::<_,bool>(0))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_rejects_stale_pending_despite_matching_issued_confirmation() -> Result<()> {
+        migration_checks_waiting_reservations(1, 0)
+    }
+
+    #[test]
+    fn migration_rejects_stale_issued_despite_matching_pending_confirmation() -> Result<()> {
+        migration_checks_waiting_reservations(0, 1)
+    }
+
+    #[test]
+    fn migration_preserves_matching_mixed_confirmation_reservations() -> Result<()> {
+        migration_checks_waiting_reservations(0, 0)
+    }
+
     #[test]
     fn captured_confirmation_requires_three_other_cards_and_preserves_prior_learning() -> Result<()> {
         let dir = tempfile::tempdir()?;

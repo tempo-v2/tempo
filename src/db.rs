@@ -943,12 +943,14 @@ impl Database {
             "SELECT EXISTS(SELECT 1 FROM capture_recall_waiting w
              JOIN prepared_queue p ON p.card_id=w.card_id
              WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
-             AND (p.reserved=0 OR NOT (
-                 EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
-                 OR EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version))))",
+             AND (p.reserved=0
+                 OR (NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
+                     AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id))
+                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability<>p.availability_version)
+                 OR EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability<>p.availability_version)))",
             [], |row| row.get(0),
         )?;
-        ensure!(!orphaned_waiting, "Retained waiting capture confirmation lacks its reservation");
+        ensure!(!orphaned_waiting, "Retained waiting capture confirmation lacks a coherent reservation");
         db.execute_batch(CAPTURE_RECALL_CANDIDATES)?;
         Ok(())
     }
