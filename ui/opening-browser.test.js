@@ -374,7 +374,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.deepEqual(labels(), expected("Saved opening"));
           assert.ok(button("Edit Second opening at this position"));
           studyActive = true;
-          await act(async () => click("Browse saved lines · Saved opening (white)"));
+          await act(async () => click("Browse or delete saved lines · Saved opening (white)"));
           assert.deepEqual(labels(), expected("Saved opening"), "pending selection keeps both saved names");
           await waitForBook(2);
           assert.deepEqual(bookReads[1].book, { id: savedBook.id, color: savedBook.color });

@@ -220,4 +220,3 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
   }, [entry, command, received]);
   return Boolean(command);
 }
-

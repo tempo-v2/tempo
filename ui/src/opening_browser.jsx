@@ -626,7 +626,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             movement: history[ply - 1].lan,
           } })}>Review marking {moveLabel(history[ply - 1])} outside repertoire</button>}
         {!analysis && <>
-          {!entered.length && <p>Browse saved lines by choosing a repertoire, or play moves on the board to narrow the matches.</p>}
+          {!entered.length && <p>Choose a repertoire to browse or delete saved lines. Play moves on the board to narrow the matches.</p>}
           {chosen && <>
             {departureMove && <p role="status"><strong>{chosen.next.length ? "First move out of book" : "Book ends here"}</strong>
               {" · "}{moveLabel(departureMove)}{" · "}{departureMove.color === selected.color[0] ? "Your move" : "Opponent’s move"}</p>}
@@ -657,7 +657,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves."}</p>}
             <ul>{(matchingGroups.length ? matchingGroups : priorGroups).map(group => <li key={repertoireKey(group.repertoire)}>
               <button type="button" onClick={() => select(group.repertoire)}>
-                Browse saved lines · {group.repertoire.example_line} ({group.repertoire.color})
+                Browse or delete saved lines · {group.repertoire.example_line} ({group.repertoire.color})
               </button>
               {matchingBooks.includes(group) && <button type="button" onClick={() => analyze(null, group.repertoire)}>
                 Edit {group.repertoire.example_line} at this position
