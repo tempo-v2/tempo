@@ -34,7 +34,7 @@ function rankedMoves(measure, value, side) {
     .filter(([, score]) => Number.isFinite(score)).sort((a, b) => b[1] - a[1]);
 }
 
-export function moveArrows(measure, value, legal, side) {
+export function moveArrows(measure, value, legal, side, limit) {
   if (value?.kind !== "ready") return undefined;
 
   const shapes = [];
@@ -46,13 +46,16 @@ export function moveArrows(measure, value, legal, side) {
     const path = uci.slice(0, 4);
     if (paths.has(path)) continue;
     paths.add(path);
-    if (score !== previousScore) lineWidth = 20 - 3 * shapes.length;
+    if (score !== previousScore) {
+      const minimumWidth = Math.min(5, 21 - limit);
+      lineWidth = 20 - (20 - minimumWidth) * shapes.length / Math.max(1, limit - 1);
+    }
     shapes.push({
       orig: path.slice(0, 2), dest: path.slice(2), brush: measures[measure].brush,
       modifiers: { lineWidth },
     });
     previousScore = score;
-    if (shapes.length === 5) break;
+    if (shapes.length === limit) break;
   }
   return shapes;
 }
@@ -72,6 +75,6 @@ export function MoveArrowControl({ measure, onMeasure }) {
     </label>
     {selected && <small>{gameScoreSelected
       ? "Thickest scores best for the side to move. A draw counts as half a win."
-      : "Thickest ranks highest."}</small>}
+      : "Thickest ranks highest."} Hover or focus a move in the table to hide the other ranked move arrows.</small>}
   </div>;
 }

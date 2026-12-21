@@ -91,7 +91,7 @@ sources, board and authoring controls available.
 
 ### Move arrows
 
-In Analyze position, the opening browser can draw up to five arrows for one
+In Analyze position, the opening browser can draw a configurable number of arrows for one
 enabled source at a time. The selector starts at Stockfish and can be turned
 off. Green shows the engine's ranking for the side to move. Blue favors
 smaller repertoire distances. Purple favors higher Maia move probabilities.
@@ -101,9 +101,11 @@ move rows show the underlying game counts. Width indicates rank, and equally
 scored moves receive equal widths. Promotions sharing a path use the
 best-ranked arrow on that path.
 
-Arrow rendering belongs to the browser view. It takes the ready result for
-the current analysis position and the board's legal moves, does no I/O, and
-does not write or persist arrow selection. The arrows and move rows use the
+The analysis workspace chooses arrows from the ready result for the current
+position and legal moves; the shared Board renders them. The selected limit is
+saved in this browser, defaults to three, and can be changed in Settings.
+Hover or focus a move row to hide the other ranked move arrows. Other
+overlays, such as threats, remain visible. The arrows and move rows use the
 same position-scoped source results. Changing the arrow measure or flipping
 the board makes no requests. A pending or unavailable result draws no arrows
 for that measure. Returning to Browse removes the arrows and stops analysis reads.

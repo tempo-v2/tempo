@@ -4,6 +4,7 @@ import { AnalysisBoard, MoveSteps, position, play } from "./board.jsx";
 import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
+import { useArrowLimit } from "./arrow_limit.js";
 import { AUTHORING_ATTEMPT_MS, disposableAttempt, readViewWithRetry } from "./api.js";
 import { analysisPgnRoutes } from "./analysis_pgn.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
@@ -24,11 +25,11 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, active = true
   const fen = game.fen();
   const [highlight, setHighlight] = useState(null);
   const onHighlight = useCallback(move => setHighlight(move ? { fen, move } : null), [fen]);
-  const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side);
+  const arrowLimit = useArrowLimit();
+  const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side, arrowLimit);
   const movement = highlight?.fen === fen && data.legal.has(highlight.move) ? highlight.move : null;
   const path = movement && { orig: movement.slice(0, 2), dest: movement.slice(2, 4), brush: "blue" };
-  const shown = path ? [...(arrows ?? []).filter(shape => shape.orig !== path.orig || shape.dest !== path.dest),
-    { ...path, modifiers: { lineWidth: 20 } }] : arrows;
+  const shown = path ? [{ ...path, modifiers: { lineWidth: 20 } }] : arrows;
   return { active, data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
 }
 

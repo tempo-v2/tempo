@@ -56,9 +56,9 @@
   --emphasis: #315a42;
   --navigation-border: var(--border);
 }
-:root[data-appearance="dark"] .board-display .tempo-theme-brown {
-  --tempo-light: #c7ab86;
-  --tempo-dark: #916b53;
+:root[data-appearance="dark"] .board-display {
+  --tempo-board-light: #c7ab86;
+  --tempo-board-dark: #916b53;
 }
 :root[data-appearance="dark"] .tempo-core.ui-toast {
   --green-dark: var(--primary);
@@ -253,36 +253,6 @@ html:has(.study, .split) { scrollbar-gutter: stable; }
 .board-shell { width: min(100%, 570px); display: grid; isolation: isolate; }
 .board-display, .promotion { grid-area: 1 / 1; }
 
-/* Core orders the edge labels for the board orientation. Inset both strips
-   while keeping their separate cells and the board's pointer surface. */
-.board-display .tempo-coordinates-edges { container-type: inline-size; }
-.board-display .tempo-coordinates-edges coords {
-  color: #fff;
-  opacity: 1;
-  z-index: 5;
-  font-size: min(.65rem, 6cqw);
-  line-height: 1;
-  text-shadow: 0 0 2px #000, 0 1px 2px #000, 1px 0 1px #000, -1px 0 1px #000;
-}
-.board-display .tempo-coordinates-edges coords.ranks.left {
-  left: 0;
-  width: 12.5%;
-}
-.board-display .tempo-coordinates-edges coords.files {
-  bottom: 0;
-  height: 12.5%;
-}
-.board-display .tempo-coordinates-edges coords.ranks coord {
-  place-items: start;
-  min-height: 0;
-  padding: min(2px, .8cqw) min(3px, 1.25cqw) 0;
-  transform: none;
-}
-.board-display .tempo-coordinates-edges coords.files coord {
-  place-items: end;
-  min-width: 0;
-  padding: 0 min(3px, 1.25cqw) min(2px, .8cqw);
-}
 .pack-theme { display: grid; gap: .25rem; }
 .pack-accordion { margin-block: .8rem; }
 .pack-band { border-bottom: 1px solid var(--divider); }

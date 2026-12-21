@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { assertBoardStyleBoundary } from "./board-style-contract.js";
 import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
@@ -24,6 +26,24 @@ async function analysisModule(component = "opening_analysis") {
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   return module.exports;
 }
+
+test("ranked arrow widths stay distinct after Board rounding at every supported limit", async () => {
+  const { moveArrows } = await analysisModule("opening_arrows");
+  const moves = new Chess().moves({ verbose: true }).map(move => move.from + move.to);
+  assert.equal(moves.length, 20);
+  const probabilities = Object.fromEntries(moves.map((move, index) => [move, (20 - index) / 210]));
+  for (let limit = 1; limit <= 20; limit++) {
+    const arrows = moveArrows("maia", { kind: "ready", probabilities }, new Set(moves), "white", limit);
+    const widths = arrows.map(arrow => Math.round(arrow.modifiers.lineWidth));
+    assert.equal(widths.length, limit);
+    assert.equal(new Set(widths).size, limit, `distinct ranks retain distinct widths at limit ${limit}`);
+    assert.ok(widths.every((width, index) => width >= 1 && (index === 0 || widths[index - 1] > width)));
+  }
+  probabilities[moves[1]] = probabilities[moves[0]];
+  const tied = moveArrows("maia", { kind: "ready", probabilities }, new Set(moves), "white", 20);
+  assert.equal(tied[0].modifiers.lineWidth, tied[1].modifiers.lineWidth, "equal scores retain equal widths");
+  assert.ok(Math.round(tied[1].modifiers.lineWidth) > Math.round(tied[2].modifiers.lineWidth));
+});
 
 test("mounted Masters results remain available before profile confirmation and while rated Lichess stalls", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
@@ -159,6 +179,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     sources: { stockfish: false, similar: false, maia: false, lichess: false, masters: false },
   };
   const savedBoards = [];
+  const arrowPreferences = new Map();
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -168,7 +189,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       getItem: () => JSON.stringify(session),
       setItem: (_key, value) => savedBoards.push(JSON.parse(value)),
     },
-    localStorage: { getItem: () => null },
+    localStorage: { getItem: key => arrowPreferences.get(key) ?? null, setItem: (key, value) => arrowPreferences.set(key, value) },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) {
@@ -272,8 +293,31 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assert.deepEqual([...button("d4").querySelectorAll(".analysis-result-label")].map(node => node.textContent),
       ["200 games (50.0%)", "16 games (16.0%)"]);
     assert.equal(button("e4").querySelector(".analysis-result"), null);
+    const applicationCss = await readFile(new URL("./src/style.css", import.meta.url), "utf8");
+    assertBoardStyleBoundary(applicationCss);
+    const renderedLine = document.querySelector(".cg-shapes line");
+    const outlineReference = renderedLine?.getAttribute("filter");
+    assert.match(outlineReference ?? "", /^url\(#tempo-arrow-outline-\d+-above\)$/, "the actual Board outlines the rendered arrow");
+    const outlineId = outlineReference.slice(5, -1);
+    assert.equal(document.getElementById(outlineId)?.querySelector("feMorphology")?.getAttribute("radius"), ".02");
     const stockfish = arrows();
     assert.equal(stockfish.length, 3);
+    await act(async () => {
+      window.localStorage.setItem("tempo-v2-analysis-arrow-limit", "1");
+      const event = new window.Event("storage");
+      event.key = "tempo-v2-analysis-arrow-limit";
+      window.dispatchEvent(event);
+    });
+    await frame();
+    assert.equal(arrows().length, 1, "saved limit controls the mounted board");
+    assert.equal(arrows()[0].file, stockfish[0].file, "the best-ranked move remains");
+    await act(async () => {
+      window.localStorage.setItem("tempo-v2-analysis-arrow-limit", "3");
+      const event = new window.Event("storage");
+      event.key = "tempo-v2-analysis-arrow-limit";
+      window.dispatchEvent(event);
+    });
+    await frame();
     assert.equal(stockfish[0].color, "#4f8a59");
     assert.ok(stockfish[0].width > stockfish[1].width);
     assert.equal(stockfish[1].width, stockfish[2].width, "equal scores have equal widths");
@@ -285,7 +329,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     await hover(button("e4"), "pointerover");
     assert.equal(arrows().at(-1).color, "#4e7ca8", "hover turns the exact candidate blue");
     assert.equal(arrows().at(-1).file, stockfish[0].file);
-    assert.equal(arrows().length, stockfish.length, "no duplicate arrow for the highlighted move");
+    assert.equal(arrows().length, 1, "hover isolates the highlighted move from overlapping arrows");
     assert.deepEqual([engine.length, similar.length, rated.length, maia.length, masters.length], beforeHover);
     await hover(button("e4"), "pointerout");
     assert.deepEqual(arrows(), stockfish, "leave restores the original ranked arrows");

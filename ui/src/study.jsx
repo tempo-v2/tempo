@@ -386,6 +386,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryCursors = useRef({});
   const [recoveryError, setRecoveryError] = useState(null);
   const recoveryPass = useRef(false);
+  const recoveryAbort = useRef(null);
+  const cancelRecovery = () => recoveryAbort.current?.abort();
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
@@ -577,11 +579,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => {
     covered.current = studyCovered;
+    if (studyCovered) cancelRecovery();
     coverChanges.dispatchEvent(new Event("change"));
   }, [studyCovered, coverChanges]);
   async function run(op, failedNext = undefined) {
     if (!op || waiting.current) return;
     waiting.current = true;
+    cancelRecovery();
     retry.current = op;
     setError(previous => previous?.studyNext ? previous : null);
     setPending(true);
@@ -642,6 +646,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (known?.dataset === dataset && (!autoRefresh || known.autoRefresh)) return;
     const stale = { dataset, autoRefresh };
     staleBasis.current = stale;
+    cancelRecovery();
     focusContextBasis.current = null;
     rememberFocus(null);
     setFocusAvailability(null);
@@ -658,6 +663,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
   function setDataset(dataset) {
     if (recoveryBasis.current === dataset) return;
+    cancelRecovery();
     clearStaleDataset();
     dismissStudyNotice();
     recoveryBasis.current = dataset;
@@ -809,12 +815,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     recordNextResult(view, leave.dataset);
     await adoptView(view);
   }
-  async function cleanHandoff(leave) {
+  async function cleanHandoff(leave, signal) {
+    const scope = recoveryCursors.current;
     try {
       await finishOpeningHandoff(leave);
     } catch (failure) {
-      if (mounted.current && recoveryBasis.current === leave.dataset) {
-        recoveryCursors.current.failedLeave = leave;
+      if (!signal?.aborted && mounted.current && recoveryBasis.current === leave.dataset && recoveryCursors.current === scope) {
+        scope.failedLeave = leave;
         setRecoveryError(failure);
       }
     }
@@ -918,7 +925,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
 
   const recoverOtherCommands = useEffectEvent(async () => {
     const dataset = recoveryDataset;
-    const canDeliver = () => mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
+    let admission;
+    const canDeliver = () => !admission?.signal.aborted && mounted.current && recoveryBasis.current === dataset && staleBasis.current?.dataset !== dataset &&
       !waiting.current && !document.hidden && !covered.current;
     if (!dataset || !canDeliver()) return;
     if (recoveryPass.current) {
@@ -926,10 +934,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return;
     }
     recoveryPass.current = true;
+    admission = new AbortController();
+    recoveryAbort.current = admission;
     const cursors = recoveryCursors.current;
     const parked = cursors.parked ??= new Map();
     const completed = cursors.completed ??= new Set();
-    const refreshDatasetAfterRecovery = stale => invalidateDataset(stale, true);
+    const refreshDatasetAfterRecovery = stale => { if (canDeliver()) invalidateDataset(stale, true); };
     // Scanning, explicit retry and peer reconciliation share each family’s budget.
     const remaining = { answer: recoveryPage, puzzle: recoveryPage, opening: recoveryPage };
     let failure = null;
@@ -944,7 +954,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           cursor.entries = parked.entries();
           next = cursor.entries.next();
         }
-        if (next.done) break;
+        if (next.done) return { visited, exhausted: true };
         const [key, entry] = next.value;
         if (!remaining[entry.kind]) {
           cursor.next = next;
@@ -954,18 +964,26 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         remaining[entry.kind] -= 1;
         visited += 1;
         try {
-          if (!(await entry.pending())) parked.delete(key);
-          else if (retry && canDeliver() && !entry.applies()) {
-            try { await entry.deliver(); }
+          const pending = await entry.pending();
+          if (!canDeliver()) { cursor.next = next; return { visited: visited - 1, exhausted: false }; }
+          if (!pending) parked.delete(key);
+          else if (retry && !entry.applies()) {
+            try { await entry.deliver(refreshDatasetAfterRecovery); if (canDeliver()) refreshStudySummaries(); }
             catch { /* Failed delivery stays parked for another deliberate retry. */ }
           }
-        } catch (error) { failure ??= error; }
+        } catch (error) {
+          if (!canDeliver()) { cursor.next = next; return { visited: visited - 1, exhausted: false }; }
+          failure ??= error;
+        }
       }
-      return visited;
+      return { visited, exhausted: false };
     }
     async function reconcileParked() {
       const cursor = cursors.reconciliation ??= { entries: parked.entries(), remaining: parked.size };
-      cursor.remaining -= await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+      const progress = await visitParked(cursor, Math.min(recoveryPage, cursor.remaining));
+      // Completed inspections advance the iterator even if a later inspection
+      // was interrupted. Retain that progress and retry only the held entry.
+      cursor.remaining = progress.exhausted ? 0 : Math.max(0, cursor.remaining - progress.visited);
     }
     const retryRequested = cursors.retryRequested;
     const reconcileFirst = cursors.reconcileFirst && !retryRequested;
@@ -986,20 +1004,20 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         let prepared = true;
         try {
           if (prepare) {
-            await prepare(() => {
-              // Metadata-only checks do not touch the pending journal.
-              if (!canDeliver() || !remaining[kind]) return false;
-              remaining[kind] -= 1;
-              return true;
-            });
+            // Reserve before the journal transaction. It reports metadata-only
+            // work so the caller can return the reservation without a callback.
+            remaining[kind] -= 1;
+            const inspected = await prepare(admission.signal);
+            if (!inspected) remaining[kind] += 1;
           }
         } catch (error) {
-          failure ??= error;
+          if (!admission.signal.aborted) failure ??= error;
           prepared = false;
         }
         try {
           while (remaining[kind] && canDeliver()) {
-            const entry = await read(cursors[kind]);
+            const previousCursor = cursors[kind];
+            const entry = await read(previousCursor);
             if (!canDeliver()) return;
             cursors[kind] = entry;
             if (!entry) {
@@ -1010,20 +1028,31 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             if (applies(entry)) continue;
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
+            let staleDuringDelivery = false;
             const replay = async () => {
-              await deliver(entry);
-              if (mounted.current && recoveryBasis.current === dataset) refreshStudySummaries();
+              await deliver(entry, stale => {
+                if (canDeliver()) staleDuringDelivery = true;
+                refreshDatasetAfterRecovery(stale);
+              });
+              if (canDeliver()) refreshStudySummaries();
             };
+            let failed = false;
             try { await replay(); }
-            catch {
-              parked.set(key, {
+            catch { failed = true; }
+            if (failed || staleDuringDelivery) {
+              // A failure delivered to an obsolete pass remains in the
+              // journal; the fresh pass must decide whether to retry it.
+              const currentStale = staleDuringDelivery && recoveryBasis.current === dataset && cursors === recoveryCursors.current;
+              if (canDeliver() || currentStale) parked.set(key, {
                 kind,
                 applies: () => applies(entry),
-                deliver: replay,
+                deliver: refresh => deliver(entry, refresh),
                 pending: () => pending(entry),
               });
-              if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
+              if (currentStale) setRecoveryError(true);
+              if ((canDeliver() || currentStale) && cursors.reconciliation) cursors.reconciliation.remaining += 1;
             }
+            if (!canDeliver()) { if (!staleDuringDelivery) cursors[kind] = previousCursor; return; }
           }
           if (canDeliver()) moreCommands = true;
         } catch (error) { failure ??= error; }
@@ -1031,21 +1060,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       await recover("answer", after => nextSavedAnswer(dataset, after), {
         keyFor: answerKey,
         applies: entry => answerDecision(shownCard.current, entry),
-        deliver: entry => deliverAnswer(entry, undefined, refreshDatasetAfterRecovery),
+        deliver: (entry, refresh) => deliverAnswer(entry, undefined, refresh),
         pending: hasPendingAnswer,
-        prepare: beforeInspect => importPredecessorAnswer(dataset, undefined, beforeInspect),
+        prepare: signal => importPredecessorAnswer(dataset, undefined, signal),
       });
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
-        deliver: entry => deliverPuzzleCommand("study", entry.command, undefined, refreshDatasetAfterRecovery),
+        deliver: (entry, refresh) => deliverPuzzleCommand("study", entry.command, undefined, refresh),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
-        prepare: beforeInspect => importPuzzleCommand("study", dataset, undefined, beforeInspect),
+        prepare: signal => importPuzzleCommand("study", dataset, undefined, signal),
       });
       await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
         applies: entry => openingDecision(shownCard.current, entry.intent),
-        deliver: entry => deliverOpeningAction(entry, true, refreshDatasetAfterRecovery),
+        deliver: (entry, refresh) => deliverOpeningAction(entry, true, refresh),
         pending: entry => hasPendingOpeningAction(entry.intent),
       });
       // Reconciliation visits each parked entry once per sweep. If a scan
@@ -1060,7 +1089,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         cursors.failedLeave = undefined;
         if (!leave) return;
         if (sameHandoff(confirmedHandoff.current, leave)) {
-          await cleanHandoff(leave);
+          await cleanHandoff(leave, admission.signal);
           return;
         }
         if (sameHandoff(attemptedHandoff.current, leave)) return;
@@ -1069,7 +1098,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         const successor = await readView("study/opening-handoff?" + new URLSearchParams({ dataset, run: leave.run, revision: leave.revision }));
         if (!canDeliver()) return;
         if (typeof successor !== "boolean") throw new Error("Opening handoff status was incomplete.");
-        if (successor) await cleanHandoff(leave);
+        if (successor) await cleanHandoff(leave, admission.signal);
         else setQueuedNext({ leave });
       }
     } catch (error) {
@@ -1077,6 +1106,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       else failure ??= error;
     } finally {
       recoveryPass.current = false;
+      if (recoveryAbort.current === admission) recoveryAbort.current = null;
+      if (admission.signal.aborted) {
+        if (retryRequested) cursors.retryRequested = true;
+        if (mounted.current && recoveryRequested.current) {
+          recoveryRequested.current = false;
+          queueMicrotask(() => { void recoverOtherCommands(); });
+        }
+        return;
+      }
       cursors.reconcileFirst = moreReconciliation && !reconcileFirst;
       if (mounted.current && recoveryBasis.current === dataset && cursors === recoveryCursors.current) {
         // An interrupted or partial scan cannot acknowledge an earlier scan failure.
@@ -1097,7 +1135,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   });
   useEffect(() => {
     if (!recoveryDataset) return;
-    const recover = () => { void recoverOtherCommands(); };
+    const recover = () => { if (document.hidden) cancelRecovery(); else void recoverOtherCommands(); };
     window.addEventListener("focus", recover);
     document.addEventListener("visibilitychange", recover);
     return () => {
@@ -1106,12 +1144,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     };
   }, [recoveryDataset]);
   useEffect(() => {
-    if (!pending && !queuedNext && !overlayOpen) void recoverOtherCommands();
-  }, [recoveryDataset, pending, queuedNext, overlayOpen]);
+    if (!pending && !queuedNext && !studyCovered) void recoverOtherCommands();
+  }, [recoveryDataset, pending, queuedNext, studyCovered]);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      cancelRecovery();
       requiredRead.current?.abort();
     };
   }, []);

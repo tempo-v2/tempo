@@ -3,7 +3,7 @@ import { readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -229,6 +229,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   const restoringSelection = useRef(false);
   const catalogBasis = useRef(null);
   const contextDataset = useRef(null);
+  const contextGeneration = useRef(0);
+  function setContextDataset(dataset) {
+    if (contextDataset.current !== dataset) contextGeneration.current++;
+    contextDataset.current = dataset;
+  }
   const manualReads = useRef(null);
   const catalogRetry = useRef(null);
   const currentView = useRef(view);
@@ -343,7 +348,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       contextRead = readViewWithRetry("context", request.signal).then(({ dataset }) => {
         request.signal.throwIfAborted();
         if (typeof dataset !== "string" || !dataset) throw new Error("Tempo could not identify its current dataset. Retry.");
-        contextDataset.current = dataset;
+        setContextDataset(dataset);
         if (currentView.current && currentView.current.dataset !== dataset) showRecoveredPlay(null, request.signal);
         if (catalogBasis.current && catalogBasis.current.dataset !== dataset) {
           catalogBasis.current = null;
@@ -375,14 +380,11 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       }
       return displayed;
     }
-    async function deliverAuthorized(lane, command, onAccepted, signal) {
+    async function deliverAuthorized(lane, command, onAccepted, signal, eligible = () => true) {
       const dataset = command.intent.dataset;
-      const authorized = () => visible() && contextDataset.current === dataset;
-      try { return await deliverPackRecovery(lane, command, onAccepted, signal, authorized); }
-      catch (error) {
-        if (error.code === "stale_dataset" && contextDataset.current === dataset) contextDataset.current = null;
-        throw error;
-      }
+      const generation = contextGeneration.current;
+      const authorized = () => visible() && contextGeneration.current === generation && contextDataset.current === dataset && eligible();
+      return deliverPackRecovery(lane, command, onAccepted, signal, authorized);
     }
     async function deliverAddressed(command, onAccepted, signal, foreground = false) {
       const dataset = contextDataset.current ?? await readContext();
@@ -391,7 +393,13 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (foreground) throw new Error("This puzzle belongs to a different Tempo dataset.");
         return null;
       }
-      const reply = await deliverAuthorized("selected", command, onAccepted, signal);
+      const generation = contextGeneration.current;
+      let reply;
+      try { reply = await deliverAuthorized("selected", command, onAccepted, signal); }
+      catch (error) {
+        if (!signal.aborted && error.code === "stale_dataset" && contextGeneration.current === generation && contextDataset.current === dataset) setContextDataset(null);
+        throw error;
+      }
       if (!reply && foreground && !signal.aborted && contextDataset.current !== dataset) {
         throw new Error("This puzzle belongs to a different Tempo dataset.");
       }
@@ -409,6 +417,51 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         finally { requireVisible(); }
       };
     };
+    // Pack owns selection, retries, and delivery lanes. The shared iterator
+    // returns journal facts and never calls back into Pack's private policy.
+    async function recoverPackActions(scope, { onAccepted, onFailure, skip, authorized, deliverCommand, ...input }) {
+      const iterator = iteratePuzzleRecovery(scope, input);
+      let decision;
+      for (;;) {
+        if (input.signal.aborted || (authorized && !authorized())) {
+          await iterator.return(false);
+          return false;
+        }
+        const step = await iterator.next(decision);
+        decision = undefined;
+        if (input.signal.aborted || (authorized && !authorized())) {
+          await iterator.return(false);
+          return false;
+        }
+        if (step.done) return step.value;
+        const event = step.value;
+        if (event.kind === "progress") {
+          input.page.after = event.key;
+        } else if (event.kind === "failure") {
+          // An addressed import may fail after this command is claimed by a
+          // selected play. Only its current owner may publish or park it.
+          if (!event.command || !skip?.(event.command, event.key)) onFailure?.(event.error, event.command);
+        } else if (event.kind === "candidate") {
+          decision = skip?.(event.command, event.key) ? "skip" : "deliver";
+        } else if (event.kind === "deliver") {
+          try {
+            await deliverCommand(event.command, onAccepted, event.key);
+            decision = true;
+          } catch (error) {
+            // The command may have been claimed while its delivery was in flight.
+            // Its exact receipt remains authoritative, but only the current
+            // owner may publish or park the failure.
+            const ownsFailure = !input.signal.aborted && (!authorized || authorized()) &&
+              !skip?.(event.command, event.key);
+            if (ownsFailure) {
+              onFailure?.(error, event.command);
+              if (error.code === "stale_dataset") throw error;
+            }
+            decision = false;
+          }
+        }
+      }
+    }
     function discardUnavailablePlay(address) {
       const session = savedPackSession();
       if (session?.dataset === address.dataset && session.play === address.play && !session.request) {
@@ -483,7 +536,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           await packAdmissions.get(moveDecision(pending));
           if (signal.aborted) return;
           let failure;
-          const settled = await recoverPuzzleActions("tactics", {
+          const settled = await recoverPackActions("tactics", {
             dataset: active.dataset, active: pending, signal,
             deliverCommand: (command, onAccepted) => deliverAddressed(command, onAccepted, signal),
             onFailure: error => { failure ??= error; },
@@ -536,7 +589,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           setPendingSuccessor(null);
           return;
         }
-        const settled = await recoverPuzzleActions("tactics", {
+        const settled = await recoverPackActions("tactics", {
           dataset, start, signal,
           onAccepted: reply => { accepted = reply; },
           onFailure: error => { failure ??= error; },
@@ -593,7 +646,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     function retryRecovery() {
       if (!visible() || recoveryRequest.current) return;
       retryParked = { dataset: sweep?.dataset, through: packFailureNumber };
-      contextDataset.current = null;
+      setContextDataset(null);
       sweep = undefined;
       complete = false;
       scheduleRecovery();
@@ -622,6 +675,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           retryParked = undefined;
         }
         const scan = sweep;
+        const generation = contextGeneration.current;
         const canPresent = () => !signal.aborted && restoreRecoveredSelection.current;
         const pendingDeferredClaim = () => scan.deferredPlay !== undefined &&
           claimedPlay?.dataset === dataset && claimedPlay.play === scan.deferredPlay &&
@@ -670,19 +724,21 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
           }
           return false;
         }
-        const done = await recoverPuzzleActions("tactics", {
+        const done = await recoverPackActions("tactics", {
           dataset, skip, signal, page: scan.page, play: scan.deferredPlay,
-          authorized: () => visible() && contextDataset.current === dataset && !pendingDeferredClaim(),
+          authorized: () => visible() && contextGeneration.current === generation && contextDataset.current === dataset && !pendingDeferredClaim(),
           onAccepted: reply => {
             if (!canPresent()) return;
             scan.multiple ||= Boolean(scan.recovered && scan.recovered.play !== reply.play);
             scan.recovered = reply;
           },
           onFailure: (error, command) => {
+            if (error.code === "stale_dataset" && !signal.aborted && contextGeneration.current === generation && contextDataset.current === dataset) setContextDataset(null);
             if (command) parkedPackCommands.set(packCommandKey(command), { error, number: ++packFailureNumber });
             scan.failure ??= error;
           },
-          deliverCommand: (command, onAccepted) => deliverAuthorized("unrelated", command, onAccepted, signal),
+          deliverCommand: (command, onAccepted, key) =>
+            deliverAuthorized("unrelated", command, onAccepted, signal, () => !skip(command, key)),
         });
         if (signal.aborted) return;
         if (scan.failure) setRecoveryIssue({ message: scan.failure.message, retry: retryRecovery });
@@ -731,7 +787,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         contextRequest.abort();
         contextRequest = new AbortController();
         contextRead = null;
-        contextDataset.current = null;
+        setContextDataset(null);
         playRequest.current?.abort();
         playRequest.current = null;
         startRequest.current?.abort();

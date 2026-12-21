@@ -253,7 +253,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
           ref.current?.clearInput();
       } : undefined}
       mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
-      retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={maxBoardSize}
+      retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="inset" maxSize={maxBoardSize}
       destinations={destinations}
       onRejectedMove={onRejectedMove}
       onMove={onMove ? ({ from, to, positionIdentity }) => {

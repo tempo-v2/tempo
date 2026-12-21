@@ -13,22 +13,27 @@ function openJournal() {
   });
 }
 
-async function journal(stores, mode, operation) {
+async function journal(stores, mode, operation, signal) {
   try {
     const db = await openJournal();
     try {
+      if (signal?.aborted) throw new DOMException("Recovery canceled.", "AbortError");
       return await new Promise((resolve, reject) => {
         const transaction = db.transaction(stores, mode);
-        transaction.onabort = () => reject(transaction.error);
+        const cancel = () => { try { transaction.abort(); } catch {} };
+        signal?.addEventListener("abort", cancel, { once: true });
+        const cleanup = () => signal?.removeEventListener("abort", cancel);
+        transaction.onabort = () => { cleanup(); reject(signal?.aborted ? new DOMException("Recovery canceled.", "AbortError") : transaction.error); };
         // Resolve on commit. A request success alone does not mean it is durable.
         let request;
-        transaction.oncomplete = () => resolve(request?.result);
+        transaction.oncomplete = () => { cleanup(); resolve(request?.result); };
         request = operation(transaction);
       });
     } finally {
       db.close();
     }
   } catch (cause) {
+    if (signal?.aborted && cause?.name === "AbortError") throw cause;
     throw new Error("Study could not access its saved Answers. Retry.", { cause });
   }
 }
@@ -118,31 +123,34 @@ export function nextSavedAnswer(dataset, after, attempt) {
   )).then(([intent]) => intent);
 }
 
-export async function importPredecessorAnswer(dataset, attempt, beforeInspect) {
+export async function importPredecessorAnswer(dataset, attempt, signal) {
   const raw = localStorage.getItem(predecessorKey);
-  if (!raw) return;
+  if (!raw) return false;
   // Read only. An older tab could write a new scalar while this transaction runs.
   let previous;
   try { previous = JSON.parse(raw); }
   catch (error) {
     if (attempt === undefined) throw error;
-    return;
+    return false;
   }
-  if (previous?.dataset !== dataset || (attempt !== undefined && previous.attempt !== attempt)) return;
+  if (previous?.dataset !== dataset || (attempt !== undefined && previous.attempt !== attempt)) return false;
   const intent = answerIntent(previous);
   const key = answerKey(intent);
+  let inspected = false;
   await journal(["pending", "metadata"], "readwrite", (tx) => {
     const metadata = tx.objectStore("metadata");
     const previous = metadata.get(predecessorKey);
     previous.onsuccess = () => {
-      if (previous.result === raw || beforeInspect && !beforeInspect()) return;
+      if (previous.result === raw) return;
+      inspected = true;
       const store = tx.objectStore("pending");
       admitStudyDecision(store, key.slice(0, 2), key, retained => {
         if (!retained) store.put(intent, key);
         metadata.put(raw, predecessorKey);
       });
     };
-  });
+  }, signal);
+  return inspected;
 }
 
 // Retained immutable commands share the same store across releases.

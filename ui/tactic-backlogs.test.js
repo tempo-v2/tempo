@@ -4,13 +4,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
-import { act, createElement } from "react";
+import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Chess } from "chess.js";
 import { installBoardGeometry } from "./board-fixture.js";
 
 function puzzleJournal() {
   const entries = new Map();
+  const failedDeletes = new Set();
   function compare(left, right) {
     for (let i = 0; i < Math.min(left.length, right.length); i++) {
       if (left[i] === right[i]) continue;
@@ -49,7 +50,14 @@ function puzzleJournal() {
             getAllKeys: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.key)),
             add: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
             put: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
-            delete: key => call(() => entries.delete(JSON.stringify(key))),
+            delete: key => {
+              if (failedDeletes.has(JSON.stringify(key))) {
+                const request = {};
+                queueMicrotask(() => tx.onabort?.());
+                return request;
+              }
+              return call(() => entries.delete(JSON.stringify(key)));
+            },
           };
           return tx;
         },
@@ -58,6 +66,9 @@ function puzzleJournal() {
       return request;
     },
   };
+  indexedDB.seed = (key, command) => entries.set(JSON.stringify(key), { key, command });
+  indexedDB.failDelete = key => failedDeletes.add(JSON.stringify(key));
+  indexedDB.clear = () => { entries.clear(); failedDeletes.clear(); };
   return { indexedDB, IDBKeyRange };
 }
 
@@ -125,6 +136,15 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let lostNext = true;
     let archivePaused = false;
     let predecessorSettled = false;
+    let holdUnrelated = true;
+    let releaseUnrelated;
+    let holdSavedStart = null;
+    let releaseSavedStart;
+    let restoreFailures = 0;
+    let holdTargetStart = false;
+    let releaseTargetStart;
+    let holdFoundStart = false;
+    let releaseFoundStart;
     const requests = [];
     const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -152,7 +172,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json([{ id: "personal-tactic", name: "Saved personal puzzle" }]);
         case "/api/tactics/game-puzzles/start":
           assert.equal(body.practice, true);
+          if (body.request === holdSavedStart) {
+            return new Promise(resolve => { releaseSavedStart = () => resolve(Response.json(
+              body.puzzle === following.puzzle ? exchangeView : gameView)); });
+          }
           if (body.puzzle === following.puzzle) {
+            if (holdTargetStart) return new Promise(resolve => { releaseTargetStart = () => resolve(Response.json(exchangeView)); });
             if (lostNext) {
               lostNext = false;
               return Response.json({ error: "Lost next start" }, { status: 503 });
@@ -160,13 +185,32 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             return Response.json(alternativeFinish ? alternativeView : exchangeView);
           }
           assert.equal(body.puzzle, found.puzzle);
+          if (holdFoundStart) return new Promise(resolve => { releaseFoundStart = () => resolve(Response.json(gameView)); });
           return Response.json(gameView);
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
             : { gain: 4, moves: ["d1d5", "e6d5"] });
         case "/api/tactics/plays/73":
+          if (restoreFailures > 0) {
+            restoreFailures--;
+            return Response.json({ error: "Saved play temporarily unavailable", code: "view_unavailable" }, { status: 503 });
+          }
           return Response.json(gameView);
         case "/api/tactics/plays/move":
+          if (body.play === 999) {
+            if (holdUnrelated) return new Promise(resolve => { releaseUnrelated = () => resolve(
+              Response.json({ error: "Unrelated recovery failed" }, { status: 503 })); });
+            return Response.json({ error: "Unrelated recovery failed" }, { status: 503 });
+          }
+          if (body.play >= 100 && body.play <= 108) {
+            // A defective cursor could loop forever. Hold the 17th request so
+            // the assertion can report the missing ninth receipt deterministically.
+            if (requests.filter(request => request.path === "/api/tactics/plays/move" &&
+                request.body.play >= 100 && request.body.play <= 108).length > 16) return new Promise(() => {});
+            return Response.json({ ...gameView, play: body.play,
+              legal: [], result: { rating: "Again" }, solution: { fen: board.fen(), moves: ["f7g7"] },
+              before_fen: board.fen() });
+          }
           if (body.play === 74) return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
             solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, before_fen: exchangeBoard.fen(), payoff: true });
           if (lost) {
@@ -226,6 +270,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       root.render(createElement(Notifications, null, createElement(Tactics, { sounds, openGame: (...args) => opened.push(args) })));
     });
     await flush();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    assert.doesNotMatch(document.body.textContent, /Unsupported puzzle recovery input/, "Pack recovery uses only its addressed journal contract");
     assert.deepEqual(requests.splice(0), reads("/api/tactics/packs", "/api/context"));
 
     const selected = () => document.querySelector('nav[aria-label="Tactics"] [aria-pressed=true]')?.textContent;
@@ -333,7 +379,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("View source game"));
     assert.match(document.body.textContent, /Queued for Study review/);
     await click("Next puzzle");
-    assert.ok(button("Next puzzle").disabled, "An unresolved next-puzzle start cannot be replaced");
+    assert.ok(!button("Next puzzle").disabled, "An unresolved next-puzzle start can be retried exactly or superseded by a fresh selection");
     await click("Retry");
     const successors = requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === following.puzzle);
@@ -341,8 +387,58 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.deepEqual(successors[0], successors[1]);
     assert.equal(button("View source game"), undefined, "The next puzzle remains blind");
 
+    // Depart a held foreground Start, then choose a fresh row. Its physical
+    // request remains in flight without owning the collection or new board.
+    await click("Back to game puzzles");
+    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
+    await click("Reveal answer");
+    holdTargetStart = true;
+    requests.splice(0);
+    await click("Next puzzle");
+    const departed = requests.find(request => request.path === "/api/tactics/game-puzzles/start");
+    assert.equal(departed.body.puzzle, following.puzzle);
+    await click("Back to game puzzles");
+    await flush();
+    const freshRow = document.querySelector(".puzzle-row");
+    assert.ok(freshRow && !freshRow.disabled, "departed foreground Start cannot block a fresh row");
+    holdFoundStart = true;
+    await act(async () => freshRow.click());
+    await flush();
+    const freshStart = requests.filter(request => request.path === "/api/tactics/game-puzzles/start").at(-1);
+    assert.equal(freshStart.body.puzzle, found.puzzle);
+    assert.ok(!document.querySelector(".puzzle-row") || document.querySelector(".puzzle-row").disabled,
+      "two outstanding foreground deliveries exhaust the physical admission bound");
+    holdTargetStart = false;
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.match(document.body.textContent, /Opening puzzle/, "old settlement cannot clear the newer pending selection");
+    assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.request === departed.body.request).length, 1, "recovery never duplicates a live departed Start delivery");
+    holdFoundStart = false;
+    await act(async () => { releaseFoundStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.ok(button("Reveal answer"));
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, found.puzzle,
+      "the later selected board survives old completion");
+
+    await click("Reveal answer");
+    holdTargetStart = true;
+    await click("Next puzzle");
+    await click("Back to game puzzles");
+    await flush();
+    holdTargetStart = false;
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    const afterDeparture = document.querySelector(".puzzle-row");
+    assert.ok(afterDeparture && !afterDeparture.disabled,
+      "late departure settlement leaves the collection rows enabled without another render trigger");
+    await act(async () => afterDeparture.click());
+    await flush();
+    assert.ok(button("Reveal answer"));
+
+
     await act(async () => root.render(null));
     storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    storage.setItem("tempo.lichess.v1.game-puzzles", JSON.stringify({ kind: "move", intent: {
+      dataset, play: 999, step: 0, played: "e2e4",
+    } }));
     const jump = { ...following, dataset };
     const renderJump = overlayOpen => act(async () => {
       root.render(createElement(Notifications, null, createElement(Tactics, {
@@ -352,8 +448,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     requests.splice(0);
     await renderJump(false);
     await flush();
+    assert.ok(requests.some(request => request.path === "/api/tactics/plays/move" && request.body.play === 999),
+      "the unrelated saved move was actually retried");
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
-      request.body.puzzle === following.puzzle && request.body.revision === following.revision));
+      request.body.puzzle === following.puzzle && request.body.revision === following.revision),
+      "a held unrelated move cannot block an exact jump");
+    await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
+    holdUnrelated = false;
     assert.ok(!requests.some(request => request.path === "/api/tactics/plays/73"));
     await click("Reveal answer");
     assert.ok(!requests.some(request => request.path.includes("/demonstrations/")));
@@ -387,6 +488,198 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const alternativeReplay = document.querySelector('[aria-label="Solution review"]');
     assert.match(alternativeReplay.textContent, /Nxd5/);
     assert.doesNotMatch(alternativeReplay.textContent, /Rxd5/);
+
+    // A confirmed move whose journal cleanup fails must not be replayed on
+    // every subsequent bounded page, starving later retained receipts.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    for (let play = 100; play <= 108; play++) {
+      const command = { kind: "move", intent: { dataset, play, step: 0, played: null } };
+      const key = ["game-puzzles", dataset, "move", play, 0, "reveal"];
+      globals.indexedDB.seed(key, command);
+      if (play < 108) globals.indexedDB.failDelete(key);
+    }
+    requests.splice(0);
+    await renderJump(false);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    const recovered = requests.filter(request => request.path === "/api/tactics/plays/move")
+      .map(request => request.body.play);
+    assert.deepEqual(recovered, [100, 101, 102, 103, 104, 105, 106, 107, 108],
+      "cleanup failures do not prevent later receipt recovery or repeat the first page");
+    assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === following.puzzle), "a jump proceeds during unrelated receipt recovery");
+
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    const retained = { kind: "move", intent: { dataset, play: 999, step: 0, played: "e2e4" } };
+    globals.indexedDB.seed(["game-puzzles", dataset, "move", 999, 0, "e2e4"], retained);
+    holdUnrelated = true;
+    releaseUnrelated = null;
+    requests.splice(0);
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    const row = document.querySelector(".puzzle-row");
+    assert.ok(row && !row.disabled, "a held unrelated move does not disable fresh starts");
+    await act(async () => row.click());
+    await flush();
+    assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === found.puzzle), "the selected row starts while unrelated recovery is held");
+    await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
+
+    // An accepted play pointer uses a distinct addressed restore and retry.
+    await act(async () => root.render(null));
+    globals.indexedDB.clear();
+    restoreFailures = 2;
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    requests.splice(0);
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
+    assert.ok(button("Retry saved play"), "a failed restore exposes its exact retry independently");
+    await click("Retry saved play");
+    assert.ok(button("Reveal answer"));
+    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/73").length, 3);
+    assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start").length, 0,
+      "restoring an accepted play never creates a new Start");
+
+    // Start IDs from the v1 journal remain immutable and recover independently.
+    // A held, unrelated pending Start cannot block a selected exact target or
+    // replace its view after settlement.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    holdSavedStart = "00000000-0000-0000-0000-000000000001";
+    const olderStart = { kind: "start", entry: found, intent: {
+      dataset, puzzle: found.puzzle, revision: found.revision, practice: true, request: holdSavedStart,
+    } };
+    globals.indexedDB.seed(["game-puzzles", dataset, "start", holdSavedStart], olderStart);
+    requests.splice(0);
+    await renderJump(false);
+    await flush();
+    const starts = () => requests.filter(request => request.path === "/api/tactics/game-puzzles/start");
+    assert.ok(starts().some(request => JSON.stringify(request.body) === JSON.stringify(olderStart.intent)),
+      "the v1 Start is recovered using the original request");
+    assert.ok(starts().some(request => request.body.puzzle === following.puzzle),
+      "a held unrelated Start cannot gate a new selection");
+    await act(async () => { releaseSavedStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, following.puzzle,
+      "the late unrelated Start cannot replace the selection");
+    holdSavedStart = null;
+
+    // A legacy scalar for the same puzzle is also a distinct request: import
+    // and settle it by its original ID while a fresh selection starts.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    holdSavedStart = "00000000-0000-0000-0000-000000000002";
+    const scalarStart = { ...olderStart, entry: following, intent: {
+      ...olderStart.intent, puzzle: following.puzzle, revision: following.revision, request: holdSavedStart,
+    } };
+    storage.setItem("tempo.lichess.v1.game-puzzles", JSON.stringify(scalarStart));
+    requests.splice(0);
+    await renderJump(false);
+    await flush();
+    assert.ok(starts().some(request => request.body.request === holdSavedStart),
+      "the v1 scalar Start is imported and retried exactly");
+    assert.ok(starts().some(request => request.body.puzzle === following.puzzle &&
+      request.body.request !== holdSavedStart), "a same-target legacy Start cannot consume a new selection");
+    await act(async () => { releaseSavedStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.equal(storage.getItem("tempo.lichess.v1.game-puzzles"), null);
+    holdSavedStart = null;
+
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    for (let index = 1; index <= 9; index++) {
+      const request = "00000000-0000-0000-0000-" + String(index).padStart(12, "0");
+      const command = { ...olderStart, intent: { ...olderStart.intent, request } };
+      const key = ["game-puzzles", dataset, "start", request];
+      globals.indexedDB.seed(key, command);
+      if (index < 9) globals.indexedDB.failDelete(key);
+    }
+    requests.splice(0);
+    await renderJump(false);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    assert.deepEqual(starts().filter(request => request.body.puzzle === found.puzzle).map(request => request.body.request),
+      Array.from({ length: 9 }, (_, index) => "00000000-0000-0000-0000-" + String(index + 1).padStart(12, "0")),
+      "failed Start cleanup retains the cursor and does not starve later requests");
+
+    // Settling one jump must never erase or replace a later addressed jump.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    let changeJump;
+    const nextJump = { ...found, dataset };
+    function Host() {
+      const [currentJump, setCurrentJump] = useState(jump);
+      changeJump = setCurrentJump;
+      return createElement(Notifications, null, createElement(Tactics, {
+        sounds, openGame: (...args) => opened.push(args), gamePuzzleJump: currentJump,
+        onGamePuzzleJump: setCurrentJump,
+      }));
+    }
+    holdTargetStart = true;
+    requests.splice(0);
+    await act(async () => root.render(createElement(Host)));
+    await flush();
+    assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === following.puzzle));
+    await act(async () => changeJump(nextJump));
+    await flush();
+    assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === found.puzzle), "superseding jump proceeds while the earlier foreground delivery is held");
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    holdTargetStart = false;
+    await flush();
+    assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === found.puzzle), "an older Start receipt cannot clear the newer jump");
+    const previousStart = starts().find(request => request.body.puzzle === found.puzzle);
+    await act(async () => changeJump({ ...nextJump }));
+    await flush();
+    const latestStart = starts().filter(request => request.body.puzzle === found.puzzle).at(-1);
+    assert.notEqual(latestStart.body.request, previousStart.body.request,
+      "a fresh selection of the same displayed puzzle creates a new practice request");
+    lostNext = true;
+    const beforeFailure = starts().length;
+    await act(async () => changeJump({ ...jump }));
+    await flush();
+    const failedStart = starts()[beforeFailure];
+    assert.ok(failedStart && failedStart.body.puzzle === following.puzzle);
+    assert.ok(button("Retry"), "an uncertain new Start remains retryable while the old board is blind");
+    await click("Retry");
+    assert.deepEqual(starts()[beforeFailure + 1], failedStart, "blind-board retry preserves the original request");
+
+    await act(async () => root.render(null));
+    globals.indexedDB.clear();
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    requests.splice(0);
+    holdTargetStart = true;
+    await act(async () => root.render(createElement(Host)));
+    await flush();
+    const beforeRemount = starts()[0];
+    assert.equal(beforeRemount.body.puzzle, following.puzzle);
+    await act(async () => root.render(null));
+    holdTargetStart = false;
+    await act(async () => root.render(createElement(Host)));
+    await flush();
+    assert.equal(starts().filter(request => request.body.request === beforeRemount.body.request).length, 1,
+      "remount cannot replay a physically outstanding foreground Start");
+    assert.equal(starts().length, 2, "new mount can select a fresh request in the remaining physical slot");
+    const remounted = starts()[1];
+    assert.notEqual(remounted.body.request, beforeRemount.body.request);
+    await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, following.puzzle);
+
+
+
   } finally {
     await act(async () => { root.unmount(); });
     for (const name of Object.keys(globals)) {

@@ -10,21 +10,26 @@ function openJournal() {
   });
 }
 
-async function pending(mode, operation) {
+async function pending(mode, operation, signal) {
   try {
     const db = await openJournal();
     try {
+      if (signal?.aborted) throw new DOMException("Recovery canceled.", "AbortError");
       return await new Promise((resolve, reject) => {
         const transaction = db.transaction("pending", mode);
-        transaction.onabort = () => reject(transaction.error);
+        const cancel = () => { try { transaction.abort(); } catch {} };
+        signal?.addEventListener("abort", cancel, { once: true });
+        const cleanup = () => signal?.removeEventListener("abort", cancel);
+        transaction.onabort = () => { cleanup(); reject(signal?.aborted ? new DOMException("Recovery canceled.", "AbortError") : transaction.error); };
         let request;
-        transaction.oncomplete = () => resolve(request?.result);
+        transaction.oncomplete = () => { cleanup(); resolve(request?.result); };
         request = operation(transaction.objectStore("pending"), transaction);
       });
     } finally {
       db.close();
     }
   } catch (cause) {
+    if (signal?.aborted && cause?.name === "AbortError") throw cause;
     throw new Error("Tempo could not access its saved puzzle commands. Retry.", { cause });
   }
 }
@@ -53,12 +58,11 @@ function sameStartIntent(left, right) {
   return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
 }
 
-export async function savePuzzleCommand(scope, command, guardDecision = false, beforeInspect) {
+export async function savePuzzleCommand(scope, command, guardDecision = false, signal) {
   const key = commandKey(scope, command);
   let saved = guardDecision ? undefined : command;
   await pending("readwrite", (store, transaction) => {
     if (guardDecision) {
-      if (beforeInspect && !beforeInspect()) return;
       admitStudyDecision(store, key.slice(0, 5), key, retained => {
         if (!retained) store.put(command, key);
         saved = retained ?? command;
@@ -74,7 +78,7 @@ export async function savePuzzleCommand(scope, command, guardDecision = false, b
       }
       if (prior.result) saved = prior.result;
     };
-  });
+  }, signal);
   if (!saved) throw new SavedStudyDecision();
   return saved;
 }
@@ -110,46 +114,51 @@ export async function savedPuzzleStart({ dataset, request, revision }, scope = "
   return { command, key };
 }
 
-export function preparePuzzleCommandImport(scope, dataset, decision, start, onInspect) {
+export function preparePuzzleCommandImport(scope, dataset, decision, start) {
   const scalar = `tempo.lichess.v1.${scope}`;
   const previous = sessionStorage.getItem(scalar);
-  if (!previous) return;
-  onInspect?.();
+  if (!previous) return { inspected: false };
   let command;
   try { command = JSON.parse(previous); }
   catch (error) {
-    if (!decision && !start) throw error;
-    return;
+    if (!decision && !start) return { inspected: true, error };
+    return { inspected: true };
   }
-  if (dataset && command?.intent?.dataset !== dataset) return;
-  if (start && (command?.kind !== "start" || command.intent.request !== start.request)) return;
+  if (dataset && command?.intent?.dataset !== dataset) return { inspected: true };
+  if (start && (command?.kind !== "start" || command.intent.request !== start.request)) return { inspected: true };
   if (decision && (command.intent.play !== decision.play ||
-      (decision.step !== undefined && command.intent.step !== decision.step))) return;
-  return {
-    key: commandKey(scope, command),
+      (decision.step !== undefined && command.intent.step !== decision.step))) return { inspected: true };
+  let key;
+  try { key = commandKey(scope, command); }
+  catch (error) { return { inspected: true, error }; }
+  return { inspected: true, candidate: {
+    key,
     command,
     matchesMove: view => command.kind === "move" && command.intent.dataset === view.dataset &&
       command.intent.play === view.play && command.intent.step === view.step,
-    save: beforeInspect => sessionStorage.getItem(scalar) === previous
-      ? savePuzzleCommand(scope, command, command.kind === "move", beforeInspect) : null,
+    save: signal => sessionStorage.getItem(scalar) === previous
+      ? savePuzzleCommand(scope, command, command.kind === "move", signal) : null,
     checkDuplicate: retained => {
       if (retained && command.kind === "start" && !sameStartIntent(retained.intent, command.intent)) {
         throw new Error("Saved puzzle starts disagree for the same request. Retry.");
       }
     },
     clear: () => { if (sessionStorage.getItem(scalar) === previous) sessionStorage.removeItem(scalar); },
-  };
+  } };
 }
 
-export async function importPuzzleCommand(scope, dataset, decision, beforeInspect) {
-  const previous = preparePuzzleCommandImport(scope, dataset, decision);
-  if (!previous) return;
-  try { await previous.save(beforeInspect); }
+export async function importPuzzleCommand(scope, dataset, decision, signal) {
+  const result = preparePuzzleCommandImport(scope, dataset, decision);
+  if (result.error) throw result.error;
+  const previous = result.candidate;
+  if (!previous) return false;
+  try { await previous.save(signal); }
   catch (error) {
-    if (error instanceof SavedStudyDecision) return;
+    if (error instanceof SavedStudyDecision) return true;
     throw error;
   }
   previous.clear();
+  return true;
 }
 
 export function pendingTacticCapture(dataset) {

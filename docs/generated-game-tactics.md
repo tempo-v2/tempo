@@ -65,8 +65,9 @@ an accepted root. Misses appear in Games → Missed tactics with replay and a
 practice link when a matching exercise is available. Both Found and Missed
 enter the existing 90-day Study eligibility policy, with the usual holds
 and daily allowance exemption.
-Collection practice uses the same branches and remains ungraded. Publication
-preserves issued versions, receipts and Learning. Linking a retained recipe
+Collection practice uses the same branches and starts ungraded. Terminal
+Game Puzzles play retains the existing addressed Study assessment contract.
+Publication preserves issued versions, receipts and Learning. Linking a retained recipe
 preserves its typed theme and comparison without recording a new qualification
 verdict. Publication writes the addressed
 eligibility projection without waiting for a prepared order.
@@ -411,6 +412,38 @@ their hints. Outcome and date continue to apply. Practice continuation
 uses the displayed filtered order and its cursor. Practice start retains
 its exact puzzle, edition and request identity, and existing play recovery
 continues independently of browsing and archive status.
+
+The Game Puzzles controller keeps retained Move recovery separate from opening
+a practice play. Its visible-only Move sweep reads a bounded page and retains
+the indexed cursor across pages; failed delivery remains retryable, and failed
+receipt cleanup cannot force the next page back to the first eight commands. An
+unrelated retained Move cannot gate an explicit jump or fresh Start. A jump
+settles only its own addressed identity, so a late result cannot clear a newer
+jump. These changes do not alter the saved command or its receipt.
+
+An explicit practice selection creates a fresh request ID, even when the
+selected puzzle and edition match an older Start or the displayed play.
+Start issuance is ungraded. The existing terminal Game Puzzles assessment
+contract applies to its issued moves. Retrying an unresolved foreground Start
+uses the original request ID and immutable intent. The collection owns the
+selection and the journal stores exact commands under the existing v1 keys
+with no schema or receipt changes. The retained Start recovery lane is
+separate from Move recovery and foreground selection; it imports an addressed
+legacy scalar and walks the existing dataset/Start prefix with a retained
+cursor, at most eight journal candidates per turn and one delivery at a time.
+It uses the existing five-second command delivery deadline. A settled old
+request may restore an idle initial view but cannot replace a later
+selection. Failures remain journaled and can be retried independently; failed
+receipt cleanup cannot starve subsequent requests. A fresh foreground Start
+does not wait on unrelated recovery, and a late jump only settles its own
+address. Leaving a board relinquishes its selection immediately. The collection
+admits at most two outstanding foreground Start deliveries, including departed
+selections, in addition to its single retained Start recovery delivery. These
+limits and exact request IDs survive view unmount and remount. A physical slot
+stays occupied until its delivery finishes. When both foreground
+slots are occupied, new selection waits for a free slot before journaling.
+The recovery sweep skips any request with an active foreground delivery. The old browser journal remains readable by predecessor clients and
+rollback releases.
 
 ## Due puzzles
 

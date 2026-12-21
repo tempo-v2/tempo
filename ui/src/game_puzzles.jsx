@@ -1,11 +1,39 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
 const scope = "game-puzzles";
 const base = "tactics/game-puzzles";
 const archiveURL = base + "/archive";
+// Start command delivery belongs to the collection, including deliveries
+// admitted before a view unmount. Keep physical admission until settlement.
+const activeStarts = new Map();
+const startListeners = new Set();
+let deliveryState = { foreground: 0, recovery: 0, departedFailures: 0 };
+function subscribeStarts(listener) {
+  startListeners.add(listener);
+  return () => startListeners.delete(listener);
+}
+function readStartDeliveries() { return deliveryState; }
+function startKey(intent) { return JSON.stringify([intent.dataset, intent.request]); }
+function publishStartDelivery(kind, delta, departedFailure = false) {
+  deliveryState = { ...deliveryState, [kind]: deliveryState[kind] + delta,
+    departedFailures: deliveryState.departedFailures + Number(departedFailure) };
+  for (const listener of startListeners) listener();
+}
+function admitStartDelivery(kind, intent) {
+  const key = startKey(intent);
+  if (activeStarts.has(key) || deliveryState[kind] >= (kind === "foreground" ? 2 : 1)) return false;
+  activeStarts.set(key, kind);
+  publishStartDelivery(kind, 1);
+  return true;
+}
+function finishStartDelivery(kind, intent, departedFailure) {
+  activeStarts.delete(startKey(intent));
+  publishStartDelivery(kind, -1, departedFailure);
+}
+
 const filters = [["all", "All"], ["found", "Found"], ["missed", "Missed"]];
 const pieces = {
   pawn: "Pawn", knight: "Knight", bishop: "Bishop", rook: "Rook", queen: "Queen", king: "King",
@@ -176,9 +204,26 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const [listRetry, setListRetry] = useState(0);
   const [play, setPlay] = useState(null);
   const [startState, setStartState] = useState(null);
-  const [recovering, setRecovering] = useState(true);
+  const [startRecovery, setStartRecovery] = useState(0);
+  const [recoveryIssue, setRecoveryIssue] = useState(null);
+  const [restoreIssue, setRestoreIssue] = useState(null);
+  const [restoreRetry, setRestoreRetry] = useState(null);
+  const startCursor = useRef(null);
+  const startFailure = useRef(null);
+  const startRecoveryRunning = useRef(false);
+  const startRecoveryRequested = useRef(false);
+  const selection = useRef(0);
+  const foregroundRequest = useRef(null);
+  const hasSelection = useRef(false);
+  const mounted = useRef(false);
   const [moveRecovery, setMoveRecovery] = useState(0);
-  const running = useRef(false);
+  const [moveIssue, setMoveIssue] = useState(null);
+  const moveCursor = useRef(null);
+  const moveFailure = useRef(null);
+  const deliveries = useSyncExternalStore(subscribeStarts, readStartDeliveries);
+  const startSlots = deliveries.foreground;
+  const startRecoveryWaiting = useRef(false);
+  const observedFailures = useRef(deliveries.departedFailures);
   const requested = useRef(startAt);
   requested.current = startAt;
   const [nextEntry, setNextEntry] = useState(false);
@@ -194,6 +239,32 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const visible = snapshot?.identity === viewIdentity ? snapshot : null;
   const storageKey = "tempo.game-puzzle-play." + dataset;
 
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; selection.current++; };
+  }, []);
+
+  function retrySavedStarts() {
+    if (startRecoveryRunning.current) {
+      startRecoveryRequested.current = true;
+      return;
+    }
+    startCursor.current = null;
+    startFailure.current = null;
+    setRecoveryIssue(null);
+    setStartRecovery(value => value + 1);
+  }
+
+  useEffect(() => {
+    if (deliveries.departedFailures !== observedFailures.current) {
+      observedFailures.current = deliveries.departedFailures;
+      retrySavedStarts();
+    } else if (startRecoveryWaiting.current && !deliveries.recovery) {
+      startRecoveryWaiting.current = false;
+      setStartRecovery(value => value + 1);
+    }
+  }, [deliveries.departedFailures, deliveries.recovery]);
+
   function resetPage() {
     setNextEntry(false);
     setPages([null]);
@@ -205,8 +276,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function leave() {
+    selection.current++;
+    hasSelection.current = true;
+    foregroundRequest.current = null;
+    setStartState(null);
+    setRestoreIssue(null);
+    retrySavedStarts();
     try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
     setPlay(null);
+    moveCursor.current = null;
+    moveFailure.current = null;
+    setMoveIssue(null);
     setMoveRecovery(value => value + 1);
   }
 
@@ -225,7 +305,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     }, pages.length === 1 ? 5000 : undefined);
   }, [viewIdentity, listRetry, Boolean(play), Boolean(invalidRange)]);
 
-  async function loadPlay(id, entry, signal) {
+  async function loadPlay(id, entry, signal, generation = selection.current) {
     const addressed = { dataset, play: id };
     const read = async () => decodePuzzle(await readViewWithRetry("tactics/plays/" + id, signal), scope, addressed);
     let view = await read();
@@ -235,20 +315,32 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       await deliverPuzzleCommand(scope, item.command);
       view = await read();
     }
-    if (!signal?.aborted && view.puzzle === entry.puzzle) remember(view, entry);
+    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) remember(view, entry);
   }
 
-  async function start(entry, prior) {
-    if (running.current) return;
-    running.current = true;
+  async function start(entry, prior, jump) {
     const command = prior ?? {
       kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
         practice: true, request: crypto.randomUUID() },
     };
+    if (!admitStartDelivery("foreground", command.intent)) return;
+    const generation = ++selection.current;
+    hasSelection.current = true;
+    const superseding = foregroundRequest.current && foregroundRequest.current !== command.intent.request;
+    foregroundRequest.current = command.intent.request;
+    if (superseding) retrySavedStarts();
+    const current = () => mounted.current && selection.current === generation &&
+      (!jump || requested.current === jump);
+    setRestoreIssue(null);
     setStartState({ pending: true });
+    let failed = false;
     try {
       const saved = await savePuzzleCommand(scope, command);
-      const view = await deliverPuzzleCommand(scope, saved, accepted => remember(accepted, entry));
+      const view = await deliverPuzzleCommand(scope, saved, accepted => {
+        if (current()) remember(accepted, entry);
+      });
+      if (!current()) return;
+      foregroundRequest.current = null;
       if (!view) {
         setStartState({ issue: "This puzzle changed. Choose it again from the refreshed list." });
         setListRetry(value => value + 1);
@@ -256,45 +348,136 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         setStartState(null);
       }
     } catch (error) {
+      failed = true;
+      if (!current()) return;
       if (error.code === "stale_dataset") onDatasetChanged();
       else setStartState({ issue: error.message, command, entry });
     } finally {
-      running.current = false;
+      finishStartDelivery("foreground", command.intent, failed && !current());
     }
   }
 
+  // An unrelated Move sweep cannot gate an independent Start. Retain the
+  // cursor across bounded pages when confirmed-receipt cleanup fails.
   useEffect(() => visibleRead(async signal => {
-    let issue;
-    let recoveringMoves = true;
     try {
       const first = [scope, dataset, "move"];
-      const complete = await recoverPuzzleActions(scope, {
-        dataset, page: { first, last: [...first, []] }, signal,
-        onFailure: error => { issue ??= error; },
-      });
-      if (signal.aborted) return;
-      if (issue) throw issue;
-      if (!complete) {
-        setMoveRecovery(value => value + 1);
-        return;
+      const page = { first, last: [...first, []], after: moveCursor.current };
+      const iterator = iteratePuzzleRecovery(scope, { dataset, page, signal });
+      let decision, complete;
+      for (;;) {
+        const step = await iterator.next(decision);
+        if (signal.aborted) return;
+        decision = undefined;
+        if (step.done) { complete = step.value; break; }
+        if (step.value.kind === "progress") moveCursor.current = step.value.key;
+        else if (step.value.kind === "candidate") decision = "deliver";
+        else if (step.value.kind === "failure") moveFailure.current ??= step.value.error;
+        else if (step.value.kind === "deliver") {
+          try { await deliverPuzzleCommand(scope, step.value.command); decision = true; }
+          catch (error) {
+            if (error.code === "stale_dataset") throw error;
+            moveFailure.current ??= error;
+            decision = false;
+          }
+        }
       }
-      recoveringMoves = false;
-      const startPrefix = [scope, dataset, "start"];
-      const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined,
-        { first: startPrefix, last: [...startPrefix, []] });
-      signal.throwIfAborted();
-      if (pending) return await start(pending.command.entry, pending.command);
-      if (requested.current?.dataset === dataset) return;
-      const saved = JSON.parse(sessionStorage.getItem(storageKey));
-      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") await loadPlay(saved.play, saved.entry, signal);
+      if (signal.aborted) return;
+      setMoveIssue(moveFailure.current?.message ?? null);
+      if (!complete) setMoveRecovery(value => value + 1);
     } catch (error) {
       if (signal.aborted) return;
       if (error.code === "stale_dataset") onDatasetChanged();
-      else setStartState({ issue: error.message, recoverMoves: recoveringMoves, recover: !recoveringMoves });
-    } finally {
-      if (!signal.aborted) setRecovering(false);
+      else setMoveIssue(error.message);
     }
   }), [dataset, moveRecovery]);
+
+  // Recover the original request IDs in a separate, cursor-bounded lane.
+  // A receipt may restore an idle view, but has no authority over a new selection.
+  useEffect(() => visibleRead(async signal => {
+    if (startRecoveryRunning.current) {
+      startRecoveryRequested.current = true;
+      return;
+    }
+    startRecoveryRunning.current = true;
+    startRecoveryWaiting.current = false;
+    const generation = selection.current;
+    try {
+      const first = [scope, dataset, "start"];
+      const page = { first, last: [...first, []], after: startCursor.current };
+      const iterator = iteratePuzzleRecovery(scope, { dataset, page, signal });
+      let decision, complete;
+      for (;;) {
+        const step = await iterator.next(decision);
+        if (signal.aborted) return;
+        decision = undefined;
+        if (step.done) { complete = step.value; break; }
+        if (step.value.kind === "progress") startCursor.current = step.value.key;
+        else if (step.value.kind === "candidate") {
+          if (step.value.command.intent.request !== foregroundRequest.current &&
+              !activeStarts.has(startKey(step.value.command.intent))) decision = "deliver";
+        } else if (step.value.kind === "failure") startFailure.current ??= step.value.error;
+        else if (step.value.kind === "deliver") {
+          if (step.value.command.intent.request === foregroundRequest.current ||
+              activeStarts.has(startKey(step.value.command.intent))) continue;
+          if (!admitStartDelivery("recovery", step.value.command.intent)) {
+            startRecoveryWaiting.current = true;
+            return;
+          }
+          let failed = false;
+          try {
+            await deliverPuzzleCommand(scope, step.value.command, accepted => {
+              if (!signal.aborted && mounted.current && selection.current === generation &&
+                  !requested.current && !hasSelection.current) {
+                remember(accepted, step.value.command.entry);
+                hasSelection.current = true;
+                selection.current++;
+              }
+            });
+            decision = true;
+          } catch (error) {
+            failed = true;
+            if (error.code === "stale_dataset") throw error;
+            startFailure.current ??= error;
+            decision = false;
+          } finally {
+            finishStartDelivery("recovery", step.value.command.intent, failed && signal.aborted);
+          }
+        }
+      }
+      if (signal.aborted) return;
+      setRecoveryIssue(startFailure.current?.message ?? null);
+      if (!complete && !startRecoveryRequested.current) setStartRecovery(value => value + 1);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setRecoveryIssue(error.message);
+    } finally {
+      startRecoveryRunning.current = false;
+      if (startRecoveryRequested.current && mounted.current) {
+        startRecoveryRequested.current = false;
+        retrySavedStarts();
+      }
+    }
+  }), [dataset, startRecovery]);
+
+  useEffect(() => visibleRead(async signal => {
+    const generation = selection.current;
+    let saved;
+    try {
+      if (requested.current?.dataset === dataset) return;
+      saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
+      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
+        hasSelection.current = true;
+        await loadPlay(saved.play, saved.entry, signal, generation);
+        if (!signal.aborted && selection.current === generation) setRestoreIssue(null);
+      }
+    } catch (error) {
+      if (signal.aborted || selection.current !== generation) return;
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setRestoreIssue({ message: error.message, saved });
+    }
+  }), [dataset, restoreRetry]);
 
   useEffect(() => {
     if (!nextEntry || !visible?.page) return;
@@ -304,17 +487,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   const openedAddress = useRef(null);
   useEffect(() => {
-    if (!startAt || startAt.dataset !== dataset || recovering || startState?.command ||
-        startState?.recover || startState?.recoverMoves || openedAddress.current === startAt) return;
-    if (play && play.entry.game === startAt.game && play.entry.ply === startAt.ply &&
-        play.entry.puzzle === startAt.puzzle && play.entry.revision === startAt.revision) {
-      openedAddress.current = startAt;
-      onJumpSettled?.();
-      return;
-    }
+    if (!startAt || startAt.dataset !== dataset || deliveryState.foreground >= 2 || openedAddress.current === startAt) return;
     openedAddress.current = startAt;
-    void start(startAt).finally(() => onJumpSettled?.());
-  }, [startAt, dataset, recovering, play, startState]);
+    void start(startAt, undefined, startAt).finally(() => onJumpSettled?.(startAt));
+  }, [startAt, dataset, startSlots]);
 
   const rows = visible?.page?.rows ?? [];
   const motifs = snapshot?.page?.motifs ?? [];
@@ -327,15 +503,19 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const nextPage = index >= 0 && visible?.page?.next;
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
-      holdContinuation={overlayOpen} heading={<>
+      blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
         <button onClick={leave}>Back to game puzzles</button>
         <h2>Game puzzle</h2>
+        {startState?.pending && <span role="status">Opening puzzle…</span>}
+        {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
+        {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
+          <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
       </>}
       continuation={<>
         <GameStudyFeedback result={view.result} />
         <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
-        {(following || nextPage) && <button disabled={startState?.pending || Boolean(startState?.command)} onClick={() => {
+        {(following || nextPage) && <button disabled={startSlots >= 2 || startState?.pending} onClick={() => {
           if (following) void start(following);
           else {
             leave();
@@ -343,8 +523,6 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             setNextEntry(true);
           }
         }}>Next puzzle</button>}
-        {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
-          <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
       </>} />;
   }
 
@@ -395,21 +573,26 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     </div>
     {invalidRange && <p role="alert">The end date must be on or after the start date.</p>}
     {startState?.pending && <p role="status">Opening puzzle…</p>}
+    {startSlots >= 2 && !startState?.pending && <p role="status">Waiting for saved starts to settle…</p>}
     {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
-      {startState.recover && <button onClick={onDatasetChanged}>Retry recovery</button>}
-      {startState.recoverMoves && <button onClick={() => {
-        setStartState(null);
-        setMoveRecovery(value => value + 1);
-      }}>Retry saved moves</button>}
     </p>}
+    {restoreIssue && <p role="alert">{restoreIssue.message} <button
+      onClick={() => setRestoreRetry({ saved: restoreIssue.saved })}>Retry saved play</button></p>}
+    {recoveryIssue && <p role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></p>}
+    {moveIssue && <p role="alert">{moveIssue} <button onClick={() => {
+      moveCursor.current = null;
+      moveFailure.current = null;
+      setMoveIssue(null);
+      setMoveRecovery(value => value + 1);
+    }}>Retry saved moves</button></p>}
     {!visible && !invalidRange && <p role="status">Loading game puzzles…</p>}
     {visible?.error && <p role="alert">{visible.error} <button onClick={() => setListRetry(value => value + 1)}>Retry</button></p>}
     {visible?.page && <>
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
       <ul className="game-puzzle-list">
         {rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
-          <button className="puzzle-row" disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
+          <button className="puzzle-row" disabled={startSlots >= 2 || startState?.pending} onClick={() => start(entry)}>
             <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
             <span className={entry.found ? "found" : "missed"}>{entry.found ? "Found" : "Missed"}</span>
             <span>Move {Math.floor(entry.ply / 2) + 1}</span>

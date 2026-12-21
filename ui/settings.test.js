@@ -365,6 +365,48 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
   }
 });
 
+test("analysis arrow limit saves locally and survives reopening Settings", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  const saved = new Map();
+  const storage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+  };
+  const globals = { window, document, localStorage: storage, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  let root;
+  const mount = async () => {
+    root = createRoot(document.querySelector("main"));
+    await act(async () => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    }))));
+  };
+  const select = () => [...document.querySelectorAll("label")]
+    .find(label => label.textContent.includes("Maximum analysis move arrows")).querySelector("select");
+  try {
+    await mount();
+    assert.equal(select().value, "3");
+    await act(async () => {
+      [...select().options].find(option => option.value === "5").selected = true;
+      select().dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    assert.equal(saved.get("tempo-v2-analysis-arrow-limit"), "5");
+    await act(async () => root.unmount());
+    await mount();
+    assert.equal(select().value, "5");
+  } finally {
+    await act(async () => root?.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
 test("mounted retention Setting saves a single global percent and fences a stale client", async t => {
   const { Settings, Notifications } = await loadSettings();
   const { window, document } = parseHTML("<html><body><main id='a'></main><main id='b'></main></body></html>");
