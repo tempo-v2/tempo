@@ -3219,7 +3219,8 @@ mod preview_tests {
         queue_store::invalidate_saved_order(&db)?;
         daily_store::order::prepare_test(&mut db, now)?;
 
-        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server = tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
@@ -3241,6 +3242,20 @@ mod preview_tests {
                     .json(&intent).send().await?.error_for_status()?.json().await?;
                 assert_eq!(answer["rating"], "Good");
                 after = json!(attempt);
+                if expected == "captured" {
+                    // The first capture answer commits a waiting confirmation and
+                    // dirties the order. This routed fixture has no background
+                    // preparation thread, so exercise the owner preparation turn.
+                    let preparing = client.post(format!("{base}/next"))
+                        .json(&json!({"after":after,"dataset":dataset})).send().await?;
+                    assert_eq!(preparing.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(preparing.json::<Value>().await?["code"], "study_preparing");
+                    writer.foreground(move |db| {
+                        assert!(crate::capture_recall::waiting(db, "captured")?);
+                        assert!(crate::db::prior_review(db, "captured")?.is_none());
+                        daily_store::order::prepare_test(db, now)
+                    }).await?;
+                }
             }
             Ok::<_, anyhow::Error>(())
         }.await;

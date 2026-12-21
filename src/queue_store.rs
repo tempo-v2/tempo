@@ -1742,6 +1742,16 @@ mod tests {
                 "opening_route_miss" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "line" | "version" | "route_epoch" | "ply" | "card" | "answer_version"
                         | "reply_epoch" | "assessment" | "after_completion" | "required_completions" | ""),
+                // Only preparation owns the day-addressed schedule rebase.
+                "review_schedule_rebase" => matches!(operation, QueueOperation::Prepare)
+                    && matches!(column_name, "day" | "sequence"),
+                // Queue's preparation and addressed validation consume the
+                // published waiting fact through its exact view expansion.
+                "capture_recall_waiting" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && column_name == "card_id",
+                "capture_recall" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && event.accessor == Some("capture_recall_waiting")
+                    && matches!(column_name, "card_id" | "after_completion"),
                 "study_recent_completion" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "card" | "completed"),
                 "current_opening_route_pause" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
@@ -2370,6 +2380,10 @@ mod tests {
         crate::catalog::apply_opening(&db, &plan, None, false)?;
         drop(db);
         let mut db = Database::init(&directory.path().join("queue.sqlite3"))?;
+        assert!(guard_queue_operation(&mut db, QueueOperation::Prepare, |db| {
+            db.prepare("SELECT card_id,after_completion FROM capture_recall")?;
+            Ok(())
+        }).is_err());
         guard_queue_operation(&mut db, QueueOperation::Prepare, |db| prepare(db, now))?;
         let selected = guard_queue_operation(&mut db, QueueOperation::Address, |db| {
             let selected = select(db, now)?.unwrap();
@@ -2397,6 +2411,8 @@ mod tests {
                 "SELECT drill_path FROM opening_catalog_line",
                 "SELECT epoch FROM study_order_retry_defer",
                 "SELECT epoch FROM opening_catalog_line_epoch",
+                "SELECT sequence FROM review_schedule_rebase",
+                "SELECT card_id FROM capture_recall",
             ]);
             db.flush_prepared_statement_cache();
             db.authorizer(Some(move |event: AuthContext<'_>| {

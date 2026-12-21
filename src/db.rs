@@ -257,8 +257,46 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
-        // These disposable fixtures rewind before schema 100. Later cache and
-        // Spar tables must also be absent when rehearsing prior migrations.
+        // These disposable fixtures rewind before schema 100. Restore the
+        // exact earlier trigger definitions before removing the later views
+        // that depend on the completion clock. TEMP predecessor setup stays
+        // scoped to its connection and is not part of the persisted rewind.
+        let had_retention: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='learning_settings' AND type='table')",
+            [], |row| row.get(0),
+        )?;
+        if had_retention {
+            db.execute_batch(
+                "DROP TABLE main.learning_settings;
+                 DROP TABLE main.review_schedule_rebase;
+                 DROP TRIGGER main.opening_learning_revision_update;
+                 CREATE TRIGGER opening_learning_revision_update AFTER UPDATE ON learning
+                 WHEN EXISTS(SELECT 1 FROM cards WHERE id=new.card_id AND kind='opening') BEGIN
+                   INSERT INTO opening_learning_revision VALUES(new.card_id,1)
+                   ON CONFLICT(card) DO UPDATE SET revision=revision+1;
+                 END;",
+            )?;
+        }
+        let had_capture: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='capture_recall' AND type='table')",
+            [], |row| row.get(0),
+        )?;
+        if had_capture {
+            db.execute_batch(
+                "DROP TRIGGER main.queue_work_invalidate;
+                 CREATE TRIGGER queue_work_invalidate AFTER UPDATE OF availability_version,active ON prepared_queue
+                 WHEN new.active=0 OR new.availability_version<>old.availability_version BEGIN
+                    DELETE FROM queue_pending WHERE card_id=new.card_id;
+                    DELETE FROM queue_issued WHERE card_id=new.card_id;
+                 END;
+                 DROP VIEW IF EXISTS main.capture_recall_outstanding;
+                 DROP VIEW IF EXISTS main.capture_recall_ready;
+                 DROP VIEW main.capture_recall_waiting;
+                 DROP VIEW main.capture_recall_eligible;
+                 DROP TABLE main.capture_recall;",
+            )?;
+        }
+        // Later cache and Spar tables must also be absent before schema 100.
         db.execute_batch(
             "DROP TABLE IF EXISTS stockfish_cache;
              DROP TABLE IF EXISTS spar_review_observations;
@@ -2086,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games() -> Result<()> {
+    fn schema_86_adds_priority_gaps_and_rebases_study_without_reconverting_games() -> Result<()> {
         use crate::{
             chess, daily_store, games, queue_store, review,
             study::{AnswerAction, AnswerIntentV1, Next},
@@ -2108,11 +2146,13 @@ mod tests {
                  VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
                 (card, &fen),
             )?;
-            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?3)", (card, now - 7*86400, now - 1))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
         Database::add_game_study_queue_fixture(&db)?;
         Database::install_opening_retry(&db, true)?;
+        db.execute_batch(&CAPTURE_RECALL.replace("CREATE TABLE", "CREATE TEMP TABLE").replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,
@@ -2155,6 +2195,12 @@ mod tests {
         let retained_basis = order_basis(&db)?;
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
+        db.execute_batch(
+            "DROP VIEW temp.capture_recall_ready;
+             DROP VIEW temp.capture_recall_waiting;
+             DROP VIEW temp.capture_recall_eligible;
+             DROP TABLE temp.capture_recall;"
+        )?;
         Database::remove_opening_retry_fixture(&db)?;
         Database::remove_game_study_queue_fixture(&db)?;
 
@@ -2194,16 +2240,22 @@ mod tests {
 
         Database::migrate_games(&path)?;
         let db = Connection::open(&path)?;
+        let rebased_basis = (retained_basis.0, retained_basis.1 + 1, None, None);
         assert_eq!(
             (Database::version(&db)?, order_basis(&db)?),
-            (SCHEMA, retained_basis)
+            (SCHEMA, rebased_basis)
         );
         drop(db);
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
         assert_eq!(priority_tables(&db)?, 4);
-        assert_eq!(order_basis(&db)?, retained_basis);
-        assert_eq!(prepared_target(&db)?, retained_target);
+        assert_eq!(order_basis(&db)?, rebased_basis);
+        assert!(daily_store::order::head(&db, &day).unwrap_err().is::<daily_store::Preparing>());
+        assert_eq!(
+            db.query_row("SELECT card FROM study_order_entry WHERE generation=?1 AND ordinal=?2",
+                (retained_target.0, retained_target.1), |row| row.get::<_, String>(0))?,
+            retained_target.2
+        );
         assert_eq!(serde_json::to_value(study_store::current(&db)?)?, active);
         let before_replay = db.total_changes();
         assert_eq!(
@@ -2211,6 +2263,9 @@ mod tests {
             accepted
         );
         assert_eq!(db.total_changes(), before_replay);
+        daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(prepared_target(&db)?.2, retained_target.2);
+        let prepared_basis = order_basis(&db)?;
         assert_eq!(games::book_game(&db, &game)?, replay);
         assert_eq!(games::coverage_archive_revision(&db)?, 0);
         archive(
@@ -2218,7 +2273,7 @@ mod tests {
             "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. d4 d5 1-0",
         )?;
         assert_eq!(games::coverage_archive_revision(&db)?, 1);
-        assert_eq!(order_basis(&db)?, retained_basis);
+        assert_eq!(order_basis(&db)?, prepared_basis);
         Ok(())
     }
 
@@ -2387,7 +2442,11 @@ mod tests {
         let db = Database::init(&path)?;
         assert_eq!(Database::version(&db)?, SCHEMA);
         assert_eq!(dataset(&db)?, previous_dataset);
-        assert_eq!(work(&db)?, before);
+        let mut expected: serde_json::Value = serde_json::from_str(&before)?;
+        // Rescheduling Learning advances the Queue schedule version while the
+        // earlier addressed opening obligation remains the effective due date.
+        expected[8] = serde_json::json!(expected[8].as_i64().unwrap() + 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&work(&db)?)?, expected);
         let due = || -> Result<(i64, Option<i64>)> {
             Ok(db.query_row(
                 "SELECT due_at,opening_due_at FROM prepared_queue WHERE card_id='opening'",

@@ -6072,10 +6072,11 @@ mod tests {
         let key = day_at(now)?;
         save_test_opening(&db, "Fixture", "e2e4")?;
         tactic(&db, "independent-tactic", Some(now - 60))?;
+        db.execute("UPDATE learning SET last_at=?1 WHERE card_id='independent-tactic'", [now - 7*86400])?;
         db.execute(
             "INSERT INTO learning
              SELECT id,5,3,?1,?2 FROM active_cards WHERE kind='opening'",
-            (now - 86400, now - 60),
+            (now - 7*86400, now - 60),
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
@@ -6114,6 +6115,11 @@ mod tests {
              SELECT id,repertoire_id,color,NULL AS route,start_at
              FROM main.active_opening_routes;",
         )?;
+        // Schema 108 fenced the Due generation. Publish its owner projection
+        // before checking Order against the deliberately unavailable route.
+        let current_day = day(&db, &key)?.unwrap();
+        let current_clock = clock(&db)?;
+        prepare_test_due(&mut db, &current_day, &current_clock)?;
         order::prepare_test(&mut db, now)?;
         assert_eq!(read_order(&db)?, (true, 0, 1));
         assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
@@ -8739,31 +8745,55 @@ mod tests {
         assert_eq!(charged(&db, &daily, "opening")?, 1);
         assert_eq!(charged(&db, &daily, "tactic")?, 3);
 
-        // More than one Order window of captures must finish before games.
-        let mut captured = HashSet::new();
-        for _ in 0..70 {
-            let issued = next.take().expect("captured backlog is ready");
+        // More than one Order window of captures must be processed. Each
+        // newly introduced capture waits for three other completed cards and
+        // needs a fresh successful recall before scheduling.
+        let mut visits = std::collections::HashMap::<String, usize>::new();
+        let mut games_seen = 0;
+        for _ in 0..(140 + 10) {
+            let issued = next.take().expect("personal backlog is ready");
             let card = crate::study_store::test_attempt_card(&db, issued.attempt)?;
             let source: String = db.query_row(
                 "SELECT tactic_source FROM prepared_queue WHERE card_id=?1",
-                [&card],
-                |row| row.get(0),
+                [&card], |row| row.get(0),
             )?;
-            assert_eq!(source, "captured");
-            assert!(captured.insert(card));
-            next = answer_and_next(&mut db, issued, "e2e4")?;
+            if source == "captured" {
+                let visit = visits.entry(card.clone()).or_default();
+                *visit += 1;
+                assert!(*visit <= 2, "capture issued again after confirmation");
+                assert!(!crate::capture_recall::waiting(&db, &card)?);
+                assert!(crate::db::prior_review(&db, &card)?.is_none());
+                next = answer_and_next(&mut db, issued, "e2e4")?;
+                assert_eq!(crate::db::prior_review(&db, &card)?.is_some(), *visit == 2);
+                if visits.len() == 70 && visits.values().all(|count| *count == 2) {
+                    break;
+                }
+            } else {
+                assert_eq!(source, "games");
+                // The game lane gets a turn only when all remaining captures
+                // are waiting on completion evidence, rather than ready.
+                assert_eq!(visits.len(), 70);
+                for (target, count) in &visits {
+                    if *count == 1 {
+                        assert!(crate::capture_recall::waiting(&db, target)?);
+                    }
+                }
+                games_seen += 1;
+                next = answer_and_next(&mut db, issued, "e2e4")?;
+            }
         }
+        assert_eq!(visits.len(), 70);
+        assert!(visits.values().all(|count| *count == 2));
         let game = next.expect("game backlog follows all ready captures");
         let game_card = crate::study_store::test_attempt_card(&db, game.attempt)?;
         assert_eq!(db.query_row(
-            "SELECT tactic_source FROM prepared_queue WHERE card_id=?1",
-            [&game_card],
+            "SELECT tactic_source FROM prepared_queue WHERE card_id=?1", [&game_card],
             |row| row.get::<_, String>(0),
         )?, "games");
         let after_captured = counts(&db, now)?.unwrap();
-        assert_eq!(after_captured["immediate"], 1000);
+        assert_eq!(after_captured["immediate"], 1000 - games_seen);
         assert_eq!(after_captured["captured"], 0);
-        assert_eq!(after_captured["games"], 1000);
+        assert_eq!(after_captured["games"], 1000 - games_seen);
         assert_eq!(charged(&db, &daily, "opening")?, 1);
         assert_eq!(charged(&db, &daily, "tactic")?, 3);
         Ok(())
@@ -9142,9 +9172,12 @@ mod tests {
         let status = counts(&db, now)?.unwrap();
         assert_eq!(status["new"], 0);
         assert_eq!(status["reviews"], 0);
-        assert_eq!(status["immediate"], 1);
-        assert_eq!(status["captured"], 0);
+        assert_eq!(status["immediate"], 2);
+        assert_eq!(status["captured"], 1);
         assert_eq!(status["games"], 1);
+        assert!(crate::capture_recall::waiting(&db, &first)?);
+        assert!(crate::db::prior_review(&db, &first)?.is_none());
+        order::prepare_test(&mut db, now)?;
         let game_review = review::next(
             &mut db,
             Next {
@@ -9167,8 +9200,9 @@ mod tests {
             },
         )?;
         assert_eq!(daily_state(&db)?, before_game);
-        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
-        assert_eq!(counts(&db, now)?.unwrap()["captured"], 0);
+        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 1);
+        assert_eq!(counts(&db, now)?.unwrap()["captured"], 1);
+        assert!(crate::capture_recall::waiting(&db, &first)?);
         assert_eq!(counts(&db, now)?.unwrap()["games"], 0);
         let schedule = crate::db::learning_snapshot(&db, &first)?;
         assert_eq!(capture(&mut db, 2)?, first);
@@ -9307,6 +9341,9 @@ mod tests {
             },
             review::FullLineSurface::Study,
         )?;
+        assert!(crate::capture_recall::waiting(&db, &unallocated)?);
+        assert!(crate::db::prior_review(&db, &unallocated)?.is_none());
+        order::prepare_test(&mut db, now)?;
         let next = review::next(
             &mut db,
             Next {
@@ -10003,6 +10040,8 @@ mod tests {
             "UPDATE games SET played_on=?1 WHERE id='e-boundary'",
             [&expired],
         )?;
+        // The fixture reviews must remain due under the migrated retention rule.
+        db.execute("UPDATE learning SET last_at=?1", [now - 7*86400])?;
         while !queue_store::seed_batch(&mut db)? {}
         drop(db);
 
@@ -10137,7 +10176,9 @@ mod tests {
         prepare_test_day(&mut db, now)?;
         let status = counts(&db, now)?.unwrap();
         assert_eq!(status["new"], 0);
-        assert_eq!(status["reviews"], 0);
+        // Schema107 already admits reviewed captures for ready confirmation,
+        // separately from the two unseen personal introductions.
+        assert_eq!(status["reviews"], 1);
         assert_eq!(status["immediate"], 2);
         let mut next = open_study(&mut db)?;
         let mut selected = Vec::new();
@@ -10145,13 +10186,17 @@ mod tests {
             selected.push(crate::study_store::test_attempt_card(&db, issued.attempt)?);
             next = answer_and_next(&mut db, issued, "e2e4")?;
         }
-        assert_eq!(selected, ["captured", "game"]);
+        assert_eq!(selected, ["learned", "captured", "game"]);
         assert_eq!(
             charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
             0
         );
         assert!(crate::db::prior_review(&db, "ordinary")?.is_none());
-        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
+        let after = counts(&db, now)?.unwrap();
+        assert_eq!(after["immediate"], 1);
+        assert_eq!(after["captured"], 1);
+        assert!(crate::capture_recall::waiting(&db, "captured")?);
+        assert!(crate::db::prior_review(&db, "captured")?.is_none());
         Ok(())
     }
 
