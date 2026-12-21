@@ -157,7 +157,7 @@ for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","stor
   const card = { dataset:"A", attempt:19, kind:"tactic", activity_mode:"single_answer", color:"white", fen:game.fen(), legal:["e2e4"], result:mode === "note" ? {rating:"Again",display_move:"e2e4",answers:["e2e4"]} : null };
   const commands=[];
   let studyReads = 0;
-  const heldPost = Promise.withResolvers(), staleReply = Promise.withResolvers();
+  const staleReply = Promise.withResolvers();
   t.mock.method(globalThis,"fetch",async (path,options) => {
     const url = new URL(path,"http://tempo.test");
     if (url.pathname === "/api/study") { studyReads++; return Response.json(card); }
@@ -170,7 +170,7 @@ for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","stor
     if (["/api/study/answer", "/api/study/puzzle-move"].includes(url.pathname)) {
       commands.push(JSON.parse(options.body));
       if (mode === "current-stale") return commands.length <= 5 ? Response.json({code:"stale_dataset"},{status:409}) : Response.json({error:"retry"},{status:503});
-      if (["late-stale","late-transient"].includes(mode) && commands.length === 1) { heldPost.resolve(); await staleReply.promise; return mode === "late-stale" ? Response.json({code:"stale_dataset"},{status:409}) : Response.json({error:"retry"},{status:503}); }
+      if (["late-stale","late-transient"].includes(mode) && commands.length === 1) { await staleReply.promise; return mode === "late-stale" ? Response.json({code:"stale_dataset"},{status:409}) : Response.json({error:"retry"},{status:503}); }
       return Response.json({error:"retry"},{status:503});
     }
     return Response.json(null);
@@ -192,7 +192,11 @@ for (const [kind, mode] of [["answer","cover"],["answer","peer"],["answer","stor
       return;
     }
     if (mode === "late-stale" || mode === "late-transient") {
-      await act(async () => { await Promise.race([heldPost.promise,delay(2000).then(()=>{ throw new Error("old delivery did not start"); })]); });
+      // Let React flush each commit while waiting for the original delivery to start.
+      for (let poll = 0; poll < 100 && commands.length === 0; poll++) {
+        await act(async () => { await delay(20); });
+      }
+      assert.equal(commands.length, 1, "exactly one original delivery must be held");
       await act(async () => render(true));
       await act(async () => render(false));
       staleReply.resolve();
