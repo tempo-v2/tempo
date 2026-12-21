@@ -936,7 +936,7 @@ for (const location of ['same board', 'another board', 'outside']) for (const re
     Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons });
     // Linkedom does not implement document capture ahead of a target that stops
     // propagation (Chessground drawing start). Deliver that capture explicitly.
-    if (location === 'another board' && type === 'mousedown' && button === 2 && buttons === 3 && target.matches('cg-board')) document.dispatchEvent(event);
+    if (type === 'mousedown' && button === 2 && target === document.querySelectorAll('cg-board')[1]) document.dispatchEvent(event);
     target.dispatchEvent(event);
   };
   try {
@@ -968,6 +968,20 @@ for (const location of ['same board', 'another board', 'outside']) for (const re
     assert.deepEqual(accepted, []);
     assert.deepEqual(rejected, []);
     assert.deepEqual(drawings, []);
+    // No left mouseup is delivered. Right-only buttons prove that left is up.
+    await React.act(async () => {
+      mouse(surfaces[0], 'mousedown', 225, 325, 0, 1);
+      mouse(surfaces[0], 'mousemove', 225, 225, 0, 1);
+      await frame();
+      mouse(surfaces[1], 'mousedown', 275, 325, 2, 2);
+      mouse(surfaces[1], 'mousemove', 275, 225, 0, 2);
+      mouse(surfaces[1], 'mouseup', 275, 225, 2, 0);
+      await frame();
+    });
+    assert.equal(ref.current.readInputSnapshot(), null, 'right-only down retires a stale left drag');
+    assert.deepEqual(accepted, []);
+    assert.equal(drawings.length, 1, 'right-only down still begins an independent drawing');
+    drawings.length = 0;
     await React.act(async () => {
       mouse(surfaces[0], 'mousedown', 225, 325, 0, 1);
       mouse(surfaces[0], 'mousemove', 225, 225, 0, 1);
@@ -982,7 +996,7 @@ for (const location of ['same board', 'another board', 'outside']) for (const re
       await frame();
     });
     assert.equal(drawings.length, 1, 'ordinary right drawing still completes');
-    assert.equal(drawings[0].shapes[0].dest, 'e4');
+    assert.ok(drawings[0].shapes.some(shape => shape.orig === 'e2' && shape.dest === 'e4'));
     await React.act(async () => {
       mouse(document.querySelector('aside'), 'mousedown', 10, 10, 0, 1);
       mouse(surfaces[1], 'mousedown', 175, 325, 2, 3);
