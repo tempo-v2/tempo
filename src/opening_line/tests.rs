@@ -494,16 +494,20 @@ fn prefix_content_version_change_ends_run_without_grading_and_releases_ticket() 
 
 #[test]
 fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Result<()> {
-    for expired in [false, true] {
+    for (expired, deeper) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut f = Fixture::new()?;
         let cards = f.route(&GP)?;
         let first = f.start(&cards[3])?;
-        let prefix = f.play(&first, "e2e4")?;
-        let prompt = f.advance(&prefix)?;
-        let accepted = f.play(&prompt, "g1f3")?;
+        let (prompt, movement, reply, next_card, revision, prior) = if deeper {
+            let prefix = f.play(&first, "e2e4")?;
+            (f.advance(&prefix)?, "g1f3", "b8c6", 2, 4, Some("e7e5"))
+        } else {
+            (first, "e2e4", "e7e5", 1, 2, None)
+        };
+        let accepted = f.play(&prompt, movement)?;
         assert_eq!(
             accepted["opening"]["feedback"]["moves"],
-            json!(["g1f3", "b8c6"])
+            json!([movement, reply])
         );
         assert_ne!(accepted["fen"], prompt["fen"]);
 
@@ -515,7 +519,7 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         } else {
             f.db.execute(
                 "UPDATE cards SET answer_version='changed' WHERE id=?1",
-                [&cards[2]],
+                [&cards[next_card]],
             )?;
         }
         let changed = f.command(command.clone())?;
@@ -523,9 +527,9 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         assert_eq!(changed.finished, Some((1, false)));
         assert_eq!(view["opening"]["phase"], "changed");
         assert_eq!(view["opening"]["index"], accepted["opening"]["index"]);
-        assert_eq!(view["opening"]["revision"], 4);
+        assert_eq!(view["opening"]["revision"], revision);
         assert_eq!(view["fen"], prompt["fen"]);
-        assert_eq!(view["opening"]["last_move"], "e7e5");
+        assert_eq!(view["opening"].get("last_move").and_then(Value::as_str), prior);
         assert!(view["opening"]["feedback"].is_null());
         assert!(view["opening"]["assessment"].is_null());
         assert_eq!(view["legal"], json!([]));
