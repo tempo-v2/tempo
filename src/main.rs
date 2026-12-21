@@ -4252,6 +4252,16 @@ mod preview_tests {
         let line = save("Two Knights", &moves, None)?;
         let sibling = save("Giuoco Piano", &sibling_moves, Some(&line))?;
         let other = save("Sicilian", &["e2e4", "c7c5", "g1f3"], None)?;
+        let shared: String = db.query_row("SELECT id FROM cards WHERE repertoire_id=?1 AND answers=json_array('f1c4')", [&line], |r| r.get(0))?;
+        let retired: String = db.query_row("SELECT id FROM cards WHERE repertoire_id=?1 AND answers=json_array('d2d3')", [&line], |r| r.get(0))?;
+        for card in [&shared, &retired] {
+            db.execute("INSERT INTO learning VALUES(?1,4.5,3.2,100,900000)", [card])?;
+        }
+        let learning = |db: &Connection, card: &str| -> Result<(f64, f64, i64, i64)> {
+            Ok(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id=?1", [card],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?)
+        };
+        let retained = [learning(&db, &shared)?, learning(&db, &retired)?];
         let dataset = db::dataset(&db)?;
         let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -4273,7 +4283,15 @@ mod preview_tests {
             let receipt: Value = edit(&command).await?.error_for_status()?.json().await?;
             assert_eq!(receipt["kind"], "route_trimmed");
             assert_eq!(receipt["archived"], false);
+            let read = Database::read(&database)?;
+            let count = |db: &Connection| -> Result<i64> { Ok(db.query_row("SELECT count(*) FROM gap_save_receipt", [], |r| r.get(0))?) };
+            let accepted_count = count(&read)?;
             assert_eq!(edit(&command).await?.error_for_status()?.json::<Value>().await?, receipt);
+            assert_eq!(count(&read)?, accepted_count);
+            assert_eq!(opening_replacement::revision(&read, &line)?, receipt["revision"].as_i64().unwrap());
+            assert!(read.query_row("SELECT opening_retired=0 FROM cards WHERE id=?1", [&shared], |r| r.get::<_, bool>(0))?);
+            assert!(read.query_row("SELECT opening_retired=1 FROM cards WHERE id=?1", [&retired], |r| r.get::<_, bool>(0))?);
+            assert_eq!([learning(&read, &shared)?, learning(&read, &retired)?], retained);
             let mut stale = command.clone();
             stale["moves"] = json!([]);
             assert_eq!(edit(&stale).await?.status(), StatusCode::CONFLICT);
@@ -4291,7 +4309,52 @@ mod preview_tests {
             let mut expected = vec![sibling, other];
             expected.sort();
             assert_eq!(active, expected);
+            assert!(db.query_row("SELECT opening_retired=0 FROM cards WHERE id=?1", [&shared], |r| r.get::<_, bool>(0))?);
+            assert!(db.query_row("SELECT opening_retired=1 FROM cards WHERE id=?1", [&retired], |r| r.get::<_, bool>(0))?);
+            assert_eq!([learning(&db, &shared)?, learning(&db, &retired)?], retained);
             assert_eq!(db.query_row("SELECT archived FROM saved_opening_versions WHERE id=?1", [&line], |r| r.get::<_, bool>(0))?, true);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn browse_trim_unavailable_prefix_is_conclusive_without_effects() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("unavailable-trim.sqlite3");
+        let db = Database::init(&database)?;
+        let save = |name: &str, moves: &[&str], repertoire: Option<&str>| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at: 0,
+                route: chess::Route { fen: String::new(), moves: moves.iter().map(|m| m.to_string()).collect() },
+            }, repertoire)
+        };
+        let prefix = save("Prefix", &["e2e4", "e7e5"], None)?;
+        let line = save("Longer", &["e2e4", "e7e5", "g1f3"], Some(&prefix))?;
+        opening_catalog::archive_line(&db, &prefix)?;
+        db.execute("UPDATE openings SET canonical_route=NULL WHERE id=?1", [&prefix])?;
+        let dataset = db::dataset(&db)?;
+        let revision = opening_replacement::revision(&db, &prefix)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings/edit");
+            let command = json!({"kind":"trim_route","dataset":dataset,"line_id":line,"revision":revision,"moves":["e2e4", "e7e5"]});
+            let response = client.post(&url).json(&command).send().await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.json::<Value>().await?["code"], "invalid_opening_edit");
+            let db = Database::read(&database)?;
+            assert_eq!(opening_replacement::revision(&db, &prefix)?, revision);
+            assert_eq!(db.query_row("SELECT count(*) FROM gap_save_receipt", [], |r| r.get::<_, i64>(0))?, 0);
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)", [&line], |r| r.get::<_, bool>(0))?);
+            let archive = json!({"kind":"trim_route","dataset":dataset,"line_id":line,"revision":revision,"moves":[]});
+            let receipt = client.post(&url).json(&archive).send().await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(receipt["archived"], true);
+            assert_eq!(client.post(&url).json(&archive).send().await?.error_for_status()?.json::<Value>().await?, receipt);
             Ok(())
         }.await;
         server.abort();
