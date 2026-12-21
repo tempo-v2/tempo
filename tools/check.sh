@@ -571,6 +571,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::guarded_add_new_publishes_opening_and_tactic_allowances_without_study_state
     check_boundary daily_store::tests::guarded_add_new_publishes_one_slot_for_the_addressed_focus
     check_boundary daily_store::tests::extra_opening_priority_saves_completion_evidence_before_next
+    check_boundary daily_store::tests::due_and_order_guards_use_published_capture_waiting
     check_boundary daily_store::tests::guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry
     check_boundary preview_tests::study_addition_receipts_stay_with_the_original_dataset
     check_boundary preview_tests::opening_focus_reads_require_the_observed_dataset

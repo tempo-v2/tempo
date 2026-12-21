@@ -30,9 +30,10 @@ remain separate practice obligations, not additional interval algorithms.
 Queue consumes the Learning-owned confirmation availability views (ready card
 identity and its accepted start sequence, or waiting card identity), not the
 confirmation table or a duplicate three-completion readiness calculation.
-The guarded selector denies direct access to that private table and spacing
-clock; the Due/Order worker permits physical table reads only when SQLite
-expands the published waiting view.
+The guarded tactic selector denies direct reads of the capture confirmation
+table and spacing clock. The Due/Order worker consumes the capture confirmation
+table only through the published waiting view. Opening retry preparation still
+uses the shared, bounded completion facts through its owned interface.
 
 Changing retention is an explicit admin command, not a Study query. The
 writer checks the dataset and settings revision, returning HTTP 409 on a

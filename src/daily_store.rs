@@ -4279,6 +4279,54 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn due_and_order_guards_use_published_capture_waiting() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("capture-policy-authorizer.sqlite3");
+        let db = Database::init(&path)?;
+        crate::capture_recall::restart(&db, "capture", 0)?;
+        for card in ["first", "second"] {
+            crate::opening_retry::completed(&db, card)?;
+        }
+
+        for lane in [Lane::Due, Lane::Order] {
+            let negative = WorkerSqlGuard::default();
+            install_worker_guard(&db, lane, negative.clone(), false);
+            // Controlled negative probe: this was the former direct policy read.
+            let direct = db.prepare(
+                "SELECT r.card_id FROM capture_recall r
+                 WHERE r.after_completion IS NOT NULL AND (
+                    SELECT count(*) FROM study_recent_completion c
+                    WHERE c.card<>r.card_id AND c.completed>r.after_completion)<3",
+            );
+            assert!(direct.is_err(), "Direct capture confirmation policy must be denied");
+            drop(direct);
+            assert!(negative.0.lock().unwrap().denied.iter().any(|event| event.contains("capture_recall")));
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+
+        for completed in [false, true] {
+            if completed {
+                crate::opening_retry::completed(&db, "third")?;
+            }
+            for lane in [Lane::Due, Lane::Order] {
+                let positive = WorkerSqlGuard::default();
+                install_worker_guard(&db, lane, positive.clone(), false);
+                assert_eq!(crate::opening_retry::recent(&db)?.len(), if completed { 3 } else { 2 });
+                let waiting: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM capture_recall_waiting WHERE card_id='capture')",
+                    [], |row| row.get(0),
+                )?;
+                assert_eq!(waiting, !completed);
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                let observed = positive.0.lock().unwrap();
+                assert!(observed.reader_checks > 0 && observed.denied.is_empty(),
+                    "Published waiting read failed: {:?}", observed.denied);
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry() -> Result<()> {
         use crate::{review, study::Next};
