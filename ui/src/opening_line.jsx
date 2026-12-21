@@ -7,7 +7,7 @@ import {
   resolveOpeningAction,
   resolveOpeningLeave, saveOpeningAction,
 } from "./answer-journal.js";
-import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
+import { ChessBoard, moveSquares, play, useBoardPlayback } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton, ActionMenuSlot } from "./floating_actions.jsx";
 import { moveShapes } from "./exercise_feedback.jsx";
@@ -81,6 +81,7 @@ export function decodeOpeningLine(body, dataset) {
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
+      (line.last_move !== undefined && (!isMove(line.last_move) || (!prompt && !correction && !changed))) ||
       !Array.isArray(body.legal) || !body.legal.every(isMove)) throw invalid();
   try {
     const board = new Chess(body.fen);
@@ -348,6 +349,7 @@ export function OpeningLineBoard({
   const motion = useBoardPlayback({
     identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
     version: line.phase, source: card, fen: card.fen, instant: line.repertoire_nudge,
+    lastMove: moveSquares(line.last_move),
     playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true }
       : feedback ? { before: feedback.before, moves: feedback.moves, reset: false } : null,
   }, {
@@ -423,7 +425,7 @@ export function OpeningLineBoard({
     visibleResult && (canShowBadge || actionsOpen));
   const badges = canShowBadge
     ? boardGlyphs([displayedAnswer.from, displayedAnswer.to], boardProps.game, annotations?.move) : null;
-  const board = <ChessBoard boardKey={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
+  const board = <ChessBoard boardKey={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color} learnerColor={card.color}
     shortcutsBlocked={held || blocked || moving || motion.previewed}
     locked={locked} badges={badges}
     shapes={shapes}

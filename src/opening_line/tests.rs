@@ -355,6 +355,18 @@ fn expired_untouched_black_exercise_omits_its_initial_opponent_animation() -> Re
     let first = f.start("black-target")?;
     assert_eq!(first["opening"]["revision"], 0);
     assert_eq!(first["opening"]["arrival"]["moves"], json!(["e2e4"]));
+    assert_eq!(first["opening"]["last_move"], "e2e4");
+    let writes = f.db.total_changes();
+    let resumed = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+    assert_eq!(resumed["opening"]["last_move"], "e2e4");
+    assert!(resumed["opening"].get("arrival").is_none());
+    assert_eq!(f.db.total_changes(), writes);
+    // A predecessor exercise without arrival metadata stays resumable.
+    f.db.execute("UPDATE opening_session_run SET exercise=json_remove(exercise,'$.initial_opponent_move')", [])?;
+    let legacy = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+    assert!(legacy["opening"].get("last_move").is_none());
+    assert_eq!(legacy["fen"], first["fen"]);
+    assert_eq!(legacy["legal"], first["legal"]);
     f.now += 86_400;
     let writes = f.db.total_changes();
     let expired = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
@@ -389,6 +401,15 @@ fn unknown_prefix_is_shown_without_an_assessment_or_recall_coverage() -> Result<
     assert_eq!(f.count("learning")?, 3);
     let next = f.advance(&shown)?;
     assert_eq!(next["opening"]["role"], "recall");
+    assert_eq!(next["opening"]["last_move"], "e7e5");
+    let writes = f.db.total_changes();
+    let resumed = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
+    assert_eq!(resumed["opening"]["last_move"], "e7e5");
+    assert_eq!(resumed["fen"], next["fen"]);
+    assert_eq!(f.db.total_changes(), writes);
+    let correction = f.send(&next, json!({"kind":"reveal"}))?;
+    assert_eq!(correction["opening"]["phase"], "correction");
+    assert_eq!(correction["opening"]["last_move"], "e7e5");
     Ok(())
 }
 
@@ -473,16 +494,22 @@ fn prefix_content_version_change_ends_run_without_grading_and_releases_ticket() 
 
 #[test]
 fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Result<()> {
-    for expired in [false, true] {
+    for (expired, deeper) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut f = Fixture::new()?;
         let cards = f.route(&GP)?;
         let first = f.start(&cards[3])?;
-        let accepted = f.play(&first, "e2e4")?;
+        let (prompt, movement, reply, next_card, revision, prior) = if deeper {
+            let prefix = f.play(&first, "e2e4")?;
+            (f.advance(&prefix)?, "g1f3", "b8c6", 2, 4, Some("e7e5"))
+        } else {
+            (first, "e2e4", "e7e5", 1, 2, None)
+        };
+        let accepted = f.play(&prompt, movement)?;
         assert_eq!(
             accepted["opening"]["feedback"]["moves"],
-            json!(["e2e4", "e7e5"])
+            json!([movement, reply])
         );
-        assert_ne!(accepted["fen"], first["fen"]);
+        assert_ne!(accepted["fen"], prompt["fen"]);
 
         let schedules = f.schedules()?;
         let coverage = f.count("opening_session_coverage")?;
@@ -492,7 +519,7 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         } else {
             f.db.execute(
                 "UPDATE cards SET answer_version='changed' WHERE id=?1",
-                [&cards[1]],
+                [&cards[next_card]],
             )?;
         }
         let changed = f.command(command.clone())?;
@@ -500,8 +527,9 @@ fn invalidated_advance_replays_changed_prefix_after_accepted_playback() -> Resul
         assert_eq!(changed.finished, Some((1, false)));
         assert_eq!(view["opening"]["phase"], "changed");
         assert_eq!(view["opening"]["index"], accepted["opening"]["index"]);
-        assert_eq!(view["opening"]["revision"], 2);
-        assert_eq!(view["fen"], first["fen"]);
+        assert_eq!(view["opening"]["revision"], revision);
+        assert_eq!(view["fen"], prompt["fen"]);
+        assert_eq!(view["opening"].get("last_move").and_then(Value::as_str), prior);
         assert!(view["opening"]["feedback"].is_null());
         assert!(view["opening"]["assessment"].is_null());
         assert_eq!(view["legal"], json!([]));

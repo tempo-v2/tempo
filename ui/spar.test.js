@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
-import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 test("mounted Spar confirms a Browse prefix, resumes a learner decision and finishes while Maia waits", async t => {
   const { outputFiles: [bundle] } = await build({
@@ -399,6 +399,8 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       assert.equal(automaticRequests.length,index+2,"Temporary unavailability must retry without a click");
     }
     assert.ok(document.body.textContent.includes("Your move"));
+    await advance(1);
+    assertOpponentArrow(document.querySelector(".board-display"), "e7e5");
     assert.equal(new Set(automaticRequests).size,1,"Retries use the same addressed command");
     await advance(10000);
     assert.equal(automaticRequests.length,7,"Learner turn stops retries");
@@ -406,6 +408,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     unavailableAttempts=1;
     await resumeAtOpponentTurn("visible-retry");
     assert.equal(automaticRequests.length,8);
+    assertOpponentArrow(document.querySelector(".board-display"));
     assert.ok(document.body.textContent.includes("Retrying automatically"));
     assert.equal(button("Retry Maia"),undefined);
     await visibility(true);

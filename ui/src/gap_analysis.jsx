@@ -155,7 +155,7 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
     onExternal={onExternal} selectedMove={selected} gapMode={Boolean(selected)} editorOnly={nestedOnly} />;
   if (nestedOnly) return workspaceTools;
   return <AnalysisWorkspace className="priority-analysis-workspace" label="Review gap"
-    board={<div inert={editing || undefined}><WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
+    board={<div inert={editing || undefined}><WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} learnerColor={color} history={history} maxBoardSize={1200}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} threatActive={!editing} ply={ply}
       seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || !canExplore ? undefined : select} analysis={analysis} /></div>}
     tools={workspaceTools}>

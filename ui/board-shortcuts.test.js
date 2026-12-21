@@ -7,7 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement as h, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
 test("mounted board shortcuts use the visible viewer and its existing move actions", async t => {
   const { document, window } = parseHTML("<html><body><main></main><aside></aside></body></html>");
@@ -15,7 +15,7 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
   window.matchMedia = () => ({ matches: true });
   const globals = {
     document, window, IS_REACT_ACT_ENVIRONMENT: true,
-    requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
@@ -59,22 +59,26 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
         h("div", { tabIndex: 0, role: "region", "aria-label": "Archive scroll area" }),
         overlay && h("dialog", { open: true }, h("button", null, "Dismiss")));
     }
-    const render = element => act(async () => root.render(element));
+    const frame = () => act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+    const render = async element => { await act(async () => root.render(element)); await frame(); };
     const replay = () => document.querySelector("#replay .board-display");
     const button = label => [...document.querySelectorAll("button")]
       .find(element => (element.getAttribute("aria-label") ?? element.textContent) === label);
-    const click = label => act(async () => button(label).click());
+    const click = async label => { await act(async () => button(label).click()); await frame(); };
     async function key(target, value, options) {
       let event;
       await act(async () => { event = pressBoardKey(window, target, value, options); });
+      await frame();
       return event.defaultPrevented;
     }
 
     await render(h(Viewers));
     document.querySelector("#draft").setAttribute("contenteditable", "true");
     assert.equal(replay().dataset.fen, fen);
+    assertOpponentArrow(replay());
     await click("Next move");
     assert.equal(replay().dataset.fen, positions[0]);
+    assertOpponentArrow(replay());
     await key(replay(), "ArrowLeft");
     assert.equal(replay().dataset.fen, fen);
     await key(button("Next move"), "ArrowRight", { shiftKey: true });
@@ -95,11 +99,13 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assert.equal(replay().dataset.fen, positions[2]);
     await key(document.body, "ArrowLeft", { repeat: true });
     assert.equal(replay().dataset.fen, positions[1]);
+    assertOpponentArrow(replay(), "g1f3");
     const samePosition = replay().dataset.positionIdentity;
     await key(document.body, "f");
     await key(replay(), "f", { repeat: true });
     assert.equal(replay().dataset.orientation, "white");
     assert.equal(replay().dataset.positionIdentity, samePosition);
+    assertOpponentArrow(replay(), "g1f3");
 
     for (const target of [document.querySelector("input"), document.querySelector("#draft span")]) {
       assert.equal(await key(target, "f"), false);
@@ -147,11 +153,11 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assert.equal(await key(replay(), "ArrowLeft"), true);
     assert.equal(replay().dataset.fen, positions[0]);
 
-    function Editor() {
+    function Editor({ neutral = false }) {
       const [ply, seek] = useState(0);
       const history = game.history({ verbose: true }).slice(1);
       return h(WorkspaceBoard, {
-        identity: "editor", orientation: "black", game: new Chess(positions[ply - 1] ?? fen),
+        identity: "editor", orientation: "black", learnerColor: neutral ? undefined : "black", game: new Chess(positions[ply - 1] ?? fen),
         history, ply, seek, onMove: () => assert.fail("A shortcut submitted a move"),
         analysis: { data: { legal: new Map([["g8f6", {}]]), sources: { stockfish: { value: { kind: "empty" } } } }, arrows: [] },
       }, h("a", { href: "/analysis" }, "External analysis"));
@@ -165,10 +171,17 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assert.equal(board().dataset.fen, positions[2]);
     assert.equal(await key(document.querySelector('a[href="/analysis"]'), "Home"), false);
     assert.equal(board().dataset.fen, positions[2]);
+    await key(board(), "ArrowLeft");
+    assertOpponentArrow(board(), "g1f3");
     await click("Flip board");
     assert.equal(board().dataset.orientation, "white");
+    assertOpponentArrow(board(), "g1f3");
     await key(board(), "f");
     assert.equal(board().dataset.orientation, "black");
+    await render(h(Editor, { neutral: true }));
+    assertOpponentArrow(board());
+    await render(h(Editor));
+    assertOpponentArrow(board(), "g1f3");
 
     function Annotations() {
       const [ply, onPly] = useState(0);
@@ -204,6 +217,10 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assert.match(document.querySelector('[aria-label="Solution review"]').textContent, /Starting position/);
     await key(board(), "ArrowRight", { shiftKey: true });
     assert.equal(board().dataset.fen, positions[2]);
+    assertOpponentArrow(board());
+    await key(board(), "ArrowLeft");
+    assertOpponentArrow(board(), "g1f3");
+    await key(board(), "ArrowRight");
     assert.ok(requests.every(({ path, method }) => path.includes("move-glyphs/") &&
       !path.includes("step=null") && method !== "POST"));
     assert.equal(await key(board(), "x"), true);
@@ -214,6 +231,14 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     await click("Close review");
     assert.equal(await key(board(), "x"), false);
 
+    const castle = { fen: "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1", moves: ["e8g8"] };
+    const promote = { fen: "4k3/8/8/8/8/8/p7/4K3 b - - 0 1", moves: ["a2a1q"] };
+    for (const special of [castle, promote]) {
+      await render(h(Replay, { route: special, color: "white", ply: 1, sounds, onPly() {} }));
+      assertOpponentArrow(board(), special.moves[0]);
+      await render(h(Replay, { route: special, color: "white", ply: 0, sounds, onPly() {} }));
+      assertOpponentArrow(board());
+    }
     await render(null);
     assert.equal(await key(document.body, "f"), false);
   } finally {

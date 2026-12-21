@@ -19,6 +19,10 @@ export function play(game, move) {
   return game.move({ from: move.slice(0, 2), to: move.slice(2, 4), promotion: move[4] });
 }
 
+export function moveSquares(move) {
+  return move ? [move.slice(0, 2), move.slice(2, 4)] : undefined;
+}
+
 export function position(route, ply = route.moves.length) {
   const game = new Chess(route.fen || undefined);
   for (const move of route.moves.slice(0, ply)) play(game, move);
@@ -52,6 +56,7 @@ function presentBoard(view, previous) {
   if (!view?.fen) return { view, fen: null, steps: [], glide: null, previewed: false };
   const fen = new Chess(view.fen).fen();
   const playback = boardSteps(view.playback, fen);
+  const lastMove = view.lastMove ?? playback?.steps.at(-1)?.lastMove;
   const sameBoard = previous?.fen && previous.view.identity === view.identity;
   const contiguous = sameBoard && view.revision === previous.view.revision + 1;
   if (!sameBoard || view.playback?.reset && contiguous) {
@@ -59,7 +64,7 @@ function presentBoard(view, previous) {
     return {
       view, fen: arrival?.before ?? fen, steps: arrival?.steps ?? [],
       key: JSON.stringify([view.identity, view.revision]),
-      lastMove: arrival?.steps.length ? null : view.lastMove, glide: null, previewed: false,
+      lastMove: arrival?.steps.length ? null : lastMove, glide: null, previewed: false,
     };
   }
   let steps = [];
@@ -72,9 +77,9 @@ function presentBoard(view, previous) {
     // response lacks valid playback. A confirmed wrong move restores locally.
     if (!view.restore && view.instant) {
       return { view, fen, key: JSON.stringify([view.identity, view.revision]),
-        lastMove: view.lastMove, steps, glide: null, previewed: false };
+        lastMove, steps, glide: null, previewed: false };
     }
-    steps.push({ fen, lastMove: view.lastMove ?? null });
+    steps.push({ fen, lastMove: lastMove ?? null });
   }
   return { ...previous, view, steps, previewed: false };
 }
@@ -160,7 +165,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   };
 }
 
-export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
+export function ChessBoard({ game, legal = [], orientation, learnerColor, identity, onMove, onRejectedMove, lastMove, shapes,
   drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, threatNumbers,
   boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
   const pieceGlideMs = useContext(PieceGlideContext);
@@ -200,6 +205,14 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
     if (choices) firstPromotion.current?.focus();
   }, [choices]);
   const turn = game.turn() === "w" ? "white" : "black";
+  // An actual previous move belongs to the opponent when it is now the
+  // learner's turn. Presentation orientation never changes that identity.
+  const opponentArrow = lastMove && turn === learnerColor && {
+    orig: lastMove[0], dest: lastMove[1], brush: "red",
+  };
+  const visibleShapes = opponentArrow && !shapes?.some(shape =>
+    shape.orig === opponentArrow.orig && shape.dest === opponentArrow.dest && shape.brush === "red")
+    ? [opponentArrow, ...(shapes ?? [])] : shapes;
   function cancelPromotion() {
     setPromotion(null);
     ref.current?.clearInput();
@@ -244,7 +257,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
         {badges?.glyphs.length > 0 && <BoardGlyphs {...badges} orientation={displayOrientation} />}
         {threatNumbers?.length > 0 && <ThreatNumbers numbers={threatNumbers} orientation={displayOrientation} />}
       </> : undefined}
-      orientation={displayOrientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
+      orientation={displayOrientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={visibleShapes}
       drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
       drawingWhileLocked={Boolean(onDrawingChange)}
@@ -313,7 +326,8 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     }
   }, [sounds, route, color, ply]);
   const timeline = useMemo(() => position(route).history({ verbose: true }), [route]);
-  const game = new Chess(timeline[Math.min(ply, timeline.length) - 1]?.after || route.fen || undefined);
+  const last = timeline[Math.min(ply, timeline.length) - 1];
+  const game = new Chess(last?.after || route.fen || undefined);
   function seek(next) {
     if (next > ply) {
       const move = timeline[next - 1];
@@ -336,8 +350,9 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     {children}
     {renderPositionControls?.(game)}
   </>;
-  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope}
-    flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }}>
+  return <AnalysisBoard game={game} orientation={color} learnerColor={color} identity="replay" threatScope={threatScope}
+    flipIdentity={route} shortcutScope={shortcutScope} lastMove={last && [last.from, last.to]}
+    timeline={{ seek, ply, end: timeline.length }}>
     {controlsTarget ? createPortal(controls, controlsTarget) : controls}
   </AnalysisBoard>;
 }

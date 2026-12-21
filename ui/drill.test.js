@@ -7,7 +7,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
 async function withDrill({ repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
   const { outputFiles: [bundle] } = await build({
@@ -106,6 +106,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(calls.length, 1, "board shortcuts do not submit Drill commands");
     await click(button("Play shown move"));
     assert.equal(fen(), preview, "the learner move previews immediately");
+    assertOpponentArrow(board());
     await tick(1);
     await tick(69);
     await act(async () => accepted.resolve());
@@ -121,6 +122,8 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(fen(), preview, "the updated pause applies before the automatic reply");
     await tick(1);
     assert.equal(fen(), after, "a fast receipt does not restart the learner glide");
+    await tick(1);
+    assertOpponentArrow(board(), "e7e5");
     assert.equal(board().getAttribute("aria-disabled"), "true");
     await render({ overlayOpen: true });
     await tick(500);
@@ -129,6 +132,8 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     await tick(1);
     assert.equal(fen(), after);
     assert.equal(board().getAttribute("aria-disabled"), "false", "an elapsed glide does not start over after the hold");
+    await tick(1);
+    assertOpponentArrow(board(), "e7e5");
     assert.equal(calls.length, 2, "playback never resubmits an accepted ply");
   });
 });

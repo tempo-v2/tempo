@@ -42,6 +42,17 @@ cues and the Study actions menu for commands.
 - `ExerciseFeedback` owns result status and answer notation; `moveShapes` owns
   the answer arrow and destination ring. `answerPresentation` demonstrates an
   issued answer without submitting another move.
+- Gameplay and replay boards show a red origin-to-destination arrow for the
+  last displayed opponent move, when a concrete move is available. The shared
+  board composes this cue with existing answer, analysis and saved annotations.
+  It follows the displayed position and the exercise or game's learner color,
+  independently of board orientation. A position-only view without an actual
+  previous move has no opponent arrow. The cue changes with each displayed
+  move, uses no separate timer, and does not affect commands. Opening Study
+  retains the initial arrival move with newly issued content and projects the
+  previous issued opponent move at deeper prompts, corrections or invalidated positions. A predecessor
+  run without initial arrival metadata may omit the first arrow. Neutral
+  browsing without a selected repertoire has no learner-side opponent cue.
 - Opening Study keeps the board, Study heading and counts, and repertoire name.
   The **Study actions** menu hosts Reveal, card and focus commands, saved card
   notes and any correction or recovery actions. An open menu holds automatic

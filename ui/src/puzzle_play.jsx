@@ -348,7 +348,7 @@ export function PuzzleBoard({
     failed ? presentation.game : new Chess(view.fen);
   const reviewMove = reviewPly > 0 ? play(shownGame, reviewRoute.moves[reviewPly - 1]) : null;
   const shownMove = reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
-  const board = <AnalysisBoard game={shownGame} orientation={view.color}
+  const board = <AnalysisBoard game={shownGame} orientation={view.color} learnerColor={view.color}
     threatActive={reviewing} threatScope={reviewing ? decision : flipIdentity}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     legal={view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}

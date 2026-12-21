@@ -33,7 +33,7 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, active = true
   return { active, data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
 }
 
-export function WorkspaceBoard({ identity, game, orientation, history, ply, seek, onMove, onRejectedMove,
+export function WorkspaceBoard({ identity, game, orientation, learnerColor, history, ply, seek, onMove, onRejectedMove,
   analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves",
   threatActive, threatScope, maxBoardSize }) {
   const [localFlip, setFlipped] = useState(false);
@@ -47,7 +47,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   const last = history[ply - 1];
   return <AnalysisBoard className="opening-workspace-board" game={game}
     orientation={flipped ? (orientation === "white" ? "black" : "white") : orientation}
-    identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
+    learnerColor={learnerColor} identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
     onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]}
     onFlip={flipBoard} shortcutScope={shortcutScope} timeline={{ seek, ply, end: history.length }}
     threatScope={threatScope} threatActive={threatActive} maxBoardSize={maxBoardSize}>
@@ -230,7 +230,7 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
   if (!authorized) return null;
   if (!active) return <><AnalysisBoard game={new Chess(fen)} orientation={color} identity={identity} locked />
     <button type="button" onClick={onOpen}>Analyze position</button></>;
-  return <AnalysisWorkspace board={<WorkspaceBoard identity={identity} game={game} orientation={color}
+  return <AnalysisWorkspace board={<WorkspaceBoard identity={identity} game={game} orientation={color} learnerColor={color}
     history={history} ply={ply} seek={seek} analysis={analysis} onMove={select}>
     {pgnImport}
     {variations.length > 0 && <p>{variations.length + 1} draft branches</p>}

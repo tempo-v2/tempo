@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+
 const boardSize = 400;
 const boardRect = {
   x: 0, y: 0, left: 0, top: 0, right: boardSize, bottom: boardSize, width: boardSize, height: boardSize,
@@ -61,4 +63,28 @@ export function arrowGeometry(path) {
     file: (Number(startX) + Number(tokens[start + 1])) / 2,
     rank: (Number(startY) + Number(tokens[start + 2])) / 2,
   };
+}
+
+// Check the painted shaft origin and arrowhead against the displayed squares.
+export function assertOpponentArrow(board, movement) {
+  const paths = [...board.querySelectorAll('.cg-shapes g path[filter][fill="#b45f50"]')];
+  if (!movement) {
+    assert.equal(paths.length, 0, "no opponent move arrow");
+    return;
+  }
+  const squareCenter = square => {
+    const factor = board.dataset.orientation === "black" ? -1 : 1;
+    return [(square.charCodeAt(0) - 97 - 3.5) * factor, (4.5 - Number(square[1])) * factor];
+  };
+  const [fromX, fromY] = squareCenter(movement.slice(0, 2));
+  const [toX, toY] = squareCenter(movement.slice(2, 4));
+  assert.ok(paths.some(path => {
+    const { file, rank } = arrowGeometry(path);
+    const tokens = path.getAttribute("d").split(" ");
+    const head = tokens.lastIndexOf("M");
+    const tipX = Number(tokens[head + 4]);
+    const tipY = Number(tokens[head + 5]);
+    return Math.hypot(file - fromX, rank - fromY) < 0.001 &&
+      Math.hypot(tipX - toX, tipY - toY) < 0.5;
+  }), `painted opponent arrow ${movement} on ${board.dataset.orientation} board: ${paths.map(path => path.getAttribute("d")).join("; ")}`);
 }

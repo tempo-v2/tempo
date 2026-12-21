@@ -265,6 +265,8 @@ pub struct OpeningLineView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_move: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub arrival: Option<chess::Route>,
 }
 

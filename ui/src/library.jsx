@@ -1315,7 +1315,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               </>}
             </div>
           </Replay>
-        </> : drafting && <WorkspaceBoard game={game} orientation={color} identity="opening-editor"
+        </> : drafting && <WorkspaceBoard game={game} orientation={color} learnerColor={color} identity="opening-editor"
           threatScope={continuationId ?? "draft"} analysis={draftAnalysis} history={draftHistory}
           ply={draftPly} seek={setDraftCursor} onRejectedMove={() => sounds.play("illegal")}
           onMove={canExtendDraft ? appendMove : undefined} />}

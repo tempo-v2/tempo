@@ -7,7 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const dataset = "italian";
 const run = 7;
@@ -528,10 +528,15 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (!miss) {
             await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
             assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
+            await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+            assertOpponentArrow(document.querySelector(".board-display"), "g8f6");
             assertNoActiveCount();
             await move("d2d4");
             await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
             assert.equal(button("Reveal answer"), undefined);
+            await until(() => document.querySelector(".board-display")?.dataset.fen === current.fen, "opponent capture is displayed");
+            await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+            assertOpponentArrow(document.querySelector(".board-display"), "e5d4");
             assertQuietScreen();
             assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
             await openMenu();
@@ -897,6 +902,38 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       }
     }
     assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
+
+    // Fresh mount of a saved accepted decision and then a saved deeper prompt.
+    // The final position is shown immediately, with its actual previous move.
+    const resumedPosition = new Chess(retained.fen);
+    resumedPosition.move("e5");
+    const acceptedReply = structuredClone(retained);
+    acceptedReply.fen = resumedPosition.fen();
+    acceptedReply.opening.feedback.moves.push("e7e5");
+    const promptReply = structuredClone(acceptedReply);
+    promptReply.legal = resumedPosition.moves({ verbose: true }).map(move => move.lan);
+    Object.assign(promptReply.opening, { phase: "prompt", role: "recall", index: 1,
+      revision: 5, feedback: null, last_move: "e7e5" });
+    const invalidatedReply = structuredClone(promptReply);
+    invalidatedReply.legal = [];
+    Object.assign(invalidatedReply.opening, { phase: "changed", role: null, revision: 6 });
+    for (const reply of [acceptedReply, promptReply, invalidatedReply]) {
+      const retainedRoot = createRoot(document.querySelector("main"));
+      try {
+        await act(async () => retainedRoot.render(board({
+          card: decodeOpeningLine(reply, dataset), actionsOpen: true, playbackDelayMs: 100,
+          send: () => assert.fail("retained display cannot submit a move"),
+          sounds: { cancel() {}, play: () => assert.fail("retained display does not replay audio"), activation() {} },
+        })));
+        await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+        const displayedBoard = document.querySelector(".board-display");
+        assert.equal(displayedBoard.dataset.fen, resumedPosition.fen());
+        assertOpponentArrow(displayedBoard, "e7e5");
+      } finally {
+        await act(async () => retainedRoot.unmount());
+      }
+    }
+
 
     const oldMiss = structuredClone(retained);
     oldMiss.opening.assessment = 21;
