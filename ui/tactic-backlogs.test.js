@@ -594,6 +594,16 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const latestStart = starts().filter(request => request.body.puzzle === found.puzzle).at(-1);
     assert.notEqual(latestStart.body.request, previousStart.body.request,
       "a fresh selection of the same displayed puzzle creates a new practice request");
+    lostNext = true;
+    const beforeFailure = starts().length;
+    await act(async () => changeJump({ ...jump }));
+    await flush();
+    const failedStart = starts()[beforeFailure];
+    assert.ok(failedStart && failedStart.body.puzzle === following.puzzle);
+    assert.ok(button("Retry"), "an uncertain new Start remains retryable while the old board is blind");
+    await click("Retry");
+    assert.deepEqual(starts()[beforeFailure + 1], failedStart, "blind-board retry preserves the original request");
+
 
   } finally {
     await act(async () => { root.unmount(); });

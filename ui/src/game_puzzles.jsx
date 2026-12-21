@@ -450,9 +450,13 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const nextPage = index >= 0 && visible?.page?.next;
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
-      holdContinuation={overlayOpen} heading={<>
+      blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
         <button onClick={leave}>Back to game puzzles</button>
         <h2>Game puzzle</h2>
+        {startState?.pending && <span role="status">Opening puzzle…</span>}
+        {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
+        {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
+          <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
       </>}
       continuation={<>
         <GameStudyFeedback result={view.result} />
@@ -466,9 +470,6 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             setNextEntry(true);
           }
         }}>Next puzzle</button>}
-        {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
-        {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
-          <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
       </>} />;
   }
 
