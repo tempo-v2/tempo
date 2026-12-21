@@ -156,7 +156,9 @@ pub struct Prepared {
     line: String,
     repertoire: String,
     revision: i64,
-    next: catalog::OpeningPlan,
+    color: String,
+    next: Option<catalog::OpeningPlan>,
+    trim: bool,
     positions: Vec<String>,
     removed: BTreeSet<String>,
 }
@@ -165,7 +167,7 @@ impl Prepared {
     pub(crate) fn repertoire_scope(&self) -> catalog::RepertoireScope {
         catalog::RepertoireScope {
             id: self.repertoire.clone(),
-            color: self.next.color.clone(),
+            color: self.color.clone(),
         }
     }
 }
@@ -177,7 +179,7 @@ pub(crate) enum RouteEditDelivery {
 
 pub(crate) fn route_edit_receipt(mut receipt: Value, scope: catalog::RepertoireScope) -> Value {
     if let Some(fields) = receipt.as_object_mut() {
-        fields.insert("kind".into(), "route_edited".into());
+        fields.entry("kind").or_insert_with(|| "route_edited".into());
         fields.insert("repertoire".into(), serde_json::json!(scope));
     }
     receipt
@@ -205,9 +207,21 @@ impl Edit {
         db: &Connection,
         stopped: &dyn Fn() -> bool,
     ) -> Result<RouteEditDelivery> {
+        self.prepare_or_replay_mode(db, stopped, false)
+    }
+
+    pub(crate) fn prepare_or_replay_trim(
+        self, db: &Connection, stopped: &dyn Fn() -> bool,
+    ) -> Result<RouteEditDelivery> {
+        self.prepare_or_replay_mode(db, stopped, true)
+    }
+
+    fn prepare_or_replay_mode(
+        self, db: &Connection, stopped: &dyn Fn() -> bool, trim: bool,
+    ) -> Result<RouteEditDelivery> {
         let snapshot = db.unchecked_transaction()?;
         ensure!(db::dataset(&snapshot)? == self.dataset, Rejected::OtherDataset);
-        let command = self.command_id("saved-line-route-edit-v2")?;
+        let command = self.command_id(if trim { "saved-line-trim-v1" } else { "saved-line-route-edit-v2" })?;
         if let Some(receipt) = opening_replacement::receipt(&snapshot, &command)? {
             let scope = snapshot.query_row(
                 "SELECT repertoire_id,color FROM saved_opening_versions WHERE id=?1",
@@ -216,17 +230,17 @@ impl Edit {
             )?;
             return Ok(RouteEditDelivery::Replay(route_edit_receipt(receipt, scope)));
         }
-        Ok(RouteEditDelivery::Prepared(self.prepare_route_until(&snapshot, stopped)?))
+        Ok(RouteEditDelivery::Prepared(self.prepare_route_until(&snapshot, stopped, trim)?))
     }
 
     #[cfg(test)]
     fn prepare_route(self, db: &Connection) -> Result<Prepared> {
-        self.prepare_route_until(db, &|| false)
+        self.prepare_route_until(db, &|| false, false)
     }
 
-    fn prepare_route_until(self, db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Prepared> {
+    fn prepare_route_until(self, db: &Connection, stopped: &dyn Fn() -> bool, trim: bool) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
-        let command = self.command_id("saved-line-route-edit-v2")?;
+        let command = self.command_id(if trim { "saved-line-trim-v1" } else { "saved-line-route-edit-v2" })?;
         let (repertoire, name, color, route, start_at) = db
             .query_row(
                 "SELECT repertoire_id,name,color,
@@ -260,20 +274,30 @@ impl Edit {
             !chess::route_crosses_positions(&input.route, &withheld, &check)?,
             study_disclosure::OpeningAnswerWithheld
         );
-        ensure!(
-            self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
-            Rejected::Invalid("Keep the starting moves of this continuation.".into())
-        );
-        reject_reply_change(&input, &self.moves, stopped)?;
+        if trim {
+            ensure!(self.moves.len() < input.route.moves.len() && input.route.moves.starts_with(&self.moves),
+                Rejected::Invalid("Select the first saved move to delete.".into()));
+        } else {
+            ensure!(
+                self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
+                Rejected::Invalid("Keep the starting moves of this continuation.".into())
+            );
+            reject_reply_change(&input, &self.moves, stopped)?;
+        }
         let (old, mut positions) = catalog::prepare_opening_save_until(&input, stopped)?;
+        let first_practice = input.start_at + usize::from(
+            (input.start_at % 2 == 0) != (chess::color_name(chess::position(&input.route.fen)?.turn()) == input.color));
         input.route.moves = self.moves;
-        let (next, next_positions) = catalog::prepare_opening_save_until(&input, stopped)
-            .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
-        study_disclosure::check_opening_positions(&next_positions, &withheld)?;
-        positions.extend(next_positions);
-        let replies: BTreeMap<_, _> = next
-            .cards
-            .iter()
+        let next = if trim && input.route.moves.len() <= first_practice {
+            None
+        } else {
+            let (next, next_positions) = catalog::prepare_opening_save_until(&input, stopped)
+                .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
+            study_disclosure::check_opening_positions(&next_positions, &withheld)?;
+            positions.extend(next_positions);
+            Some(next)
+        };
+        let replies: BTreeMap<_, _> = next.iter().flat_map(|plan| &plan.cards)
             .map(|card| (card.position.as_str(), card.id(&repertoire)))
             .collect();
         let mut removed = BTreeSet::new();
@@ -299,7 +323,9 @@ impl Edit {
             line: self.line_id,
             repertoire,
             revision: self.revision,
+            color: input.color,
             next,
+            trim,
             positions,
             removed,
         })
@@ -357,25 +383,19 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             )?,
         Rejected::Stale
     );
-    let (destination, _) = catalog::opening_destination(&tx, &edit.next, Some(&edit.repertoire))?;
-    ensure!(
-        destination != edit.line,
-        Rejected::Invalid("Change at least one move before saving.".into())
-    );
-    let target = tx
-        .query_row(
+    let mut existing = None;
+    if let Some(next) = &edit.next {
+        let (destination, _) = catalog::opening_destination(&tx, next, Some(&edit.repertoire))?;
+        ensure!(destination != edit.line,
+            Rejected::Invalid("Change at least one move before saving.".into()));
+        let target = tx.query_row(
             "SELECT archived,name FROM saved_opening_versions WHERE id=?1",
-            [&destination],
-            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    if let Some((archived, name)) = &target {
-        ensure!(
-            *archived,
-            Rejected::Invalid(format!(
-                "Those moves already belong to the saved line “{name}”."
-            ))
-        );
+            [&destination], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?)),
+        ).optional()?;
+        if let Some((false, name)) = target {
+            ensure!(edit.trim, Rejected::Invalid(format!("Those moves already belong to the saved line “{name}”.")));
+            existing = Some(destination);
+        }
     }
     let before = tx.total_changes();
     let mut retire = Vec::new();
@@ -408,10 +428,17 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     let remaining = catalog::ONLINE_WRITE_LIMIT
         .checked_sub(used + 1)
         .ok_or(Rejected::OverBudget)?;
-    let id =
-        opening_authoring::apply_line(&tx, &edit.next, Some(&edit.repertoire), Some(remaining))?.id;
+    let id = match (existing, &edit.next) {
+        (Some(id), _) => id,
+        (None, Some(next)) => opening_authoring::apply_line(&tx, next, Some(&edit.repertoire), Some(remaining))?.id,
+        (None, None) => edit.line.clone(),
+    };
     let revision = opening_replacement::revision(&tx, &edit.repertoire)?;
-    let receipt = json!({"id":id,"revision":revision,"requeued":0});
+    let mut receipt = json!({"id":id,"revision":revision,"requeued":0});
+    if edit.trim {
+        receipt["kind"] = json!("route_trimmed");
+        receipt["archived"] = json!(edit.next.is_none());
+    }
     opening_replacement::record_receipt(&tx, &edit.command, &receipt)?;
     catalog::check_opening_write_budget(&tx, before)?;
     tx.commit()?;
@@ -756,7 +783,7 @@ mod tests {
             for card in &probe.removed {
                 opening_authoring::retire_reply(&tx, card, before)?;
             }
-            catalog::apply_opening(&tx, &probe.next, Some(&id), true)?;
+            catalog::apply_opening(&tx, probe.next.as_ref().unwrap(), Some(&id), true)?;
             assert!(tx.total_changes() - before > catalog::ONLINE_WRITE_LIMIT as u64);
             tx.rollback()?;
         }

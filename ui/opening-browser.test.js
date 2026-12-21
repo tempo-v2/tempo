@@ -97,7 +97,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -107,6 +107,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
     { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
       moves: departedMoves, san: departedSan, selected: true, matched: departedMoves.length, next: [], repliesWithheld: true },
+    { label: "Browse previews and deletes an exact saved suffix only after confirmation", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteLine: true },
     { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], savedTape: true },
     { label: "a changed disclosure basis clears older Browse pages before a fresh lookup", dataset: "A",
@@ -144,13 +146,18 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         selected: enterAtMatch || namedChoices ? null : savedBook })]]);
       const reads = [];
       const appearanceReads = [];
+      const journal = new Map();
+      const editCommands = [];
       const writes = [];
       const globals = {
         window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
         requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
         getComputedStyle: () => ({ getPropertyValue: () => "" }),
         ResizeObserver: class { observe() {} disconnect() {} },
-        localStorage: { getItem: key => { appearanceReads.push(key); return null; } },
+        localStorage: { getItem: key => { appearanceReads.push(key); return journal.get(key) ?? null; },
+          setItem: (key, value) => journal.set(key, value), removeItem: key => journal.delete(key) },
+        navigator: { locks: { request: async (_, options, work) => (work ?? options)({}) } },
+        Event: window.Event,
         sessionStorage: {
           getItem: key => { reads.push(key); return values.get(key) ?? null; },
           setItem: (key, value) => { writes.push(key); values.set(key, value); },
@@ -166,8 +173,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       let studyActive = Boolean(repliesWithheld);
       let bookFailure = null;
       const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
-      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure ? [{
-        id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"],
+      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine ? [{
+        id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"], start_at: 0,
       }] : [];
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
@@ -190,16 +197,21 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             });
           }
           const lineAfter = input.line_after;
-          let lines = studyActive ? [] : savedLines;
+          let lines = studyActive || editCommands.length ? [] : savedLines;
           if (appendBasis && lineAfter) {
             lines = [{ id: "public", name: "Still public example", moves: departedMoves }];
           }
           return Promise.resolve(Response.json({
             kind: "page", disclosure_basis: studyActive ? "after-study" : "before-study",
             replies_withheld: studyActive && !appendBasis && !tapeBasis,
-            books: next ? [{ spar_basis:"current-book", repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
+            books: next ? [{ revision: 7 + editCommands.length, spar_basis:"current-book", repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
               more_lines: appendBasis && !studyActive ? { path: "public-cursor", id: "public", revision: 1 } : null }] : [],
           }));
+        }
+        if (path === "/api/openings/edit" && deleteLine) {
+          editCommands.push(JSON.parse(request.body));
+          return Response.json({ kind: "route_trimmed", id: "short-line", revision: 8, requeued: 0,
+            archived: false, repertoire: { id: savedBook.id, color: savedBook.color } });
         }
         if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
         if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
@@ -278,6 +290,29 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.equal(button("Check coverage from here"), undefined);
           assert.equal(board().getAttribute("aria-disabled"), "false", "local exploration stays available");
           assert.deepEqual(drafts, []);
+        } else if (deleteLine) {
+          await act(async () => click("Delete moves…"));
+          const preview = () => document.querySelector('[aria-label="Delete moves from repertoire"]');
+          const choose = async () => act(async () => {
+            const select = preview().querySelector("select");
+            select.querySelector('option[value="2"]').selected = true;
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+          });
+          assert.ok(button("Confirm deletion").disabled);
+          await choose();
+          assert.match(preview().textContent, /Keep1\. e4 1… e5Delete from this line2\. Nf3 2… Nc6/);
+          assert.deepEqual(editCommands, []);
+          await act(async () => click("Cancel"));
+          assert.equal(preview(), null);
+          await act(async () => click("Delete moves…"));
+          await choose();
+          await act(async () => click("Confirm deletion"));
+          await waitForBook(2);
+          assert.deepEqual(editCommands, [{ kind: "trim_route", dataset, line_id: "disclosed-line", revision: 7,
+            moves: departedMoves.slice(0, 2) }]);
+          assert.match(document.body.textContent, /Moves deleted from Disclosed saved example/);
+          assert.equal(journal.size, 0);
+          assert.deepEqual(requests, ["/api/context", "/api/openings/browse", "/api/openings/edit", "/api/openings/browse"]);
         } else if (savedTape) {
           await act(async () => click("Disclosed saved example"));
           assert.ok(button("2… Nc6"), "the fresh example displays the saved continuation");
@@ -339,7 +374,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.deepEqual(labels(), expected("Saved opening"));
           assert.ok(button("Edit Second opening at this position"));
           studyActive = true;
-          await act(async () => click("Saved opening (white)"));
+          await act(async () => click("Browse saved lines · Saved opening (white)"));
           assert.deepEqual(labels(), expected("Saved opening"), "pending selection keeps both saved names");
           await waitForBook(2);
           assert.deepEqual(bookReads[1].book, { id: savedBook.id, color: savedBook.color });

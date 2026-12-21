@@ -4237,6 +4237,68 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn browse_trim_removes_selected_suffix_and_keeps_other_lines() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("browse-trim.sqlite3");
+        let db = Database::init(&database)?;
+        let moves = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3"];
+        let sibling_moves = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "c2c3"];
+        let save = |name: &str, tape: &[&str], repertoire: Option<&str>| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at: 0,
+                route: chess::Route { fen: String::new(), moves: tape.iter().map(|m| m.to_string()).collect() },
+            }, repertoire)
+        };
+        let line = save("Two Knights", &moves, None)?;
+        let sibling = save("Giuoco Piano", &sibling_moves, Some(&line))?;
+        let other = save("Sicilian", &["e2e4", "c7c5", "g1f3"], None)?;
+        let dataset = db::dataset(&db)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings");
+            let book = json!({"dataset":dataset,"moves":[],"book":{"id":line,"color":"white"}});
+            let page: Value = client.post(format!("{url}/browse")).json(&book).send().await?.error_for_status()?.json().await?;
+            let revision = page["books"][0]["revision"].as_i64().expect("Browse edit revision");
+            let lines = page["books"][0]["lines"].as_array().unwrap();
+            assert!(lines.iter().any(|entry| entry["id"] == line && entry["moves"] == json!(moves)));
+            let command = json!({"kind":"trim_route","dataset":dataset,"line_id":line,"revision":revision,"moves":&moves[..5]});
+            let edit = |body: &Value| client.post(format!("{url}/edit")).json(body).send();
+            let mut invalid = command.clone();
+            invalid["moves"] = json!(["d2d4"]);
+            assert_eq!(edit(&invalid).await?.status(), StatusCode::BAD_REQUEST);
+            let receipt: Value = edit(&command).await?.error_for_status()?.json().await?;
+            assert_eq!(receipt["kind"], "route_trimmed");
+            assert_eq!(receipt["archived"], false);
+            assert_eq!(edit(&command).await?.error_for_status()?.json::<Value>().await?, receipt);
+            let mut stale = command.clone();
+            stale["moves"] = json!([]);
+            assert_eq!(edit(&stale).await?.status(), StatusCode::CONFLICT);
+            let page: Value = client.post(format!("{url}/browse")).json(&book).send().await?.error_for_status()?.json().await?;
+            let lines = page["books"][0]["lines"].as_array().unwrap();
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().any(|entry| entry["id"] == receipt["id"] && entry["moves"] == json!(&moves[..5])));
+            assert!(lines.iter().any(|entry| entry["id"] == sibling && entry["moves"] == json!(sibling_moves)));
+            let archive = json!({"kind":"trim_route","dataset":dataset,"line_id":receipt["id"],"revision":page["books"][0]["revision"],"moves":[]});
+            let archived: Value = edit(&archive).await?.error_for_status()?.json().await?;
+            assert_eq!(archived["archived"], true);
+            assert_eq!(edit(&archive).await?.error_for_status()?.json::<Value>().await?, archived);
+            let db = Database::read(&database)?;
+            let active: Vec<String> = db.prepare("SELECT id FROM authored_openings ORDER BY id")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut expected = vec![sibling, other];
+            expected.sort();
+            assert_eq!(active, expected);
+            assert_eq!(db.query_row("SELECT archived FROM saved_opening_versions WHERE id=?1", [&line], |r| r.get::<_, bool>(0))?, true);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn ordinary_multi_branch_save_requires_exact_identity_and_replays() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("opening-branch-save.sqlite3");

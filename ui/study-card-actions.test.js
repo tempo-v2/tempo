@@ -130,7 +130,7 @@ test("opening edit receipts settle only their originating command variant", asyn
   window.matchMedia = () => ({ matches: true });
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
-    entryPoints: ["src/edit_opening.jsx"], bundle: true, platform: "node", format: "cjs",
+    entryPoints: ["src/line_edit_journal.js"], bundle: true, platform: "node", format: "cjs",
     external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false,
   });
   const storage = new Map();
@@ -177,6 +177,26 @@ test("opening edit receipts settle only their originating command variant", asyn
       } finally {
         storage.clear();
       }
+    });
+
+    await t.test("a trim receipt must match the selected repertoire and archival outcome", async sub => {
+      const trim = { name: "Opening", expectedRepertoire: repertoire, command: { kind: "trim_route", dataset,
+        line_id: "line", revision: 4, moves: [] } };
+      const accepted = { kind: "route_trimmed", id: "line", revision: 5, archived: true, requeued: 0, repertoire };
+      const replies = [routeEdited, { ...accepted, repertoire: { ...repertoire, id: "wrong" } }, accepted];
+      const posted = [];
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        posted.push(options.body);
+        return Response.json(replies.shift());
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await assert.rejects(deliverLineEdit(trim), /Save confirmation was incomplete/);
+        assert.equal(storage.get(key), JSON.stringify(trim));
+      }
+      assert.deepEqual(await deliverLineEdit(trim), accepted);
+      assert.deepEqual(posted, Array(3).fill(JSON.stringify(trim.command)));
+      assert.equal(storage.has(key), false);
     });
 
     await t.test("an uncertain opening edit retains its exact request and retries it", async sub => {

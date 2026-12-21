@@ -4,7 +4,7 @@ import { TempoDataTable } from "./tempo_data_table.jsx";
 import { AnalysisBoard, ChessBoard, moveSquares, position } from "./board.jsx";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
-import { usePendingLineEdit } from "./edit_opening.jsx";
+import { usePendingLineEdit } from "./line_edit_journal.js";
 import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 
 const maxCardMarkings = 32;

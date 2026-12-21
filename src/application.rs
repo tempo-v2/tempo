@@ -453,6 +453,7 @@ pub(super) enum OpeningEditInput {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum OpeningEdit {
     EditRoute(crate::opening_edit::Edit),
+    TrimRoute(crate::opening_edit::Edit),
     ReplaceReply(crate::opening_reply_edit::ReplaceReply),
     RemoveReply(crate::opening_reply_edit::RemoveReply),
 }
@@ -469,10 +470,14 @@ impl EditOpeningOperation {
                 .await?;
                 Ok(Json(receipt).into_response())
             }
-            OpeningEditInput::Current(OpeningEdit::EditRoute(input)) => {
+            OpeningEditInput::Current(edit @ (OpeningEdit::EditRoute(_) | OpeningEdit::TrimRoute(_))) => {
                 use crate::opening_edit::{RouteEditDelivery, route_edit_receipt};
                 let delivery = prepare_before(&self.content_preparation, busy, deadline, Some(self.shutdown.clone()), move |stopped| {
-                    self.source.execute(input, stopped)
+                    match edit {
+                        OpeningEdit::EditRoute(input) => self.source.execute(input, stopped),
+                        OpeningEdit::TrimRoute(input) => self.source.trim(input, stopped),
+                        _ => unreachable!(),
+                    }
                 })
                 .await?;
                 let receipt = match delivery {

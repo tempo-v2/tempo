@@ -5,6 +5,7 @@ import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } fro
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
+import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection, usePendingLineEdit } from "./line_edit_journal.js";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
@@ -170,6 +171,84 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
     onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
 }
 
+function DeleteLineMoves({ dataset, target, onCancel, onSaved, onRefresh }) {
+  const recovery = usePendingLineEdit(dataset);
+  const retained = recovery.entry?.command.kind === "trim_route" ? recovery.entry : null;
+  const [cut, setCut] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const mounted = useRef(false);
+  const inFlight = useRef(false);
+  const moveSelect = useRef(null);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useLayoutEffect(() => {
+    if (target && !retained) {
+      moveSelect.current?.focus({ preventScroll: true });
+      moveSelect.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [target, retained]);
+  const moves = target ? position({ fen: rootFen, moves: target.line.moves }).history({ verbose: true }) : [];
+  const firstPractice = target ? target.line.start_at + Number((target.line.start_at % 2 ? "black" : "white") !== target.book.color) : 0;
+  const archive = cut !== "" && Number(cut) <= firstPractice;
+  async function confirm() {
+    if (inFlight.current || document.hidden || (!retained && (!target || cut === "" || recovery.kind !== "empty"))) return;
+    const entry = retained ?? {
+      name: target.line.name, expectedRepertoire: address(target.book), command: {
+        kind: "trim_route", dataset, line_id: target.line.id, revision: target.revision,
+        moves: target.line.moves.slice(0, Number(cut)),
+      },
+    };
+    inFlight.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await deliverLineEdit(entry, () => mounted.current && !document.hidden);
+      if (mounted.current && result.kind === "route_trimmed") onSaved(entry.name);
+    } catch (problem) {
+      if (mounted.current) {
+        setError(problem.message);
+        if (terminalLineEditRejection(problem)) onRefresh(problem.message);
+      }
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+  if (!target && !retained) {
+    if (recovery.kind === "cleanup") return <p role="alert">A saved line edit needs recovery cleanup.{" "}
+      <button type="button" onClick={() => retryLineEditCleanup(dataset)}>Retry recovery cleanup</button></p>;
+    if (recovery.kind === "unavailable") return <p role="alert">Saved line edit recovery is unavailable.{" "}
+      <button type="button" onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>;
+    return null;
+  }
+  return <section aria-label="Delete moves from repertoire" className="opening-delete-preview">
+    <h2>Delete moves from repertoire</h2>
+    {retained ? <p>Resume the pending deletion from {retained.name}.</p> : target && <>
+      <p>{target.line.name} · {target.book.color}</p>
+      <label>First move to delete <select ref={moveSelect} value={cut} disabled={busy} onChange={event => setCut(event.target.value)}>
+        <option value="">Choose a move</option>
+        {moves.map((move, index) => <option key={index} value={index}>{moveLabel(move)}</option>)}
+      </select></label>
+      {cut !== "" && <dl>
+        <dt>Keep</dt><dd>{archive ? "None — archive the saved line" : moves.slice(0, Number(cut)).map(moveLabel).join(" ")}</dd>
+        <dt>Delete from this line</dt><dd>{moves.slice(Number(cut)).map(moveLabel).join(" ")}</dd>
+      </dl>}
+      <p>Other saved lines are kept. Moves shared with those lines stay in the repertoire.</p>
+    </>}
+    {error && <p role="alert">{error}</p>}
+    {recovery.kind === "cleanup" && <button type="button" onClick={() => retryLineEditCleanup(dataset)}>Retry recovery cleanup</button>}
+    {!retained && target && recovery.kind !== "empty" && <p role="status">Resolve the previous saved line edit before deleting moves.</p>}
+    <div className="controls">
+      <button type="button" className="primary" disabled={busy || (!retained && (!target || cut === "" || recovery.kind !== "empty"))}
+        onClick={confirm}>{busy ? "Saving…" : retained ? "Retry deletion" : "Confirm deletion"}</button>
+      {!retained && <button type="button" disabled={busy} onClick={onCancel}>Cancel</button>}
+    </div>
+  </section>;
+}
+
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [parkedTape, setParkedTape] = useState(null);
@@ -181,6 +260,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   const [replacementPrompt, setReplacementPrompt] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleteNotice, setDeleteNotice] = useState("");
   const [handoff, setHandoff] = useState(() => start ? { request: start, origin: fresh, state: "checking" } : null);
   const notationInput = useRef(null);
   if (start && handoff?.request !== start) {
@@ -329,6 +410,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   useEffect(() => {
     const hide = () => {
       if (!document.hidden) return;
+      setDeleteTarget(null);
       const exported = externalTape.current;
       externalTape.current = null;
       setParkedLocalComparison(null);
@@ -454,6 +536,24 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const noNewMove = replyWithheld || !dataset || (completeBranches?.length > 1
     ? !branchesReady || Boolean(selected && (!current || current.error))
     : !shown.length || Boolean(selected && (!current || current.error || matched === shown.length || continuationStart >= shown.length)));
+  const deletable = line => dataset && selected && !replyWithheld && !current?.error &&
+    Number.isSafeInteger(chosen?.revision) && Number.isInteger(line.start_at);
+  const openedLine = chosen?.lines.find(line => line.id === analysis?.sourceLine?.id);
+  const activeDeletion = deleteTarget && deleteTarget.dataset === dataset && deleteTarget.book.id === selected?.id &&
+    deleteTarget.book.color === selected?.color && !replyWithheld && current?.disclosure_basis === deleteTarget.disclosureBasis &&
+    chosen?.revision === deleteTarget.revision ? deleteTarget : null;
+  if (deleteTarget && !activeDeletion) setDeleteTarget(null);
+  function requestDeletion(line) {
+    setDeleteNotice("");
+    setDeleteTarget({ dataset, book: selected, revision: chosen.revision, line, disclosureBasis: current.disclosure_basis });
+  }
+  function deletionSaved(name) {
+    setDeleteTarget(null);
+    setDeleteNotice(`Moves deleted from ${name}.`);
+    primaryPgn.current = null;
+    setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+    retry();
+  }
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
     .sort((a, b) => b.matched - a.matched);
@@ -486,6 +586,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       </div>
       <div>
         <div inert={comparingEdit || undefined}>
+        {deleteNotice && <p role="status">{deleteNotice}</p>}
+        {dataset && <DeleteLineMoves key={dataset + ":" + (activeDeletion?.line.id ?? "recovery")} dataset={dataset}
+          target={activeDeletion} onCancel={() => setDeleteTarget(null)} onSaved={deletionSaved}
+          onRefresh={message => { setDeleteNotice(message); setDeleteTarget(null); retry(); }} />}
         {resumableDraft && <button type="button"
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
@@ -522,7 +626,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             movement: history[ply - 1].lan,
           } })}>Review marking {moveLabel(history[ply - 1])} outside repertoire</button>}
         {!analysis && <>
-          {!entered.length && <p>Play both sides on the board. Your saved lines narrow as you enter the moves.</p>}
+          {!entered.length && <p>Browse saved lines by choosing a repertoire, or play moves on the board to narrow the matches.</p>}
           {chosen && <>
             {departureMove && <p role="status"><strong>{chosen.next.length ? "First move out of book" : "Book ends here"}</strong>
               {" · "}{moveLabel(departureMove)}{" · "}{departureMove.color === selected.color[0] ? "Your move" : "Opponent’s move"}</p>}
@@ -540,6 +644,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
               <button type="button" onClick={() => analyze(line)}>{line.name}</button>
+              {deletable(line) && <button type="button" onClick={() => requestDeletion(line)} aria-label={`Delete moves from ${line.name}`}>Delete moves…</button>}
               {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
                 onClick={() => studyOpening(line)}>Study line</button>}
             </li>)}</ul>
@@ -552,7 +657,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves."}</p>}
             <ul>{(matchingGroups.length ? matchingGroups : priorGroups).map(group => <li key={repertoireKey(group.repertoire)}>
               <button type="button" onClick={() => select(group.repertoire)}>
-                {group.repertoire.example_line} ({group.repertoire.color})
+                Browse saved lines · {group.repertoire.example_line} ({group.repertoire.color})
               </button>
               {matchingBooks.includes(group) && <button type="button" onClick={() => analyze(null, group.repertoire)}>
                 Edit {group.repertoire.example_line} at this position
@@ -564,6 +669,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </>}
         {analysis && <>
           <div className="controls">
+            {openedLine && deletable(openedLine) && <button type="button" onClick={() => requestDeletion(openedLine)}>Delete moves from this line…</button>}
             {onStudyOpening && dataset && selected && analysis.sourceLine && <button type="button"
               onClick={() => studyOpening(analysis.sourceLine)}>Study line {analysis.sourceLine.name}</button>}
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>

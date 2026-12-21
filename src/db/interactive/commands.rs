@@ -118,6 +118,12 @@ impl EditOpeningPreparation {
     ) -> Result<crate::opening_edit::RouteEditDelivery> {
         input.prepare_or_replay(&preparation_reader(&self.0, stopped.clone())?, &*stopped)
     }
+    pub(crate) fn trim(
+        &self, input: crate::opening_edit::Edit,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<crate::opening_edit::RouteEditDelivery> {
+        input.prepare_or_replay_trim(&preparation_reader(&self.0, stopped.clone())?, &*stopped)
+    }
     pub(crate) fn replay_predecessor(
         &self,
         input: crate::opening_edit::Edit,

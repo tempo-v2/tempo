@@ -4,7 +4,7 @@ import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { position } from "./board.jsx";
-import { deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit } from "./edit_opening.jsx";
+import { deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLineEdit } from "./line_edit_journal.js";
 import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 
 export function PersonalTacticEditor({ target, onBack, onSaved }) {
