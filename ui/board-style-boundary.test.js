@@ -46,7 +46,7 @@ test("packaged boards own separate arrow filters across orientations and layers"
     await render("white");
     await React.act(() => new Promise(resolve => setTimeout(resolve, 40)));
     const boards = () => [...document.querySelectorAll(".tempo-board")];
-    const filter = (board, layer) => board.querySelector(`${layer} line`)?.getAttribute("filter");
+    const filter = (board, layer) => board.querySelector(`${layer} g path[filter]`)?.getAttribute("filter");
     const above = filter(boards()[0], ".cg-shapes");
     const below = filter(boards()[1], ".cg-shapes-below");
     for (const [layer, suffix] of [[".cg-shapes", "above"], [".cg-shapes-below", "below"]]) {
@@ -60,7 +60,7 @@ test("packaged boards own separate arrow filters across orientations and layers"
         assert.ok(document.getElementById(id) === local, `board ${index} resolves its own ${suffix} definition`);
       }
     }
-    const line = boards()[0].querySelector(".cg-shapes line");
+    const line = boards()[0].querySelector(".cg-shapes g path[filter]");
     let redundantWrites = 0;
     const originalSet = line.setAttribute.bind(line);
     line.setAttribute = (name, value) => {

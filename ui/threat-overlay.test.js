@@ -1,3 +1,4 @@
+import { arrowGeometry } from "./board-fixture.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -65,10 +66,10 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
   const section = id => document.getElementById(id);
   const board = id => section(id).querySelector(".board-display");
   const toggle = id => section(id).querySelector("[data-threat-toggle]");
-  const arrows = (id, color) => [...section(id).querySelectorAll(".cg-shapes line")]
-    .filter(line => line.getAttribute("stroke") === color);
+  const arrows = (id, color) => [...section(id).querySelectorAll(".cg-shapes g path[filter]")]
+    .filter(line => line.getAttribute("fill") === color);
   const threat = id => arrows(id, "#b45f50")[0];
-  const width = id => Number(threat(id).getAttribute("stroke-width")) * 64;
+  const width = id => arrowGeometry(threat(id)).width * 64;
   const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 140)));
   const frame = () => act(() => new Promise(resolve => requestAnimationFrame(resolve)));
   const render = (game, ordinary, scope = "line") => act(async () => root.render(h(ReactFixture, { game, ordinary, scope })));
@@ -113,10 +114,10 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.deepEqual(requests.map(entry => entry.fen), [first.fen()],
       "failure of the ordinary engine neither clears nor restarts the threat");
     assert.equal(width("line"), 20);
-    const file = Number(threat("line").getAttribute("x1"));
+    const file = arrowGeometry(threat("line")).file;
     await key(board("line"), "f");
     await frame();
-    assert.equal(Number(threat("line").getAttribute("x1")), -file);
+    assert.equal(arrowGeometry(threat("line")).file, -file);
     assert.equal(requests.length, 1);
     await render(first, "loading");
     await settle();
