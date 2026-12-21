@@ -181,8 +181,8 @@ for (const [kind, mode] of [["answer","drag-cancel"],["answer","cover"],["answer
   try {
     await act(async () => render(false));
     if (mode === "drag-cancel") {
-      for (let poll = 0; poll < 30 && !document.querySelector('cg-board'); poll++) await act(async () => { await delay(20); });
-      const board = document.querySelector('cg-board');
+      for (let poll = 0; poll < 30 && !document.querySelector('[aria-label="Interactive chessboard"][aria-disabled="false"] cg-board'); poll++) await act(async () => { await delay(20); });
+      const board = document.querySelector('[aria-label="Interactive chessboard"][aria-disabled="false"] cg-board');
       assert.ok(board);
       const mouse = (type, x, y, button, buttons) => {
         const event = new window.Event(type, { bubbles: true, cancelable: true });
@@ -193,6 +193,7 @@ for (const [kind, mode] of [["answer","drag-cancel"],["answer","cover"],["answer
         mouse('mousedown', 225, 325, 0, 1);
         mouse('mousemove', 225, 225, 0, 1);
         await delay(30);
+        assert.ok(board.querySelector('piece.dragging'), 'the piece is actually held before cancellation');
         mouse('mousedown', 225, 225, 2, 3);
         mouse('mouseup', 225, 225, 2, 1);
         mouse('mouseup', 225, 225, 0, 0);

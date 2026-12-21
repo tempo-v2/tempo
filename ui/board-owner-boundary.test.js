@@ -933,7 +933,11 @@ for (const location of ['same board', 'another board', 'outside']) for (const re
   const frame = () => new Promise(resolve => setTimeout(resolve, 30));
   const mouse = (target, type, x, y, button, buttons) => {
     const event = new window.Event(type, { bubbles: true, cancelable: true });
-    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons }); target.dispatchEvent(event);
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons });
+    // Linkedom does not implement document capture ahead of a target that stops
+    // propagation (Chessground drawing start). Deliver that capture explicitly.
+    if (location === 'another board' && type === 'mousedown' && button === 2 && buttons === 3 && target.matches('cg-board')) document.dispatchEvent(event);
+    target.dispatchEvent(event);
   };
   try {
     await React.act(async () => root.render(React.createElement('div', null,
@@ -953,6 +957,7 @@ for (const location of ['same board', 'another board', 'outside']) for (const re
     await React.act(async () => { mouse(target, 'mousedown', 225, destination, 2, 3); await frame(); });
     assert.equal(ref.current.readInputSnapshot(), null, 'right down cancels the held piece immediately');
     const context = new window.Event('contextmenu', { bubbles: true, cancelable: true });
+    Object.assign(context, { button: 2 });
     target.dispatchEvent(context);
     assert.equal(context.defaultPrevented, true, 'the canceling right click opens no native menu');
     await React.act(async () => {
@@ -978,6 +983,15 @@ for (const location of ['same board', 'another board', 'outside']) for (const re
     });
     assert.equal(drawings.length, 1, 'ordinary right drawing still completes');
     assert.equal(drawings[0].shapes[0].dest, 'e4');
+    await React.act(async () => {
+      mouse(document.querySelector('aside'), 'mousedown', 10, 10, 0, 1);
+      mouse(surfaces[1], 'mousedown', 175, 325, 2, 3);
+      mouse(surfaces[1], 'mousemove', 175, 225, 0, 3);
+      mouse(surfaces[1], 'mouseup', 175, 225, 2, 1);
+      mouse(document.querySelector('aside'), 'mouseup', 10, 10, 0, 0);
+      await frame();
+    });
+    assert.equal(drawings.length, 2, 'left held outside a board does not disable right drawing');
   } finally {
     await React.act(async () => root.unmount());
     restoreGeometry();
