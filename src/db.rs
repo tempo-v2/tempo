@@ -39,7 +39,10 @@ const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
 const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
 const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
 const SPAR_SCHEMA: i32 = 105;
-pub(crate) const SCHEMA: i32 = 106;
+const SPAR_REVIEW_SCHEMA: i32 = 106;
+pub(crate) const SCHEMA: i32 = 107;
+const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
+const CAPTURE_RECALL_BACKFILL: &str = include_str!("capture_recall_backfill.sql");
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
@@ -360,6 +363,14 @@ impl Database {
         // Empty retry storage exists only on this fixture connection.
         db.execute_batch(&include_str!("opening_retry.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         db.execute_batch(OPENING_RETRY_SPACING)?;
+        let recall_fixture = CAPTURE_RECALL.replace("CREATE TABLE", "CREATE TEMP TABLE")
+            .replace("CREATE VIEW", "CREATE TEMP VIEW");
+        let recall_fixture = if version < 67 {
+            recall_fixture.replace("WHERE kind='tactic' AND tactic_captured=1", "WHERE 0")
+        } else {
+            recall_fixture
+        };
+        db.execute_batch(&recall_fixture)?;
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
              CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
@@ -809,8 +820,12 @@ impl Database {
         if version >= SPAR_SCHEMA {
             db.execute_batch(include_str!("spar.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= SPAR_REVIEW_SCHEMA {
             db.execute_batch(include_str!("spar/review.sql"))?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(CAPTURE_RECALL)?;
+            db.execute_batch(CAPTURE_RECALL_BACKFILL)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -842,8 +857,17 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == SPAR_REVIEW_SCHEMA {
+            tx.execute_batch(CAPTURE_RECALL)?;
+            tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == SPAR_SCHEMA {
             tx.execute_batch(include_str!("spar/review.sql"))?;
+            tx.execute_batch(CAPTURE_RECALL)?;
+            tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -851,6 +875,8 @@ impl Database {
         if previous == DAILY_QUEUE_PREFERENCES_SCHEMA {
             tx.execute_batch(include_str!("spar.sql"))?;
             tx.execute_batch(include_str!("spar/review.sql"))?;
+            tx.execute_batch(CAPTURE_RECALL)?;
+            tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -868,6 +894,8 @@ impl Database {
             tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
             tx.execute_batch(include_str!("spar.sql"))?;
             tx.execute_batch(include_str!("spar/review.sql"))?;
+            tx.execute_batch(CAPTURE_RECALL)?;
+            tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -909,6 +937,8 @@ impl Database {
         tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
         tx.execute_batch(include_str!("spar.sql"))?;
         tx.execute_batch(include_str!("spar/review.sql"))?;
+        tx.execute_batch(CAPTURE_RECALL)?;
+        tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)

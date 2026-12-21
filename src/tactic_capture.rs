@@ -149,6 +149,11 @@ impl Key {
         if let Some(reply) = self.receipt(&tx)? {
             return Ok(reply);
         }
+        let previously_reviewed_ordinary: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cards c JOIN learning l ON l.card_id=c.id
+                WHERE c.id=?1 AND c.tactic_captured=0)",
+            [prepared.card_id()], |row| row.get(0),
+        )?;
         let puzzle = prepared.publish_intake(&tx, catalog::AuthoredTacticIntake::Capture)?;
         bind_solution(&tx, &puzzle)?;
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
@@ -156,6 +161,10 @@ impl Key {
             "INSERT INTO tactic_capture_receipts(command,fingerprint,card_id,reply) VALUES (?1,?2,?3,?4)",
             params![self.request, self.fingerprint, puzzle.id, serde_json::to_string(&reply)?],
         )?;
+        if previously_reviewed_ordinary {
+            crate::capture_recall::admit_reviewed(&tx, &puzzle.id)?;
+            crate::queue_store::enqueue_capture_recall(&tx, &puzzle.id, chrono::Utc::now().timestamp())?;
+        }
         on_accept(&tx, &puzzle.id)?;
         tx.commit()?;
         Ok(reply)
@@ -493,8 +502,37 @@ mod tests {
         assert!(
             review::next_requested(&mut db, (next(None), Some(TacticSource::Captured)))?.is_none()
         );
-        assert!(crate::db::prior_review(&db, captured_card)?.is_some());
+        assert!(crate::db::prior_review(&db, captured_card)?.is_none());
+        assert!(crate::capture_recall::waiting(&db, captured_card)?);
         assert!(crate::db::prior_review(&db, &game_card)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn capturing_an_existing_reviewed_tactic_requires_confirmation() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("promoted.sqlite"))?;
+        let command = Command {
+            dataset: db::dataset(&db)?,
+            request: "00000000-0000-4000-8000-000000000009".into(),
+            input: LichessInput { id: "PSjmf".into(), name: None },
+        };
+        let key = command.key("capture-lichess-id-v1")?;
+        let prepared = prepare_lichess(
+            &command.input,
+            serde_json::from_str(include_str!("../tests/fixtures/lichess-capture-PSjmf.json"))?,
+            key.request(),
+        )?;
+        let tx = db.transaction()?;
+        let card = prepared.publish(&tx)?.id;
+        tx.execute("INSERT INTO learning VALUES(?1,5,3,10,9999999999)", [&card])?;
+        tx.commit()?;
+        let before = db::learning_snapshot(&db, &card)?;
+        key.apply(&mut db, &prepared)?;
+        assert_eq!(before, db::learning_snapshot(&db, &card)?);
+        assert!(crate::capture_recall::needs_confirmation(&db, &card)?);
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1)",
+            [&card], |row| row.get::<_, bool>(0))?);
         Ok(())
     }
 

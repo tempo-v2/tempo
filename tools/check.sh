@@ -87,6 +87,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::games_upload_rejection_addresses_only_unaccepted_payloads
     check_boundary opening_replacement::tests::conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
+    check_boundary capture_recall::tests::captured_confirmation_requires_three_other_cards_and_preserves_prior_learning
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
     check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix

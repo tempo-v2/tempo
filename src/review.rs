@@ -184,6 +184,12 @@ fn settle_game_puzzle(
         return Ok(());
     }
 
+    if first_grade && crate::capture_recall::needs_confirmation(tx, &card)? {
+        crate::capture_recall::restart(tx, &card, opening_retry::completion_basis(tx)?)?;
+        queue_store::enqueue_capture_recall(tx, &card, now)?;
+        outcome.game_study = Some(GamePuzzleStudyEffect::ReviewQueued);
+        return Ok(());
+    }
     if first_grade {
         let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
         queue_store::cancel_capture_introduction(tx, &card)?;
@@ -212,6 +218,14 @@ pub fn record_rating(
     now: i64,
     first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
+    if crate::capture_recall::needs_confirmation(db, card)? {
+        if crate::capture_recall::defer_rating(db, card, rating, opening_retry::completion_basis(db)?,
+            !crate::capture_recall::waiting(db, card)?)? {
+            queue_store::enqueue_capture_recall(db, card, now)?;
+            return Ok((RepeatDisposition::Deferred, None));
+        }
+        queue_store::complete_capture_recall(db, card)?;
+    }
     let (repeat, day) = apply_rating(db, card, attempt, None, rating, now, first_due, None)?;
     Ok((repeat_view(repeat), day))
 }

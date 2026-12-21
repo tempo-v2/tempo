@@ -287,6 +287,23 @@ pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i
     Ok(())
 }
 
+pub(crate) fn enqueue_capture_recall(db: &Connection, card: &str, now: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+         SELECT card_id,kind,availability_version,0,?2 FROM prepared_queue
+         WHERE card_id=?1 AND active=1 AND kind='tactic'
+         ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
+            available_after=excluded.available_after,accepted_at=excluded.accepted_at",
+        (card, now),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn complete_capture_recall(db: &Connection, card: &str) -> Result<()> {
+    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    Ok(())
+}
+
 /// A hold or independently accepted first grade supersedes an unissued introduction.
 pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result<()> {
     db.execute(
@@ -517,6 +534,7 @@ fn issue(
 ) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
+    anyhow::ensure!(kind != "tactic" || !crate::capture_recall::waiting(db, card)?, Preparing);
     anyhow::ensure!(kind != "opening" || opening_current(db, card)?, Preparing);
     let params: [&dyn rusqlite::ToSql; 8] = [
         card,
@@ -932,13 +950,27 @@ pub(crate) fn select_tactic(
     if matches!(source, TacticSource::Captured) {
         let capture = db.query_row(
             "WITH head AS MATERIALIZED (
-               SELECT card_id,available_after,accepted_at
+               SELECT card_id,available_after,accepted_at,obligation
                FROM queue_pending INDEXED BY queue_pending_order WHERE available_after<?1
                ORDER BY available_after,accepted_at,card_id LIMIT 1
+             ), recall AS MATERIALIZED (
+               SELECT q.card_id,q.available_after,q.accepted_at,q.obligation
+               FROM capture_recall r INDEXED BY capture_recall_spacing
+               CROSS JOIN queue_pending q ON q.card_id=r.card_id
+               CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+               WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+                 AND (r.after_completion IS NULL OR r.after_completion<(
+                   SELECT completed FROM study_recent_completion ORDER BY completed DESC LIMIT 1 OFFSET 2))
+                 AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
+               ORDER BY r.after_completion,r.card_id LIMIT 1
+             ), candidates AS (
+               SELECT * FROM head UNION ALL SELECT * FROM recall
              )
-             SELECT q.card_id,p.availability_version,p.schedule_version,q.available_after,q.accepted_at
-             FROM head q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL AND p.due_at IS NULL",
+             SELECT q.card_id,p.availability_version,p.schedule_version,q.available_after,q.accepted_at,q.obligation
+             FROM candidates q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
+               AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
+             ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT 1",
             [GAME_PUZZLE_MISS_PRIORITY],
             |row| Ok(daily_store::order::Entry {
                 card: row.get(0)?,
@@ -949,7 +981,7 @@ pub(crate) fn select_tactic(
                 balance: None,
                 pending_after: Some(row.get(3)?),
                 pending_accepted_at: Some(row.get(4)?),
-                obligation: None,
+                obligation: row.get(5)?,
                 opening_retry: None,
                 generation: 0,
                 ordinal: 0,
@@ -989,6 +1021,7 @@ pub(crate) fn select_tactic(
                  FROM prepared_queue INDEXED BY prepared_tactic_backlog
                  WHERE tactic_source=?1 AND active=1 AND reserved=0 AND tactic_hold_until IS NULL
                    AND due_at {operator} ?2
+                   AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=prepared_queue.card_id)
                  ORDER BY due_at,card_id LIMIT 1",
             ))?.query_row((source.key(), due), entry_from_row).optional()?,
             TacticSource::Games => db.prepare_cached(&format!(
@@ -1908,6 +1941,9 @@ mod tests {
             } => {
                 let columns: &[&str] = match table_name {
                     "cards" => &["id", "kind"],
+                    "capture_recall" => &["card_id", "after_completion"],
+                    "capture_recall_waiting" => &["card_id"],
+                    "study_recent_completion" => &["card", "completed"],
                     "daily_clock" => &["current_day", "due_generation"],
                     "daily_day" => &[
                         "commitments",
@@ -1976,7 +2012,7 @@ mod tests {
             | Select
             | Recursive
             | Function {
-                function_name: "date",
+                function_name: "date" | "count",
             } => true,
             _ => false,
         };
