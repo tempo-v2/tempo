@@ -1,3 +1,4 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { AnalysisBoard, ChessBoard, moveSquares, position } from "./board.jsx";
@@ -12,7 +13,7 @@ export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = fa
   const shortcutScope = useId();
   const game = position(route, ply);
   const displayedShapes = shapes.filter(shape => shape.ply === ply).map(shape => ({
-    orig: shape.orig, ...(shape.dest ? { dest: shape.dest } : {}), brush: "blue",
+    orig: shape.orig, ...(shape.dest ? { dest: shape.dest } : {}), brush: arrowBrush.annotation,
   }));
   const Board = review ? AnalysisBoard : ChessBoard;
   const learnerColor = color ?? (position(route, 0).turn() === "w" ? "white" : "black");

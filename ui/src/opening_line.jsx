@@ -1,3 +1,4 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -263,7 +264,7 @@ export function openingActionDelivery(intent, card, onStaleDataset) {
 }
 
 function departureShapes(guideShapes, movement) {
-  const [played, ring] = moveShapes(movement, "red");
+  const [played, ring] = moveShapes(movement, arrowBrush.historicalMistake);
   const guide = guideShapes[0];
   if (guide?.orig === played.orig && guide.dest === played.dest) {
     // Alternative promotions share the entire path. The wider prepared
@@ -414,7 +415,7 @@ export function OpeningLineBoard({
 
   const directed = line.role === "teach" || correction;
   const guideShapes = shown && !moving && !motion.previewed && directed
-    ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
+    ? moveShapes(shown, line.role === "teach" ? arrowBrush.teaching : arrowBrush.correction) : [];
   const shapes = departure ? departureShapes(guideShapes, departure.movement) : guideShapes;
   const visibleResult = feedbackAvailable && settledFeedback;
   const { key, ...boardProps } = motion.boardProps;

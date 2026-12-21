@@ -1,3 +1,4 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AnalysisBoard, MoveSteps, position, play } from "./board.jsx";
@@ -28,7 +29,7 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, active = true
   const arrowLimit = useArrowLimit();
   const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side, arrowLimit);
   const movement = highlight?.fen === fen && data.legal.has(highlight.move) ? highlight.move : null;
-  const path = movement && { orig: movement.slice(0, 2), dest: movement.slice(2, 4), brush: "blue" };
+  const path = movement && { orig: movement.slice(0, 2), dest: movement.slice(2, 4), brush: arrowBrush.highlight };
   const shown = path ? [{ ...path, modifiers: { lineWidth: 20 } }] : arrows;
   return { active, data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
 }
@@ -62,7 +63,8 @@ export function WorkspaceBoard({ identity, game, orientation, learnerColor, hist
         className={index === departure ? "opening-departure-ply" : undefined}
         onClick={() => seek(index + 1)}>{moveLabel(move)}</button>)}
     </div>
-    {analysis.active && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure} />}
+    {analysis.active && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure}
+      arrows={analysis.arrows} highlightedMove={analysis.highlightedMove} />}
     {children}
   </AnalysisBoard>;
 }

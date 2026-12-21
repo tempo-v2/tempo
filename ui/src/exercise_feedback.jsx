@@ -1,8 +1,9 @@
+import { arrowBrush } from "./arrow_presentation.js";
 import React from "react";
 import { Chess } from "chess.js";
 import { play } from "./board.jsx";
 
-export function moveShapes(movement, brush = "green") {
+export function moveShapes(movement, brush = arrowBrush.correction) {
   if (!movement) return [];
   const orig = movement.slice(0, 2);
   const dest = movement.slice(2, 4);

@@ -1,11 +1,12 @@
 import React from "react";
+import { arrowBrush, arrowColor } from "./arrow_presentation.js";
 
 const measures = {
-  stockfish: { brush: "green", color: "#4f8a59", label: "Stockfish evaluation" },
-  similar: { brush: "blue", color: "#4e7ca8", label: "Repertoire similarity" },
-  maia: { brush: "maia", color: "#8a62a5", label: "Maia move chance" },
-  lichess: { brush: "yellow", color: "#d0a83f", label: "Lichess rated game score" },
-  masters: { brush: "red", color: "#b45f50", label: "Masters game score" },
+  stockfish: { brush: arrowBrush.stockfish, label: "Stockfish evaluation" },
+  similar: { brush: arrowBrush.similarity, label: "Repertoire similarity" },
+  maia: { brush: arrowBrush.maia, label: "Maia move chance" },
+  lichess: { brush: arrowBrush.lichess, label: "Lichess rated game score" },
+  masters: { brush: arrowBrush.masters, label: "Masters game score" },
 };
 
 function engineScoreKey(score) {
@@ -60,12 +61,13 @@ export function moveArrows(measure, value, legal, side, limit) {
   return shapes;
 }
 
-export function MoveArrowControl({ measure, onMeasure }) {
+export function MoveArrowControl({ measure, onMeasure, arrows, highlightedMove }) {
   const selected = measures[measure];
+  const displayedBrush = arrows?.[0]?.brush;
   const gameScoreSelected = measure === "lichess" || measure === "masters";
   return <div className="controls opening-move-arrows">
     <label>
-      {selected && <span aria-hidden="true" style={{ backgroundColor: selected.color }} />}
+      {displayedBrush && <span aria-hidden="true" style={{ backgroundColor: arrowColor(displayedBrush) }} />}
       Move arrows{" "}
       <select value={measure} onChange={event => onMeasure(event.target.value)}>
         <option value="off">Off</option>
@@ -73,7 +75,7 @@ export function MoveArrowControl({ measure, onMeasure }) {
           <option key={source} value={source}>{label}</option>)}
       </select>
     </label>
-    {selected && <small>{gameScoreSelected
+    {highlightedMove ? <small>Highlighted move</small> : selected && <small>{gameScoreSelected
       ? "Thickest scores best for the side to move. A draw counts as half a win."
       : "Thickest ranks highest."} Hover or focus a move in the table to hide the other ranked move arrows.</small>}
   </div>;

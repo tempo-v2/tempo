@@ -182,6 +182,28 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.equal(threat("line"), undefined);
     assert.equal(width("comparison"), 8);
     assert.equal(requests.filter(entry => entry.fen === quiet.fen()).length, 2);
+    const beforeCombined = requests.length;
+    await act(async () => root.render(h("section", { id: "combined" },
+      h(AnalysisBoard, { identity: "combined", game: first, orientation: "white",
+        learnerColor: "white", lastMove: ["e7", "e5"], locked: true,
+        shapes: [
+          { orig: "g1", dest: "h3", brush: "green" },
+          { orig: "b1", dest: "c3", brush: "teal", modifiers: { lineWidth: 14 } },
+          { orig: "d2", dest: "d4", brush: "slate", modifiers: { lineWidth: 8 } },
+        ] }))));
+    await act(async () => toggle("combined").click());
+    await settle();
+    await frame();
+    assert.equal(arrows("combined", "#b45f50").length, 2, "opponent move and threat both remain visible");
+    assert.equal(arrows("combined", "#4f8a59").length, 1, "correction remains green");
+    assert.equal(arrows("combined", "#087f83").length, 1);
+    assert.equal(arrows("combined", "#606874").length, 1);
+    assert.equal(requests.length, beforeCombined + 1);
+    await key(board("combined"), "f");
+    await frame();
+    assert.equal(arrows("combined", "#b45f50").length, 2);
+    assert.equal(requests.length, beforeCombined + 1);
+
   } finally {
     await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries(original)) {
