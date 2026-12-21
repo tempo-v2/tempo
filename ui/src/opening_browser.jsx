@@ -179,15 +179,15 @@ function DeleteLineMoves({ dataset, target, onCancel, onSaved, onRefresh }) {
   const [error, setError] = useState("");
   const mounted = useRef(false);
   const inFlight = useRef(false);
-  const moveSelect = useRef(null);
+  const moveChoice = useRef(null);
   useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
   useLayoutEffect(() => {
     if (target && !retained) {
-      moveSelect.current?.focus({ preventScroll: true });
-      moveSelect.current?.scrollIntoView?.({ block: "nearest" });
+      moveChoice.current?.focus({ preventScroll: true });
+      moveChoice.current?.scrollIntoView?.({ block: "nearest" });
     }
   }, [target, retained]);
   const moves = target ? position({ fen: rootFen, moves: target.line.moves }).history({ verbose: true }) : [];
@@ -228,10 +228,13 @@ function DeleteLineMoves({ dataset, target, onCancel, onSaved, onRefresh }) {
     <h2>Delete moves from repertoire</h2>
     {retained ? <p>Resume the pending deletion from {retained.name}.</p> : target && <>
       <p>{target.line.name} · {target.book.color}</p>
-      <label>First move to delete <select ref={moveSelect} value={cut} disabled={busy} onChange={event => setCut(event.target.value)}>
-        <option value="">Choose a move</option>
-        {moves.map((move, index) => <option key={index} value={index}>{moveLabel(move)}</option>)}
-      </select></label>
+      <fieldset>
+        <legend>First move to delete</legend>
+        <div className="controls" aria-label="Saved line moves">
+          {moves.map((move, index) => <button key={index} type="button" ref={index === 0 ? moveChoice : undefined}
+            aria-pressed={cut === String(index)} disabled={busy} onClick={() => setCut(String(index))}>{moveLabel(move)}</button>)}
+        </div>
+      </fieldset>
       {cut !== "" && <dl>
         <dt>Keep</dt><dd>{archive ? "None — archive the saved line" : moves.slice(0, Number(cut)).map(moveLabel).join(" ")}</dd>
         <dt>Delete from this line</dt><dd>{moves.slice(Number(cut)).map(moveLabel).join(" ")}</dd>

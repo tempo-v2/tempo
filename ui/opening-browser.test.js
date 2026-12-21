@@ -294,9 +294,9 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Delete moves from Disclosed saved example…"));
           const preview = () => document.querySelector('[aria-label="Delete moves from repertoire"]');
           const choose = async () => act(async () => {
-            const select = preview().querySelector("select");
-            select.querySelector('option[value="2"]').selected = true;
-            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+            const move = [...preview().querySelectorAll("button")].find(button => button.textContent === "2. Nf3");
+            assert.ok(move);
+            move.click();
           });
           assert.ok(button("Confirm deletion").disabled);
           await choose();
