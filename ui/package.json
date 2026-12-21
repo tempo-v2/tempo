@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@noble/hashes": "2.5.1",
-    "@tempo-v2/core-components": "file:vendor/tempo-v2-core-components-0.2.12.tgz",
+    "@tempo-v2/core-components": "file:vendor/tempo-v2-core-components-0.2.13.tgz",
     "chess.js": "1.4.0",
     "react": "19.2.6",
     "react-dom": "19.2.6"

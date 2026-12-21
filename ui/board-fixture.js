@@ -48,3 +48,17 @@ export function playBoardMove(window, board, move) {
     }
   }
 }
+
+// Read the actual rounded shaft from the rendered SVG silhouette.
+export function arrowGeometry(path) {
+  const tokens = path.getAttribute("d").split(" ");
+  const [, startX, startY, , , , , radius] = tokens;
+  // The final shaft segment ends at the opposite side of the origin cap.
+  const start = tokens.indexOf("L", tokens.indexOf("A"));
+  return {
+    color: path.getAttribute("fill"),
+    width: 2 * Number(radius),
+    file: (Number(startX) + Number(tokens[start + 1])) / 2,
+    rank: (Number(startY) + Number(tokens[start + 2])) / 2,
+  };
+}

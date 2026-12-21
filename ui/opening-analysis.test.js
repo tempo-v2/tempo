@@ -1,3 +1,4 @@
+import { arrowGeometry } from "./board-fixture.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
@@ -250,10 +251,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     await settleSources();
   }
   function arrows() {
-    return [...document.querySelectorAll(".cg-shapes line")].map(line => ({
-      color: line.getAttribute("stroke"), width: Number(line.getAttribute("stroke-width")),
-      file: Number(line.getAttribute("x1")), rank: Number(line.getAttribute("y1")),
-    }));
+    return [...document.querySelectorAll(".cg-shapes g path[filter]")].map(arrowGeometry)
   }
   async function selectArrows(measure) {
     await act(async () => {
@@ -295,7 +293,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assert.equal(button("e4").querySelector(".analysis-result"), null);
     const applicationCss = await readFile(new URL("./src/style.css", import.meta.url), "utf8");
     assertBoardStyleBoundary(applicationCss);
-    const renderedLine = document.querySelector(".cg-shapes line");
+    const renderedLine = document.querySelector(".cg-shapes g path[filter]");
     const outlineReference = renderedLine?.getAttribute("filter");
     assert.match(outlineReference ?? "", /^url\(#tempo-arrow-outline-\d+-above\)$/, "the actual Board outlines the rendered arrow");
     const outlineId = outlineReference.slice(5, -1);
