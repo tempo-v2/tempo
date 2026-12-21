@@ -3717,6 +3717,16 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                // Queue consumes the Learning-owned readiness projection, not
+                // the capture confirmation table or its spacing policy.
+                if matches!(lane, Lane::Due | Lane::Order) && !writer {
+                    match table_name {
+                        "capture_recall_waiting" => return column_name == "card_id",
+                        "capture_recall" => return event.accessor == Some("capture_recall_waiting")
+                            && matches!(column_name, "card_id" | "after_completion"),
+                        _ => {}
+                    }
+                }
                 if lane == Lane::GameOpening && !writer {
                     // The published pause is sufficient for Game offer preparation.
                     // Its exact backing reads are permitted only during view expansion.
@@ -3837,6 +3847,9 @@ mod tests {
                 (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
                 _ => false,
             },
+            AuthAction::Function { function_name: "count" }
+                if matches!(lane, Lane::Due | Lane::Order) && !writer
+                    && event.accessor == Some("capture_recall_waiting") => true,
             AuthAction::Function {
                 function_name: name,
             } => match (lane, writer) {

@@ -43,6 +43,7 @@ const SPAR_REVIEW_SCHEMA: i32 = 106;
 const CAPTURE_RECALL_SCHEMA: i32 = 107;
 pub(crate) const SCHEMA: i32 = 108;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
+const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
 const CAPTURE_RECALL_BACKFILL: &str = include_str!("capture_recall_backfill.sql");
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
@@ -372,6 +373,7 @@ impl Database {
             recall_fixture
         };
         if version < CAPTURE_RECALL_SCHEMA { db.execute_batch(&recall_fixture)?; }
+        db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
              CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
@@ -829,6 +831,7 @@ impl Database {
             db.execute_batch(CAPTURE_RECALL_BACKFILL)?;
         }
         if version >= SCHEMA {
+            db.execute_batch(CAPTURE_RECALL_READY)?;
             db.execute_batch(include_str!("learning_settings.sql"))?;
             db.execute_batch(include_str!("learning_assessment_revision.sql"))?;
             db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
@@ -872,6 +875,7 @@ impl Database {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
         if previous == CAPTURE_RECALL_SCHEMA {
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -882,6 +886,7 @@ impl Database {
         if previous == SPAR_REVIEW_SCHEMA {
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -893,6 +898,7 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -905,6 +911,7 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -927,6 +934,7 @@ impl Database {
             tx.execute_batch(include_str!("spar/review.sql"))?;
             tx.execute_batch(CAPTURE_RECALL)?;
             tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -973,6 +981,7 @@ impl Database {
         tx.execute_batch(include_str!("spar/review.sql"))?;
         tx.execute_batch(CAPTURE_RECALL)?;
         tx.execute_batch(CAPTURE_RECALL_BACKFILL)?;
+            tx.execute_batch(CAPTURE_RECALL_READY)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;

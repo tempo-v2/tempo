@@ -964,14 +964,11 @@ pub(crate) fn select_tactic(
                ORDER BY available_after,accepted_at,card_id LIMIT 1
              ), recall AS MATERIALIZED (
                SELECT q.card_id,q.available_after,q.accepted_at,q.obligation
-               FROM capture_recall r INDEXED BY capture_recall_spacing
+               FROM capture_recall_ready r
                CROSS JOIN queue_pending q ON q.card_id=r.card_id
                CROSS JOIN prepared_queue p ON p.card_id=q.card_id
                WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL
-                 AND (r.after_completion IS NULL OR r.after_completion<(
-                   SELECT completed FROM study_recent_completion ORDER BY completed DESC LIMIT 1 OFFSET 2))
-                 AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
-               ORDER BY r.after_completion,r.card_id LIMIT 1
+               ORDER BY r.started_at_completion,r.card_id LIMIT 1
              ), candidates AS (
                SELECT * FROM head UNION ALL SELECT * FROM recall
              )
@@ -1950,9 +1947,10 @@ mod tests {
             } => {
                 let columns: &[&str] = match table_name {
                     "cards" => &["id", "kind"],
-                    "capture_recall" => &["card_id", "after_completion"],
+                    "capture_recall" if matches!(context.accessor, Some("capture_recall_ready" | "capture_recall_waiting")) => &["card_id", "after_completion"],
                     "capture_recall_waiting" => &["card_id"],
-                    "study_recent_completion" => &["card", "completed"],
+                    "capture_recall_ready" => &["card_id", "started_at_completion"],
+                    "study_recent_completion" if matches!(context.accessor, Some("capture_recall_ready" | "capture_recall_waiting")) => &["card", "completed"],
                     "daily_clock" => &["current_day", "due_generation"],
                     "daily_day" => &[
                         "commitments",
@@ -2116,6 +2114,17 @@ mod tests {
         let game = |db: &mut Connection| {
             measure(db, TacticSource::Games, TacticSource::Captured, "game", 4)
         };
+
+        // Negative probe: a selector that reconstructs the previous capture
+        // readiness rule from private state must fail this same capability guard.
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(tactic_selection_access));
+        let private_read = db.prepare("SELECT r.card_id FROM capture_recall r
+            WHERE r.after_completion<(SELECT completed FROM study_recent_completion
+            ORDER BY completed DESC LIMIT 1 OFFSET 2)");
+        assert!(private_read.is_err(), "private confirmation-policy bypass must be denied");
+        drop(private_read);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
 
         let small = [capture(&mut db)?, game(&mut db)?];
         db.execute_batch(

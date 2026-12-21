@@ -27,6 +27,12 @@ It never receives card kind, source, queue origin or exercise metadata.
 The first reviewed pack card uses that same scheduler; there is no random
 first interval. Capture confirmation and addressed opening miss/Again work
 remain separate practice obligations, not additional interval algorithms.
+Queue consumes the Learning-owned confirmation availability views (ready card
+identity and its accepted start sequence, or waiting card identity), not the
+confirmation table or a duplicate three-completion readiness calculation.
+The guarded selector denies direct access to that private table and spacing
+clock; the Due/Order worker permits physical table reads only when SQLite
+expands the published waiting view.
 
 Changing retention is an explicit admin command, not a Study query. The
 writer checks the dataset and settings revision, recalculates due dates from
