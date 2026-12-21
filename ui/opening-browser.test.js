@@ -97,7 +97,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis, deleteRace } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis, deleteRace, externalTrim } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -117,6 +117,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteRace: "hide" },
     { label: "accepted trim never invalidates a replacement profile", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteRace: "profile" },
+    { label: "external trim journal removal invalidates saved playback without a success claim", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], externalTrim: "remove" },
+    { label: "external replacement of a trim journal invalidates the old Browse page", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], externalTrim: "replace" },
+    { label: "external trim settlement while hidden refreshes the same dataset on return", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], externalTrim: "hidden" },
+    { label: "Browse first mount reads the current page after a peer settled a trim", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], externalTrim: "mount" },
     { label: "Browse edit-position analysis keeps the saved-line deletion controls", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteAnalysis: true },
     { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
@@ -180,16 +188,16 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const requests = [];
       let confirmProfile;
       let finishTrim;
-      let trimAccepted = false;
+      let trimAccepted = externalTrim === "mount";
       const bookReads = [];
       let studyActive = Boolean(repliesWithheld);
       let bookFailure = null;
       const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
-      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine || deleteAnalysis || deleteRace ? [{
+      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine || deleteAnalysis || deleteRace || externalTrim ? [{
         id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"], start_at: 0,
       }] : [];
       const siblingLine = { id: "sibling-line", name: "Sibling saved line", moves: ["e2e4", "e7e5", "f1c4"], start_at: 0 };
-      if (deleteRace) savedLines.push(siblingLine);
+      if (deleteRace || externalTrim) savedLines.push(siblingLine);
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
@@ -211,7 +219,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             });
           }
           const lineAfter = input.line_after;
-          let lines = studyActive ? [] : input.dataset === "B" && deleteRace ? [siblingLine] : trimAccepted ? (deleteRace ? [siblingLine] : []) : savedLines;
+          let lines = studyActive ? [] : input.dataset === "B" && deleteRace ? [siblingLine] : trimAccepted ? (deleteRace || externalTrim ? [siblingLine] : []) : savedLines;
           if (appendBasis && lineAfter) {
             lines = [{ id: "public", name: "Still public example", moves: departedMoves }];
           }
@@ -385,6 +393,52 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             assert.ok(button("Sibling saved line"));
             await act(async () => click("Delete from a move onward in Sibling saved line…"));
             assert.ok(button("Confirm deletion").disabled, "an older preview cannot resubmit after refresh");
+          }
+        } else if (externalTrim) {
+          if (externalTrim === "mount") {
+            assert.ok(button("Sibling saved line"));
+            assert.equal(button("Disclosed saved example"), undefined);
+          } else {
+            const peer = { name: "Disclosed saved example", expectedRepertoire: { id: savedBook.id, color: savedBook.color },
+              expectedArchived: false, command: { kind: "trim_route", dataset, line_id: "disclosed-line", revision: 7, moves: ["e2e4"] } };
+            function storageChange(key, oldValue, newValue) {
+              if (newValue === null) journal.delete(key); else journal.set(key, newValue);
+              const event = new window.Event("storage");
+              Object.assign(event, { key, oldValue, newValue });
+              window.dispatchEvent(event);
+            }
+            await act(async () => click("Disclosed saved example"));
+            assert.ok(button("2… Nc6"));
+            await act(async () => storageChange("unrelated", JSON.stringify(peer), null));
+            await act(async () => storageChange("tempo-line-edit:B", JSON.stringify({ ...peer, command: { ...peer.command, dataset: "B" } }), null));
+            await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+            assert.equal(bookReads.length, 1, "unrelated keys and datasets cannot invalidate this page");
+            assert.ok(button("2… Nc6"));
+            const key = "tempo-line-edit:A";
+            const raw = JSON.stringify(peer);
+            await act(async () => storageChange(key, null, raw));
+            assert.ok(button("Retry deletion"));
+            if (externalTrim === "hidden") {
+              hidden = true;
+              await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+            }
+            const replacement = externalTrim === "replace" ? JSON.stringify({ name: "Other edit", command: {
+              kind: "edit_route", dataset, line_id: "sibling-line", revision: 8, moves: ["e2e4"] } }) : null;
+            trimAccepted = true;
+            await act(async () => storageChange(key, raw, replacement));
+            assert.equal(Boolean(button("2… Nc6")), false, "external trim settlement revokes the pre-acceptance tape");
+            assert.equal(Boolean(button("Disclosed saved example")), false, "the obsolete page cannot be used while refresh is pending");
+            if (externalTrim === "hidden") {
+              hidden = false;
+              await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+              await act(async () => confirmProfile(Response.json({ dataset })));
+            }
+            await waitForBook(2);
+            assert.ok(button("Sibling saved line"));
+            assert.equal(button("Disclosed saved example"), undefined);
+            assert.equal(button("Retry deletion"), undefined);
+            assert.doesNotMatch(document.body.textContent, /Moves deleted from/);
+            assert.deepEqual(editCommands, []);
           }
         } else if (deleteAnalysis) {
           await act(async () => click("Edit repertoire at this position"));
@@ -583,6 +637,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let continuationQueue = Promise.resolve();
   let holdLineEditWrite = false;
   let releaseLineEditWrite;
+  let holdTrimLocks = false;
+  const heldTrimLocks = [];
   const storage = values => ({
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => {
@@ -611,6 +667,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
           return new Promise((resolve, reject) => { releaseContinuationWrite = () => enqueue().then(resolve, reject); });
         }
         return enqueue();
+      }
+      if (key === "tempo-line-edit:A" && holdTrimLocks) {
+        return new Promise((resolve, reject) => heldTrimLocks.push(() => Promise.resolve().then(() => write({})).then(resolve, reject)));
       }
       if (key === "tempo-line-edit:A" && holdLineEditWrite) {
         return new Promise((resolve, reject) => { releaseLineEditWrite = () => Promise.resolve().then(() => write({})).then(resolve, reject); });
@@ -737,6 +796,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         }
         const command = JSON.parse(request.body);
         replacementRequests.push(command);
+        if (command.kind === "trim_route") {
+          return Response.json({ kind: "route_trimmed", id: "retained-prefix", revision: command.revision + 1,
+            archived: false, requeued: 0, repertoire: { id: "saved", color: "white" } });
+        }
         if (replacementCase === "lost") throw new TypeError("Reply lost");
         if (replacementCase === "malformed") return Response.json({ code: "stale_opening_edit" }, { status: 502 });
         if (replacementCase === "malformed-body") return Response.json({ code: "stale_opening_edit" }, { status: 409 });
@@ -2454,6 +2517,31 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await submit("Save opening");
     assert.equal(deliveries.at(-1).request, undefined, "fresh single-route New saves retain their legacy contract");
     assert.equal(deliveries.at(-1).dataset, undefined);
+    // An uncertain trim was retained earlier. Browse and Library can both
+    // explicitly retry it while a browser lock delays journal admission.
+    const retainedTrim = { name: "Retained trim fixture", expectedRepertoire: { id: "saved", color: "white" },
+      expectedArchived: false, command: { kind: "trim_route", dataset: "A", line_id: "line-0", revision: 3,
+        moves: ["e2e4"] } };
+    const trimKey = "tempo-line-edit:A";
+    local.set(trimKey, JSON.stringify(retainedTrim));
+    await click("Browse");
+    await waitForHandoff(() => button("Retry deletion"), "Browse mounts retained trim retry");
+    const beforeTrim = replacementRequests.length;
+    holdTrimLocks = true;
+    await click("Retry deletion");
+    assert.equal(heldTrimLocks.length, 1, "Browse journal admission is held");
+    await openLibrary();
+    await waitForHandoff(() => button("Retry save"), "Library mounts retained exact trim retry");
+    await click("Retry save");
+    assert.equal(replacementRequests.length, beforeTrim, "neither origin dispatched before the journal lock was released");
+    assert.equal(local.get(trimKey), JSON.stringify(retainedTrim));
+    assert.doesNotMatch(document.body.textContent, /Retained trim fixture saved\./);
+    holdTrimLocks = false;
+    await act(async () => { for (const release of heldTrimLocks.splice(0)) await release(); });
+    await waitForHandoff(() => replacementRequests.length === beforeTrim + 1, "live Library retry dispatches once after Browse leaves");
+    assert.deepEqual(replacementRequests.at(-1), retainedTrim.command);
+    await waitForHandoff(() => !local.has(trimKey), "verified receipt settles the exact journal bytes");
+    assert.match(document.body.textContent, /Retained trim fixture saved\./);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

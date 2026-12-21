@@ -210,6 +210,80 @@ test("opening edit receipts settle only their originating command variant", asyn
       }
     });
 
+    await t.test("live trim retries share the dispatched request and retain uncertain bytes", async sub => {
+      const trim = { name: "Opening", expectedRepertoire: repertoire, expectedArchived: false, command: {
+        kind: "trim_route", dataset, line_id: "line", revision: 4, moves: ["e2e4"],
+      } };
+      const accepted = { kind: "route_trimmed", id: "short-line", revision: 5, archived: false, requeued: 0, repertoire };
+      const held = [];
+      let hold = true;
+      sub.mock.method(navigator.locks, "request", async (_, options, work) => {
+        const callback = work ?? options;
+        if (hold) return new Promise((resolve, reject) => held.push(() => Promise.resolve().then(() => callback({})).then(resolve, reject)));
+        return callback({});
+      });
+      const posted = [];
+      let rejectPost;
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        posted.push(options.body);
+        if (posted.length === 1) return new Promise((_, reject) => { rejectPost = reject; });
+        return Response.json(accepted);
+      });
+      const first = deliverLineEdit(trim, () => true);
+      const second = deliverLineEdit(trim, () => true);
+      assert.equal(held.length, 2, "each live caller owns admission until actual dispatch");
+      assert.equal(posted.length, 0);
+      hold = false;
+      for (const release of held) await release();
+      for (let turn = 0; turn < 10 && !rejectPost; turn++) await Promise.resolve();
+      assert.equal(posted.length, 1);
+      assert.equal(storage.get(key), JSON.stringify(trim));
+      const both = Promise.allSettled([first, second]);
+      rejectPost(new TypeError("lost accepted response"));
+      const uncertain = await both;
+      assert.ok(uncertain.every(result => result.status === "rejected"));
+      assert.equal(storage.get(key), JSON.stringify(trim));
+      assert.deepEqual(await deliverLineEdit(trim), accepted);
+      assert.deepEqual(posted, Array(2).fill(JSON.stringify(trim.command)));
+      assert.equal(storage.has(key), false);
+    });
+
+    await t.test("a queued trim retry cannot resurrect bytes after its peer accepted", async sub => {
+      const trim = { name: "Opening", expectedRepertoire: repertoire, expectedArchived: false, command: {
+        kind: "trim_route", dataset, line_id: "line", revision: 4, moves: ["e2e4"],
+      } };
+      const accepted = { kind: "route_trimmed", id: "short-line", revision: 5, archived: false, requeued: 0, repertoire };
+      const held = [];
+      let hold = true;
+      sub.mock.method(navigator.locks, "request", async (_, options, work) => {
+        const callback = work ?? options;
+        if (hold) return new Promise((resolve, reject) => held.push(() => Promise.resolve().then(() => callback({})).then(resolve, reject)));
+        return callback({});
+      });
+      const posted = [];
+      let acceptPost;
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        posted.push(options.body);
+        return new Promise(resolve => { acceptPost = () => resolve(Response.json(accepted)); });
+      });
+      const first = deliverLineEdit(trim, () => true);
+      const second = deliverLineEdit(trim, () => true);
+      assert.equal(held.length, 2);
+      hold = false;
+      await held[0]();
+      for (let turn = 0; turn < 10 && !acceptPost; turn++) await Promise.resolve();
+      assert.equal(posted.length, 1);
+      acceptPost();
+      assert.deepEqual(await first, accepted);
+      assert.equal(storage.has(key), false);
+      await held[1]();
+      assert.deepEqual(await second, accepted);
+      assert.deepEqual(posted, [JSON.stringify(trim.command)]);
+      assert.equal(storage.has(key), false);
+    });
+
     await t.test("an uncertain opening edit retains its exact request and retries it", async sub => {
       const posted = [];
       const armTimer = globalThis.setTimeout;

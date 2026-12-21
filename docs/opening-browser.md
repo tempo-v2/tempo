@@ -134,11 +134,16 @@ The operation uses the existing route-edit receipt and browser journal with a
 separate command identity and the previewed archival outcome. A matching
 receipt must confirm that outcome before the journal settles. A lost response
 can be retried using the original payload with zero additional effects. A
-retry while delivery is still active shares that exact request. The journal
+retry waiting for journal admission keeps its own live presentation and may
+share the exact request only once it is dispatched. A queued retry also joins
+the accepted receipt if its peer settles before journal admission. The journal
 publishes a dataset-scoped conclusive trim outcome to the mounted Browse
 controller independently of the original preview or route navigation. That
 controller discards obsolete saved-line reads and saved playback and refreshes
-its authorized position even if the originating view was remounted. A stale
+its authorized position even if the originating view was remounted. When another
+browser window removes or replaces a valid retained trim, Browse invalidates
+its addressed page and saved playback without inferring acceptance or displaying
+a success notice from storage. A stale
 or unavailable edit leaves the catalog unchanged and requests a refreshed
 Browse view. The browser discards unconfirmed deletion previews on hide or a
 changed profile, repertoire, disclosure basis or edit revision. Analysis

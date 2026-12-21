@@ -21,8 +21,24 @@ export function subscribeTrimSettlement(listener) {
   const settled = event => {
     if (event.detail?.kind === "trim_settled") listener(event.detail);
   };
+  const external = event => {
+    // A peer may have accepted, rejected or replaced an exact trim. Storage
+    // cannot distinguish these outcomes, but the previous authorized page can
+    // no longer be trusted. Never claim a receipt from journal removal alone.
+    if (typeof event.key !== "string" || !event.key.startsWith(journalEvent + ":") ||
+        (event.storageArea && event.storageArea !== localStorage) || !event.oldValue || event.oldValue === event.newValue) return;
+    const dataset = event.key.slice(journalEvent.length + 1);
+    try {
+      const prior = JSON.parse(event.oldValue);
+      if (prior?.command.kind === "trim_route" && validLineEdit(prior, dataset)) listener({ dataset });
+    } catch { /* An unreadable journal does not establish a trim scope. */ }
+  };
   window.addEventListener(journalEvent, settled);
-  return () => window.removeEventListener(journalEvent, settled);
+  window.addEventListener("storage", external);
+  return () => {
+    window.removeEventListener(journalEvent, settled);
+    window.removeEventListener("storage", external);
+  };
 }
 
 function announceTrimSettlement(entry, message) {
@@ -163,31 +179,48 @@ function savedReceipt({ command, expectedRepertoire, expectedArchived }, result)
 
 export async function deliverLineEdit(entry, originActive) {
   const { command } = entry;
-  if (command.kind !== "trim_route") return deliverLineEditOnce(entry, originActive);
+  const trim = command.kind === "trim_route";
   const serialized = JSON.stringify(entry);
-  const active = activeTrimDeliveries.get(command.dataset);
-  if (active) {
-    if (active.serialized !== serialized) throw new Error("Return to saved lines to retry the previous save.");
-    return active.promise;
+  let admission;
+  if (trim) {
+    admission = activeTrimDeliveries.get(command.dataset);
+    if (admission && admission.serialized !== serialized) throw new Error("Return to saved lines to retry the previous save.");
+    if (!admission) {
+      admission = { serialized, callers: 0, delivery: null };
+      activeTrimDeliveries.set(command.dataset, admission);
+    }
+    admission.callers++;
   }
-  const delivery = { serialized, promise: deliverLineEditOnce(entry, originActive) };
-  activeTrimDeliveries.set(command.dataset, delivery);
-  try { return await delivery.promise; }
-  finally { if (activeTrimDeliveries.get(command.dataset) === delivery) activeTrimDeliveries.delete(command.dataset); }
+  try {
+    // Journal admission is not delivery. Every caller waiting for the lock
+    // must preserve its own liveness and intent until a POST actually starts.
+    if (admission?.delivery) return await admission.delivery;
+    const known = await editJournal(entry, ({ key, current, serialized, announce }) => {
+      // A peer may have dispatched (and even settled) while this caller was
+      // waiting. Join that delivery without resurrecting its journal bytes.
+      if (admission?.delivery) return null;
+      if (current && current !== serialized) throw new Error("Return to saved lines to retry the previous save.");
+      if (!current) {
+        localStorage.setItem(key, serialized);
+        announce();
+      }
+      return knownStatus(entry, serialized);
+    });
+    if (admission?.delivery) return await admission.delivery;
+    if (originActive && !originActive()) return { kind: "retained" };
+    if (known) return { kind: "pending", command: known };
+    if (!trim) return await sendLineEdit(entry);
+    admission.delivery = sendLineEdit(entry);
+    return await admission.delivery;
+  } finally {
+    // Retain a dispatched promise until all callers admitted before it
+    // settled have resolved, including those still waiting for the lock.
+    if (admission && --admission.callers === 0) activeTrimDeliveries.delete(command.dataset);
+  }
 }
 
-async function deliverLineEditOnce(entry, originActive) {
+async function sendLineEdit(entry) {
   const { command } = entry;
-  const known = await editJournal(entry, ({ key, current, serialized, announce }) => {
-    if (current && current !== serialized) throw new Error("Return to saved lines to retry the previous save.");
-    if (!current) {
-      localStorage.setItem(key, serialized);
-      announce();
-    }
-    return knownStatus(entry, serialized);
-  });
-  if (originActive && !originActive()) return { kind: "retained" };
-  if (known) return { kind: "pending", command: known };
   try {
     const result = await commandAttempt("openings/edit", command);
     if (stagedLineEdit(command) && result?.kind === "pending" && typeof result.command === "string"

@@ -910,7 +910,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setLineEditError("");
     try {
       const result = await deliverLineEdit(pendingEdit);
-      if (mounted.current && result.kind !== "pending") finishRecoveredEdit(result, pendingEdit);
+      if (mounted.current && result.kind !== "pending" && result.kind !== "retained") finishRecoveredEdit(result, pendingEdit);
     } catch (problem) {
       if (mounted.current) setLineEditError(problem.message);
     } finally { if (mounted.current) setRetryingEdit(false); }

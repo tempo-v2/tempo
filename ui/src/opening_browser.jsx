@@ -555,7 +555,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const refreshAfterTrim = useEffectEvent(({ dataset: addressedDataset, message }) => {
     if (activeDataset !== addressedDataset) return;
     setDeleteTarget(null);
-    setDeleteNotice(message);
+    setDeleteNotice(message ?? "");
     primaryPgn.current = null;
     externalTape.current = null;
     setParkedTape(null);
