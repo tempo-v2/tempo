@@ -918,40 +918,94 @@ for (const mode of ['piece', 'drawing']) for (const signal of ['unpressed moveme
   }
 });
 
-test('co-mounted boards preserve held mouse-button chords', async () => {
+for (const location of ['same board', 'another board', 'outside']) for (const releaseFirst of [0, 2]) for (const destination of [225, 275]) test(`right-click cancels a piece drag: ${location}, release ${releaseFirst}, destination ${destination}`,  async () => {
   const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
     import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
   ]);
-  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const { window, document } = parseHTML('<html><body><main></main><aside></aside></body></html>');
   const restoreGeometry = installBoardGeometry(window);
   window.matchMedia = () => ({ matches: true });
   const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  const root = createRoot(document.querySelector('main')), ref = React.createRef(), accepted = [], drawings = [];
+  const root = createRoot(document.querySelector('main')), ref = React.createRef(), accepted = [], drawings = [], rejected = [];
   const frame = () => new Promise(resolve => setTimeout(resolve, 30));
   const mouse = (target, type, x, y, button, buttons) => {
     const event = new window.Event(type, { bubbles: true, cancelable: true });
-    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons }); target.dispatchEvent(event);
+    Object.assign(event, { isTrusted: true, clientX: x, clientY: y, button, buttons });
+    // Linkedom does not implement document capture ahead of a target that stops
+    // propagation (Chessground drawing start). Deliver that capture explicitly.
+    if (type === 'mousedown' && button === 2 && target === document.querySelectorAll('cg-board')[1]) document.dispatchEvent(event);
+    target.dispatchEvent(event);
   };
   try {
     await React.act(async () => root.render(React.createElement('div', null,
       React.createElement(Board, { ref, fen: 'start', orientation: 'white', turn: 'white', check: false, mode: 'legal',
-        positionIdentity: 'piece', positionRevision: 0, destinations: new Map([['e2', ['e4']]]), onMove: move => accepted.push(move) }),
+        positionIdentity: 'piece', positionRevision: 0, destinations: new Map([['e2', ['e4']]]), onMove: move => accepted.push(move), onRejectedMove: move => rejected.push(move) }),
       React.createElement(Board, { fen: 'start', orientation: 'white', turn: 'white', check: false, mode: 'legal',
         positionIdentity: 'draw', positionRevision: 0, readOnly: true, drawingEnabled: true, drawingWhileLocked: true,
         lockedDrawingBrush: 'blue', drawnShapes: [], onDrawingChange: change => drawings.push(change) }))));
     const surfaces = [...document.querySelectorAll('cg-board')];
-    await React.act(async () => { mouse(surfaces[0], 'mousedown', 225, 325, 0, 1);
-      mouse(surfaces[1], 'mousedown', 225, 325, 2, 3); mouse(surfaces[1], 'mousemove', 225, 225, 0, 3); await frame(); });
-    assert.equal(ref.current.readInputSnapshot()?.started, true, 'left remains held with both buttons pressed');
-    await React.act(async () => { mouse(surfaces[0], 'mouseup', 225, 225, 0, 2); await frame(); });
-    assert.equal(accepted.length, 1, 'left release completes only the piece');
-    assert.deepEqual(drawings, [], 'right drawing remains held after left release');
-    await React.act(async () => { mouse(surfaces[1], 'mouseup', 225, 225, 2, 0); await frame(); });
-    assert.equal(drawings.length, 1, 'right release completes the drawing');
-    assert.equal(drawings[0].shapes[0].dest, 'e4');
+    const target = location === 'same board' ? surfaces[0] : location === 'another board' ? surfaces[1] : document.querySelector('aside');
+    await React.act(async () => {
+      mouse(surfaces[0], 'mousedown', 225, 325, 0, 1);
+      mouse(surfaces[0], 'mousemove', 225, destination, 0, 1);
+      await frame();
+    });
+    assert.equal(ref.current.readInputSnapshot()?.started, true);
+    await React.act(async () => { mouse(target, 'mousedown', 225, destination, 2, 3); await frame(); });
+    assert.equal(ref.current.readInputSnapshot(), null, 'right down cancels the held piece immediately');
+    const context = new window.Event('contextmenu', { bubbles: true, cancelable: true });
+    Object.assign(context, { button: 2 });
+    target.dispatchEvent(context);
+    assert.equal(context.defaultPrevented, true, 'the canceling right click opens no native menu');
+    await React.act(async () => {
+      mouse(target, 'mouseup', 225, destination, releaseFirst, releaseFirst === 0 ? 2 : 1);
+      mouse(target, 'mouseup', 225, destination, releaseFirst === 0 ? 2 : 0, 0);
+      await frame();
+    });
+    assert.deepEqual(accepted, []);
+    assert.deepEqual(rejected, []);
+    assert.deepEqual(drawings, []);
+    // No left mouseup is delivered. Right-only buttons prove that left is up.
+    await React.act(async () => {
+      mouse(surfaces[0], 'mousedown', 225, 325, 0, 1);
+      mouse(surfaces[0], 'mousemove', 225, 225, 0, 1);
+      await frame();
+      mouse(surfaces[1], 'mousedown', 275, 325, 2, 2);
+      mouse(surfaces[1], 'mousemove', 275, 225, 0, 2);
+      mouse(surfaces[1], 'mouseup', 275, 225, 2, 0);
+      await frame();
+    });
+    assert.equal(ref.current.readInputSnapshot(), null, 'right-only down retires a stale left drag');
+    assert.deepEqual(accepted, []);
+    assert.equal(drawings.length, 1, 'right-only down still begins an independent drawing');
+    drawings.length = 0;
+    await React.act(async () => {
+      mouse(surfaces[0], 'mousedown', 225, 325, 0, 1);
+      mouse(surfaces[0], 'mousemove', 225, 225, 0, 1);
+      mouse(surfaces[0], 'mouseup', 225, 225, 0, 0);
+      await frame();
+    });
+    assert.equal(accepted.length, 1, 'a fresh drag completes normally');
+    await React.act(async () => {
+      mouse(surfaces[1], 'mousedown', 225, 325, 2, 2);
+      mouse(surfaces[1], 'mousemove', 225, 225, 0, 2);
+      mouse(surfaces[1], 'mouseup', 225, 225, 2, 0);
+      await frame();
+    });
+    assert.equal(drawings.length, 1, 'ordinary right drawing still completes');
+    assert.ok(drawings[0].shapes.some(shape => shape.orig === 'e2' && shape.dest === 'e4'));
+    await React.act(async () => {
+      mouse(document.querySelector('aside'), 'mousedown', 10, 10, 0, 1);
+      mouse(surfaces[1], 'mousedown', 175, 325, 2, 3);
+      mouse(surfaces[1], 'mousemove', 175, 225, 0, 3);
+      mouse(surfaces[1], 'mouseup', 175, 225, 2, 1);
+      mouse(document.querySelector('aside'), 'mouseup', 10, 10, 0, 0);
+      await frame();
+    });
+    assert.equal(drawings.length, 2, 'left held outside a board does not disable right drawing');
   } finally {
     await React.act(async () => root.unmount());
     restoreGeometry();
