@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ChessBoard, position } from "./board.jsx";
+import { ChessBoard, moveSquares, position } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
 import { commandAttempt, readView, disposableAttempt, visibleRead } from "./api.js";
 import { useRepertoirePages } from "./repertoire_pages.js";
@@ -67,7 +67,7 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
   const board = current?.book ? position({fen:"",moves}) : null;
   return <>
     {board && <>
-      <ChessBoard game={board} orientation={draft.color} identity="spar-route-picker"
+      <ChessBoard game={board} orientation={draft.color} learnerColor={draft.color} identity="spar-route-picker" lastMove={moveSquares(moves.at(-1))}
         locked={!current.book.next.length || moves.length>=64} legal={moves.length<64?current.book.next:[]}
         onMove={movement=>onMoves([...moves,movement])}/>
       <p>{board.history().join(" ") || "Initial position"}</p>
@@ -242,7 +242,8 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
   const visibleLines = catalog.lines.filter(line=>line.color===color);
   const selectedLine = visibleLines.find(line=>line.id===selected);
   const route = reviewRoute ?? game?.route ?? { fen: "", moves: [] };
-  const board = position(route, ply ?? route.moves.length);
+  const displayedPly = ply ?? route.moves.length;
+  const board = position(route, displayedPly);
   const learnerTurn = game && !game.result && board.turn() === game.line.color[0];
   const canMove = learnerTurn && !busy && !pending && ply === null;
 
@@ -508,7 +509,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
             onClick={()=>send({kind:"save_line",route_basis:routeBasis,line:{...draft,moves:routeMoves}})}>Save as Spar line</button>
         </> : <>
         <label>Moves (UCI, e.g. e2e4 e7e5) <input value={text} onChange={e=>setText(e.target.value)}/></label>
-        {preview ? <ChessBoard game={preview} orientation={color} identity="spar-preview"
+        {preview ? <ChessBoard game={preview} orientation={color} learnerColor={color} identity="spar-preview" lastMove={moveSquares(text.trim().split(/\s+/).at(-1))}
           locked={preview.isGameOver()} legal={preview.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??""))}
           onMove={movement=>setText(value=>[value.trim(),movement].filter(Boolean).join(" "))}/> : <p>Invalid move sequence</p>}
         <button disabled={!preview || !draft.name || !draft.repertoire || !text.trim() || busy || Boolean(pending)} onClick={()=>send({kind:"save_line",line:{...draft,moves:text.trim().split(/\s+/)}})}>Save line</button>
@@ -525,7 +526,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     {game && <>
       <h2>{game.line.name}</h2>
       <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")} · {game.free ? "Free play" : "Named line"}</p>
-      <ChessBoard game={board} identity={game.id} orientation={game.line.color} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/>
+      <ChessBoard game={board} identity={game.id} orientation={game.line.color} learnerColor={game.line.color} lastMove={moveSquares(route.moves[displayedPly - 1])} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/>
       {!game.result && <>
         {learnerTurn && game.draw_claim && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"claim_draw",game:game.id,revision:game.revision})}>Claim draw</button>}
         <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"finish",game:game.id,revision:game.revision,resign:false})}>End early for review</button>

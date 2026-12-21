@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
-import { AnalysisBoard, ChessBoard, position } from "./board.jsx";
+import { AnalysisBoard, ChessBoard, moveSquares, position } from "./board.jsx";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./edit_opening.jsx";
@@ -15,9 +15,10 @@ export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = fa
     orig: shape.orig, ...(shape.dest ? { dest: shape.dest } : {}), brush: "blue",
   }));
   const Board = review ? AnalysisBoard : ChessBoard;
+  const learnerColor = color ?? (position(route, 0).turn() === "w" ? "white" : "black");
   return <div className="card-annotation-board">
     <Board game={game} identity={JSON.stringify([route.fen, route.moves, ply])}
-      orientation={color ?? (position(route, 0).turn() === "w" ? "white" : "black")} legal={[]} locked
+      lastMove={moveSquares(route.moves[ply - 1])} orientation={learnerColor} learnerColor={learnerColor} legal={[]} locked
       flipIdentity={route} shortcutScope={shortcutScope} timeline={{ ply, end: route.moves.length, seek: onPly }}
       threatScope={JSON.stringify([route.fen, route.moves])}
       shapes={editing ? undefined : displayedShapes} drawnShapes={editing ? displayedShapes : undefined}

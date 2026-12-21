@@ -47,7 +47,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   const last = history[ply - 1];
   return <AnalysisBoard className="opening-workspace-board" game={game}
     orientation={flipped ? (orientation === "white" ? "black" : "white") : orientation}
-    identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
+    learnerColor={orientation} identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
     onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]}
     onFlip={flipBoard} shortcutScope={shortcutScope} timeline={{ seek, ply, end: history.length }}
     threatScope={threatScope} threatActive={threatActive} maxBoardSize={maxBoardSize}>

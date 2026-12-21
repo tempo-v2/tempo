@@ -1514,7 +1514,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const boardMove = displayed ?? awaitingResult;
   const lastMove = boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
-  const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color}
+  const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color} learnerColor={card.color}
     identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
     badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
     lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}

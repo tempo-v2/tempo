@@ -7,7 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const dataset = "italian";
 const run = 7;
@@ -528,10 +528,15 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (!miss) {
             await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
             assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
+            await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+            assertOpponentArrow(document.querySelector(".board-display"), "g8f6");
             assertNoActiveCount();
             await move("d2d4");
             await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
             assert.equal(button("Reveal answer"), undefined);
+            await until(() => document.querySelector(".board-display")?.dataset.fen === current.fen, "opponent capture is displayed");
+            await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+            assertOpponentArrow(document.querySelector(".board-display"), "e5d4");
             assertQuietScreen();
             assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
             await openMenu();
