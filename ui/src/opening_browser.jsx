@@ -1,11 +1,11 @@
 import { mergeAnalysisBranches } from "./analysis_pgn.js";
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
-import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection, usePendingLineEdit } from "./line_edit_journal.js";
+import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, subscribeTrimSettlement, usePendingLineEdit } from "./line_edit_journal.js";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
@@ -48,7 +48,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   const [reload, retry] = useState(0);
   const [extra, setExtra] = useState(null);
   const pending = useRef(null);
-  const current = result?.key === key && result.handoff === handoff ? result : null;
+  const current = result?.key === key && result.handoff === handoff && result.reload === reload ? result : null;
   useEffect(() => {
     if (!dataset) return;
     setExtra(null);
@@ -112,17 +112,17 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
           throw new Error("The saved lines could not be verified. Retry book lookup.");
         }
         setResult(prior => {
-          if (append && (prior?.key !== key || prior.handoff !== handoff || prior.disclosure_basis !== basis)) return prior;
+          if (append && (prior?.key !== key || prior.handoff !== handoff || prior.reload !== reload || prior.disclosure_basis !== basis)) return prior;
           if (page.after) reply.books = [...prior.books, ...reply.books];
           if (page.line_after && reply.books[0]) {
             reply.books[0].lines = [...prior.books[0].lines, ...reply.books[0].lines];
           }
-          return { ...reply, key, handoff };
+          return { ...reply, key, handoff, reload };
         });
       } catch (error) {
         if (!signal.aborted && !controller.signal.aborted) {
           const replies_withheld = error.code === "opening_answer_withheld";
-          setResult({ key, handoff, error: error.message, replies_withheld });
+          setResult({ key, handoff, reload, error: error.message, replies_withheld });
         }
       } finally {
         if (pending.current === request) pending.current = null;
@@ -148,8 +148,13 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
       controller.abort();
       document.removeEventListener("visibilitychange", hide);
     };
-  }, [extra, key, handoff]);
-  return { current, retry: () => { setResult(null); retry(n => n + 1); }, setExtra, busy: Boolean(extra) };
+  }, [extra, key, handoff, reload]);
+  return { current, retry: () => {
+    pending.current?.controller.abort();
+    setExtra(null);
+    setResult(null);
+    retry(n => n + 1);
+  }, setExtra, busy: Boolean(extra) };
 }
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
@@ -171,14 +176,12 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
     onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
 }
 
-function DeleteLineMoves({ dataset, target, onCancel, onSaved, onRefresh }) {
+function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
   const recovery = usePendingLineEdit(dataset);
   const retained = recovery.entry?.command.kind === "trim_route" ? recovery.entry : null;
   const [cut, setCut] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const mounted = useRef(false);
-  const inFlight = useRef(false);
   const moveChoice = useRef(null);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -194,29 +197,21 @@ function DeleteLineMoves({ dataset, target, onCancel, onSaved, onRefresh }) {
   const firstPractice = target ? target.line.start_at + Number((target.line.start_at % 2 ? "black" : "white") !== target.book.color) : 0;
   const archive = cut !== "" && Number(cut) <= firstPractice;
   async function confirm() {
-    if (inFlight.current || document.hidden || (!retained && (!target || cut === "" || recovery.kind !== "empty"))) return;
+    if (busy || document.hidden || (!retained && (!target || cut === "" || recovery.kind !== "empty"))) return;
     const entry = retained ?? {
-      name: target.line.name, expectedRepertoire: address(target.book), command: {
+      name: target.line.name, expectedRepertoire: address(target.book), expectedArchived: archive, command: {
         kind: "trim_route", dataset, line_id: target.line.id, revision: target.revision,
         moves: target.line.moves.slice(0, Number(cut)),
       },
     };
-    inFlight.current = true;
-    setBusy(true);
     setError("");
     try {
-      const result = await deliverLineEdit(entry, () => mounted.current && !document.hidden);
-      if (mounted.current && result.kind === "route_trimmed") onSaved(entry.name);
+      await onConfirm(entry, () => mounted.current && !document.hidden);
     } catch (problem) {
-      if (mounted.current) {
-        setError(problem.message);
-        if (terminalLineEditRejection(problem)) onRefresh(problem.message);
-      }
-    } finally {
-      inFlight.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setError(problem.message);
     }
   }
+
   if (!target && !retained) {
     if (recovery.kind === "cleanup") return <p role="alert">A saved line edit needs recovery cleanup.{" "}
       <button type="button" onClick={() => retryLineEditCleanup(dataset)}>Retry recovery cleanup</button></p>;
@@ -265,6 +260,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [replacementPrompt, setReplacementPrompt] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleteNotice, setDeleteNotice] = useState("");
+  const [pendingDeletions, setPendingDeletions] = useState(() => new Set());
+  const pendingDeletionRef = useRef(new Set());
+  const deletionDataset = useRef(null);
+  useLayoutEffect(() => {
+    deletionDataset.current = activeDataset;
+    return () => { deletionDataset.current = null; };
+  }, [activeDataset]);
   const [handoff, setHandoff] = useState(() => start ? { request: start, origin: fresh, state: "checking" } : null);
   const notationInput = useRef(null);
   if (start && handoff?.request !== start) {
@@ -275,6 +277,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const checkingHandoff = handoff?.state === "checking" && handoff.request === start;
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
+    setDeleteNotice("");
     // Every local session edit replaces fresh, including a reset back to the starting position.
     if (activeDataset || (session === fresh && !notation)) {
       if (activeDataset) primaryPgn.current = null;
@@ -549,12 +552,29 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     setDeleteNotice("");
     setDeleteTarget({ dataset, book: selected, revision: chosen.revision, line, disclosureBasis: current.disclosure_basis });
   }
-  function deletionSaved(name) {
+  const refreshAfterTrim = useEffectEvent(({ dataset: addressedDataset, message }) => {
+    if (activeDataset !== addressedDataset) return;
     setDeleteTarget(null);
-    setDeleteNotice(`Moves deleted from ${name}.`);
+    setDeleteNotice(message);
     primaryPgn.current = null;
+    externalTape.current = null;
+    setParkedTape(null);
     setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
     retry();
+  });
+  useLayoutEffect(() => subscribeTrimSettlement(detail => refreshAfterTrim(detail)), []);
+
+  async function confirmDeletion(entry, originActive) {
+    const addressedDataset = entry.command.dataset;
+    if (deletionDataset.current !== addressedDataset || pendingDeletionRef.current.has(addressedDataset)) return;
+    pendingDeletionRef.current.add(addressedDataset);
+    setPendingDeletions(new Set(pendingDeletionRef.current));
+    try {
+      await deliverLineEdit(entry, originActive);
+    } finally {
+      pendingDeletionRef.current.delete(addressedDataset);
+      if (deletionDataset.current !== null) setPendingDeletions(new Set(pendingDeletionRef.current));
+    }
   }
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
@@ -590,8 +610,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         <div inert={comparingEdit || undefined}>
         {deleteNotice && <p role="status">{deleteNotice}</p>}
         {dataset && <DeleteLineMoves key={dataset + ":" + (activeDeletion?.line.id ?? "recovery")} dataset={dataset}
-          target={activeDeletion} onCancel={() => setDeleteTarget(null)} onSaved={deletionSaved}
-          onRefresh={message => { setDeleteNotice(message); setDeleteTarget(null); retry(); }} />}
+          target={activeDeletion} busy={pendingDeletions.has(dataset)} onCancel={() => setDeleteTarget(null)}
+          onConfirm={confirmDeletion} />}
         {resumableDraft && <button type="button"
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}

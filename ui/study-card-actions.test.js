@@ -180,23 +180,34 @@ test("opening edit receipts settle only their originating command variant", asyn
     });
 
     await t.test("a trim receipt must match the selected repertoire and archival outcome", async sub => {
-      const trim = { name: "Opening", expectedRepertoire: repertoire, command: { kind: "trim_route", dataset,
-        line_id: "line", revision: 4, moves: [] } };
-      const accepted = { kind: "route_trimmed", id: "line", revision: 5, archived: true, requeued: 0, repertoire };
-      const replies = [routeEdited, { ...accepted, repertoire: { ...repertoire, id: "wrong" } }, accepted];
+      const archived = { kind: "route_trimmed", id: "line", revision: 5, archived: true, requeued: 0, repertoire };
+      const kept = { ...archived, id: "short-line", archived: false };
+      const cases = [
+        { moves: [], wrong: kept, accepted: archived }, // Retained legacy empty prefix always archives.
+        { moves: ["e2e4"], expectedArchived: false, wrong: archived, accepted: kept },
+        { moves: ["e2e4"], expectedArchived: true, wrong: kept, accepted: archived },
+      ];
       const posted = [];
+      let replies;
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         assert.equal(path, "/api/openings/edit");
         posted.push(options.body);
         return Response.json(replies.shift());
       });
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await assert.rejects(deliverLineEdit(trim), /Save confirmation was incomplete/);
-        assert.equal(storage.get(key), JSON.stringify(trim));
+      for (const { moves, expectedArchived, wrong, accepted } of cases) {
+        const trim = { name: "Opening", expectedRepertoire: repertoire, expectedArchived, command: {
+          kind: "trim_route", dataset, line_id: "line", revision: 4, moves,
+        } };
+        replies = [routeEdited, { ...accepted, repertoire: { ...repertoire, id: "wrong" } }, wrong, accepted];
+        posted.length = 0;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await assert.rejects(deliverLineEdit(trim), /Save confirmation was incomplete/);
+          assert.equal(storage.get(key), JSON.stringify(trim));
+        }
+        assert.deepEqual(await deliverLineEdit(trim), accepted);
+        assert.deepEqual(posted, Array(4).fill(JSON.stringify(trim.command)));
+        assert.equal(storage.has(key), false);
       }
-      assert.deepEqual(await deliverLineEdit(trim), accepted);
-      assert.deepEqual(posted, Array(3).fill(JSON.stringify(trim.command)));
-      assert.equal(storage.has(key), false);
     });
 
     await t.test("an uncertain opening edit retains its exact request and retries it", async sub => {

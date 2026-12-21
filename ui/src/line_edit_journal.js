@@ -12,6 +12,25 @@ export const terminalLineEditRejection = problem =>
 const journalEvent = "tempo-line-edit";
 const journalKey = dataset => journalEvent + ":" + dataset;
 const statusKey = dataset => "tempo-line-edit-status:" + dataset;
+const activeTrimDeliveries = new Map();
+
+// Browse can remount while a saved line edit is still being delivered. A
+// verified trim receipt invalidates the addressed dataset regardless of which
+// preview originally issued it. Other journal changes carry no success claim.
+export function subscribeTrimSettlement(listener) {
+  const settled = event => {
+    if (event.detail?.kind === "trim_settled") listener(event.detail);
+  };
+  window.addEventListener(journalEvent, settled);
+  return () => window.removeEventListener(journalEvent, settled);
+}
+
+function announceTrimSettlement(entry, message) {
+  if (entry.command.kind !== "trim_route") return;
+  window.dispatchEvent(new window.CustomEvent(journalEvent, { detail: {
+    kind: "trim_settled", dataset: entry.command.dataset, message,
+  } }));
+}
 export const validRepertoireScope = scope => typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
   ["white", "black"].includes(scope.color);
 
@@ -32,7 +51,9 @@ function validLineEdit(entry, dataset) {
       (command.preview === undefined || /^[a-f0-9]{64}$/.test(command.preview)) &&
       (entry.expectedRepertoire === undefined || validRepertoireScope(entry.expectedRepertoire));
   }
-  if (command.kind === "trim_route" && !validRepertoireScope(entry.expectedRepertoire)) return false;
+  if (command.kind === "trim_route" && (!validRepertoireScope(entry.expectedRepertoire) ||
+    (entry.expectedArchived !== undefined && typeof entry.expectedArchived !== "boolean") ||
+    (Array.isArray(command.moves) && command.moves.length === 0 && entry.expectedArchived === false))) return false;
   return (command.kind === undefined || command.kind === "edit_route" || command.kind === "trim_route") && Array.isArray(command.moves) &&
     (command.kind === "trim_route" || command.moves.length > 0) && command.moves.length <= 1024 && command.moves.every(move => typeof move === "string");
 }
@@ -110,7 +131,7 @@ function stagedLineEdit(command) {
   return command.kind === "replace_reply" || command.kind === "remove_reply";
 }
 
-function savedReceipt({ command, expectedRepertoire }, result) {
+function savedReceipt({ command, expectedRepertoire, expectedArchived }, result) {
   if (!Number.isSafeInteger(result?.revision) || result.revision < 0) return false;
   const scope = result.repertoire;
   const hasScope = validRepertoireScope(scope);
@@ -123,7 +144,11 @@ function savedReceipt({ command, expectedRepertoire }, result) {
           (expectedRepertoire?.id === scope.id && expectedRepertoire?.color === scope.color));
     case "trim_route":
       return result.kind === "route_trimmed" && hasScope && result.requeued === 0 &&
-        result.revision > command.revision && (result.archived === true ? result.id === command.line_id :
+        result.revision > command.revision &&
+        // Older retained trims did not store whether a nonempty prefix contains a learner move.
+        (command.moves.length > 0 || result.archived === true) &&
+        (expectedArchived === undefined || result.archived === expectedArchived) &&
+        (result.archived === true ? result.id === command.line_id :
           result.archived === false && changedLine) && expectedRepertoire?.id === scope.id && expectedRepertoire?.color === scope.color;
     case "edit_route":
       return result.kind === "route_edited" && changedLine && hasScope && result.requeued === 0
@@ -137,6 +162,21 @@ function savedReceipt({ command, expectedRepertoire }, result) {
 }
 
 export async function deliverLineEdit(entry, originActive) {
+  const { command } = entry;
+  if (command.kind !== "trim_route") return deliverLineEditOnce(entry, originActive);
+  const serialized = JSON.stringify(entry);
+  const active = activeTrimDeliveries.get(command.dataset);
+  if (active) {
+    if (active.serialized !== serialized) throw new Error("Return to saved lines to retry the previous save.");
+    return active.promise;
+  }
+  const delivery = { serialized, promise: deliverLineEditOnce(entry, originActive) };
+  activeTrimDeliveries.set(command.dataset, delivery);
+  try { return await delivery.promise; }
+  finally { if (activeTrimDeliveries.get(command.dataset) === delivery) activeTrimDeliveries.delete(command.dataset); }
+}
+
+async function deliverLineEditOnce(entry, originActive) {
   const { command } = entry;
   const known = await editJournal(entry, ({ key, current, serialized, announce }) => {
     if (current && current !== serialized) throw new Error("Return to saved lines to retry the previous save.");
@@ -165,9 +205,13 @@ export async function deliverLineEdit(entry, originActive) {
     }
     if (!savedReceipt(entry, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
     settleLineEdit(entry);
+    announceTrimSettlement(entry, `Moves deleted from ${entry.name}.`);
     return result;
   } catch (problem) {
-    if (terminalLineEditRejection(problem)) settleLineEdit(entry);
+    if (terminalLineEditRejection(problem)) {
+      settleLineEdit(entry);
+      announceTrimSettlement(entry, problem.message);
+    }
     throw problem;
   }
 }

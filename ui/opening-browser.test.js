@@ -97,7 +97,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis, deleteRace } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -109,6 +109,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves, san: departedSan, selected: true, matched: departedMoves.length, next: [], repliesWithheld: true },
     { label: "Browse previews and deletes an exact saved suffix only after confirmation", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteLine: true },
+    { label: "accepted trim refreshes Browse after a sibling preview remounts", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteRace: "sibling" },
+    { label: "accepted trim refreshes a remounted Browse controller without redelivery", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteRace: "remount" },
+    { label: "accepted trim invalidates the hidden preview before same-profile return", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteRace: "hide" },
+    { label: "accepted trim never invalidates a replacement profile", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteRace: "profile" },
     { label: "Browse edit-position analysis keeps the saved-line deletion controls", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteAnalysis: true },
     { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
@@ -171,13 +179,17 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       }
       const requests = [];
       let confirmProfile;
+      let finishTrim;
+      let trimAccepted = false;
       const bookReads = [];
       let studyActive = Boolean(repliesWithheld);
       let bookFailure = null;
       const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
-      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine || deleteAnalysis ? [{
+      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure || deleteLine || deleteAnalysis || deleteRace ? [{
         id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"], start_at: 0,
       }] : [];
+      const siblingLine = { id: "sibling-line", name: "Sibling saved line", moves: ["e2e4", "e7e5", "f1c4"], start_at: 0 };
+      if (deleteRace) savedLines.push(siblingLine);
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
@@ -199,21 +211,24 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             });
           }
           const lineAfter = input.line_after;
-          let lines = studyActive || editCommands.length ? [] : savedLines;
+          let lines = studyActive ? [] : input.dataset === "B" && deleteRace ? [siblingLine] : trimAccepted ? (deleteRace ? [siblingLine] : []) : savedLines;
           if (appendBasis && lineAfter) {
             lines = [{ id: "public", name: "Still public example", moves: departedMoves }];
           }
           return Promise.resolve(Response.json({
             kind: "page", disclosure_basis: studyActive ? "after-study" : "before-study",
             replies_withheld: studyActive && !appendBasis && !tapeBasis,
-            books: next ? [{ revision: 7 + editCommands.length, spar_basis:"current-book", repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
+            books: next ? [{ revision: 7 + Number(trimAccepted), spar_basis:"current-book", repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
               more_lines: appendBasis && !studyActive ? { path: "public-cursor", id: "public", revision: 1 } : null }] : [],
           }));
         }
-        if (path === "/api/openings/edit" && deleteLine) {
+        if (path === "/api/openings/edit" && (deleteLine || deleteRace)) {
           editCommands.push(JSON.parse(request.body));
-          return Response.json({ kind: "route_trimmed", id: "short-line", revision: 8, requeued: 0,
-            archived: false, repertoire: { id: savedBook.id, color: savedBook.color } });
+          const response = { kind: "route_trimmed", id: "short-line", revision: 8, requeued: 0,
+            archived: false, repertoire: { id: savedBook.id, color: savedBook.color } };
+          if (deleteRace) return new Promise(resolve => { finishTrim = () => { trimAccepted = true; resolve(Response.json(response)); }; });
+          trimAccepted = true;
+          return Response.json(response);
         }
         if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
         if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
@@ -315,6 +330,62 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.match(document.body.textContent, /Moves deleted from Disclosed saved example/);
           assert.equal(journal.size, 0);
           assert.deepEqual(requests, ["/api/context", "/api/openings/browse", "/api/openings/edit", "/api/openings/browse"]);
+        } else if (deleteRace) {
+          await act(async () => click("Delete from a move onward in Disclosed saved example…"));
+          const preview = () => document.querySelector('[aria-label="Delete moves from repertoire"]');
+          await act(async () => [...preview().querySelectorAll("button")].find(item => item.textContent === "2. Nf3").click());
+          await act(async () => click("Confirm deletion"));
+          assert.equal(editCommands.length, 1);
+          const entry = JSON.parse(journal.get("tempo-line-edit:A"));
+          assert.equal(entry.expectedArchived, false);
+          if (deleteRace === "sibling") {
+            await act(async () => click("Delete from a move onward in Sibling saved line…"));
+            await act(async () => {
+              const retry = button("Saving…");
+              assert.ok(retry?.disabled, "a remounted preview cannot deliver the active command twice");
+            });
+            await act(async () => click("Disclosed saved example"));
+            assert.ok(button("2… Nc6"), "the pre-acceptance saved tape is displayed");
+          } else if (deleteRace === "remount") {
+            await act(async () => root.render(null));
+            await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} } })));
+            await act(async () => confirmProfile(Response.json({ dataset })));
+            await waitForBook(2);
+            assert.ok(button("Disclosed saved example"), "the new controller has only the pre-acceptance page");
+            await act(async () => click("Retry deletion"));
+            assert.equal(editCommands.length, 1, "the retained retry joins the in-flight exact delivery");
+          } else {
+            hidden = true;
+            await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+            assert.equal(button("Delete from a move onward in Disclosed saved example…"), undefined);
+            if (deleteRace === "profile") {
+              hidden = false;
+              await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+              await act(async () => confirmProfile(Response.json({ dataset: "B" })));
+              await waitForBook(2);
+            }
+          }
+          await act(async () => finishTrim());
+          assert.equal(journal.size, 0);
+          assert.equal(editCommands.length, 1);
+          if (deleteRace === "hide") {
+            hidden = false;
+            await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+            await act(async () => confirmProfile(Response.json({ dataset })));
+          }
+          await waitForBook(deleteRace === "remount" ? 3 : 2);
+          assert.equal(button("Disclosed saved example"), undefined);
+          assert.equal(button("2… Nc6"), undefined, "the accepted trim discards obsolete saved playback");
+          assert.equal(preview(), null);
+          if (deleteRace === "profile") {
+            assert.doesNotMatch(document.body.textContent, /Moves deleted from Disclosed saved example/);
+            assert.equal(bookReads[1].dataset, "B");
+          } else {
+            assert.match(document.body.textContent, /Moves deleted from Disclosed saved example/);
+            assert.ok(button("Sibling saved line"));
+            await act(async () => click("Delete from a move onward in Sibling saved line…"));
+            assert.ok(button("Confirm deletion").disabled, "an older preview cannot resubmit after refresh");
+          }
         } else if (deleteAnalysis) {
           await act(async () => click("Edit repertoire at this position"));
           assert.ok(button("Delete from a move onward in Disclosed saved example…"), "analysis keeps the disclosed saved-line action");

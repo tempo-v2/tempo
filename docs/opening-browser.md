@@ -114,7 +114,7 @@ for that measure. Returning to Browse removes the arrows and stops analysis read
 
 ### Delete moves from a saved line
 
-Browse exposes **Delete moves** beside each disclosed saved line in a selected
+Browse exposes **Delete from a move onward** beside each disclosed saved line in a selected
 repertoire. Select the first move to remove and review both the retained prefix
 and the deleted suffix before confirming. The selected line is the scope of
 this command. Other lines and their shared replies stay published. A prefix
@@ -131,11 +131,18 @@ and publishing the prefix. Existing route-edit limits apply: 1,024 plies,
 2,048 shared-reply support probes, 128 online writes, and the ten-second command
 deadline. Study disclosure is checked before both preparation and acceptance.
 The operation uses the existing route-edit receipt and browser journal with a
-separate command identity; a lost response can be retried using the original
-payload with zero additional effects. A stale or unavailable edit leaves the
-catalog unchanged and requests a refreshed Browse view. The browser discards
-unconfirmed deletion previews on hide or a changed profile, repertoire,
-disclosure basis or edit revision. Analysis sources never gate confirmation.
+separate command identity and the previewed archival outcome. A matching
+receipt must confirm that outcome before the journal settles. A lost response
+can be retried using the original payload with zero additional effects. A
+retry while delivery is still active shares that exact request. The journal
+publishes a dataset-scoped conclusive trim outcome to the mounted Browse
+controller independently of the original preview or route navigation. That
+controller discards obsolete saved-line reads and saved playback and refreshes
+its authorized position even if the originating view was remounted. A stale
+or unavailable edit leaves the catalog unchanged and requests a refreshed
+Browse view. The browser discards unconfirmed deletion previews on hide or a
+changed profile, repertoire, disclosure basis or edit revision. Analysis
+sources never gate confirmation.
 
 The handoff provides the chosen complete route and exact continuation start
 to the existing Openings form. In Browse, Add played line uses all entered
