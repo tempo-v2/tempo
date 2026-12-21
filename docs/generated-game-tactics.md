@@ -65,8 +65,9 @@ an accepted root. Misses appear in Games → Missed tactics with replay and a
 practice link when a matching exercise is available. Both Found and Missed
 enter the existing 90-day Study eligibility policy, with the usual holds
 and daily allowance exemption.
-Collection practice uses the same branches and remains ungraded. Publication
-preserves issued versions, receipts and Learning. Linking a retained recipe
+Collection practice uses the same branches and starts ungraded. Terminal
+Game Puzzles play retains the existing addressed Study assessment contract.
+Publication preserves issued versions, receipts and Learning. Linking a retained recipe
 preserves its typed theme and comparison without recording a new qualification
 verdict. Publication writes the addressed
 eligibility projection without waiting for a prepared order.
