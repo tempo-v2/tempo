@@ -2240,7 +2240,9 @@ mod tests {
 
         Database::migrate_games(&path)?;
         let db = Connection::open(&path)?;
-        let rebased_basis = (retained_basis.0, retained_basis.1 + 1, None, None);
+        // The first changed Due row dirties the coherent order, then migration
+        // explicitly clears its publication and staged bases.
+        let rebased_basis = (retained_basis.0, retained_basis.1 + 2, None, None);
         assert_eq!(
             (Database::version(&db)?, order_basis(&db)?),
             (SCHEMA, rebased_basis)
