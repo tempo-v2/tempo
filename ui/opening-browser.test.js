@@ -143,13 +143,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         analysis: repliesWithheld ? { moves: ["e2e4", "e7e5", "f1c4"], ply: 3, sourceLine: { id: "cached-saved-line" } } : null,
         selected: enterAtMatch || namedChoices ? null : savedBook })]]);
       const reads = [];
+      const appearanceReads = [];
       const writes = [];
       const globals = {
         window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
         requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
         getComputedStyle: () => ({ getPropertyValue: () => "" }),
         ResizeObserver: class { observe() {} disconnect() {} },
-        localStorage: { getItem: key => { reads.push(key); return null; } },
+        localStorage: { getItem: key => { appearanceReads.push(key); return null; } },
         sessionStorage: {
           getItem: key => { reads.push(key); return values.get(key) ?? null; },
           setItem: (key, value) => { writes.push(key); values.set(key, value); },
@@ -238,7 +239,10 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           }
         }
         assert.deepEqual(requests, ["/api/context"]);
-        assert.deepEqual(reads, []);
+        assert.deepEqual(reads, [], "saved board context waits for dataset confirmation");
+        assert.ok(appearanceReads.length > 0);
+        assert.deepEqual([...new Set(appearanceReads)], ["tempo-v2-analysis-arrow-limit"],
+          "only the browser-local display preference may be read before dataset confirmation");
         assert.deepEqual(writes, []);
 
         if (failedCheck) {
