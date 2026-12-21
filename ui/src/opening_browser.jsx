@@ -644,7 +644,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
               <button type="button" onClick={() => analyze(line)}>{line.name}</button>
-              {deletable(line) && <button type="button" onClick={() => requestDeletion(line)} aria-label={`Delete moves from ${line.name}`}>Delete moves…</button>}
+              {deletable(line) && <button type="button" onClick={() => requestDeletion(line)}>Delete moves from {line.name}…</button>}
               {onStudyOpening && dataset && <button type="button" aria-label={`Study line ${line.name}`}
                 onClick={() => studyOpening(line)}>Study line</button>}
             </li>)}</ul>

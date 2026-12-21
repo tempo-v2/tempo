@@ -291,7 +291,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.equal(board().getAttribute("aria-disabled"), "false", "local exploration stays available");
           assert.deepEqual(drafts, []);
         } else if (deleteLine) {
-          await act(async () => click("Delete moves…"));
+          await act(async () => click("Delete moves from Disclosed saved example…"));
           const preview = () => document.querySelector('[aria-label="Delete moves from repertoire"]');
           const choose = async () => act(async () => {
             const select = preview().querySelector("select");
@@ -304,7 +304,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.deepEqual(editCommands, []);
           await act(async () => click("Cancel"));
           assert.equal(preview(), null);
-          await act(async () => click("Delete moves…"));
+          await act(async () => click("Delete moves from Disclosed saved example…"));
           await choose();
           await act(async () => click("Confirm deletion"));
           await waitForBook(2);
