@@ -176,7 +176,16 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const [listRetry, setListRetry] = useState(0);
   const [play, setPlay] = useState(null);
   const [startState, setStartState] = useState(null);
-  const [recovering, setRecovering] = useState(true);
+  const [startRecovery, setStartRecovery] = useState(0);
+  const [recoveryIssue, setRecoveryIssue] = useState(null);
+  const startCursor = useRef(null);
+  const startFailure = useRef(null);
+  const startRecoveryRunning = useRef(false);
+  const startRecoveryRequested = useRef(false);
+  const selection = useRef(0);
+  const foregroundRequest = useRef(null);
+  const hasSelection = useRef(false);
+  const mounted = useRef(false);
   const [moveRecovery, setMoveRecovery] = useState(0);
   const [moveIssue, setMoveIssue] = useState(null);
   const moveCursor = useRef(null);
@@ -197,6 +206,22 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const visible = snapshot?.identity === viewIdentity ? snapshot : null;
   const storageKey = "tempo.game-puzzle-play." + dataset;
 
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; selection.current++; };
+  }, []);
+
+  function retrySavedStarts() {
+    if (startRecoveryRunning.current) {
+      startRecoveryRequested.current = true;
+      return;
+    }
+    startCursor.current = null;
+    startFailure.current = null;
+    setRecoveryIssue(null);
+    setStartRecovery(value => value + 1);
+  }
+
   function resetPage() {
     setNextEntry(false);
     setPages([null]);
@@ -208,6 +233,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function leave() {
+    selection.current++;
+    hasSelection.current = true;
+    foregroundRequest.current = null;
+    setStartState(null);
+    retrySavedStarts();
     try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
     setPlay(null);
     moveCursor.current = null;
@@ -231,7 +261,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     }, pages.length === 1 ? 5000 : undefined);
   }, [viewIdentity, listRetry, Boolean(play), Boolean(invalidRange)]);
 
-  async function loadPlay(id, entry, signal) {
+  async function loadPlay(id, entry, signal, generation = selection.current) {
     const addressed = { dataset, play: id };
     const read = async () => decodePuzzle(await readViewWithRetry("tactics/plays/" + id, signal), scope, addressed);
     let view = await read();
@@ -241,7 +271,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       await deliverPuzzleCommand(scope, item.command);
       view = await read();
     }
-    if (!signal?.aborted && view.puzzle === entry.puzzle) remember(view, entry);
+    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) remember(view, entry);
   }
 
   async function start(entry, prior, jump) {
@@ -251,13 +281,21 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
         practice: true, request: crypto.randomUUID() },
     };
+    const generation = ++selection.current;
+    hasSelection.current = true;
+    const superseding = foregroundRequest.current && foregroundRequest.current !== command.intent.request;
+    foregroundRequest.current = command.intent.request;
+    if (superseding) retrySavedStarts();
+    const current = () => mounted.current && selection.current === generation &&
+      (!jump || requested.current === jump);
     setStartState({ pending: true });
     try {
       const saved = await savePuzzleCommand(scope, command);
       const view = await deliverPuzzleCommand(scope, saved, accepted => {
-        if (!jump || requested.current === jump) remember(accepted, entry);
+        if (current()) remember(accepted, entry);
       });
-      if (jump && requested.current !== jump) { setStartState(null); return; }
+      if (!current()) return;
+      foregroundRequest.current = null;
       if (!view) {
         setStartState({ issue: "This puzzle changed. Choose it again from the refreshed list." });
         setListRetry(value => value + 1);
@@ -265,11 +303,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         setStartState(null);
       }
     } catch (error) {
-      if (jump && requested.current !== jump) { setStartState(null); return; }
+      if (!current()) return;
       if (error.code === "stale_dataset") onDatasetChanged();
       else setStartState({ issue: error.message, command, entry });
     } finally {
       running.current = false;
+      if (mounted.current && !current()) setStartState(null);
     }
   }
 
@@ -308,24 +347,76 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     }
   }), [dataset, moveRecovery]);
 
-  // A pending Start still uses its original exact request. The separate
-  // unrelated-Start gate remains blocked on an addressed journal contract.
+  // Recover the original request IDs in a separate, cursor-bounded lane.
+  // A receipt may restore an idle view, but has no authority over a new selection.
   useEffect(() => visibleRead(async signal => {
+    if (startRecoveryRunning.current) {
+      startRecoveryRequested.current = true;
+      return;
+    }
+    startRecoveryRunning.current = true;
+    const generation = selection.current;
     try {
-      const startPrefix = [scope, dataset, "start"];
-      const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined,
-        { first: startPrefix, last: [...startPrefix, []] });
-      signal.throwIfAborted();
-      if (pending) return await start(pending.command.entry, pending.command);
-      if (requested.current?.dataset === dataset) return;
-      const saved = JSON.parse(sessionStorage.getItem(storageKey));
-      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") await loadPlay(saved.play, saved.entry, signal);
+      const first = [scope, dataset, "start"];
+      const page = { first, last: [...first, []], after: startCursor.current };
+      const iterator = iteratePuzzleRecovery(scope, { dataset, page, signal });
+      let decision, complete;
+      for (;;) {
+        const step = await iterator.next(decision);
+        if (signal.aborted) return;
+        decision = undefined;
+        if (step.done) { complete = step.value; break; }
+        if (step.value.kind === "progress") startCursor.current = step.value.key;
+        else if (step.value.kind === "candidate") {
+          if (step.value.command.intent.request !== foregroundRequest.current) decision = "deliver";
+        } else if (step.value.kind === "failure") startFailure.current ??= step.value.error;
+        else if (step.value.kind === "deliver") {
+          try {
+            await deliverPuzzleCommand(scope, step.value.command, accepted => {
+              if (!signal.aborted && mounted.current && selection.current === generation &&
+                  !requested.current && !hasSelection.current) {
+                remember(accepted, step.value.command.entry);
+                hasSelection.current = true;
+                selection.current++;
+              }
+            });
+            decision = true;
+          } catch (error) {
+            if (error.code === "stale_dataset") throw error;
+            startFailure.current ??= error;
+            decision = false;
+          }
+        }
+      }
+      if (signal.aborted) return;
+      setRecoveryIssue(startFailure.current?.message ?? null);
+      if (!complete && !startRecoveryRequested.current) setStartRecovery(value => value + 1);
     } catch (error) {
       if (signal.aborted) return;
       if (error.code === "stale_dataset") onDatasetChanged();
-      else setStartState({ issue: error.message, recover: true });
+      else setRecoveryIssue(error.message);
     } finally {
-      if (!signal.aborted) setRecovering(false);
+      startRecoveryRunning.current = false;
+      if (startRecoveryRequested.current && mounted.current) {
+        startRecoveryRequested.current = false;
+        retrySavedStarts();
+      }
+    }
+  }), [dataset, startRecovery]);
+
+  useEffect(() => visibleRead(async signal => {
+    const generation = selection.current;
+    try {
+      if (requested.current?.dataset === dataset) return;
+      const saved = JSON.parse(sessionStorage.getItem(storageKey));
+      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
+        hasSelection.current = true;
+        await loadPlay(saved.play, saved.entry, signal, generation);
+      }
+    } catch (error) {
+      if (signal.aborted || selection.current !== generation) return;
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setRecoveryIssue(error.message);
     }
   }), [dataset]);
 
@@ -337,17 +428,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   const openedAddress = useRef(null);
   useEffect(() => {
-    if (!startAt || startAt.dataset !== dataset || recovering || running.current || startState?.command ||
-        startState?.recover || openedAddress.current === startAt) return;
-    if (play && play.entry.game === startAt.game && play.entry.ply === startAt.ply &&
-        play.entry.puzzle === startAt.puzzle && play.entry.revision === startAt.revision) {
-      openedAddress.current = startAt;
-      onJumpSettled?.(startAt);
-      return;
-    }
+    if (!startAt || startAt.dataset !== dataset || running.current || openedAddress.current === startAt) return;
     openedAddress.current = startAt;
     void start(startAt, undefined, startAt).finally(() => onJumpSettled?.(startAt));
-  }, [startAt, dataset, recovering, play, startState]);
+  }, [startAt, dataset, startState]);
 
   const rows = visible?.page?.rows ?? [];
   const motifs = snapshot?.page?.motifs ?? [];
@@ -368,7 +452,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         <GameStudyFeedback result={view.result} />
         <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
-        {(following || nextPage) && <button disabled={startState?.pending || Boolean(startState?.command)} onClick={() => {
+        {(following || nextPage) && <button disabled={running.current || startState?.pending} onClick={() => {
           if (following) void start(following);
           else {
             leave();
@@ -376,6 +460,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             setNextEntry(true);
           }
         }}>Next puzzle</button>}
+        {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
         {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
           <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
       </>} />;
@@ -430,8 +515,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     {startState?.pending && <p role="status">Opening puzzle…</p>}
     {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
-      {startState.recover && <button onClick={onDatasetChanged}>Retry recovery</button>}
     </p>}
+    {recoveryIssue && <p role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></p>}
     {moveIssue && <p role="alert">{moveIssue} <button onClick={() => {
       moveCursor.current = null;
       moveFailure.current = null;
@@ -444,7 +529,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
       <ul className="game-puzzle-list">
         {rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
-          <button className="puzzle-row" disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
+          <button className="puzzle-row" disabled={running.current || startState?.pending} onClick={() => start(entry)}>
             <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
             <span className={entry.found ? "found" : "missed"}>{entry.found ? "Found" : "Missed"}</span>
             <span>Move {Math.floor(entry.ply / 2) + 1}</span>

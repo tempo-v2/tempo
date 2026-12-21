@@ -420,12 +420,23 @@ unrelated retained Move cannot gate an explicit jump or fresh Start. A jump
 settles only its own addressed identity, so a late result cannot clear a newer
 jump. These changes do not alter the saved command or its receipt.
 
-A separate unresolved dependency remains: startup replays the first pending
-Start by request ID before it permits any explicit Start, even when the saved
-and requested puzzles differ. The existing v1 journal has no bounded
-puzzle-addressed lookup. A safe correction must preserve exact same-target
-replay, currently running old clients, and rollback recovery; until that
-boundary is corrected and verified, this release is blocked.
+An explicit practice selection creates a fresh request ID, even when the
+selected puzzle and edition match an older Start or the displayed play.
+Start issuance is ungraded. The existing terminal Game Puzzles assessment
+contract applies to its issued moves. Retrying an unresolved foreground Start
+uses the original request ID and immutable intent. The collection owns the
+selection and the journal stores exact commands under the existing v1 keys
+with no schema or receipt changes. The retained Start recovery lane is
+separate from Move recovery and foreground selection; it imports an addressed
+legacy scalar and walks the existing dataset/Start prefix with a retained
+cursor, at most eight journal candidates per turn and one delivery at a time.
+It uses the existing five-second command delivery deadline. A settled old
+request may restore an idle initial view but cannot replace a later
+selection. Failures remain journaled and can be retried independently; failed
+receipt cleanup cannot starve subsequent requests. A fresh foreground Start
+does not wait on unrelated recovery, and a late jump only settles its own
+address. The old browser journal remains readable by predecessor clients and
+rollback releases.
 
 ## Due puzzles
 

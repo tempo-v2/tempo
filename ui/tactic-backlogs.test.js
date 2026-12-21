@@ -138,6 +138,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let predecessorSettled = false;
     let holdUnrelated = true;
     let releaseUnrelated;
+    let holdSavedStart = null;
+    let releaseSavedStart;
     let holdTargetStart = false;
     let releaseTargetStart;
     const requests = [];
@@ -167,6 +169,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json([{ id: "personal-tactic", name: "Saved personal puzzle" }]);
         case "/api/tactics/game-puzzles/start":
           assert.equal(body.practice, true);
+          if (body.request === holdSavedStart) {
+            return new Promise(resolve => { releaseSavedStart = () => resolve(Response.json(
+              body.puzzle === following.puzzle ? exchangeView : gameView)); });
+          }
           if (body.puzzle === following.puzzle) {
             if (holdTargetStart) return new Promise(resolve => { releaseTargetStart = () => resolve(Response.json(exchangeView)); });
             if (lostNext) {
@@ -365,7 +371,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("View source game"));
     assert.match(document.body.textContent, /Queued for Study review/);
     await click("Next puzzle");
-    assert.ok(button("Next puzzle").disabled, "An unresolved next-puzzle start cannot be replaced");
+    assert.ok(!button("Next puzzle").disabled, "An unresolved next-puzzle start can be retried exactly or superseded by a fresh selection");
     await click("Retry");
     const successors = requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === following.puzzle);
@@ -470,6 +476,68 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       request.body.puzzle === found.puzzle), "the selected row starts while unrelated recovery is held");
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
 
+    // Start IDs from the v1 journal remain immutable and recover independently.
+    // A held, unrelated pending Start cannot block a selected exact target or
+    // replace its view after settlement.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    holdSavedStart = "00000000-0000-0000-0000-000000000001";
+    const olderStart = { kind: "start", entry: found, intent: {
+      dataset, puzzle: found.puzzle, revision: found.revision, practice: true, request: holdSavedStart,
+    } };
+    globals.indexedDB.seed(["game-puzzles", dataset, "start", holdSavedStart], olderStart);
+    requests.splice(0);
+    await renderJump(false);
+    await flush();
+    const starts = () => requests.filter(request => request.path === "/api/tactics/game-puzzles/start");
+    assert.ok(starts().some(request => JSON.stringify(request.body) === JSON.stringify(olderStart.intent)),
+      "the v1 Start is recovered using the original request");
+    assert.ok(starts().some(request => request.body.puzzle === following.puzzle),
+      "a held unrelated Start cannot gate a new selection");
+    await act(async () => { releaseSavedStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, following.puzzle,
+      "the late unrelated Start cannot replace the selection");
+    holdSavedStart = null;
+
+    // A legacy scalar for the same puzzle is also a distinct request: import
+    // and settle it by its original ID while a fresh selection starts.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    holdSavedStart = "00000000-0000-0000-0000-000000000002";
+    const scalarStart = { ...olderStart, entry: following, intent: {
+      ...olderStart.intent, puzzle: following.puzzle, revision: following.revision, request: holdSavedStart,
+    } };
+    storage.setItem("tempo.lichess.v1.game-puzzles", JSON.stringify(scalarStart));
+    requests.splice(0);
+    await renderJump(false);
+    await flush();
+    assert.ok(starts().some(request => request.body.request === holdSavedStart),
+      "the v1 scalar Start is imported and retried exactly");
+    assert.ok(starts().some(request => request.body.puzzle === following.puzzle &&
+      request.body.request !== holdSavedStart), "a same-target legacy Start cannot consume a new selection");
+    await act(async () => { releaseSavedStart(); await new Promise(resolve => setImmediate(resolve)); });
+    assert.equal(storage.getItem("tempo.lichess.v1.game-puzzles"), null);
+    holdSavedStart = null;
+
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    for (let index = 1; index <= 9; index++) {
+      const request = "00000000-0000-0000-0000-" + String(index).padStart(12, "0");
+      const command = { ...olderStart, intent: { ...olderStart.intent, request } };
+      const key = ["game-puzzles", dataset, "start", request];
+      globals.indexedDB.seed(key, command);
+      if (index < 9) globals.indexedDB.failDelete(key);
+    }
+    requests.splice(0);
+    await renderJump(false);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
+    assert.deepEqual(starts().filter(request => request.body.puzzle === found.puzzle).map(request => request.body.request),
+      Array.from({ length: 9 }, (_, index) => "00000000-0000-0000-0000-" + String(index + 1).padStart(12, "0")),
+      "failed Start cleanup retains the cursor and does not starve later requests");
+
     // Settling one jump must never erase or replace a later addressed jump.
     await act(async () => root.render(null));
     storage.removeItem("tempo.game-puzzle-play." + dataset);
@@ -496,6 +564,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await flush();
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === found.puzzle), "an older Start receipt cannot clear the newer jump");
+    const previousStart = starts().find(request => request.body.puzzle === found.puzzle);
+    await act(async () => changeJump({ ...nextJump }));
+    await flush();
+    const latestStart = starts().filter(request => request.body.puzzle === found.puzzle).at(-1);
+    assert.notEqual(latestStart.body.request, previousStart.body.request,
+      "a fresh selection of the same displayed puzzle creates a new practice request");
 
   } finally {
     await act(async () => { root.unmount(); });
