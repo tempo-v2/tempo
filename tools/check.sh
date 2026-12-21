@@ -30,6 +30,11 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary learning::tests::high_retention_uses_one_day_floor_and_shorter_intervals
+    check_boundary learning_store::tests::settings_change_reschedules_both_sources_and_real_next_uses_new_due_basis
+    check_boundary learning_store::tests::schema_107_reschedules_existing_memory_without_changing_last_review
+    check_boundary learning_store::tests::settings_reschedule_more_than_ten_thousand_cards_and_rollback_on_timeout
+    check_boundary preview_tests::learning_settings_route_fences_stale_dataset_and_revision
     check_boundary db::tests::spar_schema_104_preserves_retained_learning_receipts_and_games
     check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
     check_boundary spar::tests::repertoire_prefix_save_rechecks_current_disclosure_and_membership
@@ -88,6 +93,10 @@ case "${1:-develop}" in
     check_boundary opening_replacement::tests::conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary capture_recall::tests::captured_confirmation_requires_three_other_cards_and_preserves_prior_learning
+    check_boundary capture_recall::tests::migration_restores_retained_waiting_capture_reservation
+    check_boundary capture_recall::tests::migration_rejects_stale_pending_despite_matching_issued_confirmation
+    check_boundary capture_recall::tests::migration_rejects_stale_issued_despite_matching_pending_confirmation
+    check_boundary capture_recall::tests::migration_preserves_matching_mixed_confirmation_reservations
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
     check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix
@@ -225,6 +234,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::schema_69_game_puzzle_recency_filters_study_and_the_game_backlog
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
+    check_boundary queue_store::tests::captured_recall_selection_bounds_withdrawn_held_and_waiting_backlogs
     check_boundary queue_store::tests::restart_refresh_changes_only_the_order_and_preserves_issued_work
     check_boundary preview_tests::startup_refresh_preserves_active_study_and_answer_replay
     check_boundary db::interactive::opening_authoring::tests::catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work
@@ -487,7 +497,7 @@ case "${1:-develop}" in
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
     check_boundary uploads::tests::matching_upload_resumes_committed_prefix_after_interruption
     check_boundary uploads::tests::maximum_upload_resumes_while_foreground_answer_commits
-    check_boundary db::tests::schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games
+    check_boundary db::tests::schema_86_adds_priority_gaps_and_rebases_study_without_reconverting_games
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
     check_boundary game_payload_migration::tests::stopped_migration_preserves_each_payload_role_and_existing_receipt
@@ -566,6 +576,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::guarded_add_new_publishes_opening_and_tactic_allowances_without_study_state
     check_boundary daily_store::tests::guarded_add_new_publishes_one_slot_for_the_addressed_focus
     check_boundary daily_store::tests::extra_opening_priority_saves_completion_evidence_before_next
+    check_boundary daily_store::tests::due_and_order_guards_use_published_capture_waiting
     check_boundary daily_store::tests::guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry
     check_boundary preview_tests::study_addition_receipts_stay_with_the_original_dataset
     check_boundary preview_tests::opening_focus_reads_require_the_observed_dataset

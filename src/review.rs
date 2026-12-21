@@ -39,7 +39,7 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         Rating::Again
     };
     let now = Utc::now().timestamp();
-    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
+    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now)?;
     finish_attempt(&tx, input.attempt, now)?;
     completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
@@ -128,11 +128,6 @@ pub(crate) fn move_full_line_at(
                 let attempt = issued.review.ok_or(Conflict::Attempt)?;
                 (full_line_store::reviewed_card(&tx, attempt)?, attempt)
             };
-            let first_due = if first && matches!(rating, Rating::Good) {
-                Some(learning::first_pack_due(now, learning::draw_pack_days())?)
-            } else {
-                None
-            };
             let study = matches!(surface, FullLineSurface::Study);
             // Complete the issued board and its receipt even when a card has
             // since been withdrawn or rebound to a different publication.
@@ -140,7 +135,7 @@ pub(crate) fn move_full_line_at(
                 && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
             {
                 (outcome.repeat, outcome.due_day) =
-                    record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+                    record_rating(&tx, &card, attempt, None, rating, now)?;
             }
             if study {
                 completed_card(&tx, &card)?;
@@ -191,9 +186,9 @@ fn settle_game_puzzle(
         return Ok(());
     }
     if first_grade {
-        let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
+        let (day, _) = save_rating(tx, &card, rating, now)?;
         queue_store::cancel_capture_introduction(tx, &card)?;
-        outcome.due_day = Some(learning::day_at(due_at)?);
+        outcome.due_day = day;
     }
     outcome.game_study = Some(if missed {
         let miss = queue_store::GamePuzzleMiss::for_play(play)?;
@@ -216,7 +211,6 @@ pub fn record_rating(
     _previous: Option<&str>,
     rating: Rating,
     now: i64,
-    first_due: Option<(i64, String)>,
 ) -> Result<(RepeatDisposition, Option<String>)> {
     if crate::capture_recall::needs_confirmation(db, card)? {
         if crate::capture_recall::defer_rating(db, card, rating, opening_retry::completion_basis(db)?,
@@ -226,7 +220,7 @@ pub fn record_rating(
         }
         queue_store::complete_capture_recall(db, card)?;
     }
-    let (repeat, day) = apply_rating(db, card, attempt, None, rating, now, first_due, None)?;
+    let (repeat, day) = apply_rating(db, card, attempt, None, rating, now, None)?;
     Ok((repeat_view(repeat), day))
 }
 
@@ -253,7 +247,6 @@ pub fn external_again(
         None,
         Rating::Again,
         now,
-        None,
         Some(write_budget),
     )?
     .0)
@@ -267,10 +260,9 @@ fn apply_rating(
     opening_work: Option<i64>,
     rating: Rating,
     now: i64,
-    first_due: Option<(i64, String)>,
     _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
-    let (day, _) = save_rating(db, card, rating, now, first_due)?;
+    let (day, _) = save_rating(db, card, rating, now)?;
     let repeat = if matches!(rating, Rating::Again) {
         match opening_work {
             Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
@@ -285,7 +277,7 @@ fn apply_rating(
 /// The automatic miss owns a prepared urgent obligation. Save the same
 /// Learning transition without scheduling a second, normally spaced repeat.
 pub(crate) fn game_opening_again(db: &Connection, card: &str, now: i64) -> Result<()> {
-    save_rating(db, card, Rating::Again, now, None)?;
+    save_rating(db, card, Rating::Again, now)?;
     Ok(())
 }
 
@@ -294,19 +286,11 @@ fn save_rating(
     card: &str,
     rating: Rating,
     now: i64,
-    first_due: Option<(i64, String)>,
 ) -> Result<(Option<String>, i64)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
-    anyhow::ensure!(
-        first_due.is_none() || first_review,
-        "First review already exists"
-    );
-    let mut schedule = learning::schedule(rating, prior, now)?;
-    let day = first_due.map(|(due, day)| {
-        schedule.due_at = due;
-        day
-    });
+    let schedule = learning::schedule(rating, prior, now, crate::learning_store::retention(db)?)?;
+    let day = Some(learning::day_at(schedule.due_at)?);
     let due_at = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
     if first_review {
@@ -339,7 +323,7 @@ fn opening_assessment(
         completed_card(db, &assessment.card)?;
     }
     let repeat = if let (Rating::Again, Some(route)) = (assessment.rating, &assessment.route) {
-        save_rating(db, &assessment.card, assessment.rating, now, None)?;
+        save_rating(db, &assessment.card, assessment.rating, now)?;
         opening_retry::record(
             db, route, &assessment.card, &assessment.version, assessment.epoch,
             assessment.attempt, assessment.checkpoint, opening_retry::completion_basis(db)?,
@@ -348,7 +332,7 @@ fn opening_assessment(
         RepeatDisposition::Deferred
     } else {
         let (repeat, _) = apply_rating(
-            db, &assessment.card, assessment.attempt, assessment.work, assessment.rating, now, None, None,
+            db, &assessment.card, assessment.attempt, assessment.work, assessment.rating, now, None,
         )?;
         repeat_view(repeat)
     };
@@ -810,10 +794,20 @@ mod tests {
             use AuthAction::*;
             use Authorization::{Allow, Deny};
 
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(context) {
+                return if allowed { Allow } else { Deny };
+            }
             // Schema maintenance is part of the addressed write capability.
             // Permit only the trigger relations and columns used by issuance.
             if let Some(trigger) = context.accessor.filter(|name| *name != "study_order_entry") {
                 let allowed = match trigger {
+                    "capture_recall_waiting" => matches!(
+                        context.action,
+                        Select
+                            | Function { function_name: "count" }
+                            | Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }
+                            | Read { table_name: "study_recent_completion", column_name: "card" | "completed" }
+                    ),
                     "queue_issued_release" | "queue_issued_reserve" | "queue_pending_release" => {
                         match context.action {
                             Read {
@@ -939,6 +933,7 @@ mod tests {
                             | "mix_balance"
                     ),
                     "daily_clock" => column_name == "due_generation",
+                    "capture_recall_waiting" => column_name == "card_id" && context.accessor.is_none(),
                     "prepared_queue" => matches!(
                         column_name,
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
@@ -997,6 +992,9 @@ mod tests {
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
             "SELECT max(after_completion) FROM main.opening_route_miss",
+            "SELECT max(after_completion) FROM main.capture_recall",
+            "SELECT max(completed) FROM main.study_recent_completion",
+            "SELECT card_id FROM main.capture_recall_waiting LIMIT 1",
         ] {
             db.execute_batch(&format!(
                 "CREATE TEMP VIEW study_order_entry AS
@@ -2403,10 +2401,13 @@ mod tests {
         }
         save(12, 9, Some(&root))?;
 
+        // These learned replies are contextual recall, with real future
+        // schedules under either the predecessor or current retention target.
+        let due = crate::learning::due_at(5.0, now, crate::learning_store::retention(db)?)?;
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards
              WHERE json_extract(answers,'$[0]') IN ('e7e5','b8c6','f8c5')",
-            (now - 86400, now + 86400),
+            (now, due),
         )?;
         db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
         while !queue_store::seed_batch(db)? {}
@@ -2654,9 +2655,14 @@ mod tests {
                  VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
                 [&valid_fen],
             )?;
+            // Both targets must remain genuinely due under the predecessor
+            // schedule and the migrated 97% policy, independently of witness hydration.
+            let last = now - 7 * 86_400;
+            let due = crate::learning::due_at(5.0, last, crate::learning_store::retention(&db)?)?;
+            assert!(due < now);
             db.execute(
-                "INSERT INTO learning SELECT id,5,3,?1,?1 FROM active_cards",
-                [now - 86400],
+                "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards",
+                (last, due),
             )?;
             db.execute("UPDATE queue_state SET last_kind='tactic' WHERE singleton=1", [])?;
             test_day(&mut db)?;
@@ -2691,7 +2697,9 @@ mod tests {
                 next_at(&mut db, Next { after: None, dataset: None }, now),
                 Err(error) if error.is::<Preparing>(),
             ));
-            daily_store::order::prepare_test(&mut db, now)?;
+            // The migration dirties due membership as well as order. Let the
+            // ordinary worker rebuild both before checking witness isolation.
+            daily_store::prepare_test_day(&mut db, now)?;
             let tactic = next_at(&mut db, Next { after: None, dataset: None }, now)?.unwrap();
             assert_eq!(tactic.kind, "tactic");
             answer(
@@ -2834,7 +2842,8 @@ mod tests {
                     old_order.0,
                     old_order.1,
                     None,
-                    old_order.3 + 1,
+                    // The old witness fence and the schema-108 schedule fence each advance revision.
+                    old_order.3 + 2,
                     old_order.4,
                     old_order.5,
                     old_order.6,
@@ -3248,6 +3257,7 @@ mod tests {
             )?)
         };
         let retained_order = old_order(&db)?;
+        let accepted_memory = db::learning_snapshot(&db, &card)?.expect("accepted Learning");
         assert_eq!(retained_order.1, Some(retained_order.3));
         assert_eq!(retained_order.2, Some(retained_order.3));
         db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
@@ -3256,13 +3266,16 @@ mod tests {
         let mut db = db::Database::init(&path)?;
         assert_eq!(
             old_order(&db)?,
-            (retained_order.0, None, None, retained_order.3 + 1)
+            // Historical grouping fence plus schema-108 retention schedule fence.
+            (retained_order.0, None, None, retained_order.3 + 2)
         );
         assert!(
             daily_store::order::head(&db, &day)
                 .unwrap_err()
                 .is::<daily_store::Preparing>()
         );
+        assert_eq!(db::learning_snapshot(&db, &card)?,
+            Some(accepted_memory.with_retention(crate::learning_store::retention(&db)?)?));
         let before = db.total_changes();
         assert_eq!(
             opening_command_at(&mut db, serde_json::from_value(answer)?, now)?,
@@ -3348,13 +3361,31 @@ mod tests {
             )?, 1);
         }
         let now = Utc::now().timestamp();
-        db.execute(
-            "INSERT INTO learning SELECT id,5,3,?1,
-            CASE WHEN id=?5 OR json_extract(answers,'$[0]')='f3g5' THEN ?2 ELSE ?3 END
-            FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
-              AND (NOT ?4 OR json_extract(answers,'$[0]')<>'d2d4')",
-            (now - 172800, now - 86400, now + 86400, chain, &c3),
-        )?;
+        // The retained schema-73 fixture needs genuine due and future FSRS
+        // memory because the migration recalculates due dates from last_at.
+        // Preserve the other fixtures' exact staged membership arrangement.
+        if fixture == ItalianFixture::Schema73 {
+            let old_target = crate::learning_store::retention(&db)?;
+            let due_last = now - 7 * 86_400;
+            let due = crate::learning::due_at(5.0, due_last, old_target)?;
+            let future = crate::learning::due_at(5.0, now, old_target)?;
+            db.execute(
+                "INSERT INTO learning SELECT id,5,3,
+                CASE WHEN id=?6 OR json_extract(answers,'$[0]')='f3g5' THEN ?1 ELSE ?2 END,
+                CASE WHEN id=?6 OR json_extract(answers,'$[0]')='f3g5' THEN ?3 ELSE ?4 END
+                FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
+                  AND (NOT ?5 OR json_extract(answers,'$[0]')<>'d2d4')",
+                (due_last, now, due, future, chain, &c3),
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO learning SELECT id,5,3,?1,
+                CASE WHEN id=?5 OR json_extract(answers,'$[0]')='f3g5' THEN ?2 ELSE ?3 END
+                FROM active_cards WHERE json_extract(answers,'$[0]')<>'b2b4'
+                  AND (NOT ?4 OR json_extract(answers,'$[0]')<>'d2d4')",
+                (now - 172800, now - 86400, now + 86400, chain, &c3),
+            )?;
+        }
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
         if fixture == ItalianFixture::PendingTail {

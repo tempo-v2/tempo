@@ -395,6 +395,9 @@ mod tests {
     fn catalog_restore_guard(context: AuthContext<'_>) -> Authorization {
         use AuthAction::{Delete, Function, Insert, Read, Select, Transaction, Update};
 
+        if let Some(allowed) = crate::capture_recall::candidate_projection_access(context) {
+            return if allowed { Authorization::Allow } else { Authorization::Deny };
+        }
         let permitted = match context.accessor {
             None => match context.action {
                 Select
@@ -549,6 +552,24 @@ mod tests {
                         table_name: "opening_line_revision",
                         column_name: "repertoire" | "revision",
                     }
+            ),
+            Some("capture_recall_outstanding") => matches!(
+                context.action,
+                Select | Read { table_name: "capture_recall", column_name: "card_id" }
+            ),
+            Some("queue_work_invalidate") if matches!(
+                context.action,
+                Read { table_name: "capture_recall_outstanding", column_name: "card_id" }
+            ) => true,
+            Some("queue_pending_reserve") => matches!(
+                context.action,
+                Read { table_name: "queue_pending" | "prepared_queue", column_name: "card_id" }
+                    | Update { table_name: "prepared_queue", column_name: "reserved" }
+            ),
+            Some("study_order_pending_insert") => matches!(
+                context.action,
+                Read { table_name: "study_order_state", column_name: "singleton" | "revision" | "basis" | "captured_revision" }
+                    | Update { table_name: "study_order_state", column_name: "revision" }
             ),
             Some(trigger) => {
                 let tables: &[&str] = match trigger {
@@ -744,6 +765,24 @@ mod tests {
             [&card],
         )?;
         assert!(!queue_store::can_repeat(&db, &card)?);
+        let capture = "unrelated-confirmation";
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),1)",
+            (capture, chess::fen(&chess::position("")?)),
+        )?;
+        crate::capture_recall::restart(&db, capture, 42)?;
+        db.execute("UPDATE cards SET retired=1 WHERE id=?1", [capture])?;
+        db.execute("UPDATE cards SET retired=0 WHERE id=?1", [capture])?;
+        let capture_work = |db: &Connection| -> Result<(i64, i64, Option<i64>)> {
+            Ok(db.query_row(
+                "SELECT availability,accepted_at,obligation FROM queue_pending WHERE card_id=?1",
+                [capture],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        let retained_capture_work = capture_work(&db)?;
+        assert!(crate::capture_recall::waiting(&db, capture)?);
         input.name = "Restored title".into();
         let plan = catalog::prepare_opening(&input)?;
         db.execute(
@@ -755,6 +794,30 @@ mod tests {
              FROM cards c CROSS JOIN old_generation WHERE c.id=?1",
             [&card],
         )?;
+
+        // Reintroduce the predecessor's direct Learning-table dependency
+        // through the actual SQLite Queue trigger, then run the addressed
+        // Catalog restore under the unchanged ownership guard.
+        let trigger: String = db.query_row(
+            "SELECT sql FROM sqlite_schema WHERE name='queue_work_invalidate'",
+            [], |row| row.get(0),
+        )?;
+        let legacy = trigger.replace("capture_recall_outstanding", "capture_recall");
+        assert_ne!(legacy, trigger);
+        db.execute_batch(&format!("DROP TRIGGER queue_work_invalidate; {legacy};"))?;
+        {
+            let mut restricted = Database::open(&path)?;
+            restricted.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+            restricted.authorizer(Some(catalog_restore_guard));
+            let tx = restricted.transaction_with_behavior(Immediate)?;
+            let old_restore = catalog::prepare_opening_write(
+                &tx, &plan, Some(&repertoire), Some(ONLINE_WRITE_LIMIT), &plan.cards, true,
+            ).and_then(|write| write.publish_reply(&tx, &write.replies[0]));
+            let error = old_restore.expect_err("private recall dependency must fail Catalog restore");
+            assert!(error.to_string().contains("capture_recall.card_id"), "{error:#}");
+            tx.rollback()?;
+        }
+        db.execute_batch(&format!("DROP TRIGGER queue_work_invalidate; {trigger};"))?;
 
         // Isolate explicit SQL from SQLite's implicit parent-key checks.
         // The real Save below uses its own foreign-key-enabled connection.
@@ -773,6 +836,14 @@ mod tests {
             )
             .is_err(),
             "A direct Queue projection write must be denied"
+        );
+        assert!(
+            tx.prepare("SELECT card_id FROM capture_recall").is_err(),
+            "Catalog must not read Learning's private confirmation storage"
+        );
+        assert!(
+            tx.prepare("SELECT card_id FROM capture_recall_outstanding").is_err(),
+            "Catalog must not query confirmation identities directly"
         );
         let write = catalog::prepare_opening_write(
             &tx,
@@ -844,6 +915,8 @@ mod tests {
         assert!(!db::has_opening_miss(&read, &card)?);
         assert!(!queue_store::has_opening_work(&read, &card)?);
         assert_eq!(db::learning_snapshot(&read, &card)?, learning);
+        assert!(crate::capture_recall::waiting(&read, capture)?);
+        assert_eq!(capture_work(&read)?, retained_capture_work);
         Ok(())
     }
 }

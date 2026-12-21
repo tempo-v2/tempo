@@ -154,6 +154,7 @@ function InstallationSettings() {
   }), [readAttempt]);
   const [readError, setReadError] = useState("");
   return <>
+    <LearningSettings />
     <DailyQueueSettings />
     <BookMissSettings />
     <section aria-labelledby="game-account-settings">
@@ -323,6 +324,68 @@ function parseDailyTarget(value) {
   if (value === "" || /[^0-9]/.test(value)) return null;
   const target = Number(value);
   return Number.isSafeInteger(target) ? target : null;
+}
+
+function LearningSettings() {
+  const { notify } = useNotifications();
+  const [settings, setSettings] = useState(null);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [attempt, reload] = useState(0);
+  const dirty = useRef(false);
+  const version = useRef(0);
+  useEffect(() => visibleRead(async signal => {
+    const observed = version.current;
+    try {
+      const value = await readViewWithRetry("settings/learning", signal);
+      if (signal.aborted) return;
+      if (!value?.dataset || !Number.isSafeInteger(value.revision) || !Number.isInteger(value.retention_percent)) {
+        throw new Error("Invalid retention setting response.");
+      }
+      if (dirty.current || observed !== version.current) return;
+      setSettings(value);
+      setDraft(String(value.retention_percent));
+      setError("");
+    } catch (failure) {
+      if (!signal.aborted) setError(failure.message);
+    }
+  }), [attempt]);
+  async function save(event) {
+    event.preventDefault();
+    const percent = Number(draft);
+    if (!Number.isInteger(percent) || percent < 70 || percent > 99) {
+      setError("Enter a whole percentage from 70 to 99.");
+      return;
+    }
+    version.current++;
+    setSaving(true);
+    setError("");
+    try {
+      const saved = await commandAttempt("settings/learning", {...settings, retention_percent: percent});
+      if (saved?.dataset !== settings.dataset || saved.retention_percent !== percent || !Number.isSafeInteger(saved.revision)) {
+        throw new Error("Save outcome unknown. Reload the setting before saving again.");
+      }
+      version.current++;
+      dirty.current = false;
+      setSettings(saved);
+      setDraft(String(saved.retention_percent));
+      notify("Retention saved; existing reviews rescheduled.");
+    } catch (failure) { setError(failure.message); }
+    finally { setSaving(false); }
+  }
+  return <section aria-labelledby="learning-settings">
+    <h2 id="learning-settings">Review scheduling</h2>
+    {settings && <form onSubmit={save}>
+      <label>Target retention (%)
+        <input type="number" min="70" max="99" step="1" required value={draft} disabled={saving}
+          onInput={event => { dirty.current = true; setDraft(event.target.value); }} />
+      </label>
+      <small>Applies to openings and tactics. Saving recalculates existing review dates without resetting progress.</small>
+      <button className="primary" disabled={saving || Number(draft) === settings.retention_percent}>Save retention</button>
+    </form>}
+    {error && <p role="alert">{error} <button onClick={() => { dirty.current = false; version.current++; setDraft(""); reload(n => n + 1); }}>Reload setting</button></p>}
+  </section>;
 }
 
 function DailyQueueSettings() {

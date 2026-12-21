@@ -34,6 +34,7 @@ mod job_store;
 mod jobs;
 mod json_view;
 mod learning;
+mod learning_store;
 mod lichess_catalog;
 mod lichess_play;
 mod maia_model;
@@ -146,6 +147,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let Some(rejection) = self.0.downcast_ref::<axum::extract::rejection::JsonRejection>() {
             return (rejection.status(), rejection.body_text()).into_response();
+        }
+        if let Some(conflict) = self.0.downcast_ref::<learning_store::SettingsConflict>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":conflict.code(), "error":conflict.to_string()
+            }))).into_response();
         }
         if let Some(conflict) = self.0.downcast_ref::<queue_store::SettingsConflict>() {
             return (StatusCode::CONFLICT, Json(json!({
@@ -1338,6 +1344,15 @@ async fn new_opening_settings(State(api): State<application::NewOpeningSettings>
     api.new_opening_settings().await
 }
 
+async fn learning_settings(State(api): State<application::LearningSettings>) -> ViewResult {
+    api.read().await
+}
+async fn save_learning_settings(
+    State(api): State<application::SaveLearningSettings>,
+    Json(input): Json<learning_store::Settings>,
+) -> ApiResult {
+    api.save(input).await
+}
 async fn game_sync_settings(State(api): State<application::GameSyncSettings>) -> ViewResult {
     api.game_sync_settings().await
 }
@@ -2671,6 +2686,7 @@ fn browser_routes(app: &App) -> Router<App> {
             "/api/settings/game-sync",
             get(game_sync_settings).post(save_game_sync_settings),
         )
+        .route("/api/settings/learning", get(learning_settings).post(save_learning_settings).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/api/settings/new-openings",
             get(new_opening_settings).post(save_new_opening_settings),
@@ -2890,6 +2906,55 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn learning_settings_route_fences_stale_dataset_and_revision() -> Result<()> {
+        use axum::body::{Body, to_bytes};
+        async fn call<S>(mut routes: S, request: Request) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let response = routes.call(request).await?;
+            let status = response.status();
+            let value = serde_json::from_slice(&to_bytes(response.into_body(),4096).await?)?;
+            Ok((status,value))
+        }
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("settings.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let writer = writer::Writer::start(db,None)?;
+        let routes = router(root.path(),0,Arc::new(Runtime::new(database,writer,None)));
+        let send = |input: Option<Value>| {
+            let routes = routes.clone();
+            async move {
+                let mut request = Request::builder().uri("/api/settings/learning").header("host","127.0.0.1:0");
+                let body = match input {
+                    Some(input) => {
+                        request = request.method("POST").header("content-type","application/json");
+                        Body::from(input.to_string())
+                    }
+                    None => Body::empty()
+                };
+                call(routes,request.body(body)?).await
+            }
+        };
+        assert_eq!(send(None).await?, (StatusCode::OK,json!({"dataset":dataset,"revision":0,"retention_percent":97})));
+        let command = json!({"dataset":dataset,"revision":0,"retention_percent":99});
+        let expected = (StatusCode::OK,json!({"dataset":dataset,"revision":1,"retention_percent":99}));
+        assert_eq!(send(Some(command.clone())).await?,expected);
+        assert_eq!(send(Some(command)).await?,expected);
+        for (input,code) in [
+            (json!({"dataset":dataset,"revision":0,"retention_percent":95}),"learning_settings_conflict"),
+            (json!({"dataset":"other","revision":1,"retention_percent":99}),"learning_settings_dataset_changed"),
+        ] {
+            let (status,body) = send(Some(input)).await?;
+            assert_eq!(status,StatusCode::CONFLICT);
+            assert_eq!(body["code"],code);
+        }
+        assert_eq!(send(None).await?,expected);
+        Ok(())
+    }
 
     #[test]
     fn explorer_setup_requires_the_registered_database_file() -> Result<()> {
@@ -3154,7 +3219,8 @@ mod preview_tests {
         queue_store::invalidate_saved_order(&db)?;
         daily_store::order::prepare_test(&mut db, now)?;
 
-        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
         let server = tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
@@ -3176,6 +3242,20 @@ mod preview_tests {
                     .json(&intent).send().await?.error_for_status()?.json().await?;
                 assert_eq!(answer["rating"], "Good");
                 after = json!(attempt);
+                if expected == "captured" {
+                    // The first capture answer commits a waiting confirmation and
+                    // dirties the order. This routed fixture has no background
+                    // preparation thread, so exercise the owner preparation turn.
+                    let preparing = client.post(format!("{base}/next"))
+                        .json(&json!({"after":after,"dataset":dataset})).send().await?;
+                    assert_eq!(preparing.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(preparing.json::<Value>().await?["code"], "study_preparing");
+                    writer.foreground(move |db| {
+                        assert!(crate::capture_recall::waiting(db, "captured")?);
+                        assert!(crate::db::prior_review(db, "captured")?.is_none());
+                        daily_store::order::prepare_test(db, now)
+                    }).await?;
+                }
             }
             Ok::<_, anyhow::Error>(())
         }.await;

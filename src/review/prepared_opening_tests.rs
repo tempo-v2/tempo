@@ -74,11 +74,19 @@ impl Italian {
             [chess::fen(&chess::position("")?)],
         )?;
         let now = Utc::now().timestamp();
+        // Use coherent memory for both due and contextual replies, so the
+        // retained migration can recalculate dates without changing the
+        // fixture's intended membership.
+        let retention = crate::learning_store::retention(&db)?;
+        let overdue_last = now - 7 * 86_400;
+        let due = crate::learning::due_at(5.0, overdue_last, retention)?;
+        let future = crate::learning::due_at(5.0, now, retention)?;
         db.execute(
-            "INSERT INTO learning
-             SELECT id,5,3,?1,CASE WHEN id IN (?3,?4,?5,'tactic') THEN ?1 ELSE ?2 END
-             FROM active_cards WHERE id<>?5 OR ?6",
-            (now - 86_400, now + 86_400, &c3, &ng5, &b4, b4_review),
+            "INSERT INTO learning SELECT id,5,3,
+             CASE WHEN id IN (?5,?6,?7,'tactic') THEN ?1 ELSE ?2 END,
+             CASE WHEN id IN (?5,?6,?7,'tactic') THEN ?3 ELSE ?4 END
+             FROM active_cards WHERE id<>?7 OR ?8",
+            (overdue_last, now, due, future, &c3, &ng5, &b4, b4_review),
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
@@ -362,9 +370,11 @@ fn compatible_queue_refill_keeps_issued_pass_successor() -> Result<()> {
 #[test]
 fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<()> {
     let mut fixture = Italian::new(false, false)?;
+    let future = crate::learning::due_at(5.0, fixture.now,
+        crate::learning_store::retention(&fixture.db)?)?;
     fixture.db.execute(
-        "UPDATE learning SET due_at=?1 WHERE card_id IN ('tactic',?2)",
-        (fixture.now + 86_400, &fixture.ng5),
+        "UPDATE learning SET last_at=?1,due_at=?2 WHERE card_id IN ('tactic',?3)",
+        (fixture.now, future, &fixture.ng5),
     )?;
     daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
     assert_eq!(fixture.order()?, [fixture.c3.as_str(), fixture.b4.as_str()]);

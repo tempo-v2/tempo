@@ -406,3 +406,47 @@ test("analysis arrow limit saves locally and survives reopening Settings", async
     }
   }
 });
+
+test("mounted retention Setting saves a single global percent and fences a stale client", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main id='a'></main><main id='b'></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  let saved = { dataset: "test", revision: 0, retention_percent: 97 };
+  const commands = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (path !== "/api/settings/learning") return Response.json({});
+    if (options.method !== "POST") return Response.json(saved);
+    const input = JSON.parse(options.body);
+    commands.push(input);
+    if (input.revision !== saved.revision) return Response.json({ code: "learning_settings_conflict", error: "Retention setting changed; reload before saving." }, { status: 409 });
+    saved = { ...input, revision: saved.revision + 1 };
+    return Response.json(saved);
+  });
+  const roots = ["a","b"].map(id => createRoot(document.getElementById(id)));
+  const section = id => document.querySelector("#" + id + " [aria-labelledby='learning-settings']");
+  const enter = (id, value) => act(async () => {
+    const input = section(id).querySelector("input");
+    input.value = value;
+    input.dispatchEvent(new window.Event("input", { bubbles:true }));
+  });
+  const submit = id => act(async () => section(id).querySelector("form").dispatchEvent(new window.Event("submit", { bubbles:true, cancelable:true })));
+  try {
+    await act(async () => roots.forEach(root => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance:createAppearance(), sounds:{subscribe:()=>()=>{},getEnabled:()=>false},
+      pieceGlide:{duration:100},openingPlayback:{delay:250},
+    }))))) ;
+    assert.equal(section("a").querySelector("input").value,"97");
+    await enter("a","99");
+    await enter("b","95");
+    await submit("a");
+    assert.deepEqual(saved,{dataset:"test",revision:1,retention_percent:99});
+    await submit("b");
+    assert.equal(saved.retention_percent,99);
+    assert.equal(commands[1].revision,0);
+    assert.match(section("b").querySelector("[role=alert]").textContent,/changed/);
+    assert.equal(section("b").querySelector("input").value,"95");
+  } finally {
+    await act(async () => roots.forEach(root => root.unmount()));
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT; delete globalThis.window; delete globalThis.document;
+  }
+});

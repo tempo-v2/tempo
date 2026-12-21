@@ -1193,6 +1193,22 @@ mod tests {
             played: "d6c6".into(), covered: false, proof: two_proof,
         })?;
         tx.commit()?;
+        // Keep one real, unrelated waiting capture reservation throughout the
+        // mounted game practice and ordinary Study operations.
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+            VALUES('unrelated-capture','tactic','Captured puzzle','white',?1,'capture-control',?2,1)",
+            (MATE_FEN, json!([accepted]).to_string()))?;
+        crate::capture_recall::restart(&db, "unrelated-capture", 0)?;
+        crate::queue_store::enqueue_capture_recall(&db, "unrelated-capture", 0)?;
+        // The Store trigger bodies are prepared even for game card addresses.
+        // Their actual addressed projection writes must be zero throughout
+        // this mounted practice, settlement, replay and Study continuation.
+        db.execute_batch("CREATE TRIGGER forbid_capture_candidate_insert BEFORE INSERT ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Game practice changed a captured confirmation'); END;
+            CREATE TRIGGER forbid_capture_candidate_update BEFORE UPDATE ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Game practice changed a captured confirmation'); END;
+            CREATE TRIGGER forbid_capture_candidate_delete BEFORE DELETE ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Game practice changed a captured confirmation'); END;")?;
 
         // SQLite authorizes the nullable review FK at prepare time. Prove the
         // actual practice insert jumps over that read with a NULL review.
@@ -1230,10 +1246,25 @@ mod tests {
         drop(explain);
 
         let settling = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let study_accepting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let phase = settling.clone();
+        let study_phase = study_accepting.clone();
         let deny = move |ctx: AuthContext<'_>| {
             let terminal = phase.load(std::sync::atomic::Ordering::Relaxed);
+            // Only the later real Study acceptance may advance the bounded
+            // completion facts used by the unrelated waiting confirmation.
+            if study_phase.load(std::sync::atomic::Ordering::Relaxed) && matches!(ctx.action,
+                AuthAction::Update { table_name: "study_completion_clock", column_name: "value" }
+                | AuthAction::Insert { table_name: "study_recent_completion" }
+                | AuthAction::Update { table_name: "study_recent_completion", column_name: "completed" }) {
+                return Authorization::Allow;
+            }
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(ctx) {
+                return if terminal && allowed { Authorization::Allow } else { Authorization::Deny };
+            }
             match ctx.action {
+                AuthAction::Read { table_name: "capture_recall_candidates" | "capture_recall_candidate_input", .. } =>
+                    Authorization::Deny,
                 AuthAction::Read { table_name: "attempts", column_name: "id" } => Authorization::Allow,
                 AuthAction::Read { table_name: "games" | "jobs" | "game_puzzle_archive", .. } =>
                     Authorization::Deny,
@@ -1291,6 +1322,12 @@ mod tests {
                 .is_err()
         );
 
+        // Even the terminal capability cannot access the private projection
+        // directly; only exact Store trigger expansion is permitted.
+        settling.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(guarded.prepare("SELECT card_id FROM capture_recall_candidates").is_err());
+        assert!(guarded.prepare("DELETE FROM capture_recall_candidates").is_err());
+        settling.store(false, std::sync::atomic::Ordering::Relaxed);
         let writer = crate::writer::Writer::start(guarded, None)?;
         let app = Arc::new(crate::application::Runtime::new(
             path.clone(),
@@ -1349,7 +1386,7 @@ mod tests {
             Ok(db.query_row(&format!("SELECT count(*) FROM {name}"), [], |row| row.get(0))?)
         };
         assert_eq!(count(&db, "learning")?, 0, "Start is blind and ungraded");
-        assert_eq!(count(&db, "queue_pending")?, 0);
+        assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
         let two_page = send(format!("/api/tactics/game-puzzles?dataset={dataset}&filter=missed"), None).await?;
         let two = &two_page["rows"][0];
         let two_start = send("/api/tactics/game-puzzles/start".into(), Some(json!({
@@ -1394,7 +1431,7 @@ mod tests {
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
         assert_eq!(db.query_row("SELECT play FROM game_puzzle_tactics_grade", [], |row| row.get::<_, i64>(0))?, first_play);
         assert_eq!(db.query_row("SELECT card FROM game_puzzle_study", [], |row| row.get::<_, String>(0))?, legacy_card);
-        assert_eq!(count(&db, "queue_pending")?, 0);
+        assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
         let prior: (f32, f32, i64) = db.query_row(
             "SELECT stability,difficulty,due_at FROM learning", [],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
@@ -1411,9 +1448,9 @@ mod tests {
         assert_eq!(send("/api/tactics/plays/move".into(), Some(reveal)).await?, missed);
         assert_eq!(count(&db, "attempts")?, 0);
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
-        assert_eq!(count(&db, "queue_pending")?, 1);
+        assert_eq!(count(&db, "queue_pending")?, 2, "Game miss plus the unrelated capture");
         let pending = |db: &Connection| -> Result<i64> {
-            Ok(db.query_row("SELECT obligation FROM queue_pending", [], |row| row.get(0))?)
+            Ok(db.query_row("SELECT obligation FROM queue_pending WHERE card_id=?1", [&legacy_card], |row| row.get(0))?)
         };
         assert_eq!(pending(&db)?, -play_again["play"].as_i64().unwrap());
         assert_eq!(db.query_row(
@@ -1438,7 +1475,7 @@ mod tests {
         assert_eq!(study.puzzle, legacy.key());
         assert_eq!(crate::study_store::test_attempt_card(&db, attempt)?, legacy_card);
         assert!(study.solution.is_none());
-        assert_eq!(count(&db, "queue_pending")?, 0);
+        assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
         let another = send("/api/tactics/game-puzzles/start".into(), Some(json!({
             "dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
             "practice":true,"request":"01234567-0123-4567-89ab-0123456789ad"
@@ -1449,10 +1486,17 @@ mod tests {
         assert_eq!(wrong["result"]["game_study"], "review_queued");
         let current_miss = pending(&db)?;
         assert_eq!(current_miss, -another["play"].as_i64().unwrap());
+        let completion_clock = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT value FROM study_completion_clock", [], |row| row.get(0))?)
+        };
+        assert_eq!(completion_clock(&db)?, 0, "Game practice is not a completed Study card");
+        study_accepting.store(true, std::sync::atomic::Ordering::Relaxed);
         let solved_in_study = send("/api/study/puzzle-move".into(), Some(json!({
             "dataset":dataset,"play":play,"step":0,"played":accepted
         }))).await?;
+        study_accepting.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(solved_in_study["result"]["rating"], "Good");
+        assert_eq!(completion_clock(&db)?, 1, "Accepted Study advances exactly one completion");
         let note = send(format!("/api/study/notes/{attempt}?dataset={dataset}"), None).await?;
         assert_eq!(note["text"], "Private game note");
         assert_eq!(pending(&db)?, current_miss, "Finishing earlier work preserves the newer miss");
@@ -1460,6 +1504,10 @@ mod tests {
         assert_eq!(opening_revision(&db)?, before_openings);
         assert_eq!(count(&db, "opening_learning_revision")?, 0);
         assert_eq!(count(&db, "opening_introduction_order")?, 0);
+        assert_eq!(count(&db, "capture_recall_candidates")?, 1);
+        assert_eq!(db.query_row("SELECT card_id,started_at_completion FROM capture_recall_candidates", [],
+            |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?)))?, ("unrelated-capture".into(),Some(0)));
+        assert!(crate::capture_recall::waiting(&db, "unrelated-capture")?);
         writer.close();
         Ok(())
     }

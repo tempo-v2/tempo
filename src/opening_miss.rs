@@ -1073,14 +1073,14 @@ mod tests {
     fn retired_and_restored_reply_or_reset_rejects_an_unaccepted_preview() -> Result<()> {
         let (_dir, mut db, card) = fixture()?;
         let now = Utc::now().timestamp();
-        review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 100, None, Rating::Good, now)?;
         let learning = manual(&mut db, &card, 1, 1)?;
         db::reset_review(&db, &card)?;
         assert!(matches!(
             submit(&mut db, &learning).unwrap_err().downcast_ref(),
             Some(Rejected::EligibilityChanged)
         ));
-        review::record_rating(&db, &card, 101, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 101, None, Rating::Good, now)?;
         assert!(matches!(
             submit(&mut db, &learning).unwrap_err().downcast_ref(),
             Some(Rejected::LearningChanged)
@@ -1121,7 +1121,7 @@ mod tests {
         )?;
         let now = Utc::now().timestamp();
         let card: String = db.query_row("SELECT id FROM active_cards", [], |row| row.get(0))?;
-        let schedule = learning::schedule(Rating::Good, None, now)?;
+        let schedule = learning::schedule(Rating::Good, None, now, crate::learning_store::retention(&db)?)?;
         db::save_review(&db, &card, now, schedule)?;
         let (availability_version, authoring_revision, schedule_version) = db.query_row(
             "SELECT p.availability_version,d.authoring,p.schedule_version
@@ -1249,7 +1249,7 @@ mod tests {
         assert_eq!(status(&db, &dataset, goal)?["state"], "preparing");
         cancel(&mut db, &dataset, goal)?;
         let now = Utc::now().timestamp();
-        review::record_rating(&db, &card, 99, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 99, None, Rating::Good, now)?;
         let before = db.total_changes();
         let replay = submit(&mut db, &first)?;
         assert_eq!(replay["delivery"], "replayed");
@@ -1274,7 +1274,7 @@ mod tests {
     fn distinct_again_events_share_pending_opportunity_and_preserve_study() -> Result<()> {
         let (_dir, mut db, card) = fixture()?;
         let now = Utc::now().timestamp();
-        review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 100, None, Rating::Good, now)?;
         let prior = db::prior_review(&db, &card)?;
         let first = manual(&mut db, &card, 1, 1)?;
         let second = manual(&mut db, &card, 2, 2)?;
@@ -1294,7 +1294,7 @@ mod tests {
         let active = study_store::state(&db)?;
         let r1 = submit(&mut db, &first)?["receipt"].clone();
         let accepted = r1["accepted_at"].as_i64().unwrap();
-        let expected = learning::schedule(Rating::Again, prior, accepted)?;
+        let expected = learning::schedule(Rating::Again, prior, accepted, crate::learning_store::retention(&db)?)?;
         assert!(
             (r1["rating"]["after"]["stability"].as_f64().unwrap() - f64::from(expected.stability))
                 .abs()
@@ -1360,7 +1360,7 @@ mod tests {
         let (_dir, mut db, card) = fixture()?;
         let unseen = manual(&mut db, &card, 1, 1)?;
         let now = Utc::now().timestamp();
-        review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 100, None, Rating::Good, now)?;
         assert!(matches!(
             submit(&mut db, &unseen).unwrap_err().downcast_ref(),
             Some(Rejected::EligibilityChanged)
@@ -1442,7 +1442,7 @@ mod tests {
     fn vm_interrupt_rolls_back_and_the_original_request_can_retry() -> Result<()> {
         let (_dir, mut db, card) = fixture()?;
         let now = Utc::now().timestamp();
-        review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 100, None, Rating::Good, now)?;
         let prior = serde_json::to_value(opening_learning_store::memory(&db, &card)?)?;
         let command = manual(&mut db, &card, 1, 1)?;
         let Prepared::Apply(prepared) =
@@ -1471,7 +1471,7 @@ mod tests {
     fn failure_after_again_rolls_back_the_assessment_repeat_and_goal() -> Result<()> {
         let (_dir, mut db, card) = fixture()?;
         let now = Utc::now().timestamp();
-        review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
+        review::record_rating(&db, &card, 100, None, Rating::Good, now)?;
         let prior = serde_json::to_value(opening_learning_store::memory(&db, &card)?)?;
         let command = manual(&mut db, &card, 1, 1)?;
         db.execute_batch(

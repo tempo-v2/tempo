@@ -836,13 +836,14 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
          )
          SELECT card_id,due_at,schedule_version,scope_{bank},slot_{bank},
            (?1='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=page.card_id))
-           AND schedule_version<=?6 AND availability_version<=?6
+           AND schedule_version<=?9 AND availability_version<=?6
            AND (tactic_source IS NOT 'games' OR game_recency_exempt=1 OR game_played_day BETWEEN ?8 AND ?7)
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?7))
            AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=page.card_id)
          FROM page ORDER BY due_at,card_id"
     ))?;
     let game_start = game_puzzle_start(&day.key)?;
+    let schedule_water: i64 = db.query_row("SELECT coalesce((SELECT sequence FROM review_schedule_rebase WHERE day=?1),?2)", (&day.key,day.high_water), |r| r.get(0))?;
     let mut streams = [std::collections::VecDeque::new(), std::collections::VecDeque::new()];
     let mut bytes = 0;
     for (kind, stream) in ["opening", "tactic"].into_iter().zip(&mut streams) {
@@ -850,7 +851,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
         loop {
             quantum.checkpoint().await;
             let mut rows = stmt.query((
-                kind, day.cutoff, after.0, &after.1, BATCH, day.high_water, &day.key, &game_start,
+                kind, day.cutoff, after.0, &after.1, BATCH, day.high_water, &day.key, &game_start, schedule_water,
             ))?;
             let mut scanned = 0;
             while let Some(row) = rows.next()? {
@@ -3474,6 +3475,7 @@ mod tests {
             (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::Due, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
             (Lane::Due, false, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Due, false, "review_schedule_rebase") => &["day", "sequence"],
             (Lane::Due, false, "daily_clock") => &["authoring", "coverage", "current_day", "due_generation", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::Due, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
             (Lane::Due, false, "daily_due") => &["card_id", "day", "generation", "kind", "ordinal", "schedule_version"],
@@ -3673,6 +3675,31 @@ mod tests {
         if !matches!(event.database_name, None | Some("main")) {
             return false;
         }
+        // Day expiry owns addressed hold release and its exact Store
+        // projection/reservation triggers. No other lane gains these writes.
+        if lane == Lane::Day && writer {
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(event) {
+                return allowed;
+            }
+            if matches!(event.action,
+                AuthAction::Read { table_name: "prepared_queue", column_name: "tactic_hold_until" }
+                | AuthAction::Update { table_name: "prepared_queue", column_name: "tactic_hold_until" }
+                | AuthAction::Update { table_name: "daily_clock", column_name: "personal_tactics" }) {
+                return true;
+            }
+            if event.accessor == Some("capture_recall_waiting") {
+                return matches!(event.action,
+                    AuthAction::Select
+                    | AuthAction::Function { function_name: "count" }
+                    | AuthAction::Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }
+                    | AuthAction::Read { table_name: "study_recent_completion", column_name: "card" | "completed" });
+            }
+            if event.accessor == Some("queue_pending_reserve") {
+                return matches!(event.action,
+                    AuthAction::Read { table_name: "queue_pending" | "prepared_queue", column_name: "card_id" }
+                    | AuthAction::Update { table_name: "prepared_queue", column_name: "reserved" });
+            }
+        }
         if lane == Lane::Rebuild {
             // The manual rebuild combines the existing authored opening input
             // with the prepared-order operations and never changes allowance.
@@ -3715,6 +3742,16 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                // Queue consumes the Learning-owned readiness projection, not
+                // the capture confirmation table or its spacing policy.
+                if matches!(lane, Lane::Due | Lane::Order) && !writer {
+                    match table_name {
+                        "capture_recall_waiting" => return column_name == "card_id",
+                        "capture_recall" => return event.accessor == Some("capture_recall_waiting")
+                            && matches!(column_name, "card_id" | "after_completion"),
+                        _ => {}
+                    }
+                }
                 if lane == Lane::GameOpening && !writer {
                     // The published pause is sufficient for Game offer preparation.
                     // Its exact backing reads are permitted only during view expansion.
@@ -3835,6 +3872,9 @@ mod tests {
                 (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
                 _ => false,
             },
+            AuthAction::Function { function_name: "count" }
+                if matches!(lane, Lane::Due | Lane::Order) && !writer
+                    && event.accessor == Some("capture_recall_waiting") => true,
             AuthAction::Function {
                 function_name: name,
             } => match (lane, writer) {
@@ -4260,6 +4300,54 @@ mod tests {
         for lane in [Lane::AddNew, Lane::TacticAddNew] {
             assert!(observed.accessed.contains(&(lane, false)));
             assert!(observed.accessed.contains(&(lane, true)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn due_and_order_guards_use_published_capture_waiting() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("capture-policy-authorizer.sqlite3");
+        let db = Database::init(&path)?;
+        crate::capture_recall::restart(&db, "capture", 0)?;
+        for card in ["first", "second"] {
+            crate::opening_retry::completed(&db, card)?;
+        }
+
+        for lane in [Lane::Due, Lane::Order] {
+            let negative = WorkerSqlGuard::default();
+            install_worker_guard(&db, lane, negative.clone(), false);
+            // Controlled negative probe: this was the former direct policy read.
+            let direct = db.prepare(
+                "SELECT r.card_id FROM capture_recall r
+                 WHERE r.after_completion IS NOT NULL AND (
+                    SELECT count(*) FROM study_recent_completion c
+                    WHERE c.card<>r.card_id AND c.completed>r.after_completion)<3",
+            );
+            assert!(direct.is_err(), "Direct capture confirmation policy must be denied");
+            drop(direct);
+            assert!(negative.0.lock().unwrap().denied.iter().any(|event| event.contains("capture_recall")));
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+
+        for completed in [false, true] {
+            if completed {
+                crate::opening_retry::completed(&db, "third")?;
+            }
+            for lane in [Lane::Due, Lane::Order] {
+                let positive = WorkerSqlGuard::default();
+                install_worker_guard(&db, lane, positive.clone(), false);
+                assert_eq!(crate::opening_retry::recent(&db)?.len(), if completed { 3 } else { 2 });
+                let waiting: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM capture_recall_waiting WHERE card_id='capture')",
+                    [], |row| row.get(0),
+                )?;
+                assert_eq!(waiting, !completed);
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                let observed = positive.0.lock().unwrap();
+                assert!(observed.reader_checks > 0 && observed.denied.is_empty(),
+                    "Published waiting read failed: {:?}", observed.denied);
+            }
         }
         Ok(())
     }
@@ -6009,10 +6097,11 @@ mod tests {
         let key = day_at(now)?;
         save_test_opening(&db, "Fixture", "e2e4")?;
         tactic(&db, "independent-tactic", Some(now - 60))?;
+        db.execute("UPDATE learning SET last_at=?1 WHERE card_id='independent-tactic'", [now - 7*86400])?;
         db.execute(
             "INSERT INTO learning
              SELECT id,5,3,?1,?2 FROM active_cards WHERE kind='opening'",
-            (now - 86400, now - 60),
+            (now - 7*86400, now - 60),
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
@@ -6051,6 +6140,11 @@ mod tests {
              SELECT id,repertoire_id,color,NULL AS route,start_at
              FROM main.active_opening_routes;",
         )?;
+        // Schema 108 fenced the Due generation. Publish its owner projection
+        // before checking Order against the deliberately unavailable route.
+        let current_day = day(&db, &key)?.unwrap();
+        let current_clock = clock(&db)?;
+        prepare_test_due(&mut db, &current_day, &current_clock)?;
         order::prepare_test(&mut db, now)?;
         assert_eq!(read_order(&db)?, (true, 0, 1));
         assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
@@ -8676,31 +8770,55 @@ mod tests {
         assert_eq!(charged(&db, &daily, "opening")?, 1);
         assert_eq!(charged(&db, &daily, "tactic")?, 3);
 
-        // More than one Order window of captures must finish before games.
-        let mut captured = HashSet::new();
-        for _ in 0..70 {
-            let issued = next.take().expect("captured backlog is ready");
+        // More than one Order window of captures must be processed. Each
+        // newly introduced capture waits for three other completed cards and
+        // needs a fresh successful recall before scheduling.
+        let mut visits = std::collections::HashMap::<String, usize>::new();
+        let mut games_seen = 0;
+        for _ in 0..(140 + 10) {
+            let issued = next.take().expect("personal backlog is ready");
             let card = crate::study_store::test_attempt_card(&db, issued.attempt)?;
             let source: String = db.query_row(
                 "SELECT tactic_source FROM prepared_queue WHERE card_id=?1",
-                [&card],
-                |row| row.get(0),
+                [&card], |row| row.get(0),
             )?;
-            assert_eq!(source, "captured");
-            assert!(captured.insert(card));
-            next = answer_and_next(&mut db, issued, "e2e4")?;
+            if source == "captured" {
+                let visit = visits.entry(card.clone()).or_default();
+                *visit += 1;
+                assert!(*visit <= 2, "capture issued again after confirmation");
+                assert!(!crate::capture_recall::waiting(&db, &card)?);
+                assert!(crate::db::prior_review(&db, &card)?.is_none());
+                next = answer_and_next(&mut db, issued, "e2e4")?;
+                assert_eq!(crate::db::prior_review(&db, &card)?.is_some(), *visit == 2);
+                if visits.len() == 70 && visits.values().all(|count| *count == 2) {
+                    break;
+                }
+            } else {
+                assert_eq!(source, "games");
+                // The game lane gets a turn only when all remaining captures
+                // are waiting on completion evidence, rather than ready.
+                assert_eq!(visits.len(), 70);
+                for (target, count) in &visits {
+                    if *count == 1 {
+                        assert!(crate::capture_recall::waiting(&db, target)?);
+                    }
+                }
+                games_seen += 1;
+                next = answer_and_next(&mut db, issued, "e2e4")?;
+            }
         }
+        assert_eq!(visits.len(), 70);
+        assert!(visits.values().all(|count| *count == 2));
         let game = next.expect("game backlog follows all ready captures");
         let game_card = crate::study_store::test_attempt_card(&db, game.attempt)?;
         assert_eq!(db.query_row(
-            "SELECT tactic_source FROM prepared_queue WHERE card_id=?1",
-            [&game_card],
+            "SELECT tactic_source FROM prepared_queue WHERE card_id=?1", [&game_card],
             |row| row.get::<_, String>(0),
         )?, "games");
         let after_captured = counts(&db, now)?.unwrap();
-        assert_eq!(after_captured["immediate"], 1000);
+        assert_eq!(after_captured["immediate"], 1000 - games_seen);
         assert_eq!(after_captured["captured"], 0);
-        assert_eq!(after_captured["games"], 1000);
+        assert_eq!(after_captured["games"], 1000 - games_seen);
         assert_eq!(charged(&db, &daily, "opening")?, 1);
         assert_eq!(charged(&db, &daily, "tactic")?, 3);
         Ok(())
@@ -8848,10 +8966,13 @@ mod tests {
                 first_card: crate::lichess_play::first_card,
             }, now)?;
             if step == 2 {
-                assert!(matches!(result.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::Scheduled)));
+                assert!(matches!(result.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::ReviewQueued)));
             }
         }
-        assert!(crate::db::prior_review(&db, &learned)?.is_some());
+        // A capture solved through a linked game still requires confirmation.
+        // Its three-other-card spacing is independent of the daily allowance.
+        assert!(crate::db::prior_review(&db, &learned)?.is_none());
+        assert!(crate::capture_recall::waiting(&db, &learned)?);
 
         assert_eq!(state(&db)?, before_capture);
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id=?1", [&latest])?;
@@ -8860,6 +8981,7 @@ mod tests {
         assert_eq!(open_study(&mut db)?.unwrap().attempt, active.attempt);
         let issued = answer_and_next(&mut db, active, "e2e4")?.unwrap();
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, latest);
+        assert!(crate::capture_recall::waiting(&db, &learned)?);
         let after_ordinary = state(&db)?;
         assert_eq!(after_ordinary.0, before_capture.0);
 
@@ -8881,12 +9003,20 @@ mod tests {
         let issued = finish(&mut db, issued, ["h2h4", "h4h5"])?;
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, older);
         assert_eq!(state(&db)?, after_ordinary);
+        assert!(crate::capture_recall::waiting(&db, &learned)?);
         withdraw(&mut db, "shared-older")?;
         assert!(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE card_id=?1)",
             [&older], |row| row.get::<_, bool>(0),
         )?);
         let issued = finish(&mut db, issued, ["a2a4", "a4a5"])?;
+        assert!(!crate::capture_recall::waiting(&db, &learned)?);
+        assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, learned);
+        // A spaced recall advances Queue's selection counter. A newly inserted
+        // capture leaves that counter alone. Both consume zero new-card quota.
+        assert_eq!(state(&db)?, (after_ordinary.0 + 1, after_ordinary.1, after_ordinary.2));
+        let issued = finish(&mut db, issued, ["f2f4", "f4f5"])?;
+        assert!(crate::db::prior_review(&db, &learned)?.is_some());
         let expected = if active_card == "ordinary-new" { "ordinary-review" } else { "ordinary-new" };
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, expected);
         Ok(())
@@ -9067,9 +9197,12 @@ mod tests {
         let status = counts(&db, now)?.unwrap();
         assert_eq!(status["new"], 0);
         assert_eq!(status["reviews"], 0);
-        assert_eq!(status["immediate"], 1);
-        assert_eq!(status["captured"], 0);
+        assert_eq!(status["immediate"], 2);
+        assert_eq!(status["captured"], 1);
         assert_eq!(status["games"], 1);
+        assert!(crate::capture_recall::waiting(&db, &first)?);
+        assert!(crate::db::prior_review(&db, &first)?.is_none());
+        order::prepare_test(&mut db, now)?;
         let game_review = review::next(
             &mut db,
             Next {
@@ -9092,8 +9225,9 @@ mod tests {
             },
         )?;
         assert_eq!(daily_state(&db)?, before_game);
-        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
-        assert_eq!(counts(&db, now)?.unwrap()["captured"], 0);
+        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 1);
+        assert_eq!(counts(&db, now)?.unwrap()["captured"], 1);
+        assert!(crate::capture_recall::waiting(&db, &first)?);
         assert_eq!(counts(&db, now)?.unwrap()["games"], 0);
         let schedule = crate::db::learning_snapshot(&db, &first)?;
         assert_eq!(capture(&mut db, 2)?, first);
@@ -9232,6 +9366,9 @@ mod tests {
             },
             review::FullLineSurface::Study,
         )?;
+        assert!(crate::capture_recall::waiting(&db, &unallocated)?);
+        assert!(crate::db::prior_review(&db, &unallocated)?.is_none());
+        order::prepare_test(&mut db, now)?;
         let next = review::next(
             &mut db,
             Next {
@@ -9876,16 +10013,49 @@ mod tests {
         let selected = queue_store::select(&db, now)?.unwrap();
         assert_eq!(selected.kind, "opening");
         let tomorrow = day_at(now + 86_400)?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+            VALUES('unrelated-capture','tactic','Capture control','white',?1,'capture-control',json_array('e2e4'),1)",
+            [chess::fen(&chess::position("")?)])?;
+        crate::capture_recall::restart(&db, "unrelated-capture", 0)?;
+        queue_store::enqueue_capture_recall(&db, "unrelated-capture", now)?;
+        // SQLite prepares tactic-only trigger bodies before testing their
+        // conditions. Permit only the precise Store projection expansion;
+        // poison actual projection mutation to prove the opening hold is independent.
+        db.execute_batch("CREATE TRIGGER forbid_capture_candidate_insert BEFORE INSERT ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Opening hold changed a captured confirmation'); END;
+            CREATE TRIGGER forbid_capture_candidate_update BEFORE UPDATE ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Opening hold changed a captured confirmation'); END;
+            CREATE TRIGGER forbid_capture_candidate_delete BEFORE DELETE ON capture_recall_candidates
+            BEGIN SELECT RAISE(ABORT,'Opening hold changed a captured confirmation'); END;")?;
         db.flush_prepared_statement_cache();
-        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
-            AuthAction::Read {
-                table_name: "prepared_queue",
-                column_name: "tactic_source",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
+        db.authorizer(Some(|event: AuthContext<'_>| {
+            if let Some(allowed) = crate::capture_recall::candidate_projection_access(event) {
+                return if allowed { Authorization::Allow } else {
+                    eprintln!("Unexpected hold projection capability: {event:?}");
+                    Authorization::Deny
+                };
+            }
+            match event.action {
+                AuthAction::Read {
+                    table_name: "prepared_queue",
+                    column_name: "tactic_source",
+                }
+                | AuthAction::Read { table_name: "capture_recall_candidates" | "capture_recall_candidate_input", .. }
+                | AuthAction::Insert { table_name: "capture_recall_candidates" }
+                | AuthAction::Update { table_name: "capture_recall_candidates", .. }
+                | AuthAction::Delete { table_name: "capture_recall_candidates" } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }
         }));
+        assert!(db.prepare("SELECT tactic_source FROM prepared_queue").is_err());
+        assert!(db.prepare("SELECT card_id FROM capture_recall_candidate_input").is_err());
+        assert!(db.prepare("DELETE FROM capture_recall_candidates").is_err());
         assert!(has_unseen_opening_commitment(&db)?);
         queue_store::hold_card(&db, &selected.card, "opening", Some(&tomorrow))?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(db.query_row("SELECT card_id,started_at_completion FROM capture_recall_candidates",
+            [], |row| Ok((row.get::<_,String>(0)?,row.get::<_,Option<i64>>(1)?)))?, ("unrelated-capture".into(),Some(0)));
+        assert!(crate::capture_recall::waiting(&db, "unrelated-capture")?);
         Ok(())
     }
 
@@ -9928,6 +10098,8 @@ mod tests {
             "UPDATE games SET played_on=?1 WHERE id='e-boundary'",
             [&expired],
         )?;
+        // The fixture reviews must remain due under the migrated retention rule.
+        db.execute("UPDATE learning SET last_at=?1", [now - 7*86400])?;
         while !queue_store::seed_batch(&mut db)? {}
         drop(db);
 
@@ -10062,7 +10234,9 @@ mod tests {
         prepare_test_day(&mut db, now)?;
         let status = counts(&db, now)?.unwrap();
         assert_eq!(status["new"], 0);
-        assert_eq!(status["reviews"], 0);
+        // Schema107 already admits reviewed captures for ready confirmation,
+        // separately from the two unseen personal introductions.
+        assert_eq!(status["reviews"], 1);
         assert_eq!(status["immediate"], 2);
         let mut next = open_study(&mut db)?;
         let mut selected = Vec::new();
@@ -10070,13 +10244,17 @@ mod tests {
             selected.push(crate::study_store::test_attempt_card(&db, issued.attempt)?);
             next = answer_and_next(&mut db, issued, "e2e4")?;
         }
-        assert_eq!(selected, ["captured", "game"]);
+        assert_eq!(selected, ["learned", "captured", "game"]);
         assert_eq!(
             charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
             0
         );
         assert!(crate::db::prior_review(&db, "ordinary")?.is_none());
-        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
+        let after = counts(&db, now)?.unwrap();
+        assert_eq!(after["immediate"], 1);
+        assert_eq!(after["captured"], 1);
+        assert!(crate::capture_recall::waiting(&db, "captured")?);
+        assert!(crate::db::prior_review(&db, "captured")?.is_none());
         Ok(())
     }
 
