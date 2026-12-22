@@ -1182,15 +1182,20 @@ mod tests {
 
     #[test]
     fn published_independent_route_retry_preempts_prepared_introduction() -> Result<()> {
-        independent_route_retry(false)
+        independent_route_retry(false, false)
     }
 
     #[test]
     fn held_possible_retry_does_not_accept_changed_for_valid_retained_advance() -> Result<()> {
-        independent_route_retry(true)
+        independent_route_retry(true, false)
     }
 
-    fn independent_route_retry(held: bool) -> Result<()> {
+    #[test]
+    fn unwitnessed_pending_opening_does_not_accept_changed_for_retained_advance() -> Result<()> {
+        independent_route_retry(false, true)
+    }
+
+    fn independent_route_retry(held: bool, unwitnessed: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("priority-pass.sqlite3"))?;
         let now = chrono::Utc::now().timestamp();
@@ -1227,14 +1232,24 @@ mod tests {
         };
         opening_retry::record(&db, &address, &card, &version, epoch, assessment, None, 0)?;
         db.execute("UPDATE opening_route_miss SET required_completions=3 WHERE assessment=?1", [assessment])?;
-        for other in ["other-a", "other-b"] {
-            opening_retry::completed(&db, other)?;
+        if !unwitnessed {
+            for other in ["other-a", "other-b"] {
+                opening_retry::completed(&db, other)?;
+            }
         }
         let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         while !queue_store::seed_batch(&mut db)? {}
-        if held {
-            queue_store::hold_card(&db, &card, "opening", None)?;
+        if held || unwitnessed {
+            if held {
+                queue_store::hold_card(&db, &card, "opening", None)?;
+            } else {
+                db.execute(
+                    "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+                     SELECT card_id,kind,availability_version,0,?2 FROM prepared_queue WHERE card_id=?1",
+                    (&card,now),
+                )?;
+            }
             let advance = command(&accepted["view"], json!({"kind":"advance"}))?;
             assert!(matches!(review::opening_command_at(&mut db, advance, now),
                 Err(error) if error.is::<Preparing>()));

@@ -388,6 +388,7 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::dependent_introduction_mix_uses_only_current_ready_lanes
     check_boundary daily_store::opening_pass::tests::published_independent_route_retry_preempts_prepared_introduction
     check_boundary daily_store::opening_pass::tests::held_possible_retry_does_not_accept_changed_for_valid_retained_advance
+    check_boundary daily_store::opening_pass::tests::unwitnessed_pending_opening_does_not_accept_changed_for_retained_advance
     check_boundary daily_store::game_openings::tests::game_opening_pass_prepares_reviews_and_introductions_before_study
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
     check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim

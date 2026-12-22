@@ -1259,8 +1259,8 @@ fn continuation_pending(
             SELECT card_id,availability FROM {source}
             ORDER BY available_after,accepted_at,card_id LIMIT 65
          )
-         SELECT (SELECT count(*) FROM page)>64, EXISTS(
-            SELECT 1 FROM page q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+         , eligible AS MATERIALIZED (
+            SELECT p.kind FROM page q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
             WHERE p.active=1 AND p.availability_version=q.availability
              AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
              AND NOT EXISTS(SELECT 1 FROM study_order_route_defer d
@@ -1271,16 +1271,22 @@ fn continuation_pending(
                   (?2,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock),
                    (SELECT epoch FROM study_order_retry_state)))
              AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
-                  AND (h.until_day IS NULL OR h.until_day>?2)))"
+                  AND (h.until_day IS NULL OR h.until_day>?2))
+         )
+         SELECT (SELECT count(*) FROM page)>64,
+             EXISTS(SELECT 1 FROM eligible WHERE kind='tactic'),
+             EXISTS(SELECT 1 FROM eligible WHERE kind='opening')"
     );
-    let decode = |row: &rusqlite::Row<'_>| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?));
-    let (unexamined, ready) = if let Some(focus) = focus {
+    let decode = |row: &rusqlite::Row<'_>| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?));
+    let (unexamined, ready_tactic, possible_opening) = if let Some(focus) = focus {
         db.query_row(&sql, (threshold, day, focus), decode)?
     } else {
         db.query_row(&sql, (threshold, day), decode)?
     };
-    ensure!(ready || !unexamined, Preparing);
-    Ok(ready)
+    // A tactic's current eligibility is sufficient. An ordinary opening
+    // needs an authored witness, even when no deferral has been published.
+    ensure!(ready_tactic || !(unexamined || possible_opening), Preparing);
+    Ok(ready_tactic)
 }
 
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
