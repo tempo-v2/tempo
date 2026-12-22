@@ -456,14 +456,21 @@ pub(super) async fn alternate_routes<'a>(
             continue;
         }
         quantum.checkpoint().await;
+        // Reserve the materialized address page before SQLite runs. A
+        // byte rejection or SQL error may happen before the first row is
+        // delivered, so only a completely examined page can refund capacity.
+        let page_limit = probes.min(8);
+        probes -= page_limit;
+        *group_probes -= page_limit;
         let page = daily_reads::study_routes(
             db, card, &content.repertoire, &content.color, None, "",
-            probes.min(8), remaining,
+            page_limit, remaining,
         )?;
-        // Historical references and rows rejected at the byte limit consume
-        // the same shared probe allowance.
-        probes -= page.examined;
-        *group_probes -= page.examined;
+        if !page.budget_exhausted {
+            let unexamined = page_limit - page.examined;
+            probes += unexamined;
+            *group_probes += unexamined;
+        }
         if page.budget_exhausted {
             break;
         }
@@ -886,8 +893,16 @@ mod tests {
             },
             None,
         )?;
+        for opponent in ["b8c6", "g8f6", "d7d6", "f8c5", "c7c6", "a7a6", "b7b6", "f7f6"] {
+            let mut alternative = route.clone();
+            alternative.moves.push(opponent.to_owned());
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: "Alternate".into(), color: "white".into(),
+                route: alternative, start_at: 0,
+            }, Some(&repertoire))?;
+        }
         let (line, raw): (String, String) = db.query_row(
-            "SELECT id,route FROM active_opening_routes WHERE repertoire_id=?1",
+            "SELECT id,route FROM active_opening_routes WHERE id=?1",
             [&repertoire],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
@@ -947,7 +962,7 @@ mod tests {
             &quantum,
         ))?;
         assert!(alternates.is_empty());
-        assert_eq!(group_probes, MAX_GROUP_ROUTE_PROBES - 1);
+        assert_eq!(group_probes, MAX_GROUP_ROUTE_PROBES - 8);
         assert_eq!(
             addressed.get(),
             1,
