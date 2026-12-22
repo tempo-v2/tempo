@@ -1,23 +1,11 @@
 //! Ungraded practice of the remaining issued tactic solution.
-use crate::{chess, study::Conflict};
+use crate::{
+    chess,
+    study::{Conflict, CorrectionPlayback, CorrectionView},
+};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Playback {
-    pub before: String,
-    pub moves: Vec<String>,
-}
-#[derive(Clone, Serialize, Deserialize)]
-pub struct View {
-    pub step: usize,
-    pub fen: String,
-    pub guide: Option<String>,
-    pub last_move: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub playback: Option<Playback>,
-}
+use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct Command {
@@ -70,8 +58,8 @@ fn load(db: &Connection, kind: &str, id: i64) -> Result<Option<(chess::Route, us
     .transpose()
 }
 
-fn project(route: &chess::Route, step: usize) -> Result<View> {
-    Ok(View {
+fn project(route: &chess::Route, step: usize) -> Result<CorrectionView> {
+    Ok(CorrectionView {
         step,
         fen: chess::fen(&chess::board_at(route, step)?),
         guide: route.moves.get(step).cloned(),
@@ -82,7 +70,7 @@ fn project(route: &chess::Route, step: usize) -> Result<View> {
     })
 }
 
-pub fn view(db: &Connection, kind: &str, id: i64, initial: bool) -> Result<Option<View>> {
+pub fn view(db: &Connection, kind: &str, id: i64, initial: bool) -> Result<Option<CorrectionView>> {
     if initial && !db.query_row("SELECT EXISTS(SELECT 1 FROM tactic_correction WHERE kind=?1 AND activity=?2 AND receipt_visible=1)",
         (kind,id), |r| r.get::<_,bool>(0))? {
         return Ok(None);
@@ -121,7 +109,7 @@ pub fn retain_legacy_answer(
     Ok(())
 }
 
-pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Option<View>> {
+pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Option<CorrectionView>> {
     let saved = tx.query_row("SELECT played,reply FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3",
         (kind,input.activity,input.step), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
     saved
@@ -132,7 +120,7 @@ pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Optio
         .transpose()
 }
 
-pub fn advance(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<View> {
+pub fn advance(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<CorrectionView> {
     let (route, step) = load(tx, kind, input.activity)?.ok_or(Conflict::Attempt)?;
     ensure!(step == input.step, Conflict::Attempt);
     ensure!(
@@ -141,7 +129,7 @@ pub fn advance(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<View
     );
     let next = (step + 2).min(route.moves.len());
     let mut reply = project(&route, next)?;
-    reply.playback = Some(Playback {
+    reply.playback = Some(CorrectionPlayback {
         before: chess::fen(&chess::board_at(&route, step)?),
         moves: route.moves[step..next].to_vec(),
     });

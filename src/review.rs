@@ -51,7 +51,7 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
 /// full-line play's surface. The correction store receives only that address.
 pub(crate) fn correct_tactic(
     db: &mut Connection, input: crate::tactic_correction::Command, kind: &str, study: bool,
-) -> Result<crate::tactic_correction::View> {
+) -> Result<crate::study::CorrectionView> {
     let tx = db.transaction_with_behavior(Immediate)?;
     crate::study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
     if kind == "puzzle" {

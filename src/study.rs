@@ -288,10 +288,26 @@ pub enum GamePuzzleStudyEffect {
     Unavailable,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CorrectionPlayback {
+    pub before: String,
+    pub moves: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CorrectionView {
+    pub step: usize,
+    pub fen: String,
+    pub guide: Option<String>,
+    pub last_move: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<CorrectionPlayback>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FullLineView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub correction: Option<crate::tactic_correction::View>,
+    pub correction: Option<CorrectionView>,
     pub dataset: String,
     pub play: i64,
     pub puzzle: String,
@@ -319,7 +335,7 @@ pub struct Accepted {
 #[derive(Serialize)]
 pub struct AcceptedView {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub correction: Option<crate::tactic_correction::View>,
+    pub correction: Option<CorrectionView>,
     #[serde(flatten)]
     result: Accepted,
     display_move: Option<String>,
