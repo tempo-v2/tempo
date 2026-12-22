@@ -1182,6 +1182,15 @@ mod tests {
 
     #[test]
     fn published_independent_route_retry_preempts_prepared_introduction() -> Result<()> {
+        independent_route_retry(false)
+    }
+
+    #[test]
+    fn held_possible_retry_does_not_accept_changed_for_valid_retained_advance() -> Result<()> {
+        independent_route_retry(true)
+    }
+
+    fn independent_route_retry(held: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("priority-pass.sqlite3"))?;
         let now = chrono::Utc::now().timestamp();
@@ -1224,6 +1233,19 @@ mod tests {
         let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         while !queue_store::seed_batch(&mut db)? {}
+        if held {
+            queue_store::hold_card(&db, &card, "opening", None)?;
+            let advance = command(&accepted["view"], json!({"kind":"advance"}))?;
+            assert!(matches!(review::opening_command_at(&mut db, advance, now),
+                Err(error) if error.is::<Preparing>()));
+            assert_eq!(db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_,i64>(0))?, 1);
+            daily_store::prepare_test_day(&mut db, now)?;
+            let resumed = review::opening_command_at(&mut db,
+                command(&accepted["view"], json!({"kind":"advance"}))?, now)?;
+            assert_eq!(resumed["view"]["opening"]["run"], view["opening"]["run"]);
+            assert_eq!(resumed["view"]["opening"]["role"], "teach");
+            return Ok(());
+        }
         daily_store::prepare_test_day(&mut db, now)?;
         let head = daily_store::order::head(&db, &day)?.context("published retry")?;
         let plan: Pass = serde_json::from_str(head.opening_pass.as_deref().context("retry witness")?)?;

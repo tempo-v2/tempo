@@ -1259,7 +1259,7 @@ fn continuation_pending(
             SELECT card_id,availability FROM {source}
             ORDER BY available_after,accepted_at,card_id LIMIT 65
          )
-         SELECT (SELECT count(*) FROM page)>64 OR EXISTS(
+         SELECT (SELECT count(*) FROM page)>64, EXISTS(
             SELECT 1 FROM page q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
             WHERE p.active=1 AND p.availability_version=q.availability
              AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
@@ -1273,11 +1273,14 @@ fn continuation_pending(
              AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
                   AND (h.until_day IS NULL OR h.until_day>?2)))"
     );
-    if let Some(focus) = focus {
-        Ok(db.query_row(&sql, (threshold, day, focus), |row| row.get(0))?)
+    let decode = |row: &rusqlite::Row<'_>| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?));
+    let (unexamined, ready) = if let Some(focus) = focus {
+        db.query_row(&sql, (threshold, day, focus), decode)?
     } else {
-        Ok(db.query_row(&sql, (threshold, day), |row| row.get(0))?)
-    }
+        db.query_row(&sql, (threshold, day), decode)?
+    };
+    ensure!(ready || !unexamined, Preparing);
+    Ok(ready)
 }
 
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
@@ -1308,16 +1311,25 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     if daily_store::focus::active_request(db, &day)? != plan.focus {
         return Ok(None);
     }
-    let head = if let Some(game) = &member.game {
-        if !daily_store::game_openings::continuation_current(&plan, game)
-            || continuation_pending(db, &day, plan.focus.as_deref(), true)? {
+    let (head, order_ready) = if let Some(game) = &member.game {
+        if !daily_store::game_openings::continuation_current(&plan, game) {
             return Ok(None);
         }
-        None
+        let immediate = match daily_store::order::head(db, &day) {
+            Ok(head) => head.as_ref().is_some_and(|entry| is_immediate_priority(entry.pending_after)),
+            Err(error) if error.is::<Preparing>() => {
+                continuation_pending(db, &day, plan.focus.as_deref(), true)?
+            }
+            Err(error) => return Err(error),
+        };
+        if immediate {
+            return Ok(None);
+        }
+        (None, false)
     } else {
         match valid_order_head(db, &day) {
-            Ok(head) => head,
-            Err(error) if error.is::<Preparing>() => None,
+            Ok(head) => (head, true),
+            Err(error) if error.is::<Preparing>() => (None, false),
             Err(error) => return Err(error),
         }
     };
@@ -1330,22 +1342,24 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     let addressed_head = head.as_ref().filter(|entry| member.matches(entry)
         && entry.ordinal != daily_store::order::GAME_ORDINAL && head_retry == member.opening_retry);
     if member.game.is_none() && addressed_head.is_none() {
-        // Expected accepted effects can change the ordinary prepared order.
-        // New ready priority work still wins. When order readiness is lost,
-        // conservatively defer to preparation if a priority might be ready.
         if member.pending_after.is_some() || member.opening_retry.is_some()
             || head.as_ref().is_some_and(|entry|
                 entry.pending_after.is_some() || entry.ordinal == daily_store::order::GAME_ORDINAL)
-            || head.is_none() && (
-                continuation_pending(db, &day, plan.focus.as_deref(), false)?
-                || opening_retry::possibly_ready(db)?
+        {
+            return Ok(None);
+        }
+        if !order_ready {
+            if continuation_pending(db, &day, plan.focus.as_deref(), false)?
                 || match daily_store::order::retained_game_offer(db, &day)? {
                     Some(entry) => game_offer_current(db, &day, &entry)?,
                     None => false,
                 }
-            )
-        {
-            return Ok(None);
+            {
+                return Ok(None);
+            }
+            // An index threshold is only possible priority. Do not accept a
+            // Changed receipt until the worker can publish its actual head.
+            ensure!(!opening_retry::possibly_ready(db)?, Preparing);
         }
     }
     if member.game.is_none() && member.introduction {
