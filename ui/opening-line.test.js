@@ -115,6 +115,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
                };
                export const saveOpeningAction = entry => globalThis.openingJournal.save(entry);
                export const resolveOpeningAction = intent => globalThis.openingJournal.resolve(intent);
+               export const hasPendingOpeningAction = async intent => {
+                 const pending = globalThis.openingJournal.pending?.intent;
+                 return !!pending && JSON.stringify(pending) === JSON.stringify(intent);
+               };
                export const hasPendingOpeningLeave = async () => !!globalThis.openingJournal.pending;
                export const acknowledgeOpeningLeave = intent => globalThis.openingJournal.handoff(intent);
                export const hasOpeningLeave = async () => !!globalThis.openingJournal.leave;
