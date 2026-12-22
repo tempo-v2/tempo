@@ -288,6 +288,7 @@ test("Drill revision conflict resumes the same session", async () => {
   let resumed = false;
   await withDrill({
     repertoirePage: () => [choice("italian")],
+    filterReply: () => undefined,
     reply: async (path, body) => {
       if (path === "/api/drill/filter") {
         resumed = true;
