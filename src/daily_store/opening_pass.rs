@@ -998,12 +998,21 @@ mod tests {
 
     #[test]
     fn ordinary_spanish_chain_survives_restart_and_charges_each_issued_target() -> Result<()> {
+        ordinary_spanish_pass(0)
+    }
+
+    #[test]
+    fn ordinary_spanish_mixes_reviews_and_allocated_introductions() -> Result<()> {
+        ordinary_spanish_pass(2)
+    }
+
+    fn ordinary_spanish_pass(reviews: i64) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("ordinary-spanish.sqlite3");
         let mut db = crate::db::Database::init(&path)?;
         let now = chrono::Utc::now().timestamp();
         let day = daily_store::day_at(now)?;
-        db.execute("UPDATE new_opening_settings SET opening_limit=8,tactic_limit=0", [])?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=?1,tactic_limit=0", [8 - reviews])?;
         catalog::save_opening(&db, &catalog::OpeningInput {
             name: "Open Spanish".into(), color: "white".into(),
             route: chess::parse_gap_pgn(
@@ -1011,6 +1020,13 @@ mod tests {
             )?.main,
             start_at: 0,
         }, None)?;
+        if reviews != 0 {
+            db.execute(
+                "INSERT INTO learning SELECT id,5,3,?1,?1 FROM active_cards
+                 WHERE answers IN (json_array('e2e4'),json_array('g1f3'))",
+                [now - 172_800],
+            )?;
+        }
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
         let entry = daily_store::order::head(&db, &day)?.context("prepared ordinary pass")?;
@@ -1034,10 +1050,10 @@ mod tests {
         };
         for (index, movement) in ["e2e4","g1f3","f1b5","b5a4","e1g1","d2d4","a4b3","d4e5"].into_iter().enumerate() {
             assert_eq!(view["opening"]["run"], run);
-            assert_eq!(charged(&db)?, index as i64 + 1);
+            assert_eq!(charged(&db)?, (index as i64 + 1 - reviews).max(0));
             view = command(&mut db, &view, json!({"kind":"play","movement":movement}))?;
             assert_eq!(view["opening"]["feedback"]["rating"], "Good");
-            assert_eq!(charged(&db)?, index as i64 + 1);
+            assert_eq!(charged(&db)?, (index as i64 + 1 - reviews).max(0));
             if index == 2 {
                 drop(db);
                 db = crate::db::Database::open(&path)?;
@@ -1054,7 +1070,7 @@ mod tests {
                 db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
             }
         }
-        assert_eq!(charged(&db)?, 8);
+        assert_eq!(charged(&db)?, 8 - reviews);
         assert_eq!(db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [],
             |row| row.get::<_,i64>(0))?, 8);
         Ok(())
