@@ -246,23 +246,20 @@ pub fn theme(db: &Connection, key: &str, after: i64) -> Result<ThemePacks> {
 #[derive(Serialize)]
 pub struct Members {
     revision: Option<String>,
-    puzzles: Vec<Member>,
+    pub(crate) puzzles: Vec<Member>,
 }
 #[derive(Serialize)]
-struct Member {
-    puzzle: String,
+pub(crate) struct Member {
+    pub(crate) puzzle: String,
     rating: i64,
     done: bool,
-    resume: bool,
+    pub(crate) resume: bool,
 }
 pub fn members(db: &Connection, key: &str, band: i64) -> Result<Members> {
     let mut q = db.prepare("SELECT m.puzzle,m.rating,c.card IS NOT NULL FROM lichess_members m LEFT JOIN lichess_cards c ON c.puzzle=m.puzzle WHERE m.theme=?1 AND m.band=?2 ORDER BY m.position")?;
-    let mut puzzles = q.query_map(params![key, band], |r| Ok(Member {
+    let puzzles = q.query_map(params![key, band], |r| Ok(Member {
         puzzle: r.get(0)?, rating: r.get(1)?, done: r.get(2)?, resume: false,
     }))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for member in &mut puzzles {
-        member.resume = crate::full_line_store::first_play_pending(db, &member.puzzle)?;
-    }
     Ok(Members {
         revision: revision(db)?,
         puzzles,

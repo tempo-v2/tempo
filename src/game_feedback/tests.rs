@@ -557,6 +557,13 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         "UPDATE jobs SET status='failed',error='fixture' WHERE id=?1",
         [job],
     )?;
+    // The missed opening is waiting for distinct completions, so publish
+    // independent ordinary work for the second Next probe.
+    let route = crate::chess::parse_gap_pgn("1. d4 *")?.main;
+    crate::catalog::apply_tactic(&db, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+        name: "Independent Study tactic", route: &route, answers: &route.moves, source: None,
+    })?)?;
+    while !crate::queue_store::seed_batch(&mut db)? {}
     db.flush_prepared_statement_cache();
     db.authorizer(Some(|event: AuthContext<'_>| match event.action {
         AuthAction::Read {
