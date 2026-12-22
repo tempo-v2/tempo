@@ -69,6 +69,21 @@ pub(crate) fn correct_tactic(
     Ok(reply)
 }
 
+#[cfg(test)]
+pub(crate) fn complete_test_correction(db: &mut Connection, dataset: &str, attempt: i64) -> Result<()> {
+    let (kind, activity) = match full_line_store::for_review(db, attempt)? {
+        Some(play) => ("puzzle", play),
+        None => ("answer", attempt),
+    };
+    let Some(mut cursor) = crate::tactic_correction::view(db, kind, activity, false)? else { return Ok(()); };
+    while let Some(played) = cursor.guide {
+        cursor = correct_tactic(db, crate::tactic_correction::Command {
+            dataset: dataset.into(), activity, step: cursor.step, played,
+        }, kind, true)?;
+    }
+    Ok(())
+}
+
 pub enum FullLineSurface {
     Study,
     Tactics {

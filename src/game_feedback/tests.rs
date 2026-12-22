@@ -538,6 +538,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
                     action: AnswerAction::Reveal,
                 },
             )?;
+            review::complete_test_correction(db, &view.dataset, view.attempt)?;
             Ok(serde_json::to_value(accepted)?["rating"].clone())
         }
     };
