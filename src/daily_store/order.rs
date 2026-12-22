@@ -220,23 +220,27 @@ pub(crate) fn retain_retry_successor(db: &Connection, revision: i64) -> Result<(
     Ok(())
 }
 
+/// Game selections consume no ordinary row. Membership mutations already
+/// fence the order through Store triggers; account for shifted retry spacing.
+pub(crate) fn advance_game_selection(db: &Connection, key: &str) -> Result<()> {
+    db.execute(
+        "UPDATE study_order_state SET basis=NULL,revision=revision+1
+         WHERE singleton=1 AND day=?1 AND basis=revision AND cursor<size
+           AND EXISTS(
+             SELECT 1 FROM queue_state q
+             CROSS JOIN queue_pending p INDEXED BY queue_pending_order
+             WHERE q.singleton=1 AND p.available_after>=q.selected
+               AND p.available_after<q.selected+(study_order_state.size-study_order_state.cursor)
+           )",
+        [key],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn advance(db: &Connection, key: &str, entry: &Entry) -> Result<()> {
     if entry.ordinal == GAME_ORDINAL {
         discard_game_entry(db, entry)?;
-        // This selection incremented the counter without consuming an ordinary
-        // row. Each remaining row now sees one more preceding selection. An
-        // indexed existence check finds any threshold crossed in that window.
-        db.execute(
-            "UPDATE study_order_state SET basis=NULL,revision=revision+1
-             WHERE singleton=1 AND day=?1 AND head=?2 AND basis=revision AND cursor<size
-               AND EXISTS(
-                 SELECT 1 FROM queue_state q
-                 CROSS JOIN queue_pending p INDEXED BY queue_pending_order
-                 WHERE q.singleton=1 AND p.available_after>=q.selected
-                   AND p.available_after<q.selected+(study_order_state.size-study_order_state.cursor)
-               )",
-            (key, entry.generation),
-        )?;
+        advance_game_selection(db, key)?;
         return Ok(());
     }
     // The exact effects of this head were included in the published successors.
@@ -1221,21 +1225,9 @@ impl Input {
         else {
             return;
         };
-        let Ok(Some(mut extended)) = opening_pass::extend_introductions(
+        let Ok(Some(extended)) = opening_pass::extend_introductions(
             db, &self.day, &payload, limit, &mut self.remaining, grouping, quantum,
         ).await else { return };
-        // The projected effect is spent only if this suffix actually issues.
-        // The other ready rows retain their original balance until reordering.
-        if self.lanes_ready && self.focus.is_none() {
-            let first = payload.pass.members.len();
-            let mut balance = self.balance;
-            let mut introductions = self.introductions + (extended.pass.members.len() - first) as i64;
-            for value in &mut extended.pass.balances[first..] {
-                balance = daily_plan::opening_pass_balance(balance, self.reviews, introductions, true);
-                *value = Some(balance);
-                introductions -= 1;
-            }
-        }
         let Ok((plan, prepared)) = extended.encode() else { return };
         let fallback = if entry.opening_singleton.is_none() {
             let Ok(fallback) = serde_json::to_string(&(entry.opening_pass.as_deref(), entry.opening_prepared.as_deref())) else {

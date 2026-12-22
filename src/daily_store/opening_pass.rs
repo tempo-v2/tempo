@@ -1041,6 +1041,7 @@ mod tests {
             if index == 2 {
                 drop(db);
                 db = crate::db::Database::open(&path)?;
+                queue_store::invalidate_saved_order(&db)?;
             }
             if index != 7 {
                 db.flush_prepared_statement_cache();

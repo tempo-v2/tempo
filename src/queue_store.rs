@@ -1344,14 +1344,21 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
             return Ok(None);
         }
     }
+    let balance = if member.game.is_none() && addressed_head.is_none() && plan.focus.is_none() {
+        daily_store::continuation_balance(db, &day, member.introduction)?
+    } else {
+        None
+    };
     let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
     else {
         return Ok(None);
     };
     if let Some(head) = addressed_head.filter(|_| member.game.is_none()) {
         daily_store::order::advance(db, &day, head)?;
+    } else if member.game.is_some() {
+        daily_store::order::advance_game_selection(db, &day)?;
     } else {
-        if member.game.is_none() && let Some(balance) = plan.balances.get(cursor).copied().flatten() {
+        if let Some(balance) = balance {
             db.execute("UPDATE daily_day SET mix_balance=?2 WHERE day=?1", (&day, balance))?;
         }
         db.execute(
