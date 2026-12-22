@@ -307,8 +307,7 @@ pub(crate) fn migrate_active_correction(db: &Connection) -> Result<()> {
             _ => return Ok(()),
         };
         ensure!(!answers.is_empty(), Conflict::Attempt);
-        crate::tactic_correction::start(db, "answer", attempt, &fen, &answers[..1], false)?;
-        db.execute("UPDATE tactic_correction SET receipt_visible=0 WHERE kind='answer' AND activity=?1",[attempt])?;
+        crate::tactic_correction::retain_legacy_answer(db, attempt, &fen, &answers[..1])?;
     }
     Ok(())
 }

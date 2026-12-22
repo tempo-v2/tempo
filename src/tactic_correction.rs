@@ -97,6 +97,30 @@ pub fn pending(db: &Connection, kind: &str, id: i64) -> Result<bool> {
        (kind,id), |r| r.get(0))?)
 }
 
+pub fn pending_first(db: &Connection, after: i64) -> Result<Vec<i64>> {
+    let mut statement = db.prepare(
+        "SELECT activity FROM tactic_correction WHERE kind='puzzle' AND first_play=1
+         AND step<total AND activity>?1 ORDER BY activity LIMIT 50",
+    )?;
+    Ok(statement
+        .query_map([after], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn retain_legacy_answer(
+    db: &Connection,
+    attempt: i64,
+    fen: &str,
+    moves: &[String],
+) -> Result<()> {
+    start(db, "answer", attempt, fen, moves, false)?;
+    db.execute(
+        "UPDATE tactic_correction SET receipt_visible=0 WHERE kind='answer' AND activity=?1",
+        [attempt],
+    )?;
+    Ok(())
+}
+
 pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Option<View>> {
     let saved = tx.query_row("SELECT played,reply FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3",
         (kind,input.activity,input.step), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
