@@ -295,10 +295,12 @@ fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> R
                 Authorization::Deny
             }
             AuthAction::Read {
-                table_name: "openings" | "opening_catalog_line" | "opening_catalog_head"
+                table_name: "opening_catalog_line" | "opening_catalog_head"
                     | "opening_catalog_reply",
                 ..
             } if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "openings", column_name }
+                if context.accessor.is_none() && !matches!(column_name, "id" | "canonical_route") => Authorization::Deny,
             AuthAction::Read { table_name: "cards", column_name: "answers" }
                 if context.accessor.is_none() => Authorization::Deny,
             AuthAction::Read { table_name: "learning", column_name } if column_name != "card_id" => {
@@ -323,6 +325,66 @@ fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> R
     let issued = issued?;
     assert_eq!(issued["opening"]["role"], "recall");
     assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn retained_source_validation_does_constant_work_across_historical_membership() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+    let mut fixture = Italian::new(false, false)?;
+    let issued = fixture.next()?;
+    let (repertoire, color, generation, line, version): (String, String, i64, String, String) =
+        fixture.db.query_row(
+            "SELECT h.repertoire,h.color,h.generation,json_extract(r.exercise,'$.source[0]'),
+                json_extract(r.exercise,'$.source[1]')
+             FROM opening_session_run r CROSS JOIN opening_catalog_head h
+             WHERE r.id=?1 AND (h.repertoire,h.color)=
+                (json_extract(r.exercise,'$.repertoire'),json_extract(r.exercise,'$.color'))",
+            [issued["opening"]["run"].as_i64().context("run")?],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        )?;
+    let measure = |fixture: &mut Italian| -> Result<usize> {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = steps.clone();
+        fixture.db.progress_handler(1, Some(move || { count.fetch_add(1, Relaxed); false }));
+        let read = fixture.next();
+        fixture.db.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(read?["opening"]["run"], issued["opening"]["run"]);
+        Ok(steps.load(Relaxed))
+    };
+    let exact = |db: &Connection| -> Result<usize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let measured = count.clone();
+        db.progress_handler(1, Some(move || { measured.fetch_add(1, Relaxed); false }));
+        let result = crate::opening_catalog::daily_reads::exact_route(
+            db, &repertoire, &color, &line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES);
+        db.progress_handler(0, None::<fn() -> bool>);
+        let raw = result?.context("exact current membership")?.route.context("route payload")?;
+        assert_eq!(chess::id(&[&raw]), version);
+        Ok(count.load(Relaxed))
+    };
+    let first = measure(&mut fixture)?;
+    let exact_first = exact(&fixture.db)?;
+    fixture.db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1000) UNION ALL SELECT i+1 FROM n WHERE i<2999)
+         INSERT INTO opening_catalog_line
+         SELECT m.repertoire,m.color,m.generation+n.i,m.line,m.drill_root,m.drill_path
+         FROM opening_catalog_line m CROSS JOIN n
+         WHERE (m.repertoire,m.color,m.generation,m.line)=(?1,?2,?3,?4)",
+        (&repertoire,&color,generation,&line),
+    )?;
+    let after = measure(&mut fixture)?;
+    let exact_after = exact(&fixture.db)?;
+    assert!(after <= first + 32, "retained Study work grew from {first} to {after}");
+    assert!(exact_after <= exact_first + 32, "exact route work grew from {exact_first} to {exact_after}");
+    let count = Arc::new(AtomicUsize::new(0));
+    let measured = count.clone();
+    fixture.db.progress_handler(1, Some(move || { measured.fetch_add(1, Relaxed); false }));
+    let old: String = fixture.db.query_row(
+        "SELECT route FROM active_opening_routes WHERE id=?1", [&line], |row| row.get(0))?;
+    fixture.db.progress_handler(0, None::<fn() -> bool>);
+    assert_eq!(chess::id(&[&old]), version);
+    assert!(count.load(Relaxed) > exact_after + 1000, "historical growth probe must detect the original lookup");
     Ok(())
 }
 

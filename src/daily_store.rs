@@ -431,7 +431,8 @@ pub(crate) fn continuation_balance(db: &Connection, key: &str, introduction: boo
     let Some(day) = day(db, key)? else { return Ok(None) };
     // The general planner may inspect retained unseen commitments when the
     // opening projection is stale. Mix accounting needs only current counts.
-    if !day.openings_ready(&clock(db)?) {
+    let clock = clock(db)?;
+    if !day.openings_ready(&clock) || day.due_coverage != Some(clock.coverage) {
         return Ok(None);
     }
     let work = ready_work(db, &day)?;

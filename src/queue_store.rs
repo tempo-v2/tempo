@@ -1266,6 +1266,13 @@ fn continuation_pending(
             SELECT 1 FROM page q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
             WHERE p.active=1 AND p.availability_version=q.availability
              AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
+             AND NOT EXISTS(SELECT 1 FROM study_order_route_defer d
+                WHERE (d.day,d.card,d.availability,d.schedule,d.authoring)=
+                  (?2,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
+             AND NOT EXISTS(SELECT 1 FROM study_order_retry_defer d
+                WHERE (d.day,d.card,d.availability,d.schedule,d.authoring,d.epoch)=
+                  (?2,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock),
+                   (SELECT epoch FROM study_order_retry_state)))
              AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
                   AND (h.until_day IS NULL OR h.until_day>?2)))"
     );

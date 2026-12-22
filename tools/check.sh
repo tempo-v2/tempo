@@ -183,6 +183,7 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::prepared_pass_connects_due_and_new_before_the_intervening_tactic
     check_boundary review::prepared_opening_tests::transposed_saved_continuation_keeps_the_ordinary_queue_order
     check_boundary review::prepared_opening_tests::prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads
+    check_boundary review::prepared_opening_tests::retained_source_validation_does_constant_work_across_historical_membership
     check_boundary review::prepared_opening_tests::compatible_queue_refill_keeps_issued_pass_successor
     check_boundary review::prepared_opening_tests::schema_88_opening_pass_migrates_with_its_active_run_and_receipt
     check_boundary review::prepared_opening_tests::malformed_prepared_opening_recovers_without_charging_unissued_work

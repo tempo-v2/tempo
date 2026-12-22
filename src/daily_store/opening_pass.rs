@@ -644,12 +644,13 @@ pub(super) async fn extend_introductions(
     if pass.members.len() >= limit.min(MAX_GROUP_MEMBERS) || day.opening_paused || day.opening_limit == 0 {
         return Ok(None);
     }
-    let row: Option<(Option<String>, usize)> = db.query_row(
-        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END,start_at FROM active_opening_routes WHERE id=?1",
-        (&pass.line, (*remaining).min(crate::catalog::MAX_PUBLISHED_ROUTE_BYTES)), |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?;
-    let Some((Some(raw), start_at)) = row else { return Ok(None) };
-    *remaining = remaining.checked_sub(raw.len()).ok_or(Preparing)?;
+    let overhead = pass.line.len() + std::mem::size_of::<daily_reads::RouteRow>();
+    let budget = remaining.checked_sub(overhead).ok_or(Preparing)?;
+    let Some(row) = daily_reads::exact_route(db, &payload.prepared.repertoire,
+        &payload.prepared.color, &pass.line, budget)? else { return Ok(None) };
+    let Some(raw) = row.route else { return Ok(None) };
+    let start_at = row.start_at;
+    *remaining = budget.checked_sub(raw.len()).ok_or(Preparing)?;
     if chess::id(&[&raw]) != pass.version {
         return Ok(None);
     }

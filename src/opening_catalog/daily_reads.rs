@@ -28,6 +28,22 @@ pub(crate) struct RouteRow {
     pub start_at: usize,
 }
 
+/// Address one published membership through the full current scope key.
+/// The ordered joins prevent retired generations from multiplying work.
+pub(crate) fn exact_route(
+    db: &Connection, repertoire: &str, color: &str, line: &str, byte_limit: usize,
+) -> Result<Option<RouteRow>> {
+    Ok(db.query_row(
+        "SELECT m.line,CASE WHEN octet_length(o.canonical_route)<=?4 THEN o.canonical_route END,o.start_at
+         FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,?3)
+         CROSS JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?1,?2)",
+        (repertoire, color, line, byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES)),
+        |row| Ok(RouteRow { line: row.get(0)?, route: row.get(1)?, start_at: row.get(2)? }),
+    ).optional()?)
+}
+
 pub(crate) fn routes_after(
     db: &Connection,
     repertoire: &str,
@@ -36,14 +52,12 @@ pub(crate) fn routes_after(
     exact: Option<&str>,
     byte_limit: usize,
 ) -> Result<Vec<RouteRow>> {
-    let sql = if exact.is_some() {
-        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
-         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?1,?2,?3)"
-    } else {
-        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+    if let Some(line) = exact {
+        return Ok(exact_route(db, repertoire, color, line, byte_limit)?.into_iter().collect());
+    }
+    let sql = "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
          FROM active_opening_routes WHERE (repertoire_id,color)=(?1,?2) AND id>?3
-         ORDER BY id LIMIT ?5"
-    };
+         ORDER BY id LIMIT ?5";
     let mut stmt = db.prepare_cached(sql)?;
     let byte_limit = byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES);
     let decode = |row: &rusqlite::Row<'_>| {
@@ -53,10 +67,7 @@ pub(crate) fn routes_after(
             start_at: row.get(2)?,
         })
     };
-    let rows = match exact {
-        Some(line) => stmt.query_map((repertoire, color, line, byte_limit), decode)?,
-        None => stmt.query_map((repertoire, color, after, byte_limit, PAGE), decode)?,
-    };
+    let rows = stmt.query_map((repertoire, color, after, byte_limit, PAGE), decode)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -79,21 +90,29 @@ pub(crate) fn study_routes(
     remaining: &mut usize,
 ) -> Result<StudyRoutes> {
     let limit = limit.min(STUDY_ROUTE_PAGE);
-    let sql = if exact.is_some() {
-        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
-         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?2,?3,?1)"
-    } else {
-        "SELECT r.id,CASE WHEN octet_length(r.route)<=?4 THEN r.route END,r.start_at
-         FROM opening_reply_line c CROSS JOIN active_opening_routes r ON r.id=c.line
-         WHERE c.card=?1 AND r.repertoire_id=?2 AND r.color=?3 AND c.line>?5
-         ORDER BY c.line LIMIT ?6"
-    };
+    if let Some(line) = exact {
+        let overhead = std::mem::size_of::<RouteRow>() + line.len();
+        let Some(budget) = remaining.checked_sub(overhead) else {
+            return Ok(StudyRoutes { routes: Vec::new(), budget_exhausted: true, next: None });
+        };
+        let Some(row) = exact_route(db, repertoire, color, line, budget)? else {
+            return Ok(StudyRoutes { routes: Vec::new(), budget_exhausted: false, next: None });
+        };
+        if row.route.is_none() && budget < MAX_PUBLISHED_ROUTE_BYTES {
+            return Ok(StudyRoutes { routes: Vec::new(), budget_exhausted: true, next: None });
+        }
+        *remaining = budget - row.route.as_ref().map_or(0, String::len);
+        return Ok(StudyRoutes { routes: vec![row], budget_exhausted: false, next: None });
+    }
+    let sql = "SELECT m.line,CASE WHEN octet_length(o.canonical_route)<=?4 THEN o.canonical_route END,o.start_at
+         FROM opening_catalog_head h
+         CROSS JOIN opening_reply_line c
+         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,c.line)
+         CROSS JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?2,?3) AND c.card=?1 AND c.line>?5
+         ORDER BY c.line LIMIT ?6";
     let mut stmt = db.prepare_cached(sql)?;
-    let mut rows = if let Some(line) = exact {
-        stmt.query((line, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES))?
-    } else {
-        stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?
-    };
+    let mut rows = stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?;
     let mut routes = Vec::new();
     while let Some(row) = rows.next()? {
         let line = row.get_ref(0)?.as_str()?;
