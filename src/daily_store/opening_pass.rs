@@ -644,11 +644,11 @@ pub(super) async fn extend_introductions(
     if pass.members.len() >= limit.min(MAX_GROUP_MEMBERS) || day.opening_paused || day.opening_limit == 0 {
         return Ok(None);
     }
-    let raw: Option<String> = db.query_row(
-        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END FROM active_opening_routes WHERE id=?1",
-        (&pass.line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES), |r| r.get(0),
-    ).optional()?.flatten();
-    let Some(raw) = raw else { return Ok(None) };
+    let row: Option<(Option<String>, usize)> = db.query_row(
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END,start_at FROM active_opening_routes WHERE id=?1",
+        (&pass.line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES), |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((Some(raw), start_at)) = row else { return Ok(None) };
     *remaining = remaining.checked_sub(raw.len()).ok_or(Preparing)?;
     if chess::id(&[&raw]) != pass.version {
         return Ok(None);
@@ -674,7 +674,7 @@ pub(super) async fn extend_introductions(
     let mut seen: HashSet<String> = pass.members.iter().map(|m| m.card.clone()).collect();
     let mut introduced: HashSet<String> = pass.members.iter().filter(|m| m.introduction)
         .map(|m| m.card.clone()).collect();
-    for (ply, card) in prepared.authored_occurrences().filter(|(ply, _)| *ply > last) {
+    for (ply, card) in prepared.authored_occurrences().filter(|(ply, _)| *ply > last && *ply >= start_at) {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
         if pass.members.len() == limit.min(MAX_GROUP_MEMBERS) {
