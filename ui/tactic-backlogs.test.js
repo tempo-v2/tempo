@@ -142,6 +142,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let releaseSavedStart;
     let restoreFailures = 0;
     let pendingGameCorrection = false;
+    let loseGameCorrectionReply = false;
     let holdTargetStart = false;
     let releaseTargetStart;
     let holdFoundStart = false;
@@ -216,6 +217,14 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           }
           if (body.play === 74) return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
             solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, before_fen: exchangeBoard.fen(), payoff: true });
+          if (loseGameCorrectionReply) {
+            loseGameCorrectionReply = false;
+            pendingGameCorrection = true;
+            return Response.json({ error: "Lost accepted correction result" }, { status: 503 });
+          }
+          if (pendingGameCorrection) return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
+            solution: { fen: gameView.fen, moves: ["f7g7"] }, before_fen: gameView.fen,
+            correction: { step: 0, fen: gameView.fen, guide: "f7g7", last_move: null } });
           if (lost) {
             lost = false;
             return Response.json({ error: "Lost delivery" }, { status: 503 });
@@ -682,8 +691,20 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, following.puzzle);
 
     await act(async () => root.render(null));
-    pendingGameCorrection = true;
-    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found, checkCorrection: true }));
+    globals.indexedDB.clear();
+    pendingGameCorrection = false;
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, { sounds }))));
+    await flush();
+    await click("From your games");
+    await flush();
+    assert.ok(button("Reveal answer"));
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).checkCorrection, true);
+    loseGameCorrectionReply = true;
+    await click("Reveal answer");
+    assert.ok(pendingGameCorrection);
+    assert.ok(button("Retry"));
+    await act(async () => root.render(null));
     requests.splice(0);
     await renderJump(false);
     await flush();
