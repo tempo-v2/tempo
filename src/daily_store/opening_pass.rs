@@ -1061,6 +1061,60 @@ mod tests {
     }
 
     #[test]
+    fn published_independent_route_retry_preempts_prepared_introduction() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("priority-pass.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Ordinary".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main, start_at: 0,
+        }, None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let active = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("issued ordinary pass")?;
+        let view = serde_json::to_value(active)?;
+        let command = |view: &serde_json::Value, action| serde_json::from_value(json!({
+            "dataset": view["dataset"], "run": view["opening"]["run"],
+            "revision": view["opening"]["revision"], "action": action,
+        }));
+        let line = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Independent retry".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. d4 *")?.main, start_at: 0,
+        }, None)?;
+        let (card, version, epoch, raw): (String, String, i64, String) = db.query_row(
+            "SELECT c.id,c.answer_version,r.epoch,a.route FROM cards c
+             JOIN current_opening_catalog_reply r ON r.card=c.id
+             JOIN active_opening_routes a ON a.id=?1 WHERE c.repertoire_id=?1",
+            [&line], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?2)", (&card, now - 86_400))?;
+        db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+        let assessment = db.last_insert_rowid();
+        let address = opening_retry::Address {
+            route_epoch: crate::opening_catalog::line_epoch(&db, &line)?.context("current route")?,
+            line, version: chess::id(&[&raw]), ply: 0,
+        };
+        opening_retry::record(&db, &address, &card, &version, epoch, assessment, None, 0)?;
+        db.execute("UPDATE opening_route_miss SET required_completions=3 WHERE assessment=?1", [assessment])?;
+        for other in ["other-a", "other-b"] {
+            opening_retry::completed(&db, other)?;
+        }
+        let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let head = daily_store::order::head(&db, &day)?.context("published retry")?;
+        let plan: Pass = serde_json::from_str(head.opening_pass.as_deref().context("retry witness")?)?;
+        assert_eq!(plan.members[0].opening_retry, Some(assessment));
+        let changed = review::opening_command_at(&mut db, command(&accepted["view"], json!({"kind":"advance"}))?, now)?;
+        assert_eq!(changed["view"]["opening"]["phase"], "changed");
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_,i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn planner_prerequisites_are_metered_and_recover_on_the_same_slot() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("prerequisites.sqlite3"))?;
@@ -1113,6 +1167,16 @@ mod tests {
         let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         assert_eq!(child_slot(&db)?, (child.clone(), ordinal, 0));
+        // A pending confirmation which is still waiting cannot preempt the
+        // already prepared introduction, even when it invalidates the order.
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             VALUES('waiting-capture','tactic','Waiting','white',?1,?2,json_array('e2e4'),1)",
+            (chess::fen(&chess::position("")?), chess::position_id(&chess::position("")?)),
+        )?;
+        crate::capture_recall::restart(&db, "waiting-capture", opening_retry::completion_basis(&db)?)?;
+        queue_store::enqueue_capture_recall(&db, "waiting-capture", now)?;
+        assert!(crate::capture_recall::waiting(&db, "waiting-capture")?);
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|context: AuthContext| match context.action {
             AuthAction::Read { table_name: "opening_catalog_line", column_name: "drill_path" | "drill_root" }
