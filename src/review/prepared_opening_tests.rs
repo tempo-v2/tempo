@@ -640,6 +640,54 @@ fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<
 }
 
 #[test]
+fn discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery() -> Result<()> {
+    use crate::{daily_store::{game_openings, order}, opening_catalog};
+    let mut fixture = Italian::new(false, false)?;
+    let ordinary = order::head(&fixture.db, &fixture.day)?.context("ordinary group")?;
+    assert_eq!(ordinary.card, fixture.c3);
+    let (line, route): (String, String) = fixture.db.query_row(
+        "SELECT o.id,o.route FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line
+         WHERE r.card=?1",
+        [&fixture.ng5], |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    let route: chess::Route = serde_json::from_str(&route)?;
+    let epoch = opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game reply epoch")?;
+    game_openings::accept(&fixture.db, &fixture.ng5, epoch, &opening_catalog::MissRoute {
+        line, root: chess::position_id(&chess::board_at(&route,0)?), moves: route.moves,
+    })?;
+    game_openings::prepare_test(&mut fixture.db, fixture.now)?;
+    let game = order::head(&fixture.db, &fixture.day)?.context("published Game offer")?;
+    assert_eq!(game.ordinal, order::GAME_ORDINAL);
+    fixture.db.execute(
+        "UPDATE study_order_entry SET opening_prepared='{}' WHERE (generation,ordinal)=(?1,?2)",
+        (game.generation,game.ordinal),
+    )?;
+    let (prepared, _) = order::opening_content(&fixture.db, &ordinary, false)?;
+    let mut payload = daily_store::opening_pass::Payload::decode(
+        ordinary.opening_pass.as_deref().context("ordinary plan")?, &prepared,
+    ).context("ordinary prepared group")?;
+    assert_eq!(payload.pass.members.len(), 2);
+    let suffix = payload.pass.members[1].ply;
+    let reply = payload.prepared.steps.iter_mut().find(|step| step.ply == suffix)
+        .and_then(|step| step.reply.as_mut()).context("suffix reply")?;
+    reply.epoch += 1;
+    let (plan, prepared) = payload.encode()?;
+    fixture.db.execute(
+        "UPDATE study_order_entry SET opening_pass=?3,opening_prepared=?4 WHERE (generation,ordinal)=(?1,?2)",
+        (ordinary.generation,ordinary.ordinal,plan,prepared),
+    )?;
+    let active = fixture.next()?;
+    assert_eq!(active["opening"]["prompts"], 4);
+    assert!(!fixture.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study_order_entry WHERE (generation,ordinal)=(?1,?2))",
+        (game.generation,game.ordinal), |row| row.get::<_,bool>(0),
+    )?);
+    assert_eq!(fixture.db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_,String>(0))?, fixture.c3);
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
 fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
     rejected_game_offer(false)
 }

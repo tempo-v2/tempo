@@ -189,6 +189,7 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::malformed_prepared_opening_recovers_without_charging_unissued_work
     check_boundary review::prepared_opening_tests::malformed_prepared_game_offer_yields_to_the_ordinary_tactic
     check_boundary review::prepared_opening_tests::unusable_grouped_game_singleton_yields_to_the_ordinary_tactic
+    check_boundary review::prepared_opening_tests::discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery
     check_boundary review::prepared_opening_tests::retired_game_offer_does_not_end_independent_retained_review_pass
     check_boundary review::prepared_opening_tests::retained_pending_successor_waits_for_current_order_then_issues_exact_member
     check_boundary review::prepared_opening_tests::malformed_queue_only_opening_lease_returns_to_pending
