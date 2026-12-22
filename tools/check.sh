@@ -550,6 +550,7 @@ case "${1:-develop}" in
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
+    check_boundary tactic_correction::tests::cursor_uses_only_its_own_storage
     check_boundary review::tests::accepted_again_survives_a_missing_daily_plan_and_places_once
     check_boundary review::tests::issued_full_line_from_another_source_survives_catalog_failure
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows

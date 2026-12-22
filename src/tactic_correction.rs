@@ -149,3 +149,55 @@ pub fn advance(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Corr
     )?;
     Ok(reply)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn cursor_uses_only_its_own_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("correction.sqlite3"))?;
+        let fen = chess::fen(&chess::position("")?);
+        let moves = ["e2e4", "e7e5", "g1f3"].map(String::from);
+        start(&db, "puzzle", 9, &fen, &moves, false)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name, .. }
+            | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+                if !matches!(
+                    table_name,
+                    "tactic_correction" | "tactic_correction_receipt"
+                ) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        for (step, played) in [(0, "e2e4"), (2, "g1f3")] {
+            let input = Command {
+                dataset: "fixture".into(),
+                activity: 9,
+                step,
+                played: played.into(),
+            };
+            let tx = db.transaction()?;
+            let reply = advance(&tx, "puzzle", &input)?;
+            tx.commit()?;
+            let changes = db.total_changes();
+            let tx = db.transaction()?;
+            let replayed = replay(&tx, "puzzle", &input)?.unwrap();
+            assert_eq!(
+                serde_json::to_value(reply)?,
+                serde_json::to_value(replayed)?
+            );
+            tx.commit()?;
+            assert_eq!(db.total_changes(), changes);
+        }
+        assert!(!pending(&db, "puzzle", 9)?);
+        Ok(())
+    }
+}
