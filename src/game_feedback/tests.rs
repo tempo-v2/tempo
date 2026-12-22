@@ -564,6 +564,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         name: "Independent Study tactic", route: &route, answers: &route.moves, source: None,
     })?)?;
     while !crate::queue_store::seed_batch(&mut db)? {}
+    crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
     db.flush_prepared_statement_cache();
     db.authorizer(Some(|event: AuthContext<'_>| match event.action {
         AuthAction::Read {
