@@ -560,9 +560,10 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
     // The missed opening is waiting for distinct completions, so publish
     // independent ordinary work for the second Next probe.
     let route = crate::chess::parse_gap_pgn("1. d4 *")?.main;
-    crate::catalog::apply_tactic(&db, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+    let tactic = crate::catalog::apply_tactic(&db, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
         name: "Independent Study tactic", route: &route, answers: &route.moves, source: None,
     })?)?;
+    db.execute("INSERT INTO learning VALUES(?1,1.0,1.0,?2,?2)", (&tactic, chrono::Utc::now().timestamp()-60))?;
     while !crate::queue_store::seed_batch(&mut db)? {}
     crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
     db.flush_prepared_statement_cache();
