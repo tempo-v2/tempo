@@ -224,7 +224,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
     for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance } of [
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" },
+      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
     ]) {
       let baseline;
       for (const title of earlyLeave || edited || preparingAdvance ? titles.slice(0, 1) : titles) {
@@ -254,6 +254,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let malformedAdvanceReceipt;
         let waitingAdvance;
         let preparingReplies = 0;
+        const focusAdvanceReply = preparingAdvance === "focus-change" ? Promise.withResolvers() : null;
+        let openingFocus = null;
         let lostOpeningReceipt;
         let retryOpeningReply;
         let firstCurrent = true;
@@ -295,6 +297,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 firstCurrent = false;
               }
               return Response.json(current);
+            case "/api/study/opening-focus": return Response.json({ focus: openingFocus });
+            case "/api/study/opening-focus/availability": return Response.json({ request: openingFocus?.request, unseen: true });
             case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
             case "/api/study/counts":
               return Response.json({ dataset, day, reviews: 1, new: 1, captured: 0, games: 0, immediate: 0, preparing: false });
@@ -342,6 +346,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 if (waitingAdvance) assert.deepEqual(intent, waitingAdvance, "reload replays the pending Advance");
                 else waitingAdvance = intent;
                 preparingReplies += 1;
+                if (focusAdvanceReply) await focusAdvanceReply.promise;
                 return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
               }
               if (waitingAdvance?.revision === intent.revision) {
@@ -527,6 +532,26 @@ test("mounted Study delivers the same opening commands and effects for every tit
             }
             await move("c2c3");
           }
+          if (focusAdvanceReply) {
+            await until(() => preparingReplies === 1, "Advance is in flight under the original Focus basis");
+            openingFocus = { dataset, request: "replacement-focus", day,
+              scope: { repertoire: "italian", color: "white", line: null }, remaining_slots: 1, paused: false };
+            for (const hidden of [true, false]) {
+              await act(async () => {
+                document.hidden = hidden;
+                document.dispatchEvent(new window.Event("visibilitychange"));
+              });
+            }
+            await openMenu();
+            await until(() => document.querySelector("dialog[open]")?.textContent.includes("Learning new moves from a repertoire"), "replacement Focus arrives before Preparing");
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            await act(async () => focusAdvanceReply.resolve());
+            await act(() => new Promise(resolve => setTimeout(resolve, 450)));
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["play", "advance"]);
+            assert.deepEqual(trace.effects, [[21, "Good"]]);
+            assert.deepEqual(globalThis.openingJournal.pending.intent, waitingAdvance);
+            continue;
+          }
           if (preparingAdvance === "reload") {
             await until(() => preparingReplies === 1 &&
               document.querySelector("main").textContent.includes("Preparing the next move"), "the first Advance is journaled and preparing");
@@ -615,6 +640,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           else baseline = trace;
         } finally {
           if (retained) delete document.hidden;
+          focusAdvanceReply?.resolve();
           retryOpeningReply?.resolve();
           playReply?.resolve();
           leaveReply?.resolve();

@@ -875,10 +875,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
     if (!mounted.current || !replay) return;
     retry.current = async previousFailure => {
+      const focusRequest = previousFailure?.openingRecovery
+        ? previousFailure.openingRecovery.focusRequest : focusRequestFor(dataset);
       let view;
       try { view = await replay(); }
       catch (error) {
-        classifyOpeningPreparation(error, openingIntent, previousFailure);
+        classifyOpeningPreparation(error, openingIntent, previousFailure, focusRequest);
         throw error;
       }
       if (!mounted.current) return;
@@ -1236,24 +1238,26 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
 
-  function classifyOpeningPreparation(error, intent, previousFailure) {
+  function classifyOpeningPreparation(error, intent, previousFailure, focusRequest) {
     if (intent?.action.kind !== "advance" || error.code !== "study_preparing") return;
     const previous = previousFailure?.openingRecovery;
     error.openingAdvance = intent;
     error.openingRecovery = {
       retries: previous ? previous.retries + 1 : 0,
-      focusRequest: previous ? previous.focusRequest : focusRequestFor(intent.dataset),
+      focusRequest,
     };
   }
 
   async function applyOpeningAction(active, action, previousFailure) {
     const intent = { dataset: active.dataset, run: active.opening.run, revision: active.opening.revision, action };
     retry.current = failure => applyOpeningAction(active, action, failure);
+    const focusRequest = previousFailure?.openingRecovery
+      ? previousFailure.openingRecovery.focusRequest : focusRequestFor(intent.dataset);
     let view;
     try {
       view = await openingActionDelivery(intent, active, invalidateDataset)();
     } catch (error) {
-      classifyOpeningPreparation(error, intent, previousFailure);
+      classifyOpeningPreparation(error, intent, previousFailure, focusRequest);
       throw error;
     }
     if (!mounted.current) return;
