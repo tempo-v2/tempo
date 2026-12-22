@@ -271,7 +271,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function remember(view, entry) {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry })); } catch { /* Journal remains authoritative. */ }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(view.correction?.guide ? { pendingCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
     setPlay({ view, entry });
   }
 
@@ -496,7 +496,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       if (play?.view.correction?.guide) return;
       let saved;
       try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
-      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
+      if (saved?.pendingCorrection === true && saved.play > 0 && typeof saved.entry?.puzzle === "string") {
         try {
           const previous = await loadPlay(saved.play, saved.entry, undefined, selection.current);
           if (previous?.correction?.guide) return;

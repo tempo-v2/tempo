@@ -141,6 +141,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let holdSavedStart = null;
     let releaseSavedStart;
     let restoreFailures = 0;
+    let pendingGameCorrection = false;
     let holdTargetStart = false;
     let releaseTargetStart;
     let holdFoundStart = false;
@@ -195,7 +196,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             restoreFailures--;
             return Response.json({ error: "Saved play temporarily unavailable", code: "view_unavailable" }, { status: 503 });
           }
-          return Response.json(gameView);
+          return Response.json(pendingGameCorrection ? { ...gameView, legal: [], result: { rating: "Again" },
+            solution: { fen: gameView.fen, moves: ["f7g7"] },
+            correction: { step: 0, fen: gameView.fen, guide: "f7g7", last_move: null } } : gameView);
         case "/api/tactics/plays/move":
           if (body.play === 999) {
             if (holdUnrelated) return new Promise(resolve => { releaseUnrelated = () => resolve(
@@ -677,6 +680,17 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.notEqual(remounted.body.request, beforeRemount.body.request);
     await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
     assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, following.puzzle);
+
+    await act(async () => root.render(null));
+    pendingGameCorrection = true;
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found, pendingCorrection: true }));
+    requests.splice(0);
+    await renderJump(false);
+    await flush();
+    assert.match(document.body.textContent, /Correct the move: Qg7/);
+    assert.ok(requests.some(request => request.path === "/api/tactics/plays/73"));
+    assert.ok(!requests.some(request => request.path === "/api/tactics/game-puzzles/start"), "an existing correction is restored before another practice jump");
+
 
 
 
