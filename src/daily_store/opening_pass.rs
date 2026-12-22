@@ -1231,9 +1231,25 @@ mod tests {
         }, None)?;
         let now = chrono::Utc::now().timestamp();
         let day = daily_store::day_at(now)?;
-        db.execute("UPDATE new_opening_settings SET opening_limit=21", [])?;
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
+        // Seed the same staged allocation representation used by the
+        // worker's large-lane publication before issuing any target.
+        let generation = daily_store::stage_allocation(day.clone(), "opening")(&mut db)?;
+        db.execute(
+            "INSERT INTO daily_new SELECT day,card_id,kind,ordinal,availability_version,parents,waiting,committed,?2
+             FROM daily_new WHERE day=?1 AND kind='opening' AND generation=0 AND committed=0",
+            (&day,generation),
+        )?;
+        db.execute(
+            "INSERT INTO daily_new_parent SELECT n.generation,p.value,n.card_id
+             FROM daily_new n CROSS JOIN json_each(n.parents) p
+             WHERE n.day=?1 AND n.kind='opening' AND n.generation=?2",
+            (&day,generation),
+        )?;
+        db.execute("DELETE FROM daily_new WHERE day=?1 AND kind='opening' AND generation=0 AND committed=0", [&day])?;
+        db.execute("UPDATE daily_new_stage SET expires=NULL WHERE generation=?1", [generation])?;
+        db.execute("UPDATE daily_day SET opening_new_head=?2 WHERE day=?1", (&day,generation))?;
         let child_slot = |db: &Connection| -> Result<(String, i64, i64)> {
             Ok(db.query_row(
                 "SELECT n.card_id,n.ordinal,n.waiting FROM daily_new n JOIN cards c ON c.id=n.card_id
