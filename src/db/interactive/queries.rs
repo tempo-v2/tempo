@@ -264,9 +264,10 @@ query!(
     lichess_catalog::Members,
     LichessMembers,
     |db, (theme, band)| {
-        let mut members = lichess_catalog::members(db, &theme, band)?;
+        let snapshot = db.transaction()?;
+        let mut members = lichess_catalog::members(&snapshot, &theme, band)?;
         for member in &mut members.puzzles {
-            member.resume = full_line_store::first_play_pending(db, &member.puzzle)?;
+            member.resume = full_line_store::first_play_pending(&snapshot, &member.puzzle)?;
         }
         Ok(members)
     }
