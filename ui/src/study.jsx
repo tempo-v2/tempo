@@ -609,16 +609,20 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (retryDelay === undefined || pending || staleDataset || dataset !== recoveryDataset || !op) return;
     let timer;
     let active = true;
+    const currentAdvance = () => !error?.openingAdvance ||
+      (shownCard.current?.dataset === dataset &&
+       shownCard.current?.opening?.run === error.openingAdvance.run &&
+       shownCard.current?.opening?.revision === error.openingAdvance.revision);
     function schedule() {
       clearTimeout(timer);
-      if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+      if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset) || !currentAdvance()) return;
       if (focusRequestFor(dataset) !== retryWindow.focusRequest) {
         setError(current => current === error ? { ...error, nextRecovery: undefined, openingRecovery: undefined } : current);
         return;
       }
       if (document.hidden || covered.current || actionMenuShown.current || waiting.current) return;
       timer = setTimeout(() => {
-        if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+        if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset) || !currentAdvance()) return;
         if (document.hidden || covered.current || actionMenuShown.current || waiting.current ||
             focusRequestFor(dataset) !== retryWindow.focusRequest) {
           schedule();
@@ -870,8 +874,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
     }
     if (!mounted.current || !replay) return;
-    retry.current = async () => {
-      const view = await replay();
+    retry.current = async previousFailure => {
+      let view;
+      try { view = await replay(); }
+      catch (error) {
+        classifyOpeningPreparation(error, openingIntent, previousFailure);
+        throw error;
+      }
       if (!mounted.current) return;
       refreshStudySummaries();
       if (active.activity_mode === "opening_line" && view === null) {
@@ -1227,6 +1236,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
 
+  function classifyOpeningPreparation(error, intent, previousFailure) {
+    if (intent?.action.kind !== "advance" || error.code !== "study_preparing") return;
+    const previous = previousFailure?.openingRecovery;
+    error.openingAdvance = intent;
+    error.openingRecovery = {
+      retries: previous ? previous.retries + 1 : 0,
+      focusRequest: previous ? previous.focusRequest : focusRequestFor(intent.dataset),
+    };
+  }
+
   async function applyOpeningAction(active, action, previousFailure) {
     const intent = { dataset: active.dataset, run: active.opening.run, revision: active.opening.revision, action };
     retry.current = failure => applyOpeningAction(active, action, failure);
@@ -1234,14 +1253,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     try {
       view = await openingActionDelivery(intent, active, invalidateDataset)();
     } catch (error) {
-      if (action.kind === "advance" && error.code === "study_preparing") {
-        const previous = previousFailure?.openingRecovery;
-        error.openingAdvance = intent;
-        error.openingRecovery = {
-          retries: previous ? previous.retries + 1 : 0,
-          focusRequest: previous ? previous.focusRequest : focusRequestFor(intent.dataset),
-        };
-      }
+      classifyOpeningPreparation(error, intent, previousFailure);
       throw error;
     }
     if (!mounted.current) return;

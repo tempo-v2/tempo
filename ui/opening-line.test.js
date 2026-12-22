@@ -220,7 +220,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
     for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance } of [
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true },
+      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" },
     ]) {
       let baseline;
       for (const title of earlyLeave || edited || preparingAdvance ? titles.slice(0, 1) : titles) {
@@ -249,6 +249,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
         let waitingAdvance;
+        let preparingReplies = 0;
         let lostOpeningReceipt;
         let retryOpeningReply;
         let firstCurrent = true;
@@ -332,8 +333,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const [expected, view, effect] = steps[trace.commands.length];
               const action = expected.kind === "play" ? { ...expected, repertoire_retry: true } : expected;
               assert.deepEqual(intent, { dataset, run, revision: current.opening.revision, action });
-              if (preparingAdvance && action.kind === "advance" && !waitingAdvance) {
-                waitingAdvance = intent;
+              if (preparingAdvance && action.kind === "advance" &&
+                  preparingReplies < (preparingAdvance === "reload" ? 2 : 1)) {
+                if (waitingAdvance) assert.deepEqual(intent, waitingAdvance, "reload replays the pending Advance");
+                else waitingAdvance = intent;
+                preparingReplies += 1;
                 return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
               }
               if (waitingAdvance?.revision === intent.revision) {
@@ -372,8 +376,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
         const root = createRoot(document.querySelector("main"));
         try {
           const sounds = { play() {}, cancel() {} };
+          let mountKey = 0;
           const render = (overlayOpen = false) => root.render(createElement(Notifications, null,
-            createElement(Study, { sounds, overlayOpen, openingEdited: edited ? { dataset } : undefined, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
+            createElement(Study, { key: mountKey, sounds, overlayOpen, openingEdited: edited ? { dataset } : undefined, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
             createElement(ToastOutlet, { surface: "page" })));
           await act(async () => render());
           if (edited) {
@@ -518,6 +523,14 @@ test("mounted Study delivers the same opening commands and effects for every tit
             }
             await move("c2c3");
           }
+          if (preparingAdvance === "reload") {
+            await until(() => preparingReplies === 1 &&
+              document.querySelector("main").textContent.includes("Preparing the next move"), "the first Advance is journaled and preparing");
+            assert.deepEqual(globalThis.openingJournal.pending.intent, waitingAdvance);
+            mountKey += 1;
+            await act(async () => render());
+            await until(() => preparingReplies === 2, "a fresh Study replays the pending Advance and gets Preparing");
+          }
           if (playReply) {
             await until(() => trace.posted.length === 1, "the opening Play is in flight");
             await openMenu();
@@ -577,9 +590,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.deepEqual(trace.resolved, trace.commands);
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
           const deliveries = trace.commands.flatMap((intent, index) =>
-            (index === 0 && (miss || nudge)) || malformedAdvanceReceipt?.revision === intent.revision
-              || waitingAdvance?.revision === intent.revision
-              ? [intent, intent] : [intent]);
+            waitingAdvance?.revision === intent.revision
+              ? Array.from({ length: preparingReplies + 1 }, () => intent)
+              : (index === 0 && (miss || nudge)) || malformedAdvanceReceipt?.revision === intent.revision
+                ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
           if (nextReply) {
