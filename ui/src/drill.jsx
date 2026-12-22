@@ -159,6 +159,9 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
         try {
           const current = await api("drill/resume", { session_id: sessionId, incarnation },
             AbortSignal.timeout(2000), { requireJson: true });
+          if (current?.session_id !== sessionId || typeof current.incarnation !== "string" ||
+              (incarnation && current.incarnation !== incarnation) || !Number.isSafeInteger(current.revision) ||
+              current.revision < 0) throw new Error("Drill resume was not confirmed.");
           return cursor(current);
         } catch (error) {
           if (error.code === "drill_session_expired") return null;
@@ -270,7 +273,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}
     {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
-      pending={busy || Boolean(view?.revealed_uci)} failed={!!failure} rejected={filterRejected}
+      pending={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
     {failure && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
