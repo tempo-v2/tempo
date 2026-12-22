@@ -564,6 +564,39 @@ fn malformed_prepared_opening_recovers_without_charging_unissued_work() -> Resul
 }
 
 #[test]
+fn retained_pending_successor_waits_for_current_order_then_issues_exact_member() -> Result<()> {
+    let mut fixture = Italian::new(false, true)?;
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    // Restore the retained representation of an interrupted, spaced pending
+    // successor. Its target content and schedule identity remain unchanged.
+    fixture.db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+         SELECT card_id,kind,availability_version,0,?2 FROM prepared_queue WHERE card_id=?1",
+        (&fixture.b4,fixture.now),
+    )?;
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET plan=json_set(plan,'$.members[1].pending_after',0,
+             '$.members[1].pending_accepted_at',?1) WHERE singleton=1",
+        [fixture.now],
+    )?;
+    let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    let accepted = fixture.play(&d4, "recall", "d2d4")?;
+    let action = json!({"kind":"advance"});
+    assert!(matches!(fixture.command(&accepted["view"], action.clone()),
+        Err(error) if error.is::<Preparing>()));
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    let b4 = fixture.command(&accepted["view"], action)?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["role"], "scheduled");
+    assert_eq!(fixture.db.query_row("SELECT card_id FROM queue_issued WHERE kind='opening'",
+        [], |r| r.get::<_,String>(0))?, fixture.b4);
+    Ok(())
+}
+
+#[test]
 fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<()> {
     use crate::{daily_store::{game_openings, order}, opening_catalog};
     let mut fixture = Italian::new(false, true)?;

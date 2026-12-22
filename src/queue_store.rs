@@ -1359,17 +1359,16 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
             return Ok(None);
         }
         if !order_ready {
-            if continuation_pending(db, &day, plan.focus.as_deref(), false)?
-                || match daily_store::order::retained_game_offer(db, &day)? {
-                    Some(entry) => game_offer_current(db, &day, &entry)?,
-                    None => false,
-                }
-            {
+            if continuation_pending(db, &day, plan.focus.as_deref(), false)? {
                 return Ok(None);
             }
-            // An index threshold is only possible priority. Do not accept a
-            // Changed receipt until the worker can publish its actual head.
-            ensure!(!opening_retry::possibly_ready(db)?, Preparing);
+            // An index threshold or a retained Game offer is only possible
+            // priority until the worker can publish its actual current head.
+            let possible_game = match daily_store::order::retained_game_offer(db, &day)? {
+                Some(entry) => game_offer_current(db, &day, &entry)?,
+                None => false,
+            };
+            ensure!(!possible_game && !opening_retry::possibly_ready(db)?, Preparing);
         }
     }
     if member.game.is_none() && member.introduction {
