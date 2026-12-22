@@ -271,7 +271,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function remember(view, entry) {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(view.correction?.guide ? { pendingCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
     setPlay({ view, entry });
   }
 
@@ -498,7 +498,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       if (play?.view.correction?.guide) return;
       let saved;
       try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
-      if (saved?.pendingCorrection === true && saved.play > 0 && typeof saved.entry?.puzzle === "string") {
+      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string" &&
+          (saved.checkCorrection === true || saved.pendingCorrection === true ||
+           await nextPuzzleCommand(scope, undefined, dataset, {play:saved.play}))) {
+        if (!mounted.current || requested.current !== startAt) return;
         const controller = new AbortController();
         jumpRead.current = controller;
         try {

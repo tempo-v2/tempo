@@ -565,6 +565,11 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
     })?)?;
     db.execute("INSERT INTO learning VALUES(?1,1.0,1.0,?2,?2)", (&tactic, chrono::Utc::now().timestamp()-60))?;
     while !crate::queue_store::seed_batch(&mut db)? {}
+    assert_eq!(db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+         SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?1",
+        [&tactic],
+    )?, 1);
     crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
     db.flush_prepared_statement_cache();
     db.authorizer(Some(|event: AuthContext<'_>| match event.action {
