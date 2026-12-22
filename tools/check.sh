@@ -550,6 +550,10 @@ case "${1:-develop}" in
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
+    check_boundary lichess_catalog::tests::pack_member_projection_resumes_missed_first_play_without_catalog_reading_play_state
+    check_boundary tactic_correction::tests::cursor_uses_only_its_own_storage
+    check_boundary review::tests::accepted_again_survives_a_missing_daily_plan_and_places_once
+    check_boundary review::tests::issued_full_line_from_another_source_survives_catalog_failure
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
     check_boundary preview_tests::routed_required_reads_survive_optional_dispatch_deadline
@@ -574,6 +578,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
+    check_boundary drill::tests::resume_missing_session_does_not_allocate_a_replacement
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
     check_boundary daily_store::add_new::tests::focused_slots_use_the_pause_at_receipt_commit
     check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot

@@ -8,7 +8,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { installBoardGeometry } from "./board-fixture.js";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 const scopePath = "/api/study/opening-focus";
 const journalKey = "tempo.opening-focus:original";
@@ -296,7 +296,7 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/tactics/packs": return Response.json({ dataset, revision: null, themes: [] });
           case "/api/drill/restart":
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
-          case "/api/drill/stop": return Response.json(null);
+          case "/api/drill/stop": return Response.json({stopped:true});
           default:
             if (url.pathname.startsWith("/api/study/add-new/") && ["poll", "worker", "missing"].includes(scenario.recoverAddition)) {
               const addressDataset = url.searchParams.get("dataset");
@@ -413,7 +413,10 @@ test("mounted Opening study settles the original start before starting a differe
           assert.equal(playbackReads.length, 4);
 
           const fen = () => document.querySelector('[aria-label="Interactive chessboard"]').getAttribute("data-fen");
-          await click("Play shown move");
+          assert.equal(button("Play shown move"), undefined);
+          await tick(700);
+          await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "e2e4"));
+          await tick(5);
           const preview = fen();
           assert.notEqual(preview, route.fen);
           await tick(180);

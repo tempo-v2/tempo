@@ -160,6 +160,11 @@ struct Cursor {
     revision: u64,
 }
 #[derive(Deserialize)]
+struct Resume {
+    session_id: String,
+    incarnation: Option<String>,
+}
+#[derive(Deserialize)]
 struct Move {
     #[serde(flatten)]
     cursor: Cursor,
@@ -193,6 +198,7 @@ struct View {
     last_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revealed_uci: Option<String>,
+    repertoire_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
 }
@@ -239,6 +245,7 @@ pub(super) fn routes() -> Router<App> {
             "/api/drill/continue",
             post(continue_page).layer(DefaultBodyLimit::max(1024)),
         )
+        .route("/api/drill/resume", post(resume).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/api/drill/stop",
             post(stop).layer(DefaultBodyLimit::max(1024)),
@@ -364,6 +371,7 @@ impl Session {
                 legal_moves: Vec::new(),
                 last_move: None,
                 revealed_uci: None,
+                repertoire_ids: source.scope.0.to_vec(),
                 playback: None,
             },
             initial_scope: source.scope.clone(),
@@ -527,10 +535,15 @@ impl Session {
         if (current || self.root.is_none()) && replay {
             return Ok(());
         }
+        ensure!(
+            self.view.revealed_uci.is_none() || !matches!(&action, Action::Restart | Action::Filter(_)),
+            Conflict::Revision
+        );
         self.view.playback = None;
         if let Action::Filter(scope) = &action {
             ensure!(self.source.dataset.is_none(), Conflict::Revision);
             self.source.scope = scope.clone();
+            self.view.repertoire_ids = scope.0.to_vec();
             self.reset(read, None, false)?;
         } else if action == Action::Continue && self.preparing.is_some() {
             self.prepare_page(read)?;
@@ -552,7 +565,7 @@ impl Session {
             ensure!(!moves.is_empty(), "Drill route unavailable");
             match &action {
                 Action::Reveal => self.view.revealed_uci = Some(moves[0].uci.clone()),
-                Action::Move(m) if moves.iter().any(|movement| &movement.uci == m) => {
+                Action::Move(m) if self.view.revealed_uci.as_ref().is_none_or(|guide| guide == m) && moves.iter().any(|movement| &movement.uci == m) => {
                     self.view.playback = Some(Playback {
                         before: self.view.fen.clone(),
                         moves: Vec::new(),
@@ -562,7 +575,12 @@ impl Session {
                     self.view.revealed_uci = None;
                     self.offer(read)?;
                 }
-                Action::Move(_) => self.view.status = "wrong",
+                Action::Move(_) => {
+                    self.view.status = "wrong";
+                    if self.view.revealed_uci.is_none() {
+                        self.view.revealed_uci = Some(moves[0].uci.clone());
+                    }
+                }
                 Action::Restart | Action::Continue | Action::Filter(_) => unreachable!(),
             }
         }
@@ -746,6 +764,25 @@ async fn continue_page(
 ) -> Result<Response, ApiError> {
     run(s, cmd.admission, cmd.input, Action::Continue).await
 }
+/// Read the existing session, including after a lost reply. Unlike Start,
+/// this cannot allocate a new session or reset its issued route.
+async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<Response, ApiError> {
+    let slot = service.slot(&cmd.input.session_id, false).map_err(ApiError)?;
+    let state = slot.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
+    let session = state.as_ref().ok_or_else(|| ApiError(Conflict::Expired.into()))?;
+    if cmd.input.incarnation.as_ref().is_some_and(|id| id != &session.view.incarnation) {
+        return Err(ApiError(Conflict::Expired.into()));
+    }
+    if Instant::now() >= cmd.deadline {
+        return Err(ApiError(optional_read::Unavailable.into()));
+    }
+    let view = session.view.clone();
+    drop(state);
+    let body = optional_read::encode(view, cmd.deadline, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .map_err(ApiError)?;
+    Ok(crate::json_view::json_view(body))
+}
+
 async fn stop(
     State(s): State<Service>,
     cmd: Command<Cursor>,
@@ -781,6 +818,25 @@ async fn stop(
 mod tests {
     use super::*;
     use drill_signals::Signal;
+    #[tokio::test]
+    async fn resume_missing_session_does_not_allocate_a_replacement() -> Result<()> {
+        let _drill = HTTP_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let service = Service::new(directory.path().join("unused.sqlite3"));
+        let router = Router::new().route("/resume", post(resume)).with_state(service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let response = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/resume"))
+            .json(&serde_json::json!({"session_id":"a".repeat(32),"incarnation":"old"})).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let value: serde_json::Value = response.json().await?;
+        assert_eq!(value["code"], "drill_session_expired");
+        assert!(service.sessions.lock().unwrap().is_empty());
+        server.abort();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn selected_line_recalls_its_own_branch_without_writing_learning() -> Result<()> {
         use serde_json::{Value, json};

@@ -4,19 +4,22 @@ import { ChessBoard, useBoardPlayback } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { useRepertoirePages } from "./repertoire_pages.js";
+import { useLearningFeedback } from "./learning_feedback.jsx";
 import { openingPause } from "./opening_playback.js";
 
 export function Drill({ overlayOpen, playbackDelayMs, opening, onExit }) {
-  const [color, choose] = useState(null);
+  const [color, choose] = useState(() => {
+    try { return sessionStorage.getItem("tempo.drill.color"); } catch { return null; }
+  });
   const practiceColor = opening?.color ?? color;
-  return practiceColor ? <Session color={practiceColor} opening={opening} stop={onExit ?? (() => choose(null))}
+  return practiceColor ? <Session color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section className="drill-start">
       <h1>Drill openings</h1>
       <p>Recall learned moves without changing your review schedule. Choose a side to begin.</p>
       <div className="controls">
-        <button onClick={() => choose("white")}>White</button>
-        <button onClick={() => choose("black")}>Black</button>
+        <button onClick={() => { try { sessionStorage.setItem("tempo.drill.color","white"); } catch {} choose("white"); }}>White</button>
+        <button onClick={() => { try { sessionStorage.setItem("tempo.drill.color","black"); } catch {} choose("black"); }}>Black</button>
       </div>
     </section>;
 }
@@ -83,7 +86,12 @@ function drillPlayback(view, operation, body, issued) {
 function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
-  const startSelection = useRef([]);
+  const storageKey = JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  const startSelection = useRef(null);
+  if (startSelection.current === null) {
+    try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
+    catch { startSelection.current = []; }
+  }
   const [response, show] = useState(null);
   const view = response?.view;
   const [busy, setBusy] = useState(true);
@@ -92,7 +100,18 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const active = useRef(null);
   const latest = useRef(null);
   const mounted = useRef(true);
-  const [sessionId, setSessionId] = useState(() => crypto.randomUUID().replaceAll("-", ""));
+  const [sessionId, setSessionId] = useState(() => {
+    try { return sessionStorage.getItem(storageKey) || crypto.randomUUID().replaceAll("-", ""); }
+    catch { return crypto.randomUUID().replaceAll("-", ""); }
+  });
+  const [stopFailure, setStopFailure] = useState(null);
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(storageKey, sessionId);
+      sessionStorage.setItem(storageKey + "/scope", JSON.stringify(startSelection.current));
+    } catch {}
+  }, [storageKey, sessionId]);
   const send = useCallback(async (operation, body) => {
     if (active.current) return;
     const issued = latest.current;
@@ -112,7 +131,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       const result = await delivery;
       latest.current = result;
       if (mounted.current) {
-        if (operation === "filter" || operation === "start") setSelected(body.repertoire_ids ?? []);
+        if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
         show({ view: result, playback: drillPlayback(result, operation, body, issued) });
       }
@@ -125,27 +144,72 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
   }, []);
-  const start = useCallback(() => {
+  const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
       : ids.length ? { repertoire_ids: ids } : {};
-    return send("start", { session_id: sessionId, color, ...scope });
-  }, [send, color, opening, sessionId]);
+    return { session_id: sessionId, color, ...scope };
+  }, [color, opening, sessionId]);
+  const start = useCallback(() => send("start", startBody()), [send, startBody]);
+  const finishStop = useCallback(async saved => {
+    setStopping(true);
+    setStopFailure(null);
+    try {
+      async function existingAddress(incarnation) {
+        try {
+          const current = await api("drill/resume", { session_id: sessionId, incarnation },
+            AbortSignal.timeout(2000), { requireJson: true });
+          if (current?.session_id !== sessionId || typeof current.incarnation !== "string" ||
+              (incarnation && current.incarnation !== incarnation) || !Number.isSafeInteger(current.revision) ||
+              current.revision < 0) throw new Error("Drill resume was not confirmed.");
+          return cursor(current);
+        } catch (error) {
+          if (error.code === "drill_session_expired") return null;
+          throw error;
+        }
+      }
+      let address = saved ?? await existingAddress();
+      async function terminate(target) {
+        if (!target) return { stopped: true };
+        try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
+        try {
+          return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
+        } catch (error) {
+          if (error.code === "drill_session_expired") return { stopped: true };
+          throw error;
+        }
+      }
+      let receipt;
+      try {
+        receipt = await terminate(address);
+      } catch (error) {
+        if (error.code !== "drill_revision_conflict") throw error;
+        address = await existingAddress(address.incarnation);
+        receipt = await terminate(address);
+      }
+      if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
+      try {
+        sessionStorage.removeItem(storageKey);
+        sessionStorage.removeItem(storageKey + "/scope");
+        sessionStorage.removeItem(storageKey + "/stop");
+      } catch {}
+      if (mounted.current) stop();
+    } catch (error) {
+      if (mounted.current) setStopFailure(error.message);
+    } finally {
+      if (mounted.current) { setStopping(false); setBusy(false); }
+    }
+  }, [sessionId, storageKey, stop]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
     show(null);
-    start();
+    let pendingStop;
+    try { pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+    if (pendingStop) void finishStop(pendingStop);
+    else start();
     return () => {
       mounted.current = false;
-      const previous = latest.current;
-      // An accepted move or start may still be in flight. Stop its returned
-      // incarnation/revision even when the board has already unmounted.
-      const finalView = active.current ?? Promise.resolve(previous);
-      void finalView.catch(() => previous).then(view => {
-        if (!view || view.session_id !== sessionId) return;
-        return api("drill/stop", cursor(view), AbortSignal.timeout(2000));
-      }).catch(() => {});
     };
   }, [start, sessionId]);
   const command = useCallback((op, extra) => send(op, {
@@ -157,15 +221,19 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     fen: view.fen, playback: response.playback, restore: view.status === "wrong", instant: true,
     lastMove: view.last_move && [view.last_move.slice(0, 2), view.last_move.slice(2, 4)],
   }, { pauseMs: playbackDelayMs ?? openingPause.min, overlay: overlayOpen, blocked: busy || !!failure });
-  const locked = busy || !!failure || motion.held || motion.moving || motion.previewed || !playing;
+  const locked = busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || motion.previewed || !playing;
+  const outcome = view?.status === "wrong" || view?.revealed_uci ? "wrong"
+    : view?.status === "complete" ? "correct" : null;
+  const cue = useLearningFeedback(outcome ? `${view.session_id}/${view.incarnation}/${view.revision}` : null,
+    outcome, busy || !!failure || motion.held || motion.moving || motion.previewed);
   useEffect(() => {
     if (opening?.line && view?.status === "complete") return;
-    if (!["complete", "preparing"].includes(view?.status) || busy || failure || motion.held || motion.moving) return;
+    if (!["complete", "preparing"].includes(view?.status) || busy || stopping || stopFailure || failure || motion.held || motion.moving || cue.waiting) return;
     const preparing = view.status === "preparing";
     let timer;
     function schedule() {
       clearTimeout(timer);
-      if (!document.hidden) timer = setTimeout(() => command(preparing ? "continue" : "restart"), preparing ? 0 : 1100);
+      if (!document.hidden) timer = setTimeout(() => command(preparing ? "continue" : "restart"), 0);
     }
     schedule();
     document.addEventListener("visibilitychange", schedule);
@@ -173,20 +241,23 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line]);
+  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line, cue.waiting, stopping, stopFailure]);
   function playMove(uci) {
-    if (!locked && !active.current && motion.preview(uci)) command("move", { uci });
+    if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
   let board;
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
-    board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.legal_moves}
+    board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
       shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
-      shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
-      onMove={locked ? undefined : playMove} />;
+      shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked || cue.waiting}
+      onMove={locked || cue.waiting ? undefined : playMove} />;
   }
   function retry() {
-    if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {
+    if (failure.code === "drill_revision_conflict") {
+      setFilterOpen(false);
+      void send("resume", { session_id: sessionId, incarnation: latest.current?.incarnation });
+    } else if (failure.code === "drill_session_expired") {
       startSelection.current = selected;
       setFilterOpen(false);
       latest.current = null;
@@ -198,29 +269,32 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
     {opening && <p>Recall introduced moves without changing your review schedule.</p>}
-    {!opening && <button aria-expanded={filterOpen} disabled={busy} onClick={() => setFilterOpen(open => !open)}>
+    {!opening && <button aria-expanded={filterOpen} disabled={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}
     {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
-      pending={busy} failed={!!failure} rejected={filterRejected}
+      pending={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
     {failure && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
       <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
-      : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Shown move" />
+      : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Correct the move" />
       : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No introduced lines match this drill.",
         wrong: "Try again.", reset: "Repertoire changed. Starting again.",
         playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
-      {playing && (opening && view.revealed_uci
-        ? <button disabled={locked} onClick={() => playMove(view.revealed_uci)}>Play shown move</button>
-        : <button disabled={locked || !!view.revealed_uci} onClick={() => command("reveal")}>Show move</button>)}
-      {view && view.status !== "preparing" && <button disabled={busy || !!failure || motion.held || motion.moving}
+      {playing && !view.revealed_uci && <button disabled={locked} onClick={() => command("reveal")}>Show move</button>}
+      {view && view.status !== "preparing" && <button disabled={busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || Boolean(view.revealed_uci) || cue.waiting}
         onClick={() => command("restart")}>
         {view.status === "complete" ? opening?.line ? "Practice again" : "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
       </button>}
-      <button onClick={stop}>{opening ? "Back to study options" : "Stop"}</button>
+      {stopFailure && <p role="alert">{stopFailure}</p>}
+      <button disabled={busy || stopping} onClick={() => {
+        let address;
+        try { address = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+        void finishStop(address ?? (latest.current ? cursor(latest.current) : null));
+      }}>{stopping ? "Stopping…" : stopFailure ? "Retry stop" : opening ? "Back to study options" : "Stop"}</button>
     </div>
   </ExerciseLayout>;
 }

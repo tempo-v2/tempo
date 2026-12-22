@@ -27,15 +27,30 @@ cues and the Study actions menu for commands.
 
 ## Visible behavior
 
-- A completed single answer or tactic demonstrates the missed or revealed move
-  with a green board cue and chess notation. After a miss or Reveal, Opening
-  Study shows the authored move on the same board and waits for the learner to
-  play it. A toast names the repertoire move and says **Marked for review**
-  after an accepted Again. **Play shown move** is available in Study actions. The miss
-  records Again once. The guided correction ends the line without another
-  grade, and the missed move returns for blind recall after a saved random
-  wait of 3–15 distinct other completed Study cards. An accepted alternative
-  can still offer a guided return to its authored line.
+- Learning boards display a green check or red X for 500 ms, then fade for
+  200 ms. Successful automatic continuation waits for settled playback and
+  feedback. A miss or Reveal restores the issued decision and displays the
+  prescribed move with an arrow. The learner must input the move on the board.
+  Opening correction records Again once and returns to blind recall after the
+  saved 3–15 distinct other completed cards. A repertoire mix-up preserves the
+  one blind retry and names the currently tested repertoire.
+- A tactical miss accepts its original assessment immediately and creates one
+  ungraded correction on the issued attempt or full-line play in the same
+  transaction. The separate correction cursor starts at the missed position
+  and advances through the issued solution branch with one learner move and at
+  most one opponent reply per command. The original assessment and move
+  receipts remain immutable. The addressed correction receipt makes repeat
+  delivery effect-free. Next and active-card closure wait for correction;
+  the correction itself writes only its cursor and receipt. Neither Learning,
+  Queue, analysis sources, nor catalog selection participates in correction.
+  Current restores the unfinished cursor. The schema-109 migration restores
+  an active missed Study attempt and leaves historical results intact.
+- Drill retains correction inside its bounded disposable session. A miss
+  reveals the offered move immediately. Restart and filter cannot bypass a
+  pending correction; explicitly stopping ends the session. Navigation and
+  reload restore its session address while it remains available.
+- Spar records named-line departure in the accepted game and shows actual and
+  expected notation during review, independent of optional analysis.
 - A published missed-capture lesson can accept more than one move for the
   same material win. Feedback lists all issued answers and demonstrates one.
   Any optional engine preference is displayed separately from the assessment.
@@ -55,18 +70,16 @@ cues and the Study actions menu for commands.
   browsing without a selected repertoire has no learner-side opponent cue.
 - Opening Study keeps the board, Study heading and counts, and repertoire name.
   The **Study actions** menu hosts Reveal, card and focus commands, saved card
-  notes and any correction or recovery actions. An open menu holds automatic
+  notes and any recovery actions. An open menu holds automatic
   exercise progression while receipt recovery continues. A new revision of the
   same opening run updates the available actions and keeps the menu open. A new
   exercise or dataset dismisses the menu. The trigger sits at the lower right
-  on desktop and the lower left on narrow screens. Space activates the
-  available correction or Next action.
+  on desktop and the lower left on narrow screens. Space activates the available Next action.
 - Opening progression continues after the last staged move settles. When the
   opening completes or Study reports that the issued line can no longer
   continue, the browser sends Leave and proceeds through its receipt to Next.
   Visibility, overlay, pending-command and failure holds
-  apply to new and resumed results. Opening playback and completion have no
-  completion toast.
+  apply to new and resumed results. Opening completion keeps the final board visible through the feedback interval.
 - Completed ordinary Study cards use **Next card** and show **Good** when
   accepted. Ungraded opening context and automatic replay carry no assessment.
   An accepted alternate prefix reply may require a guided return to the
@@ -255,9 +268,7 @@ handling does not retain an old exercise interpreter.
 
 Opening Leave retains its acknowledged handoff until Next resolves. Receipt
 replay must cause no additional server effect. Showing or restoring feedback
-sends no additional grading command. The automatic correction and the user's
-guided restoration both use addressed progression commands against the existing
-run revision.
+sends no additional grading command. The learner's guided restoration uses an addressed Play command against the existing run revision.
 
 Tactics checks a restored play's exact dataset, play and step in the journal
 before enabling input. If a replay's fresh play read advances to a different

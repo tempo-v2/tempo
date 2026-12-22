@@ -353,7 +353,9 @@ mod tests {
                     attempt,
                     action: AnswerAction::Play(GAME_MOVE.into()),
                 };
-                let receipt = serde_json::to_value(review::answer(&mut db, intent)?)?;
+                let mut receipt = serde_json::to_value(review::answer(&mut db, intent)?)?;
+                // The predecessor never projected the correction extension.
+                receipt.as_object_mut().unwrap().remove("correction");
                 assert_eq!(receipt["rating"], "Again");
                 assert!(queue_store::cancel_changes_order(&db, &card)?);
                 if pending_mate_audit {
@@ -601,7 +603,9 @@ mod tests {
                 attempt,
                 action: AnswerAction::Play(OTHER.into()),
             };
-            let receipt = serde_json::to_value(review::answer(&mut db, old())?)?;
+            let mut receipt = serde_json::to_value(review::answer(&mut db, old())?)?;
+            // The predecessor never projected the correction extension.
+            receipt.as_object_mut().unwrap().remove("correction");
             assert_eq!(receipt["rating"], "Again");
             if hold {
                 queue_store::hold_card(&db, &card, "tactic", None)?;

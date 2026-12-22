@@ -7,7 +7,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { assertOpponentArrow, installBoardGeometry, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 async function withDrill({ repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
   const { outputFiles: [bundle] } = await build({
@@ -17,11 +17,13 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
     loader: { ".svg": "dataurl" }, write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = boardGlobals ? installBoardGeometry(window) : () => {};
   window.matchMedia = () => ({ matches: true });
   const calls = [];
   let revision = 0;
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     fetch: async (path, options) => {
       const body = options.body && JSON.parse(options.body);
       calls.push({ path, body });
@@ -32,6 +34,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
       const rejection = path === "/api/drill/filter" && await filterReply(body);
       if (rejection) return rejection;
       if (reply) return reply(path, body);
+      if (path === "/api/drill/stop") return Response.json({ stopped: true });
       return Response.json({ session_id: body.session_id, incarnation: "issued",
         color: "white", revision: revision++, status: "empty", fen: "", legal_moves: [] });
     },
@@ -54,6 +57,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis, previous);
+    restoreGeometry();
   }
 }
 
@@ -79,7 +83,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
       ResizeObserver: class { observe() {} disconnect() {} },
     },
     reply: async (path, body) => {
-      if (path === "/api/drill/stop") return Response.json(null);
+      if (path === "/api/drill/stop") return Response.json({stopped:true});
       const session = { session_id: body.session_id, incarnation: "issued", color: "white", status: "playing" };
       if (path === "/api/drill/start") return Response.json({
         ...session, revision: 0, fen: before, revealed_uci: "e2e4", legal_moves: ["e2e4"],
@@ -91,7 +95,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     },
   }, async ({ document, calls, click, button, render }) => {
     const window = document.defaultView;
-    t.after(installBoardGeometry(window));
+    // Geometry is installed before mounting.
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
     const fen = () => board().getAttribute("data-fen");
     assert.equal(fen(), before);
@@ -104,7 +108,11 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(board().dataset.orientation, "black");
     assert.equal(fen(), before);
     assert.equal(calls.length, 1, "board shortcuts do not submit Drill commands");
-    await click(button("Play shown move"));
+    assert.equal(button("Play shown move"), undefined);
+    await act(async () => pressBoardKey(window, board(), "f"));
+    await tick(700);
+    await act(async () => playBoardMove(window, board(), "e2e4"));
+    await tick(5);
     assert.equal(fen(), preview, "the learner move previews immediately");
     assertOpponentArrow(board());
     await tick(1);
@@ -250,5 +258,71 @@ test("mounted Drill recovers an expired filter command with the last confirmed s
     assert.notEqual(commands[3].body.session_id, commands[0].body.session_id);
     await click(button("Repertoires (1)"));
     assert.deepEqual([...document.querySelectorAll("input")].map(input => input.checked), [true, false]);
+  });
+});
+
+test("Drill keeps the session address until Stop is acknowledged", async () => {
+  let stops = 0;
+  await withDrill({
+    reply: async (path, body) => {
+      if (path === "/api/drill/stop") {
+        if (++stops === 1) return Response.json({error:"Stop unavailable"}, {status:503});
+        return Response.json({stopped:true});
+      }
+      return Response.json({session_id:body.session_id,incarnation:"issued",revision:0,
+        color:"white",status:"empty",fen:"",legal_moves:[]});
+    },
+  }, async ({calls,click,button}) => {
+    await click(button("White"));
+    await click(button("Stop"));
+    assert.ok(button("Retry stop"));
+    assert.equal(button("White"),undefined);
+    await click(button("Retry stop"));
+    assert.ok(button("White"));
+    const deliveries = calls.filter(call=>call.path === "/api/drill/stop");
+    assert.deepEqual(deliveries[0],deliveries[1]);
+  });
+});
+
+test("Drill revision conflict resumes the same session", async () => {
+  let resumed = false;
+  await withDrill({
+    repertoirePage: () => [choice("italian")],
+    filterReply: () => undefined,
+    reply: async (path, body) => {
+      if (path === "/api/drill/filter") {
+        resumed = true;
+        return Response.json({code:"drill_revision_conflict",error:"Session advanced"}, {status:409});
+      }
+      return Response.json({session_id:body.session_id,incarnation:"issued",revision:resumed ? 1 : 0,
+        color:"white",status:"empty",fen:"",legal_moves:[]});
+    }
+  }, async ({calls,click,button,document}) => {
+    await click(button("White"));
+    await click(button("Repertoires"));
+    await click(document.querySelector("input"));
+    await click(button("Apply"));
+    await click(button("Retry"));
+    const starts = calls.filter(call => call.path === "/api/drill/start");
+    assert.equal(starts.length,1);
+    assert.deepEqual(calls.find(call => call.path === "/api/drill/resume")?.body,
+      {session_id:starts[0].body.session_id,incarnation:"issued"});
+  });
+});
+
+test("Stop settles an expired session without allocating a replacement", async () => {
+  await withDrill({
+    reply: async (path, body) => {
+      if (path === "/api/drill/stop") return Response.json({code:"drill_revision_conflict",error:"Session advanced"},{status:409});
+      if (path === "/api/drill/resume") return Response.json({code:"drill_session_expired",error:"Session expired"},{status:409});
+      assert.equal(path,"/api/drill/start");
+      return Response.json({session_id:body.session_id,incarnation:"issued",revision:0,color:"white",
+        status:"empty",fen:"",legal_moves:[]});
+    },
+  }, async ({calls,click,button}) => {
+    await click(button("White"));
+    await click(button("Stop"));
+    assert.ok(button("White"));
+    assert.deepEqual(calls.map(call => call.path), ["/api/drill/start","/api/drill/stop","/api/drill/resume"]);
   });
 });

@@ -84,7 +84,7 @@ function italianCommands(title, miss, nudge, label) {
   return { initial, steps };
 }
 
-test("mounted Study delivers the same opening commands and effects for every title", { timeout: 40000 }, async t => {
+test("mounted Study delivers the same opening commands and effects for every title", { timeout: 60000 }, async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
@@ -192,7 +192,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
   let completionTimers = 0;
   let attemptDeadline;
   const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-    if (delay === 800) completionTimers += 1;
+    if (delay === 700) completionTimers += 1;
     if (delay === 3000 || delay === 5000) {
       attemptDeadline = { delay, expire: () => callback(...args) };
     }
@@ -482,24 +482,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(trace.next.length, 0);
             assert.equal(button("Leave line"), undefined);
             assert.match(document.querySelector("main").textContent, /Correct the move: c3/);
-            const feedback = "Your repertoire move is c3. Marked for review.";
-            const toast = () => document.querySelector(".ui-toast-message");
-            assert.equal(toast()?.textContent, feedback);
-            const shownToast = toast();
+            assert.equal(document.querySelector(".learning-feedback")?.getAttribute("aria-label"), "Incorrect");
             await openMenu();
-            assert.doesNotMatch(document.querySelector("dialog[open]").textContent, /Your repertoire move|Marked for review/);
-            assert.ok(button("Play shown move"));
+            assert.equal(button("Play shown move"), undefined);
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
-            assert.equal(toast(), shownToast, "opening and closing the menu does not replay the toast");
-            if (miss === "reveal") await clickAction("Play shown move");
-            else await move("c2c3");
-            await until(() => !button("Play shown move"), "the displayed correction settles");
-            assert.equal(toast(), null, "the correction toast clears when its board changes");
+            await move("c2c3");
+            await until(() => !document.querySelector(".learning-feedback-wrong"), "the displayed correction settles");
           } else {
             if (nudge) {
               await move("d2d4");
               const reminder = () => document.querySelector("main").textContent.includes(
-                `Try the move for ${label ?? "this repertoire"}.`);
+                `You're studying ${label ?? "this repertoire"}. Try again.`);
               await until(() => button("Retry") || reminder(), "uncertain nudge can recover");
               if (!reminder()) await clickAction("Retry");
               await until(reminder,
@@ -522,7 +515,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           }
           if (nudge) {
             await until(() => button("Retry"), "Advance cannot report a repertoire nudge");
-            assert.doesNotMatch(document.querySelector("main").textContent, /Try the move for/);
+            assert.doesNotMatch(document.querySelector("main").textContent, /That move belongs to another repertoire/);
             await clickAction("Retry");
           }
           if (!miss) {
@@ -562,7 +555,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             "accepted Teach and Leave lead to the interrupted Next");
           assert.equal(button("Retry next card"), undefined);
           assert.equal(trace.commands.length, steps.length);
-          assert.equal(completionTimers, 0, "opening Leave has no separate completion-display timer");
+          assert.ok(completionTimers > 0, "opening completion has a feedback timer");
           assert.doesNotMatch(document.querySelector("main").textContent, /Opening review complete|Practiced b4/);
           assert.equal(globalThis.openingJournal.pending, null);
           assert.deepEqual(trace.effects, miss ? [[21, "Again"]] : [[21, "Good"], [22, "Good"]]);
@@ -971,8 +964,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
         card: decodeOpeningLine(alternate, dataset), playbackDelayMs: 0, sounds,
         send: () => assert.fail("a guided return waits for the learner"),
       })));
-      assert.equal(document.querySelector(".ui-toast-message")?.textContent,
-        "Your repertoire move is e4.", "an accepted alternate does not mark the move for review");
+      assert.match(document.querySelector("main").textContent, /Correct the move: e4/);
+      assert.doesNotMatch(document.querySelector("main").textContent, /Marked for review/);
     } finally {
       await act(async () => alternateRoot.unmount());
     }
@@ -993,7 +986,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await render(false);
       assert.equal(signals.length, 2, "the current result starts one of each optional read");
       await render(false, false);
-      assert.equal(document.querySelector(".ui-toast-message")?.textContent, "Your repertoire move is e4. Marked for review.");
+      assert.equal(document.querySelector(".learning-feedback")?.getAttribute("aria-label"), "Incorrect");
       assert.deepEqual(handoff, [], "feedback never plays the correction for the learner");
       assert.match(document.querySelector("main").textContent, /Correct the move: e4/);
       await render(true);

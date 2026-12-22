@@ -1273,6 +1273,8 @@ mod tests {
                         | "lichess_cards" | "game_puzzle_study" | "game_puzzle_tactics_grade",
                     ..
                 } if !terminal => Authorization::Deny,
+                // An accepted miss may persist the addressed ungraded correction.
+                AuthAction::Insert { table_name: "tactic_correction" } if terminal => Authorization::Allow,
                 // SQLite prepares triggered statements before testing WHEN.
                 // Only these opening-only trigger bodies get that permission.
                 AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }
@@ -2510,6 +2512,8 @@ mod tests {
                 dataset: dataset.clone(), play: active_play, step: 0, played: None,
             }, crate::review::FullLineSurface::Study, now)?;
             assert!(matches!(settled.view.result.unwrap().rating, crate::learning::Rating::Again));
+            assert_eq!(crate::db::learning_snapshot(&db, &card)?, learning);
+            crate::review::complete_test_correction(&mut db, &dataset, active.attempt)?;
             assert_eq!(crate::db::learning_snapshot(&db, &card)?, learning);
 
             reseed(&mut db)?;

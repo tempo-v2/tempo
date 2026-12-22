@@ -10,6 +10,8 @@ import { StudyAddNew } from "./study_add_new.jsx";
 import { openingCorrectionLabel, useOpeningCorrectionCount } from "./study_opening_corrections.js";
 import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
 import { ActionMenuButton, ActionMenuSlot, FloatingActionMenu } from "./floating_actions.jsx";
+import { useLearningFeedback, useCorrectionMove } from "./learning_feedback.jsx";
+import { moveShapes } from "./exercise_feedback.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
@@ -198,6 +200,9 @@ function decodeResult(body, incompleteReply, playable) {
       (playable && body.answers.some((move) => !playable.has(move)))) {
     throw new Error(incompleteReply);
   }
+  if (body.correction && (body.rating !== "Again" || ![0,1].includes(body.correction.step) ||
+      body.correction.guide !== (body.correction.step === 0 ? body.display_move : null) ||
+      typeof body.correction.fen !== "string")) throw new Error(incompleteReply);
   return body;
 }
 
@@ -1174,6 +1179,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useEffect(() => {
     if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
   }, [staleDataset, pending, error, nextUnavailable]);
+  const singleCorrection = card?.result?.correction;
+  const correctingSingle = Boolean(singleCorrection?.guide);
+  const correctiveMove = useCorrectionMove({ dataset: card?.dataset, activity: card?.attempt, correction: singleCorrection,
+    endpoint: "study/answer-correction", onView: correction => showCard({...card, result: {...card.result, correction}}) });
+  const singleOutcome = correctingSingle ? "wrong" : singleCorrection ? "corrected" : card?.result?.rating === "Good" ? "correct" : null;
+  const singleCue = useLearningFeedback(singleOutcome ? `${attemptKey}/${singleCorrection?.step ?? ""}` : null,
+    singleOutcome, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset) || correctiveMove.pending);
   const correctSingle = card?.result?.rating === "Good";
   useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset),
     () => next(card.attempt));
@@ -1506,21 +1518,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   </PuzzleBoard>);
 
   const feedback = card?.result && answerPresentation(card.fen, card.result.answers, card.result.display_move);
-  const game = feedback?.game ?? (card && new Chess(card.fen));
+  const game = singleCorrection ? new Chess(singleCorrection.fen) : feedback?.game ?? (card && new Chess(card.fen));
   const movePrompt = game?.turn() === "w" ? "White to move" : "Black to move";
   const submittedGlyphs = remainingSubmittedGlyphs(moveGlyphs, tacticFeedback);
   const displayed = card?.result?.display_move;
   const awaitingResult = !card?.result && submitted?.key === attemptKey ? submitted.move : undefined;
   const boardMove = displayed ?? awaitingResult;
-  const lastMove = boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
+  const lastMove = correctingSingle ? undefined : boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
-  const board = card && <ChessBoard game={game} legal={card.legal} orientation={card.color} learnerColor={card.color}
-    identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result) || Boolean(awaitingResult)}
+  const board = card && <ChessBoard game={game} legal={correctingSingle ? [singleCorrection.guide] : card.legal} orientation={card.color} learnerColor={card.color}
+    feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending || correctingSingle && singleCue.waiting}
     badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
-    lastMove={lastMove} shapes={[...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
+    lastMove={lastMove} shapes={correctingSingle ? moveShapes(singleCorrection.guide) : singleCorrection ? [] : [...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
-    onMove={card.result || awaitingResult ? undefined : answer} />;
+    onMove={correctingSingle ? correctiveMove.move : card.result || awaitingResult ? undefined : answer} />;
   const waitingForCard = !card && (!loaded || queuedNext || pending || error?.studyNext);
   const boardPlaceholder = waitingForCard && (!error || requiredReadUnavailable || error.studyNext);
   const boardArea = boardPlaceholder ? <div className="study-board-wait">
@@ -1551,7 +1563,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {card.result ? <TacticHeading key={JSON.stringify([card.dataset, card.attempt])}
         dataset={card.dataset} attempt={card.attempt} receiptTitle={card.result.feedback_title}
         visible={!studyCovered && !staleDataset} /> : <h2>{movePrompt}</h2>}
-      {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
+      {singleCorrection && !correctingSingle && singleCue.waiting ? <p role="status">Correction complete</p> : correctingSingle ? <><p role="status">Correct the move: {play(new Chess(singleCorrection.fen), singleCorrection.guide).san}</p>{correctiveMove.error}</> : card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}
         {canAnalyze && <ActionMenuSlot group="exercise">
           <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />
@@ -1565,7 +1577,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {submittedGlyphs.length > 0 &&
         <p className="feedback">Played in Study <MoveGlyphs glyphs={submittedGlyphs} /></p>}
       <GameTacticComparison feedback={tacticFeedback} multipleAnswers={card.result?.answers.length > 1} />
-      {cardActions(Boolean(awaitingResult))}
+      {cardActions(Boolean(awaitingResult) || correctingSingle)}
       {annotations}
     </>}
   </ExerciseLayout>);

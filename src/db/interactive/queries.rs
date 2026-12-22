@@ -263,7 +263,14 @@ query!(
     (String, i64),
     lichess_catalog::Members,
     LichessMembers,
-    |db, (theme, band)| lichess_catalog::members(db, &theme, band)
+    |db, (theme, band)| {
+        let snapshot = db.transaction()?;
+        let mut members = lichess_catalog::members(&snapshot, &theme, band)?;
+        for member in &mut members.puzzles {
+            member.resume = full_line_store::first_play_pending(&snapshot, &member.puzzle)?;
+        }
+        Ok(members)
+    }
 );
 query!(
     pack_pending,

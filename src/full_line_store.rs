@@ -96,6 +96,9 @@ fn view(db: &Connection, id: i64) -> Result<FullLineView> {
     let color = chess::color_name(chess::position(&route.fen)?.turn()).to_owned();
     let finished = result.is_some();
     Ok(FullLineView {
+        correction: if result.as_ref().is_some_and(|value| matches!(value.rating, crate::learning::Rating::Again)) {
+            crate::tactic_correction::view(db,"puzzle",id,false)?
+        } else { None },
         dataset: db::dataset(db)?,
         play: id,
         puzzle,
@@ -121,16 +124,36 @@ pub struct Pending {
     puzzle: String,
 }
 pub fn pending(db: &Connection, after: i64) -> Result<Vec<Pending>> {
-    let mut statement=db.prepare("SELECT id,puzzle FROM lichess_plays WHERE mode='first' AND result IS NULL AND id>?1 ORDER BY id LIMIT 50")?;
-    Ok(statement
-        .query_map([after], |r| {
-            Ok(Pending {
-                play: r.get(0)?,
-                puzzle: r.get(1)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
+    let mut statement = db.prepare("SELECT id,puzzle FROM lichess_plays WHERE mode='first' AND result IS NULL AND id>?1 ORDER BY id LIMIT 50")?;
+    let mut pending = statement.query_map([after], |r| Ok(Pending { play: r.get(0)?, puzzle: r.get(1)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for play in crate::tactic_correction::pending_first(db, after)? {
+        let puzzle = db.query_row("SELECT puzzle FROM lichess_plays WHERE id=?1 AND mode='first'", [play], |row| row.get(0))?;
+        pending.push(Pending { play, puzzle });
+    }
+    pending.sort_unstable_by_key(|entry| entry.play);
+    pending.truncate(50);
+    Ok(pending)
 }
+
+pub(crate) fn first_play_pending(db: &Connection, puzzle: &str) -> Result<bool> {
+    let play: Option<(i64, bool)> = db.query_row("SELECT id,result IS NULL FROM lichess_plays WHERE puzzle=?1 AND mode='first'",
+        [puzzle], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+    match play {
+        Some((id, unfinished)) => Ok(unfinished || crate::tactic_correction::pending(db, "puzzle", id)?),
+        None => Ok(false),
+    }
+}
+
+pub(crate) fn migrate_active_correction(db: &Connection, play: i64) -> Result<()> {
+    let issued = load(db, play)?;
+    if issued.result.as_ref().is_some_and(|value| matches!(value.rating, crate::learning::Rating::Again)) {
+        let fen = chess::fen(&chess::board_at(&issued.route, issued.ply)?);
+        crate::tactic_correction::start(db, "puzzle", play, &fen, &issued.route.moves[issued.ply..], false)?;
+    }
+    Ok(())
+}
+
 pub fn resume(db: &Connection, id: i64) -> Result<FullLineView> {
     view(db, id)
 }
@@ -163,6 +186,10 @@ pub(crate) fn game_study_intent(db: &Connection, play: i64) -> Result<bool> {
 pub fn check_dataset(db: &Connection, dataset: &str) -> Result<()> {
     ensure!(db::dataset(db)? == dataset, Conflict::Dataset);
     Ok(())
+}
+
+pub(crate) fn review_for_play(db: &Connection, play: i64) -> Result<Option<i64>> {
+    Ok(db.query_row("SELECT review FROM lichess_plays WHERE id=?1", [play], |row| row.get(0))?)
 }
 
 pub fn for_review(db: &Connection, review: i64) -> Result<Option<i64>> {
@@ -805,6 +832,11 @@ pub fn commit_move(
     step: Step,
     result: Option<FullLineOutcome>,
 ) -> Result<FullLineView> {
+    if result.as_ref().is_some_and(|value| matches!(value.rating, crate::learning::Rating::Again)) {
+        let issued = load(db, input.play)?;
+        let fen = chess::fen(&chess::board_at(&issued.route, issued.ply)?);
+        crate::tactic_correction::start(db,"puzzle",input.play,&fen,&issued.route.moves[issued.ply..],issued.mode=="first")?;
+    }
     let result = result
         .map(|value| serde_json::to_string(&value))
         .transpose()?;
