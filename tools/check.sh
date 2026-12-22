@@ -191,6 +191,7 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::unusable_grouped_game_singleton_yields_to_the_ordinary_tactic
     check_boundary review::prepared_opening_tests::discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery
     check_boundary review::prepared_opening_tests::retired_game_offer_does_not_end_independent_retained_review_pass
+    check_boundary review::prepared_opening_tests::stale_game_reply_does_not_end_independent_retained_review_pass
     check_boundary review::prepared_opening_tests::retained_pending_successor_waits_for_current_order_then_issues_exact_member
     check_boundary review::prepared_opening_tests::malformed_queue_only_opening_lease_returns_to_pending
     check_boundary review::prepared_opening_tests::malformed_retained_queue_pass_preserves_the_active_study_receipt
@@ -391,6 +392,7 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::dependent_introduction_mix_uses_only_current_ready_lanes
     check_boundary daily_store::opening_pass::tests::published_independent_route_retry_preempts_prepared_introduction
     check_boundary daily_store::opening_pass::tests::held_possible_retry_does_not_accept_changed_for_valid_retained_advance
+    check_boundary daily_store::opening_pass::tests::obsolete_spacing_checkpoint_does_not_delay_retained_advance
     check_boundary daily_store::opening_pass::tests::unwitnessed_pending_opening_does_not_accept_changed_for_retained_advance
     check_boundary daily_store::game_openings::tests::game_opening_pass_prepares_reviews_and_introductions_before_study
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
