@@ -7,6 +7,7 @@ import { parseHTML } from "linkedom";
 import { Chess } from "chess.js";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 async function loadExport(path) {
   const { outputFiles: [bundle] } = await build({
@@ -316,5 +317,68 @@ test("mounted full-line review keeps nonduplicate glyphs for the exact submitted
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
+  }
+});
+
+test("mounted puzzle requires the remaining guided line before Next", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restore = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { document, window, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: fn => setTimeout(fn,0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} } };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key,globalThis[key]]));
+  Object.assign(globalThis,globals);
+  const root = createRoot(document.querySelector("main"));
+  const moves = ["e2e4","e7e5","g1f3","b8c6","f1b5"];
+  const fen = new Chess().fen();
+  const commands = [];
+  const position = step => {
+    const board = new Chess(fen);
+    for (const uci of moves.slice(0,step)) board.move({from:uci.slice(0,2),to:uci.slice(2,4)});
+    return board.fen();
+  };
+  let view = { dataset:"fixture", play:17, puzzle:"line", mode:"study", color:"white", fen,
+    step:0, legal:[], last_move:null, result:{rating:"Again"}, solution:{fen,moves},
+    correction:{step:0,fen,guide:moves[0],last_move:null} };
+  try {
+    const { PuzzleBoard } = await loadExport("src/puzzle_play.jsx");
+    t.mock.method(globalThis,"fetch",async (path,options) => {
+      if (!options.body) return Response.json(null);
+      assert.equal(path,"/api/study/puzzle-correction");
+      const input = JSON.parse(options.body);
+      commands.push(input);
+      assert.equal(input.played,moves[input.step]);
+      const step = Math.min(input.step+2,moves.length);
+      return Response.json({step,fen:position(step),guide:moves[step] ?? null,last_move:moves[step-1],
+        playback:{before:position(input.step),moves:moves.slice(input.step,step)}});
+    });
+    const sounds = {cancel(){},play(){}};
+    const render = () => root.render(createElement(PuzzleBoard,{view,scope:"study",sounds,
+       onView: next => {view=next;render();}, continuation:createElement("button",null,"Next puzzle")}));
+    await act(async () => render());
+    const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
+    const next = () => [...document.querySelectorAll("button")].find(button => button.textContent === "Next puzzle");
+    const until = async predicate => {
+      for (let n=0;n<200 && !predicate();n++) await act(() => new Promise(resolve => setTimeout(resolve,10)));
+      assert.ok(predicate());
+    };
+    for (const step of [0,2,4]) {
+      assert.equal(next(),undefined);
+      await until(() => board().getAttribute("aria-disabled")==="false");
+      assert.equal(board().dataset.fen,position(step));
+      await act(async () => playBoardMove(window,board(),moves[step]));
+      await until(() => view.correction.step > step);
+      await until(() => board().dataset.fen === position(view.correction.step));
+    }
+    await until(next);
+    assert.equal(view.result.rating,"Again");
+    assert.deepEqual(commands.map(command=>command.played),["e2e4","g1f3","f1b5"]);
+    assert.equal(board().dataset.fen,position(5));
+  } finally {
+    await act(async () => root.unmount());
+    Object.assign(globalThis,previous);
+    restore();
   }
 });

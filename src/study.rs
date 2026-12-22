@@ -290,6 +290,8 @@ pub enum GamePuzzleStudyEffect {
 
 #[derive(Serialize, Deserialize)]
 pub struct FullLineView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction: Option<crate::tactic_correction::View>,
     pub dataset: String,
     pub play: i64,
     pub puzzle: String,
@@ -316,11 +318,17 @@ pub struct Accepted {
 // The accepted reply keeps the predecessor wire encoding.
 #[derive(Serialize)]
 pub struct AcceptedView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<crate::tactic_correction::View>,
     #[serde(flatten)]
     result: Accepted,
     display_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     feedback_title: Option<String>,
+}
+
+impl AcceptedView {
+    pub(crate) fn missed(&self) -> bool { self.result.rating == "Again" }
 }
 
 pub(crate) fn accepted_view(result: Accepted, fen: &str, played: Option<&str>) -> AcceptedView {
@@ -335,6 +343,7 @@ pub(crate) fn accepted_view(result: Accepted, fen: &str, played: Option<&str>) -
         .filter(|played| result.answers.contains(played));
     let display_move = played.or_else(|| result.answers.first().cloned());
     AcceptedView {
+        correction: None,
         result,
         display_move,
         feedback_title: None,

@@ -256,7 +256,7 @@ struct Member {
     resume: bool,
 }
 pub fn members(db: &Connection, key: &str, band: i64) -> Result<Members> {
-    let mut q=db.prepare("SELECT m.puzzle,m.rating,c.card IS NOT NULL,EXISTS(SELECT 1 FROM lichess_plays l WHERE l.puzzle=m.puzzle AND l.mode='first' AND l.result IS NULL) FROM lichess_members m LEFT JOIN lichess_cards c ON c.puzzle=m.puzzle WHERE m.theme=?1 AND m.band=?2 ORDER BY m.position")?;
+    let mut q=db.prepare("SELECT m.puzzle,m.rating,c.card IS NOT NULL,EXISTS(SELECT 1 FROM lichess_plays l WHERE l.puzzle=m.puzzle AND l.mode='first' AND (l.result IS NULL OR EXISTS(SELECT 1 FROM tactic_correction c WHERE c.kind='puzzle' AND c.activity=l.id AND c.step<c.total))) FROM lichess_members m LEFT JOIN lichess_cards c ON c.puzzle=m.puzzle WHERE m.theme=?1 AND m.band=?2 ORDER BY m.position")?;
     let puzzles = q
         .query_map(params![key, band], |r| {
             Ok(Member {

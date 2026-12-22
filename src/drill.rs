@@ -193,6 +193,7 @@ struct View {
     last_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revealed_uci: Option<String>,
+    repertoire_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
 }
@@ -364,6 +365,7 @@ impl Session {
                 legal_moves: Vec::new(),
                 last_move: None,
                 revealed_uci: None,
+                repertoire_ids: source.scope.0.to_vec(),
                 playback: None,
             },
             initial_scope: source.scope.clone(),
@@ -527,10 +529,15 @@ impl Session {
         if (current || self.root.is_none()) && replay {
             return Ok(());
         }
+        ensure!(
+            self.view.revealed_uci.is_none() || !matches!(&action, Action::Restart | Action::Filter(_)),
+            Conflict::Revision
+        );
         self.view.playback = None;
         if let Action::Filter(scope) = &action {
             ensure!(self.source.dataset.is_none(), Conflict::Revision);
             self.source.scope = scope.clone();
+            self.view.repertoire_ids = scope.0.to_vec();
             self.reset(read, None, false)?;
         } else if action == Action::Continue && self.preparing.is_some() {
             self.prepare_page(read)?;
@@ -552,7 +559,7 @@ impl Session {
             ensure!(!moves.is_empty(), "Drill route unavailable");
             match &action {
                 Action::Reveal => self.view.revealed_uci = Some(moves[0].uci.clone()),
-                Action::Move(m) if moves.iter().any(|movement| &movement.uci == m) => {
+                Action::Move(m) if self.view.revealed_uci.as_ref().is_none_or(|guide| guide == m) && moves.iter().any(|movement| &movement.uci == m) => {
                     self.view.playback = Some(Playback {
                         before: self.view.fen.clone(),
                         moves: Vec::new(),
@@ -562,7 +569,12 @@ impl Session {
                     self.view.revealed_uci = None;
                     self.offer(read)?;
                 }
-                Action::Move(_) => self.view.status = "wrong",
+                Action::Move(_) => {
+                    self.view.status = "wrong";
+                    if self.view.revealed_uci.is_none() {
+                        self.view.revealed_uci = Some(moves[0].uci.clone());
+                    }
+                }
                 Action::Restart | Action::Continue | Action::Filter(_) => unreachable!(),
             }
         }

@@ -177,7 +177,7 @@ function rememberAcceptedStart(reply, { intent }) {
 }
 
 function nextUnfinished(members, exclude = null) {
-  const available = member => member.puzzle !== exclude && !member.done;
+  const available = member => member.puzzle !== exclude && (!member.done || member.resume);
   return members?.find(member => available(member) && member.resume) ?? members?.find(available);
 }
 
@@ -961,7 +961,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     if (currentView.current?.dataset !== next.dataset || currentView.current.play !== next.play) remember(next.play);
     currentView.current = next;
     setView(next);
-    if (next.mode !== "first" || !next.result) return;
+    if (next.mode !== "first" || !next.result || next.correction?.guide) return;
     if (members?.some((item) => item.puzzle === next.puzzle && !item.done)) {
       setPacks((old) => old?.map((pack) => pack.band === selected ? { ...pack, done: pack.done + 1 } : pack));
     }
@@ -989,7 +989,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     if (blocked || successorPending || packStartPending) return;
     let send = beginSelectedDelivery();
     cancelPresentation();
-    const intent = { puzzle: member.puzzle, practice: member.done, request: crypto.randomUUID(),
+    const intent = { puzzle: member.puzzle, practice: member.done && !member.resume, request: crypto.randomUUID(),
       dataset: index.dataset, revision: index.revision };
     void run(async () => {
       const deliver = send ?? beginSelectedDelivery();
@@ -1061,7 +1061,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     blocked={blocked}
     holdContinuation={overlayOpen}
     heading={<>
-      <button disabled={busy} onClick={returnToPacks}>{selected !== null ? "Back to pack" : "Back to packs"}</button>
+      <button disabled={busy || Boolean(view.correction?.guide)} onClick={returnToPacks}>{selected !== null ? "Back to pack" : "Back to packs"}</button>
       <h2>Lichess puzzle</h2>
     </>}
     continuation={view.result?.rating === "Again" && view.mode === "first" && members && (following

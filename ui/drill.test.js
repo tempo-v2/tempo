@@ -7,7 +7,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { assertOpponentArrow, installBoardGeometry, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 async function withDrill({ repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
   const { outputFiles: [bundle] } = await build({
@@ -17,11 +17,13 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
     loader: { ".svg": "dataurl" }, write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = boardGlobals ? installBoardGeometry(window) : () => {};
   window.matchMedia = () => ({ matches: true });
   const calls = [];
   let revision = 0;
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     fetch: async (path, options) => {
       const body = options.body && JSON.parse(options.body);
       calls.push({ path, body });
@@ -54,6 +56,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis, previous);
+    restoreGeometry();
   }
 }
 
@@ -91,7 +94,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     },
   }, async ({ document, calls, click, button, render }) => {
     const window = document.defaultView;
-    t.after(installBoardGeometry(window));
+    // Geometry is installed before mounting.
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
     const fen = () => board().getAttribute("data-fen");
     assert.equal(fen(), before);
@@ -104,7 +107,11 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(board().dataset.orientation, "black");
     assert.equal(fen(), before);
     assert.equal(calls.length, 1, "board shortcuts do not submit Drill commands");
-    await click(button("Play shown move"));
+    assert.equal(button("Play shown move"), undefined);
+    await act(async () => pressBoardKey(window, board(), "f"));
+    await tick(1);
+    await act(async () => playBoardMove(window, board(), "e2e4"));
+    await tick(5);
     assert.equal(fen(), preview, "the learner move previews immediately");
     assertOpponentArrow(board());
     await tick(1);

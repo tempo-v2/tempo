@@ -1313,6 +1313,13 @@ mod tests {
                 finish.view.result.as_ref().unwrap().repeat,
                 RepeatDisposition::Deferred
             ));
+            let mut correction = finish.view.correction.clone().expect("miss requires correction");
+            assert_eq!(next(&mut db, Next { after: Some(issued.attempt), dataset: Some(issued.dataset.clone()) })?.unwrap().attempt, issued.attempt);
+            while let Some(played) = correction.guide.clone() {
+                correction = crate::tactic_correction::apply(&mut db, crate::tactic_correction::Command {
+                    dataset: issued.dataset.clone(), activity: finish.view.play, step: correction.step, played,
+                }, "puzzle", true)?;
+            }
             daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let next_issued = next(
                 &mut db,
@@ -1779,6 +1786,15 @@ mod tests {
             after: Some(review.attempt),
             dataset: Some("fixture".into()),
         };
+        assert_eq!(next(&mut db, continuation())?.unwrap().attempt, review.attempt);
+        let correction = || crate::tactic_correction::Command { dataset: "fixture".into(), activity: review.attempt, step: 0, played: "e2e4".into() };
+        let changes = db.total_changes();
+        let fixed = crate::tactic_correction::apply(&mut db, correction(), "answer", true)?;
+        assert!(fixed.guide.is_none());
+        assert_eq!(db.total_changes(), changes + 2);
+        let changes = db.total_changes();
+        crate::tactic_correction::apply(&mut db, correction(), "answer", true)?;
+        assert_eq!(db.total_changes(), changes);
         assert!(matches!(next(&mut db, continuation()), Err(error) if error.is::<Preparing>()));
         assert_eq!(
             serde_json::to_value(answer(&mut db, answer_command())?)?,

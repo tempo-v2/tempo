@@ -1,5 +1,7 @@
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs } from "./game_tactic_feedback.jsx";
+import { useLearningFeedback, useCorrectionMove } from "./learning_feedback.jsx";
+import { moveShapes } from "./exercise_feedback.jsx";
 import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -7,7 +9,7 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { api, commandAttempt, visibleRead } from "./api.js";
-import { MoveSteps, AnalysisBoard, play, position } from "./board.jsx";
+import { MoveSteps, AnalysisBoard, play, position, useBoardPlayback } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savedPuzzleStart, savePuzzleCommand } from "./puzzle-journal.js";
@@ -71,6 +73,13 @@ export function decodePuzzle(value, scope, intent, issuedFen) {
     const lastMove = step === 0 ? null : solution.moves[step - 1];
     if (value.legal.length || displayed.fen() !== boardFen || value.last_move !== lastMove ||
         new Chess(solution.fen).turn() !== value.color[0]) throw new Error(failed);
+    if (value.correction) {
+      const c = value.correction;
+      const ply = step + c.step;
+      if (value.result.rating !== "Again" || !Number.isSafeInteger(c.step) || c.step < 0 ||
+          ply > solution.moves.length || (ply !== solution.moves.length && c.step % 2 !== 0) ||
+          c.fen !== position(solution, ply).fen() || c.guide !== (solution.moves[ply] ?? null)) throw new Error(failed);
+    }
   }
   if (intent?.step !== undefined && !matchesMoveReply(value, intent, boardFen, issuedFen)) throw new Error(failed);
   return value;
@@ -312,6 +321,22 @@ export function PuzzleBoard({
       }
     });
   }
+  const correction = view.correction;
+  const correcting = Boolean(correction?.guide);
+  const motion = useBoardPlayback(correction && {
+    identity: `puzzle-correction/${view.dataset}/${view.play}`, revision: Math.ceil(correction.step / 2),
+    source: correction, fen: correction.fen, playback: correction.playback ? {...correction.playback, reset: false} : null,
+    lastMove: correction.last_move && [correction.last_move.slice(0,2), correction.last_move.slice(2,4)],
+  }, { pauseMs: 100, overlay: holdContinuation, blocked, canStage: !pauseContinuation,
+    onStep: step => { if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
+      step.move.color === view.color[0] ? "move-self" : "move-opponent")); } });
+  const correctionMove = useCorrectionMove({ dataset: view.dataset, activity: view.play, correction,
+    endpoint: scope === "study" ? "study/puzzle-correction" : "tactics/plays/correction",
+    onView: next => onView({...view, correction: next}) });
+  const outcome = correcting && correction.step === 0 ? "wrong"
+    : correction && !correcting ? "corrected" : view.result?.rating === "Good" ? "correct" : null;
+  const cue = useLearningFeedback(outcome ? `${view.dataset}/${view.play}/${view.step}/${correction?.step ?? ""}` : null,
+    outcome, blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || correctionMove.pending || motion.moving || motion.previewed);
   const finished = view.result !== null;
   const shortcutScope = useId();
   const flipIdentity = `${scope}/${view.dataset}/${view.play}`;
@@ -339,31 +364,32 @@ export function PuzzleBoard({
   const displayedIndex = reviewPly === null ? feedbackIndex : reviewPly === 0 ? null : reviewPly - 1;
   const showAnnotations = displayedIndex !== null && displayedIndex < (view.solution?.moves.length ?? 0)
     && (!demonstration || reviewRoute.moves[displayedIndex] === view.solution.moves[displayedIndex])
-    && !blocked && !holdContinuation;
+    && !blocked && !holdContinuation && (!correction || reviewPly !== null);
   const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex, showAnnotations);
   const submittedGlyphs = remainingSubmittedGlyphs(annotations,
     failed && view.step === 0 && displayedIndex === 0 ? tacticFeedback : null);
   const reviewing = reviewPly !== null;
-  const shownGame = reviewing ? position(reviewRoute, Math.max(0, reviewPly - 1)) :
+  const shownGame = !reviewing && correction ? new Chess(motion.fen ?? correction.fen) : reviewing ? position(reviewRoute, Math.max(0, reviewPly - 1)) :
     failed ? presentation.game : new Chess(view.fen);
   const reviewMove = reviewPly > 0 ? play(shownGame, reviewRoute.moves[reviewPly - 1]) : null;
-  const shownMove = reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
+  const shownMove = !reviewing && correction ? motion.boardProps?.lastMove : reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
   const board = <AnalysisBoard game={shownGame} orientation={view.color} learnerColor={view.color}
     threatActive={reviewing} threatScope={reviewing ? decision : flipIdentity}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
-    legal={view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
+    feedbackOverlay={cue.overlay} legal={correcting && !motion.moving && !motion.previewed ? [correction.guide] : view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
     timeline={reviewing ? { ply: reviewPly, end: reviewRoute.moves.length, seek } : undefined}
     shortcutsBlocked={blocked || holdContinuation}
-    lastMove={shownMove} shapes={!reviewing ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
+    lastMove={shownMove} shapes={correcting ? !motion.moving && !motion.previewed ? moveShapes(correction.guide) : [] : !reviewing ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
-    onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
+    onMove={correcting ? movement => { if (motion.preview(movement)) correctionMove.move(movement); } : finished ? undefined : move}
+    locked={blocked || pending || Boolean(issue) || correctionMove.pending || motion.moving || motion.previewed} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
     onClick={() => run(addressedDelivery.operation.retry)}>Retry</button></span>;
   return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board} detailIdentity={view.play}
     top={scope === "study" ? heading : undefined}>
     {scope !== "study" && heading}
     {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
-    {finished
+    {correcting || correction && motion.moving ? <>{correcting && !motion.moving && !motion.previewed && <p role="status">Correct the move: {play(new Chess(correction.fen), correction.guide).san}</p>}{correctionMove.error}</> : finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
         {(reviewRoute.moves.length > 1 || allowDemonstration) && !reviewing &&
@@ -384,7 +410,7 @@ export function PuzzleBoard({
       <p className="feedback">Played in puzzle <MoveGlyphs glyphs={submittedGlyphs} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />
     {demonstration && <p className="feedback">Winning exchange · +{demonstration.gain} material</p>}
-    {cardActions?.(pending || Boolean(issue))}
+    {cardActions?.(pending || Boolean(issue) || correcting)}
     {payoff && (failed || payoff.payoff) && <div className="feedback">
       {failed && <p>Solution · {payoff.notation}</p>}
       {payoff.payoff && <p>{payoff.payoff}</p>}

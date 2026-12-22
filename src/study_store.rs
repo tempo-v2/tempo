@@ -38,13 +38,15 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
                     result: result
                         .as_deref()
                         .map(|saved| {
-                            accepted_view(
+                            let mut view = accepted_view(
                                 db,
                                 attempt,
                                 serde_json::from_str(saved)?,
                                 &fen,
                                 submission.as_deref(),
-                            )
+                            )?;
+                            if view.missed() { view.correction = crate::tactic_correction::view(db, "answer", attempt, false)?; }
+                            Ok::<_, anyhow::Error>(view)
                         })
                         .transpose()?,
                 }
@@ -261,6 +263,7 @@ pub(crate) fn blind_position(db: &Connection) -> Result<Option<(ActivityAddress,
 }
 
 pub(crate) fn close_card_controls(db: &Connection, attempt: i64) -> Result<()> {
+    ensure!(!correction_pending(db, attempt)?, Conflict::Attempt);
     ensure!(
         db.execute("UPDATE study SET active=NULL WHERE active=?1", [attempt])? == 1,
         Conflict::Attempt
@@ -287,6 +290,37 @@ fn ordinary_unanswered_card(db: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub(crate) fn migrate_active_correction(db: &Connection) -> Result<()> {
+    let Some(attempt) = state(db)? else { return Ok(()); };
+    if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
+        return crate::full_line_store::migrate_active_correction(db, play);
+    }
+    let row: Option<(String, String)> = db.query_row(
+        "SELECT c.fen,a.result FROM attempts a JOIN cards c ON c.id=a.card_id
+         WHERE a.id=?1 AND c.kind='tactic' AND a.result IS NOT NULL", [attempt],
+        |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+    if let Some((fen, result)) = row {
+        let receipt: AnswerReceipt = serde_json::from_str(&result)?;
+        let answers = match receipt {
+            AnswerReceipt::Versioned { v1 } if matches!(v1.rating, Rating::Again) => v1.answers,
+            AnswerReceipt::Legacy(result) if result.rating == "Again" => result.answers,
+            _ => return Ok(()),
+        };
+        ensure!(!answers.is_empty(), Conflict::Attempt);
+        crate::tactic_correction::start(db, "answer", attempt, &fen, &answers[..1], false)?;
+        db.execute("UPDATE tactic_correction SET receipt_visible=0 WHERE kind='answer' AND activity=?1",[attempt])?;
+    }
+    Ok(())
+}
+
+fn correction_pending(db: &Connection, attempt: i64) -> Result<bool> {
+    if let Some(play) = crate::full_line_store::for_review(db, attempt)? {
+        crate::tactic_correction::pending(db, "puzzle", play)
+    } else {
+        crate::tactic_correction::pending(db, "answer", attempt)
+    }
+}
+
 pub fn begin_next(db: &Connection, input: &Next) -> Result<NextState> {
     let dataset = crate::db::dataset(db)?;
     if input.after.is_some() || input.dataset.is_some() {
@@ -304,6 +338,9 @@ pub fn begin_next(db: &Connection, input: &Next) -> Result<NextState> {
     };
     if !should_select(active, accepted, input.after) {
         return Ok(NextState::Current);
+    }
+    if let Some(active) = active {
+        if correction_pending(db, active)? { return Ok(NextState::Current); }
     }
     Ok(NextState::Select)
 }
@@ -415,6 +452,9 @@ pub fn accept_answer(
     rating: Rating,
     repeat: RepeatDisposition,
 ) -> Result<AcceptedView> {
+    if matches!(rating, Rating::Again) {
+        crate::tactic_correction::start(db, "answer", input.attempt, &issued.fen, &issued.answers[..1], false)?;
+    }
     let receipt = AnswerReceipt::Versioned {
         v1: AnswerResultV1 {
             action: issued.action,
@@ -428,7 +468,9 @@ pub fn accept_answer(
         "UPDATE attempts SET result=?1 WHERE id=?2",
         params![serde_json::to_string(&receipt)?, input.attempt],
     )?;
-    receipt.view(&issued.fen, None, None)
+    let mut view = receipt.view(&issued.fen, None, None)?;
+    if view.missed() { view.correction = crate::tactic_correction::view(db, "answer", input.attempt, true)?; }
+    Ok(view)
 }
 
 fn accepted_view(
@@ -448,7 +490,9 @@ fn accepted_view(
     } else {
         None
     };
-    receipt.view(fen, submission, archived)
+    let mut view = receipt.view(fen, submission, archived)?;
+    if view.missed() { view.correction = crate::tactic_correction::view(db, "answer", attempt, true)?; }
+    Ok(view)
 }
 
 #[cfg(test)]

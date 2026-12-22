@@ -504,7 +504,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
-        <button onClick={leave}>Back to game puzzles</button>
+        <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
         <h2>Game puzzle</h2>
         {startState?.pending && <span role="status">Opening puzzle…</span>}
         {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
