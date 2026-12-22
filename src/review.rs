@@ -472,7 +472,12 @@ fn next_with_source(
                             return Err(Preparing.into());
                         }
                         match queue_store::defer_opening_head(&tx, &target.card, now)? {
-                            queue_store::DeferredHead::RetrySelection => continue,
+                            queue_store::DeferredHead::RetrySelection => {
+                                // The optional offer was discarded. Its
+                                // singleton retry no longer owns the head.
+                                singleton = None;
+                                continue;
+                            }
                             queue_store::DeferredHead::Preparing => {
                                 tx.commit()?;
                                 return Err(Preparing.into());
