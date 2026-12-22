@@ -516,18 +516,19 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
     let reveal = |db: &mut Connection, view: &crate::study::Review| -> Result<Value> {
         let view_json = serde_json::to_value(view)?;
         if view_json["activity_mode"] == "opening_line" {
-            let deliver = |db: &mut Connection, view: &Value, kind: &str| {
+            let deliver = |db: &mut Connection, view: &Value, action: Value| {
                 crate::review::opening_command_at(
                     db,
                     serde_json::from_value(json!({
                         "run":view["attempt"],"dataset":view["dataset"],
-                        "revision":view["opening"]["revision"],"action":{"kind":kind}
+                        "revision":view["opening"]["revision"],"action":action
                     }))?,
                     chrono::Utc::now().timestamp(),
                 )
             };
-            let accepted = deliver(db, &view_json, "reveal")?;
-            deliver(db, &accepted["view"], "leave")?;
+            let accepted = deliver(db, &view_json, json!({"kind":"reveal"}))?;
+            let corrected = deliver(db, &accepted["view"], json!({"kind":"play","movement":accepted["view"]["opening"]["guide"]}))?;
+            deliver(db, &corrected["view"], json!({"kind":"leave"}))?;
             Ok(accepted["view"]["opening"]["feedback"]["rating"].clone())
         } else {
             let accepted = review::answer(

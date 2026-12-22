@@ -489,6 +489,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }, [nextEntry, visible]);
 
   const openedAddress = useRef(null);
+  const jumpRead = useRef(null);
+  useEffect(() => () => { jumpRead.current?.abort(); jumpRead.current = null; }, [startAt, dataset]);
   useEffect(() => {
     if (!startAt || startAt.dataset !== dataset || deliveryState.foreground >= 2 || openedAddress.current === startAt) return;
     openedAddress.current = startAt;
@@ -497,12 +499,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       let saved;
       try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
       if (saved?.pendingCorrection === true && saved.play > 0 && typeof saved.entry?.puzzle === "string") {
+        const controller = new AbortController();
+        jumpRead.current = controller;
         try {
-          const previous = await loadPlay(saved.play, saved.entry, undefined, selection.current);
+          const previous = await loadPlay(saved.play, saved.entry, controller.signal, selection.current);
+          if (controller.signal.aborted) return;
           if (previous?.correction?.guide) return;
         } catch (error) {
-          if (mounted.current) setRestoreIssue({ message: error.message, saved });
+          if (mounted.current && !controller.signal.aborted) setRestoreIssue({ message: error.message, saved });
           return;
+        } finally {
+          if (jumpRead.current === controller) jumpRead.current = null;
         }
       }
       if (mounted.current && requested.current === startAt) await start(startAt, undefined, startAt);
