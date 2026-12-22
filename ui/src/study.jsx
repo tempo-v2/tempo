@@ -1529,7 +1529,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const board = card && <ChessBoard game={game} legal={correctingSingle ? [singleCorrection.guide] : card.legal} orientation={card.color} learnerColor={card.color}
     feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending || correctingSingle && singleCue.waiting}
     badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
-    lastMove={lastMove} shapes={correctingSingle ? moveShapes(singleCorrection.guide) : [...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
+    lastMove={lastMove} shapes={correctingSingle ? moveShapes(singleCorrection.guide) : singleCorrection ? [] : [...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={correctingSingle ? correctiveMove.move : card.result || awaitingResult ? undefined : answer} />;

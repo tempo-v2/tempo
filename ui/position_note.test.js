@@ -380,6 +380,8 @@ test("mounted puzzle requires the remaining guided line before Next", async t =>
     assert.equal(view.result.rating,"Again");
     assert.deepEqual(commands.map(command=>command.played),["e2e4","g1f3","f1b5"]);
     assert.equal(board().dataset.fen,position(5));
+    assert.equal(board().querySelectorAll(".cg-shapes g path[filter]").length,0,
+      "the correction completion never draws an arrow for the original missed position");
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis,previous);

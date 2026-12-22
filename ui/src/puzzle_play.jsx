@@ -379,7 +379,7 @@ export function PuzzleBoard({
     feedbackOverlay={cue.overlay} legal={correcting && !motion.moving && !motion.previewed ? [correction.guide] : view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
     timeline={reviewing ? { ply: reviewPly, end: reviewRoute.moves.length, seek } : undefined}
     shortcutsBlocked={blocked || holdContinuation}
-    lastMove={shownMove} shapes={correcting ? !motion.moving && !motion.previewed ? moveShapes(correction.guide) : [] : !reviewing ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
+    lastMove={shownMove} shapes={correcting ? !motion.moving && !motion.previewed ? moveShapes(correction.guide) : [] : !reviewing && !correction ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={correcting ? movement => { if (motion.preview(movement)) correctionMove.move(movement); } : finished ? undefined : move}
     locked={blocked || pending || Boolean(issue) || correctionMove.pending || motion.moving || motion.previewed || correcting && cue.waiting} retainMoveOnLock={pending} />;
