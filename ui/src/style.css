@@ -963,3 +963,29 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 
 .scoped-gap-review .priority-gap-toolbar { margin-bottom: .65rem; }
 .scoped-gap-review .analysis-result-accessible { margin: 0; }
+
+.learning-feedback {
+  grid-area: 1 / 1;
+  place-self: center;
+  z-index: 3;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  width: 22%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #14201be8;
+  color: #69e88a;
+  font-size: clamp(2.5rem, 12cqw, 5rem);
+  font-weight: 800;
+  line-height: 1;
+  animation: learning-feedback-fade 700ms linear both;
+}
+.learning-feedback-wrong { background: #321519e8; color: #ff7777; }
+@keyframes learning-feedback-fade {
+  0%, 71.43% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .learning-feedback { animation: none; }
+}

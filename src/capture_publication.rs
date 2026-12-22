@@ -4194,11 +4194,14 @@ mod tests {
                 dataset: dataset.clone(),
                 action: AnswerAction::Reveal,
             };
-            let accepted = already_accepted
+            let mut accepted = already_accepted
                 .then(|| review::answer(&mut db, answer()))
                 .transpose()?
                 .map(serde_json::to_value)
                 .transpose()?;
+            if let Some(receipt) = &mut accepted {
+                receipt.as_object_mut().unwrap().remove("correction");
+            }
             if already_accepted {
                 crate::daily_store::prepare_test_day(&mut db, now)?;
             }
@@ -4252,6 +4255,7 @@ mod tests {
                 graded
             );
             assert_eq!(db.total_changes(), changes);
+            review::complete_test_correction(&mut db, &dataset, issued.attempt)?;
             crate::daily_store::prepare_test_day(&mut db, now)?;
             assert!(
                 review::next(

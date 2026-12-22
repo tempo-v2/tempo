@@ -25,6 +25,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let busyAdmissions=0;
   let retainedCapped=false;
   let loseSecondStatus=true;
+  let reportFails = true;
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
   let savedLine;
@@ -44,7 +45,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let heldAutomaticReply;
   const recoveredTiming = [];
   const learnerTiming = [];
-  let game = { id:"saved", revision:0, line:{ id:"line", name:"King pawn", color:"white" },
+  let game = { id:"saved", revision:0, line:{ id:"line", name:"King pawn", color:"white", moves:["d2d4"] },
     route:{ fen:"",moves:[] }, free:false, departure:null, result:null };
   const globals = {
     window, document, HTMLElement:window.HTMLElement, IS_REACT_ACT_ENVIRONMENT:true,
@@ -72,6 +73,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       }
       if (url.pathname === "/api/spar/report") {
         await report.promise;
+        if (reportFails) { reportFails = false; throw new Error("Report unavailable"); }
         return Response.json({game:"saved",revision:2,learner:{status:"unknown"},opponent:{status:"unknown"},
           tactics:{status:"complete",missed:[]}});
       }
@@ -275,8 +277,16 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("End early for review");
     assert.ok(document.body.textContent.includes("Ended early (unfinished)"));
     assert.ok(document.body.textContent.includes("Preparing report"));
-    await click("Previous");
+    const note = "Played e4, expected d4 · Review ply 1";
+    assert.ok(button(note), "saved departure explains both moves during optional report preparation");
     await act(async()=>{ model.resolve(); report.resolve(); });
+    assert.ok(document.body.textContent.includes("Report unavailable"));
+    const readsBeforeDeparture = calls.length;
+    await click(note);
+    assert.equal(document.querySelector('[aria-label="Interactive chessboard"]').dataset.fen.split(" ")[1], "w");
+    assert.equal(button("Close analysis"), undefined);
+    assert.equal(calls.length, readsBeforeDeparture, "departure review uses saved game values");
+    await click("Retry report");
     assert.ok(document.body.textContent.includes("Mate-in-one check"));
     assert.ok(document.body.textContent.includes("No eligible moves"));
     for(let i=0;i<60 && busyAdmissions<4;i++)await act(async()=>new Promise(resolve=>setTimeout(resolve,100)));

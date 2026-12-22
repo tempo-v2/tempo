@@ -271,7 +271,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function remember(view, entry) {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry })); } catch { /* Journal remains authoritative. */ }
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
     setPlay({ view, entry });
   }
 
@@ -315,7 +315,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       await deliverPuzzleCommand(scope, item.command);
       view = await read();
     }
-    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) remember(view, entry);
+    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) {
+      remember(view, entry);
+      return view;
+    }
   }
 
   async function start(entry, prior, jump) {
@@ -486,10 +489,43 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }, [nextEntry, visible]);
 
   const openedAddress = useRef(null);
+  const jumpRead = useRef(null);
+  useEffect(() => () => { jumpRead.current?.abort(); jumpRead.current = null; }, [startAt, dataset]);
   useEffect(() => {
     if (!startAt || startAt.dataset !== dataset || deliveryState.foreground >= 2 || openedAddress.current === startAt) return;
     openedAddress.current = startAt;
-    void start(startAt, undefined, startAt).finally(() => onJumpSettled?.(startAt));
+    async function openRequested() {
+      if (play?.view.correction?.guide) return;
+      let saved;
+      try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
+      let checkCorrection = false;
+      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
+        try {
+          checkCorrection = saved.checkCorrection === true || saved.pendingCorrection === true ||
+            Boolean(await nextPuzzleCommand(scope, undefined, dataset, {play:saved.play}));
+        } catch (error) {
+          if (mounted.current) setRestoreIssue({message:error.message,saved});
+          return;
+        }
+      }
+      if (checkCorrection) {
+        if (!mounted.current || requested.current !== startAt) return;
+        const controller = new AbortController();
+        jumpRead.current = controller;
+        try {
+          const previous = await loadPlay(saved.play, saved.entry, controller.signal, selection.current);
+          if (controller.signal.aborted) return;
+          if (previous?.correction?.guide) return;
+        } catch (error) {
+          if (mounted.current && !controller.signal.aborted) setRestoreIssue({ message: error.message, saved });
+          return;
+        } finally {
+          if (jumpRead.current === controller) jumpRead.current = null;
+        }
+      }
+      if (mounted.current && requested.current === startAt) await start(startAt, undefined, startAt);
+    }
+    void openRequested().finally(() => onJumpSettled?.(startAt));
   }, [startAt, dataset, startSlots]);
 
   const rows = visible?.page?.rows ?? [];
@@ -504,7 +540,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
-        <button onClick={leave}>Back to game puzzles</button>
+        <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
         <h2>Game puzzle</h2>
         {startState?.pending && <span role="status">Opening puzzle…</span>}
         {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}

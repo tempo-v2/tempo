@@ -47,6 +47,43 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
     Ok(accepted)
 }
 
+/// Route the addressed ungraded command through Study's active identity or the
+/// full-line play's surface. The correction store receives only that address.
+pub(crate) fn correct_tactic(
+    db: &mut Connection, input: crate::tactic_correction::Command, kind: &str, study: bool,
+) -> Result<crate::study::CorrectionView> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    crate::study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+    if kind == "puzzle" {
+        full_line_store::check_surface(&tx, input.activity,
+            if study { full_line::Surface::Study } else { full_line::Surface::Tactics })?;
+    }
+    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? { return Ok(reply); }
+    if study {
+        let attempt = if kind == "answer" { input.activity }
+            else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
+        anyhow::ensure!(study_store::state(&tx)? == Some(attempt), Conflict::Attempt);
+    }
+    let reply = crate::tactic_correction::advance(&tx, kind, &input)?;
+    tx.commit()?;
+    Ok(reply)
+}
+
+#[cfg(test)]
+pub(crate) fn complete_test_correction(db: &mut Connection, dataset: &str, attempt: i64) -> Result<()> {
+    let (kind, activity) = match full_line_store::for_review(db, attempt)? {
+        Some(play) => ("puzzle", play),
+        None => ("answer", attempt),
+    };
+    let Some(mut cursor) = crate::tactic_correction::view(db, kind, activity, false)? else { return Ok(()); };
+    while let Some(played) = cursor.guide {
+        cursor = correct_tactic(db, crate::tactic_correction::Command {
+            dataset: dataset.into(), activity, step: cursor.step, played,
+        }, kind, true)?;
+    }
+    Ok(())
+}
+
 pub enum FullLineSurface {
     Study,
     Tactics {
@@ -1323,6 +1360,13 @@ mod tests {
                 finish.view.result.as_ref().unwrap().repeat,
                 RepeatDisposition::Deferred
             ));
+            let mut correction = finish.view.correction.clone().expect("miss requires correction");
+            assert_eq!(next(&mut db, Next { after: Some(issued.attempt), dataset: Some(issued.dataset.clone()) })?.unwrap().attempt, issued.attempt);
+            while let Some(played) = correction.guide.clone() {
+                correction = correct_tactic(&mut db, crate::tactic_correction::Command {
+                    dataset: issued.dataset.clone(), activity: finish.view.play, step: correction.step, played,
+                }, "puzzle", true)?;
+            }
             daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
             let next_issued = next(
                 &mut db,
@@ -1789,6 +1833,31 @@ mod tests {
             after: Some(review.attempt),
             dataset: Some("fixture".into()),
         };
+        assert_eq!(next(&mut db, continuation())?.unwrap().attempt, review.attempt);
+        let correction = || crate::tactic_correction::Command { dataset: "fixture".into(), activity: review.attempt, step: 0, played: "e2e4".into() };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name, .. } if !matches!(table_name, "metadata" | "study" | "tactic_correction" | "tactic_correction_receipt") => Authorization::Deny,
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if !matches!(table_name, "tactic_correction" | "tactic_correction_receipt") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        // Controlled negative probe: the guard detects an unrelated Learning dependency.
+        assert!(db.query_row("SELECT count(*) FROM learning", [], |row| row.get::<_,i64>(0)).is_err());
+        let mut wrong = correction();
+        wrong.played = "d2d4".into();
+        let changes = db.total_changes();
+        assert!(correct_tactic(&mut db, wrong, "answer", true).is_err());
+        assert_eq!(db.total_changes(), changes);
+        let changes = db.total_changes();
+        let fixed = correct_tactic(&mut db, correction(), "answer", true)?;
+        assert!(fixed.guide.is_none());
+        assert_eq!(db.total_changes(), changes + 2);
+        let changes = db.total_changes();
+        correct_tactic(&mut db, correction(), "answer", true)?;
+        assert_eq!(db.total_changes(), changes);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert!(matches!(next(&mut db, continuation()), Err(error) if error.is::<Preparing>()));
         assert_eq!(
             serde_json::to_value(answer(&mut db, answer_command())?)?,

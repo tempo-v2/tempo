@@ -211,7 +211,7 @@ mod tests {
         } else {
             result?;
             let db = Database::init(&path)?;
-            assert_eq!(Database::version(&db)?, 108);
+            assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
             assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 2);
             assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |row| row.get::<_,i64>(0))?, 1);
             assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_candidates", [], |row| row.get::<_,i64>(0))?, 2);
@@ -292,7 +292,11 @@ mod tests {
         assert_eq!(crate::study_store::test_attempt_card(&db, confirmation.attempt)?, "a");
         let mut wrong = submit(confirmation.attempt);
         wrong.action = AnswerAction::Play("d2d4".into());
-        review::answer(&mut db, wrong)?;
+        let correction = review::answer(&mut db, wrong)?.correction.expect("guided correction");
+        crate::review::correct_tactic(&mut db, crate::tactic_correction::Command {
+            dataset: dataset.clone(), activity: confirmation.attempt, step: correction.step,
+            played: correction.guide.expect("issued answer"),
+        }, "answer", true)?;
         assert!(waiting(&db, "a")?);
         assert!(crate::db::prior_review(&db, "a")?.is_none());
 

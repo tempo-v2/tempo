@@ -246,27 +246,20 @@ pub fn theme(db: &Connection, key: &str, after: i64) -> Result<ThemePacks> {
 #[derive(Serialize)]
 pub struct Members {
     revision: Option<String>,
-    puzzles: Vec<Member>,
+    pub(crate) puzzles: Vec<Member>,
 }
 #[derive(Serialize)]
-struct Member {
-    puzzle: String,
+pub(crate) struct Member {
+    pub(crate) puzzle: String,
     rating: i64,
     done: bool,
-    resume: bool,
+    pub(crate) resume: bool,
 }
 pub fn members(db: &Connection, key: &str, band: i64) -> Result<Members> {
-    let mut q=db.prepare("SELECT m.puzzle,m.rating,c.card IS NOT NULL,EXISTS(SELECT 1 FROM lichess_plays l WHERE l.puzzle=m.puzzle AND l.mode='first' AND l.result IS NULL) FROM lichess_members m LEFT JOIN lichess_cards c ON c.puzzle=m.puzzle WHERE m.theme=?1 AND m.band=?2 ORDER BY m.position")?;
-    let puzzles = q
-        .query_map(params![key, band], |r| {
-            Ok(Member {
-                puzzle: r.get(0)?,
-                rating: r.get(1)?,
-                done: r.get(2)?,
-                resume: r.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut q = db.prepare("SELECT m.puzzle,m.rating,c.card IS NOT NULL FROM lichess_members m LEFT JOIN lichess_cards c ON c.puzzle=m.puzzle WHERE m.theme=?1 AND m.band=?2 ORDER BY m.position")?;
+    let puzzles = q.query_map(params![key, band], |r| Ok(Member {
+        puzzle: r.get(0)?, rating: r.get(1)?, done: r.get(2)?, resume: false,
+    }))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Members {
         revision: revision(db)?,
         puzzles,
@@ -370,6 +363,48 @@ mod tests {
         };
         assert_eq!(puzzle.puzzle, "fixture:00000");
         assert_eq!(puzzle.color, "white");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pack_member_projection_resumes_missed_first_play_without_catalog_reading_play_state() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let files = tempfile::tempdir()?;
+        let pack = files.path().join("pack.sqlite3");
+        let path = files.path().join("tempo.sqlite3");
+        artifact(&pack, "e7e5", 0, 20)?;
+        let mut db = db::Database::init(&path)?;
+        let catalog = import(&mut db, &pack)?;
+        let dataset = db::dataset(&db)?;
+        let play = lichess_play::start(&mut db, serde_json::from_value(serde_json::json!({
+            "puzzle":"00000","request":"00000000-0000-0000-0000-000000000000",
+            "revision":catalog.artifact,"dataset":dataset,"practice":false,
+        }))?)?;
+        let missed = review::move_full_line(&mut db, Move {
+            dataset: dataset.clone(), play: play.play, step: 0, played: None,
+        }, FullLineSurface::Tactics { first_card: lichess_play::first_card })?;
+        let correction = missed.view.correction.expect("first-play correction");
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name: "lichess_plays" | "tactic_correction" | "tactic_correction_receipt", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        // Catalog membership is readable even while the play owner has a correction.
+        assert!(members(&db, "fork", 1000)?.puzzles.iter().find(|m| m.puzzle=="00000").unwrap().done);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let query = crate::db::interactive::queries::pack_members(path);
+        let read = || query.execute(("fork".into(),1000));
+        let before: serde_json::Value = serde_json::from_slice(&read().await?)?;
+        let member = before["puzzles"].as_array().unwrap().iter().find(|m| m["puzzle"]=="00000").unwrap();
+        assert_eq!(member["resume"], true);
+        let corrected = review::correct_tactic(&mut db, crate::tactic_correction::Command {
+            dataset, activity: play.play, step: correction.step, played: correction.guide.unwrap(),
+        }, "puzzle", false)?;
+        assert!(corrected.guide.is_none());
+        let after: serde_json::Value = serde_json::from_slice(&read().await?)?;
+        let member = after["puzzles"].as_array().unwrap().iter().find(|m| m["puzzle"]=="00000").unwrap();
+        assert_eq!(member["done"], true);
+        assert_eq!(member["resume"], false);
         Ok(())
     }
 

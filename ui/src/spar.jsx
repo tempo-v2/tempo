@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ChessBoard, moveSquares, position } from "./board.jsx";
+import { ChessBoard, moveSquares, position, play } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
 import { commandAttempt, readView, disposableAttempt, visibleRead } from "./api.js";
 import { useRepertoirePages } from "./repertoire_pages.js";
@@ -540,7 +540,9 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
         <button onClick={()=>setPly(Math.min(route.moves.length,(ply??route.moves.length)+1))}>Next</button>
         <button onClick={()=>setAnalysisOpen(value=>!value)}>{analysisOpen?"Close analysis":"Analyze position"}</button>
         {analysisOpen && <PositionAnalysis dataset={dataset} game={board} route={{...route,moves:route.moves.slice(0,ply??route.moves.length)}}/>}
-        <p>Named-line departure {game.departure===null ? "None" : <button onClick={()=>{setReviewRoute(null);setPly(game.departure);setAnalysisOpen(true);}}>Review ply {game.departure+1}</button>}</p>
+        <p>Named-line departure {game.departure===null ? "None" : <button onClick={()=>{setReviewRoute(null);setPly(game.departure);setAnalysisOpen(false);}}>
+          Played {play(position(game.route, game.departure), game.route.moves[game.departure]).san}, expected {game.line.moves?.[game.departure] ? play(position(game.route, game.departure), game.line.moves[game.departure]).san : "saved reply unavailable"} · Review ply {game.departure+1}
+        </button>}</p>
         {reportBusy && <p role="status">Preparing report…</p>}
         {report?.failed && <><p>Report unavailable.</p><button onClick={prepareReport}>Retry report</button></>}
         <GameReview key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}

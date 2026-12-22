@@ -17,6 +17,7 @@ mod drill_signals;
 mod explorer_provider;
 mod full_line;
 mod full_line_store;
+mod tactic_correction;
 mod game_departure;
 mod game_feedback;
 mod game_ir;
@@ -1629,6 +1630,9 @@ async fn study_puzzle_move(
 ) -> ApiResult {
     api.study_puzzle_move(input).await
 }
+async fn answer_correction(State(api): State<application::AnswerCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
+async fn study_correction(State(api): State<application::StudyCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
+async fn practice_correction(State(api): State<application::PracticeCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
 type ViewResult = std::result::Result<Response, ApiError>;
 
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
@@ -2442,6 +2446,9 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/demonstrations/{play}", get(read_tactic_demonstration))
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
+        .route("/api/study/answer-correction", post(answer_correction))
+        .route("/api/study/puzzle-correction", post(study_correction))
+        .route("/api/tactics/plays/correction", post(practice_correction))
         .route("/api/study", get(current))
         .route("/api/move-glyphs/{kind}/{id}", get(read_move_glyphs))
         .route(

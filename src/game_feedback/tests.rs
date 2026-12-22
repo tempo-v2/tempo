@@ -516,18 +516,19 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
     let reveal = |db: &mut Connection, view: &crate::study::Review| -> Result<Value> {
         let view_json = serde_json::to_value(view)?;
         if view_json["activity_mode"] == "opening_line" {
-            let deliver = |db: &mut Connection, view: &Value, kind: &str| {
+            let deliver = |db: &mut Connection, view: &Value, action: Value| {
                 crate::review::opening_command_at(
                     db,
                     serde_json::from_value(json!({
                         "run":view["attempt"],"dataset":view["dataset"],
-                        "revision":view["opening"]["revision"],"action":{"kind":kind}
+                        "revision":view["opening"]["revision"],"action":action
                     }))?,
                     chrono::Utc::now().timestamp(),
                 )
             };
-            let accepted = deliver(db, &view_json, "reveal")?;
-            deliver(db, &accepted["view"], "leave")?;
+            let accepted = deliver(db, &view_json, json!({"kind":"reveal"}))?;
+            let corrected = deliver(db, &accepted["view"], json!({"kind":"play","movement":accepted["view"]["opening"]["guide"]}))?;
+            deliver(db, &corrected["view"], json!({"kind":"leave"}))?;
             Ok(accepted["view"]["opening"]["feedback"]["rating"].clone())
         } else {
             let accepted = review::answer(
@@ -538,6 +539,7 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
                     action: AnswerAction::Reveal,
                 },
             )?;
+            review::complete_test_correction(db, &view.dataset, view.attempt)?;
             Ok(serde_json::to_value(accepted)?["rating"].clone())
         }
     };
@@ -555,6 +557,20 @@ fn report_work_is_addressed_and_study_does_not_read_it() -> Result<()> {
         "UPDATE jobs SET status='failed',error='fixture' WHERE id=?1",
         [job],
     )?;
+    // The missed opening is waiting for distinct completions, so publish
+    // independent ordinary work for the second Next probe.
+    let route = crate::chess::parse_gap_pgn("1. d4 *")?.main;
+    let tactic = crate::catalog::apply_tactic(&db, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+        name: "Independent Study tactic", route: &route, answers: &route.moves, source: None,
+    })?)?;
+    db.execute("INSERT INTO learning VALUES(?1,1.0,1.0,?2,?2)", (&tactic, chrono::Utc::now().timestamp()-60))?;
+    while !crate::queue_store::seed_batch(&mut db)? {}
+    assert_eq!(db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+         SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?1",
+        [&tactic],
+    )?, 1);
+    crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
     db.flush_prepared_statement_cache();
     db.authorizer(Some(|event: AuthContext<'_>| match event.action {
         AuthAction::Read {

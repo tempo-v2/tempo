@@ -168,7 +168,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 
 export function ChessBoard({ game, legal = [], orientation, learnerColor, identity, onMove, onRejectedMove, lastMove, shapes,
   drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, threatNumbers,
-  boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
+  feedbackOverlay, boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const [flippedBoard, setFlippedBoard] = useState(null);
@@ -279,6 +279,7 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
     <span id={internalScope} hidden>F flips the board. {timeline?.end > 0 &&
       "Left and Right step through moves. Shift plus Left or Right, Home, or End jumps to the first or last position."}
       {onToggleThreat && " X shows or hides the opposing threat."}</span>
+    {feedbackOverlay}
     {promotionControls}
   </div>;
 }

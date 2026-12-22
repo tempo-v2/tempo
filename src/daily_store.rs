@@ -8634,6 +8634,7 @@ mod tests {
             if card == "new-tactic" {
                 assert_eq!(totals["new"], json!({"at_least":0}));
             }
+            review::complete_test_correction(&mut db, &issued.dataset, issued.attempt)?;
             after = Some(issued.attempt);
             prepare_test_day(&mut db, now)?;
         }
@@ -9996,6 +9997,7 @@ mod tests {
         let before = db.total_changes();
         assert_eq!(serde_json::to_value(review::answer(&mut db, command())?)?, serde_json::to_value(accepted)?);
         assert_eq!(db.total_changes(), before);
+        review::complete_test_correction(&mut db, &first.dataset, first.attempt)?;
         let second = review::next_at(&mut db, Next { after: Some(first.attempt), dataset: Some(first.dataset) }, now)?
             .context("Accepted answer must leave the successor ready")?;
         assert_eq!(crate::study_store::test_attempt_card(&db, second.attempt)?, "game-second");
