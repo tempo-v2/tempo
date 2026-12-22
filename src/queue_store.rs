@@ -1180,7 +1180,8 @@ fn game_offer_current(
     else {
         return Ok(false);
     };
-    if !opening_pass_allowed(db, &pass, member)? {
+    if !crate::opening_catalog::study_content::current_line(db, &pass.line, &pass.version)?
+        || !opening_pass_allowed(db, &pass, member)? {
         return Ok(false);
     }
     pass_member_current(db, day, member, false, pass.focus.as_deref())
@@ -1348,8 +1349,11 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     let addressed_head = head.as_ref().filter(|entry| member.matches(entry)
         && entry.ordinal != daily_store::order::GAME_ORDINAL && head_retry == member.opening_retry);
     if member.game.is_none() && addressed_head.is_none() {
-        if member.pending_after.is_some() || member.opening_retry.is_some()
-            || head.as_ref().is_some_and(|entry|
+        if member.pending_after.is_some() || member.opening_retry.is_some() {
+            ensure!(order_ready, Preparing);
+            return Ok(None);
+        }
+        if head.as_ref().is_some_and(|entry|
                 entry.pending_after.is_some() || entry.ordinal == daily_store::order::GAME_ORDINAL)
         {
             return Ok(None);

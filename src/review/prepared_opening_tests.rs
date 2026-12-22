@@ -564,6 +564,49 @@ fn malformed_prepared_opening_recovers_without_charging_unissued_work() -> Resul
 }
 
 #[test]
+fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<()> {
+    use crate::{daily_store::{game_openings, order}, opening_catalog};
+    let mut fixture = Italian::new(false, true)?;
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    let (line, repertoire, raw): (String, String, String) = fixture.db.query_row(
+        "SELECT o.id,o.repertoire_id,o.route FROM opening_reply_line r
+         JOIN active_opening_routes o ON o.id=r.line WHERE r.card=?1",
+        [&fixture.ng5], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    let mut alternative: chess::Route = serde_json::from_str(&raw)?;
+    alternative.moves.extend(["d7d5".into(), "e4d5".into()]);
+    catalog::save_opening(&fixture.db, &catalog::OpeningInput {
+        name: "Independent continuing Two Knights".into(), color: "white".into(),
+        route: alternative, start_at: 0,
+    }, Some(&repertoire))?;
+    let route: chess::Route = serde_json::from_str(&raw)?;
+    let epoch = opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game epoch")?;
+    game_openings::accept(&fixture.db, &fixture.ng5, epoch, &opening_catalog::MissRoute {
+        line: line.clone(), root: chess::position_id(&chess::board_at(&route, 0)?), moves: route.moves,
+    })?;
+    while !queue_store::seed_batch(&mut fixture.db)? {}
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    let game = order::head(&fixture.db, &fixture.day)?.context("published game priority")?;
+    assert_eq!(game.ordinal, order::GAME_ORDINAL);
+    let pass: daily_store::opening_pass::Pass = serde_json::from_str(game.opening_pass.as_deref().context("game pass")?)?;
+    assert_eq!(pass.line, line);
+    let member = &pass.members[0];
+    opening_catalog::archive_line(&fixture.db, &line)?;
+    assert!(game_openings::current(&fixture.db, &fixture.day, member, member.game.as_ref().context("game work")?)?,
+        "the shared first reply remains currently eligible");
+    let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    let accepted = fixture.play(&d4, "recall", "d2d4")?;
+    let b4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["role"], "scheduled");
+    assert_eq!(b4["opening"]["phase"], "prompt");
+    Ok(())
+}
+
+#[test]
 fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
     rejected_game_offer(false)
 }
