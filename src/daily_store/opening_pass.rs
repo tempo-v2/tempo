@@ -1182,20 +1182,25 @@ mod tests {
 
     #[test]
     fn published_independent_route_retry_preempts_prepared_introduction() -> Result<()> {
-        independent_route_retry(false, false)
+        independent_route_retry(false, false, false)
     }
 
     #[test]
     fn held_possible_retry_does_not_accept_changed_for_valid_retained_advance() -> Result<()> {
-        independent_route_retry(true, false)
+        independent_route_retry(true, false, false)
     }
 
     #[test]
     fn unwitnessed_pending_opening_does_not_accept_changed_for_retained_advance() -> Result<()> {
-        independent_route_retry(false, true)
+        independent_route_retry(false, true, false)
     }
 
-    fn independent_route_retry(held: bool, unwitnessed: bool) -> Result<()> {
+    #[test]
+    fn obsolete_spacing_checkpoint_does_not_delay_retained_advance() -> Result<()> {
+        independent_route_retry(false, false, true)
+    }
+
+    fn independent_route_retry(held: bool, unwitnessed: bool, obsolete: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("priority-pass.sqlite3"))?;
         let now = chrono::Utc::now().timestamp();
@@ -1240,6 +1245,15 @@ mod tests {
         let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         while !queue_store::seed_batch(&mut db)? {}
+        if obsolete {
+            db.execute("UPDATE opening_route_miss SET route_epoch=route_epoch+1 WHERE assessment=?1", [assessment])?;
+            db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+            let resumed = review::opening_command_at(&mut db,
+                command(&accepted["view"], json!({"kind":"advance"}))?, now)?;
+            assert_eq!(resumed["view"]["opening"]["run"], view["opening"]["run"]);
+            assert_eq!(resumed["view"]["opening"]["role"], "teach");
+            return Ok(());
+        }
         if held || unwitnessed {
             if held {
                 queue_store::hold_card(&db, &card, "opening", None)?;

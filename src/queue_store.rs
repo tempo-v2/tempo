@@ -1193,7 +1193,9 @@ fn game_offer_current(
     let Some(reply) = prepared.step(member.ply).and_then(|step| step.reply.as_ref()) else {
         return Ok(false);
     };
-    if crate::opening_catalog::reply_epoch(db, &member.card)? != Some(reply.epoch)
+    if pass.focus != daily_store::focus::active_request(db, day)?
+        || !daily_store::game_openings::continuation_current(&pass, member.game.as_ref().expect("Game member"))
+        || !crate::opening_catalog::study_content::current_target(db, &prepared, reply)?
         || !crate::opening_catalog::study_content::current_line(db, &pass.line, &pass.version)?
         || !opening_pass_allowed(db, &pass, member)? {
         return Ok(false);

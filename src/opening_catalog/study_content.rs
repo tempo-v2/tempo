@@ -97,6 +97,21 @@ pub(crate) fn current_line(db: &Connection, line: &str, version: &str) -> Result
     Ok(route.is_some_and(|route| chess::id(&[&route]) == version))
 }
 
+/// Validate the exact published reply and its issued position without reading
+/// optional presentation fields. Both priority admission and Study hydration
+/// require this current version.
+pub(crate) fn current_target(db: &Connection, template: &Prepared, reply: &Reply) -> Result<bool> {
+    let current = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_cards c
+         CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
+         WHERE c.id=?1 AND c.kind='opening' AND c.repertoire_id=?2 AND c.color=?3
+           AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6)",
+        (&reply.card, &template.repertoire, &template.color, &reply.position, &reply.version, reply.epoch),
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(current && super::daily_reads::issued_position_available(db, &reply.card, &reply.position, &template.color)?)
+}
+
 fn charge(remaining: &mut usize, bytes: usize) -> Result<()> {
     *remaining = remaining
         .checked_sub(bytes)

@@ -234,39 +234,12 @@ fn scheduled_label(
     template: &Prepared,
     reply: &study_content::Reply,
 ) -> Result<Option<String>> {
-    let (fen, label) = db
-        .query_row(
-            "SELECT CASE WHEN octet_length(c.fen)<=256 THEN c.fen END,
-                    published.study_label
-             FROM active_cards c
-             CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
-             WHERE c.id=?1 AND c.kind='opening' AND c.repertoire_id=?2 AND c.color=?3
-               AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6",
-            (
-                &reply.card,
-                &template.repertoire,
-                &template.color,
-                &reply.position,
-                &reply.version,
-                reply.epoch,
-            ),
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    decode_label(row.get_ref(1)?),
-                ))
-            },
-        )
-        .optional()?
-        .ok_or(ContextUnavailable)?;
-    let fen = fen.ok_or(ContextUnavailable)?;
-    let board = chess::position(&fen).context(ContextUnavailable)?;
-    ensure!(
-        chess::position_id(&board) == reply.position
-            && chess::color_name(board.turn()) == template.color,
-        ContextUnavailable
-    );
-    Ok(label)
+    ensure!(study_content::current_target(db, template, reply)?, ContextUnavailable);
+    db.query_row(
+        "SELECT study_label FROM current_opening_catalog_reply WHERE card=?1",
+        [&reply.card],
+        |row| Ok(decode_label(row.get_ref(0)?)),
+    ).map_err(Into::into)
 }
 
 fn hydrate(

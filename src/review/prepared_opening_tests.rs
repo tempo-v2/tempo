@@ -598,6 +598,15 @@ fn retained_pending_successor_waits_for_current_order_then_issues_exact_member()
 
 #[test]
 fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<()> {
+    obsolete_game_offer(false)
+}
+
+#[test]
+fn stale_game_reply_does_not_end_independent_retained_review_pass() -> Result<()> {
+    obsolete_game_offer(true)
+}
+
+fn obsolete_game_offer(stale_reply: bool) -> Result<()> {
     use crate::{catalog, daily_store::{game_openings, order}, opening_catalog};
     let mut fixture = Italian::new(false, true)?;
     let first = fixture.next()?;
@@ -627,7 +636,22 @@ fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<
     let pass: daily_store::opening_pass::Pass = serde_json::from_str(game.opening_pass.as_deref().context("game pass")?)?;
     assert_eq!(pass.line, line);
     let member = &pass.members[0];
-    opening_catalog::archive_line(&fixture.db, &line)?;
+    if stale_reply {
+        let (prepared, _) = order::opening_content(&fixture.db, &game, false)?;
+        let mut payload = daily_store::opening_pass::Payload::decode(
+            game.opening_pass.as_deref().context("Game plan")?, &prepared,
+        ).context("Game prepared content")?;
+        let reply = payload.prepared.steps.iter_mut().find(|step| step.ply == member.ply)
+            .and_then(|step| step.reply.as_mut()).context("Game reply")?;
+        reply.version.push_str("-obsolete");
+        let (plan, prepared) = payload.encode()?;
+        fixture.db.execute(
+            "UPDATE study_order_entry SET opening_pass=?3,opening_prepared=?4 WHERE (generation,ordinal)=(?1,?2)",
+            (game.generation,game.ordinal,plan,prepared),
+        )?;
+    } else {
+        opening_catalog::archive_line(&fixture.db, &line)?;
+    }
     assert!(game_openings::current(&fixture.db, &fixture.day, member, member.game.as_ref().context("game work")?)?,
         "the shared first reply remains currently eligible");
     let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
