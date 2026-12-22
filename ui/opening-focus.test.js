@@ -414,6 +414,7 @@ test("mounted Opening study settles the original start before starting a differe
 
           const fen = () => document.querySelector('[aria-label="Interactive chessboard"]').getAttribute("data-fen");
           assert.equal(button("Play shown move"), undefined);
+          await tick(700);
           await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "e2e4"));
           await tick(5);
           const preview = fen();

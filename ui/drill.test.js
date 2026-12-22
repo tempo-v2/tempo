@@ -109,7 +109,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(calls.length, 1, "board shortcuts do not submit Drill commands");
     assert.equal(button("Play shown move"), undefined);
     await act(async () => pressBoardKey(window, board(), "f"));
-    await tick(1);
+    await tick(700);
     await act(async () => playBoardMove(window, board(), "e2e4"));
     await tick(5);
     assert.equal(fen(), preview, "the learner move previews immediately");

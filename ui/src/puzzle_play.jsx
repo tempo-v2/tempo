@@ -382,14 +382,14 @@ export function PuzzleBoard({
     lastMove={shownMove} shapes={correcting ? !motion.moving && !motion.previewed ? moveShapes(correction.guide) : [] : !reviewing ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={correcting ? movement => { if (motion.preview(movement)) correctionMove.move(movement); } : finished ? undefined : move}
-    locked={blocked || pending || Boolean(issue) || correctionMove.pending || motion.moving || motion.previewed} retainMoveOnLock={pending} />;
+    locked={blocked || pending || Boolean(issue) || correctionMove.pending || motion.moving || motion.previewed || correcting && cue.waiting} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
     onClick={() => run(addressedDelivery.operation.retry)}>Retry</button></span>;
   return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board} detailIdentity={view.play}
     top={scope === "study" ? heading : undefined}>
     {scope !== "study" && heading}
     {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
-    {correcting || correction && motion.moving ? <>{correcting && !motion.moving && !motion.previewed && <p role="status">Correct the move: {play(new Chess(correction.fen), correction.guide).san}</p>}{correctionMove.error}</> : finished
+    {correction && !correcting && !motion.moving && cue.waiting ? <p role="status">Correction complete</p> : correcting || correction && motion.moving ? <>{correcting && !motion.moving && !motion.previewed && <p role="status">Correct the move: {play(new Chess(correction.fen), correction.guide).san}</p>}{correctionMove.error}</> : finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
         {(reviewRoute.moves.length > 1 || allowDemonstration) && !reviewing &&

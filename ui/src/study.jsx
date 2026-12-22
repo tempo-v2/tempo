@@ -1527,7 +1527,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const lastMove = correctingSingle ? undefined : boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={correctingSingle ? [singleCorrection.guide] : card.legal} orientation={card.color} learnerColor={card.color}
-    feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending}
+    feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending || correctingSingle && singleCue.waiting}
     badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
     lastMove={lastMove} shapes={correctingSingle ? moveShapes(singleCorrection.guide) : [...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
@@ -1563,7 +1563,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {card.result ? <TacticHeading key={JSON.stringify([card.dataset, card.attempt])}
         dataset={card.dataset} attempt={card.attempt} receiptTitle={card.result.feedback_title}
         visible={!studyCovered && !staleDataset} /> : <h2>{movePrompt}</h2>}
-      {correctingSingle ? <><p role="status">Correct the move: {play(new Chess(singleCorrection.fen), singleCorrection.guide).san}</p>{correctiveMove.error}</> : card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
+      {singleCorrection && !correctingSingle && singleCue.waiting ? <p role="status">Correction complete</p> : correctingSingle ? <><p role="status">Correct the move: {play(new Chess(singleCorrection.fen), singleCorrection.guide).san}</p>{correctiveMove.error}</> : card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}
         {canAnalyze && <ActionMenuSlot group="exercise">
           <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />

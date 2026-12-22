@@ -84,7 +84,7 @@ function italianCommands(title, miss, nudge, label) {
   return { initial, steps };
 }
 
-test("mounted Study delivers the same opening commands and effects for every title", { timeout: 40000 }, async t => {
+test("mounted Study delivers the same opening commands and effects for every title", { timeout: 60000 }, async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',

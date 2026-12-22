@@ -1810,6 +1810,21 @@ mod tests {
         };
         assert_eq!(next(&mut db, continuation())?.unwrap().attempt, review.attempt);
         let correction = || crate::tactic_correction::Command { dataset: "fixture".into(), activity: review.attempt, step: 0, played: "e2e4".into() };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name, .. } if !matches!(table_name, "metadata" | "study" | "tactic_correction" | "tactic_correction_receipt") => Authorization::Deny,
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if !matches!(table_name, "tactic_correction" | "tactic_correction_receipt") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        // Controlled negative probe: the guard detects an unrelated Learning dependency.
+        assert!(db.query_row("SELECT count(*) FROM learning", [], |row| row.get::<_,i64>(0)).is_err());
+        let mut wrong = correction();
+        wrong.played = "d2d4".into();
+        let changes = db.total_changes();
+        assert!(correct_tactic(&mut db, wrong, "answer", true).is_err());
+        assert_eq!(db.total_changes(), changes);
         let changes = db.total_changes();
         let fixed = correct_tactic(&mut db, correction(), "answer", true)?;
         assert!(fixed.guide.is_none());
@@ -1817,6 +1832,7 @@ mod tests {
         let changes = db.total_changes();
         correct_tactic(&mut db, correction(), "answer", true)?;
         assert_eq!(db.total_changes(), changes);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert!(matches!(next(&mut db, continuation()), Err(error) if error.is::<Preparing>()));
         assert_eq!(
             serde_json::to_value(answer(&mut db, answer_command())?)?,

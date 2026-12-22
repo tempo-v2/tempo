@@ -179,15 +179,15 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     };
   }, [view, command, busy, failure, motion.held, motion.moving, opening?.line, cue.waiting]);
   function playMove(uci) {
-    if (!locked && !active.current && motion.preview(uci)) command("move", { uci });
+    if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
   let board;
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
       shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
-      shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
-      onMove={locked ? undefined : playMove} />;
+      shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked || cue.waiting}
+      onMove={locked || cue.waiting ? undefined : playMove} />;
   }
   function retry() {
     if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {

@@ -364,6 +364,10 @@ test("mounted puzzle requires the remaining guided line before Next", async t =>
       for (let n=0;n<200 && !predicate();n++) await act(() => new Promise(resolve => setTimeout(resolve,10)));
       assert.ok(predicate());
     };
+    assert.equal(board().getAttribute("aria-disabled"),"true");
+    assert.equal(document.querySelector(".learning-feedback")?.getAttribute("aria-label"),"Incorrect");
+    await act(async () => playBoardMove(window,board(),moves[0]));
+    assert.deepEqual(commands,[], "the red cue holds the board for its full interval");
     for (const step of [0,2,4]) {
       assert.equal(next(),undefined);
       await until(() => board().getAttribute("aria-disabled")==="false");

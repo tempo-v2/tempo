@@ -392,8 +392,9 @@ export function OpeningLineBoard({
     (correction || line.role === "teach" || answeredPrefix || complete) &&
     sameBoard(motion.fen, feedback?.before ?? card.fen));
 
+  const cueLocked = outcome === "wrong" && resultCue.waiting;
   const acceptMove = movement => {
-    if (locked || submittedCard.current === card || (correction && movement !== line.guide) ||
+    if (locked || cueLocked || submittedCard.current === card || (correction && movement !== line.guide) ||
         !motion.preview(movement)) return;
     submittedCard.current = card;
     send({ kind: "play", movement, repertoire_retry: true });
@@ -415,9 +416,9 @@ export function OpeningLineBoard({
     ? boardGlyphs([displayedAnswer.from, displayedAnswer.to], boardProps.game, annotations?.move) : null;
   const board = <ChessBoard boardKey={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color} learnerColor={card.color}
     shortcutsBlocked={held || blocked || moving || motion.previewed}
-    locked={locked} badges={badges}
+    locked={locked || cueLocked} badges={badges}
     feedbackOverlay={resultCue.overlay} shapes={shapes}
-    onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
+    onRejectedMove={() => sounds.play("illegal")} onMove={!locked && !cueLocked ? acceptMove : undefined} />;
   const leaveProps = {
     disabled: blocked || held || animating || motion.queued,
     onClick: () => send({ kind: "leave" }),
