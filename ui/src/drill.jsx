@@ -131,7 +131,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       const result = await delivery;
       latest.current = result;
       if (mounted.current) {
-        if (operation === "filter" || operation === "start") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
+        if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
         show({ view: result, playback: drillPlayback(result, operation, body, issued) });
       }

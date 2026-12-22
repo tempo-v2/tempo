@@ -776,7 +776,11 @@ async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<
     if Instant::now() >= cmd.deadline {
         return Err(ApiError(optional_read::Unavailable.into()));
     }
-    Ok(Json(session.view.clone()).into_response())
+    let view = session.view.clone();
+    drop(state);
+    let body = optional_read::encode(view, cmd.deadline, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        .map_err(ApiError)?;
+    Ok(crate::json_view::json_view(body))
 }
 
 async fn stop(
@@ -814,6 +818,25 @@ async fn stop(
 mod tests {
     use super::*;
     use drill_signals::Signal;
+    #[tokio::test]
+    async fn resume_missing_session_does_not_allocate_a_replacement() -> Result<()> {
+        let _drill = HTTP_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let service = Service::new(directory.path().join("unused.sqlite3"));
+        let router = Router::new().route("/resume", post(resume)).with_state(service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let response = reqwest::Client::new().post(format!("http://127.0.0.1:{port}/resume"))
+            .json(&serde_json::json!({"session_id":"a".repeat(32),"incarnation":"old"})).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let value: serde_json::Value = response.json().await?;
+        assert_eq!(value["code"], "drill_session_expired");
+        assert!(service.sessions.lock().unwrap().is_empty());
+        server.abort();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn selected_line_recalls_its_own_branch_without_writing_learning() -> Result<()> {
         use serde_json::{Value, json};
