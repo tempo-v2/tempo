@@ -779,10 +779,10 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 let mut payload = decoded_opening_payload(data, &prepared).filter(|payload| {
                     let first = &payload.pass.members[0];
                     first.matches(&entry) && first.game.is_some() == game
-                        && (!game || payload.pass.members.len() == 1)
+                        && (!game || payload.pass.members.iter().all(|member| member.game == first.game))
                 });
                 let mut trimmed = None;
-                if !game && (singleton.is_some() || payload.is_none()) {
+                if singleton.is_some() || (!game && payload.is_none()) {
                     let fallback = if singleton.is_some() {
                         fallback
                     } else {
@@ -1177,9 +1177,7 @@ fn game_offer_current(
     let Some(opening_pass::Payload { pass, .. }) = decoded_opening_payload(data, &prepared) else {
         return Ok(false);
     };
-    if pass.members.len() != 1 {
-        return Ok(false);
-    }
+
     let Some(member) = pass.members.first()
         .filter(|member| member.game.is_some() && member.matches(entry))
     else {
@@ -1270,6 +1268,30 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     };
     if !opening_pass_allowed(db, &plan, member)? {
         return Ok(None);
+    }
+    if let Some(game) = &member.game {
+        // The background game offer already chose this exact authored suffix.
+        // Recheck the addressed goal and priority fence; its accepted prefix
+        // may have invalidated the ordinary prepared order.
+        if !daily_store::game_openings::continuation_current(db, &day, &plan, game)? {
+            return Ok(None);
+        }
+        let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
+        else {
+            return Ok(None);
+        };
+        // The ordinary order may include this target or rely on the previous
+        // selection count. The background planner will republish that order.
+        db.execute(
+            "UPDATE study_order_state SET basis=NULL,revision=revision+1
+             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+            [],
+        )?;
+        db.execute(
+            "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
+            [selected.work],
+        )?;
+        return Ok(Some(selected.work));
     }
     // Only the first member has a lease. Every continuation must consume
     // the current published head, including passes saved by older releases.

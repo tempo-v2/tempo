@@ -16,7 +16,7 @@ use super::daily_reads::RouteReadBudgetExceeded;
 
 pub(crate) const MAX_BYTES: usize = 1024 * 1024;
 /// Number of scheduled reply addresses an issuance may validate.
-pub(crate) const MAX_TARGETS: usize = 4;
+pub(crate) const MAX_TARGETS: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Prepared {

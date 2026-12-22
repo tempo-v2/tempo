@@ -1210,12 +1210,9 @@ mod tests {
         assert_eq!(first["opening"]["guide"], "e2e4");
         study_command(&mut db, now, &first, json!({"kind":"leave"}))?;
         assert_eq!(read()?, Availability::Exact { count: 1 }, "yielded work still counts");
+        daily_store::prepare_test_day(&mut db, now)?;
+        let mut view = next_opening(&mut db, now)?;
         for (index, movement) in ["e2e4", "g1f3", "f1c4"].into_iter().enumerate() {
-            daily_store::prepare_test_day(&mut db, now)?;
-            let mut view = next_opening(&mut db, now)?;
-            for parent in ["e2e4", "g1f3"].into_iter().take(index) {
-                view = play_parent(&mut db, now, &view, parent, "replay")?;
-            }
             assert_eq!(view["opening"]["guide"], movement);
             assert_eq!(read()?, Availability::Exact { count: 1 });
             let action = json!({"kind":"play","movement":movement});
@@ -1226,8 +1223,13 @@ mod tests {
             assert_eq!(study_command(&mut db, now, &view, action)?, accepted);
             assert_eq!(db.total_changes(), writes);
             assert_eq!(read()?, expected);
-            study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+            if index < 2 {
+                view = study_command(&mut db, now, &accepted, json!({"kind":"advance"}))?;
+            } else {
+                study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+            }
         }
+        daily_store::prepare_test_day(&mut db, now)?;
         assert_eq!(daily_store::counts(&db, now)?.unwrap()["new"], 0);
         assert_eq!(db.query_row(
             "SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_, i64>(0),
@@ -1251,27 +1253,28 @@ mod tests {
             imported_game(&db, now, "Bb5")?;
             recover_forward(&path)?;
             assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 1);
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            let counts = crate::daily_store::counts(&db, now)?.context("published counts")?;
+            assert_eq!(counts["new"], if allowance == spent { 0 } else { 3 }, "{counts}");
+            assert_eq!(counts["order_has_work"], true);
+            let mut view = next_opening(&mut db, now)?;
+            let run = view["opening"]["run"].clone();
             for (index, movement) in ["e2e4", "g1f3", "f1c4"].into_iter().enumerate() {
-                crate::daily_store::prepare_test_day(&mut db, now)?;
-                let counts = crate::daily_store::counts(&db, now)?.context("published counts")?;
-                assert_eq!(counts["new"], if allowance == spent { 0 } else { 3 - index }, "{counts}");
-                assert_eq!(counts["order_has_work"], true);
-                let mut view = next_opening(&mut db, now)?;
-                let active_counts = crate::daily_store::counts(&db, now)?.context("active counts")?;
-                assert_eq!(active_counts["new"], counts["new"], "opening one lesson cannot add a card");
-                for parent in ["e2e4", "g1f3"].into_iter().take(index) {
-                    view = play_parent(&mut db, now, &view, parent, "replay")?;
-                }
+                assert_eq!(view["opening"]["run"], run);
                 assert_eq!(view["opening"]["role"], "teach");
                 assert_eq!(view["opening"]["guide"], movement);
                 let accepted = study_command(&mut db, now, &view, json!({"kind":"play","movement":movement}))?;
-                assert_eq!(accepted["opening"]["phase"], "complete");
-                study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+                assert_eq!(accepted["opening"]["phase"], if index == 2 { "complete" } else { "accepted" });
                 assert_eq!(db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, usize>(0))?, index + 1);
                 assert_eq!(
                     db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_, i64>(0))?,
                     spent,
                 );
+                if index < 2 {
+                    view = study_command(&mut db, now, &accepted, json!({"kind":"advance"}))?;
+                } else {
+                    study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+                }
             }
             assert_eq!(
                 db.query_row("SELECT state FROM opening_priority WHERE target=?1", [&cards[2]], |r| r.get::<_, String>(0))?,

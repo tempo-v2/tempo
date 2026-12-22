@@ -22,7 +22,18 @@ exercise recalls e4, Nf3 and Bc4 and then tests c3 after ...Bc5. The second repl
 the shared prefix and asks its selected fourth move after ...Nf6. When both
 4. c3 and 6. b4 are eligible on one authored route, the background Queue can
 prepare them in one pass. Ordinary intervening tactics resume after the pass.
-Ready retries and published Game opening work keep priority.
+Ready retries and published Game opening work keep priority. The background
+Game opening offer prepares the due reviews and unseen introductions along
+its exact authored goal route in one pass, through the last eligible member
+within the shared 64-target limit and existing byte and time limits. Its
+previously compiled first target stays available if optional extension expires.
+Each Game introduction retains its existing daily-allowance exemption.
+Queue can continue the retained Game pass through expected membership changes
+from its own accepted prefix by checking the exact goal generation, current
+member, day, focus, holds, pause and route retry gate. New immediate pending
+work can end the pass. Continuation fences the regular prepared order for
+background rebuilding, including an in-flight capture, without rediscovering
+the Game goal or its route.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
 mix-up gets a reminder and leaves the same blind prompt open. Other blind
