@@ -283,3 +283,27 @@ test("Drill keeps the session address until Stop is acknowledged", async () => {
     assert.deepEqual(deliveries[0],deliveries[1]);
   });
 });
+
+test("Drill revision conflict resumes the same session", async () => {
+  let resumed = false;
+  await withDrill({
+    repertoirePage: () => [choice("italian")],
+    reply: async (path, body) => {
+      if (path === "/api/drill/filter") {
+        resumed = true;
+        return Response.json({code:"drill_revision_conflict",error:"Session advanced"}, {status:409});
+      }
+      return Response.json({session_id:body.session_id,incarnation:"issued",revision:resumed ? 1 : 0,
+        color:"white",status:"empty",fen:"",legal_moves:[]});
+    }
+  }, async ({calls,click,button,document}) => {
+    await click(button("White"));
+    await click(button("Repertoires"));
+    await click(document.querySelector("input"));
+    await click(button("Apply"));
+    await click(button("Retry"));
+    const starts = calls.filter(call => call.path === "/api/drill/start");
+    assert.equal(starts.length,2);
+    assert.deepEqual(starts[0],starts[1]);
+  });
+});

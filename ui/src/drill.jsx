@@ -242,7 +242,10 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       onMove={locked || cue.waiting ? undefined : playMove} />;
   }
   function retry() {
-    if (["drill_session_expired", "drill_revision_conflict"].includes(failure.code)) {
+    if (failure.code === "drill_revision_conflict") {
+      setFilterOpen(false);
+      void start();
+    } else if (failure.code === "drill_session_expired") {
       startSelection.current = selected;
       setFilterOpen(false);
       latest.current = null;
