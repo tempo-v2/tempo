@@ -730,19 +730,23 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
             "",
         ),
     };
+    let columns = if pattern.is_some() {
+        "day,source,played,reference,label,ply,fen,occurrence"
+    } else {
+        "pattern,kind,expected,played,source,day"
+    };
     let selected = format!("WITH selected AS NOT MATERIALIZED (
-        SELECT * FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
+        SELECT {columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
           AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
           AND kind!='none' AND {provider_clause} {match_clause}
         UNION ALL
-        SELECT * FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
+        SELECT {columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
           AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 AND kind!='none' {match_clause}
         )");
     if pattern.is_some() {
         let mut statement = tx.prepare(&format!(
             "{selected}
              SELECT day,source,played,reference,label,ply,fen FROM selected
-             WHERE kind!='none'
              ORDER BY day DESC,source,occurrence DESC LIMIT {} OFFSET ?8",
             PAGE + 1
         ))?;
@@ -760,7 +764,6 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
         let mut statement = tx.prepare(&format!(
             "{selected}
              SELECT played, SUM(source='games'), SUM(source='study') FROM selected
-             WHERE kind!='none'
              GROUP BY played ORDER BY count(*) DESC,played LIMIT 32"
         ))?;
         let moves = statement
@@ -813,7 +816,7 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
     let mut statement = tx.prepare(&format!(
         "{selected}
          SELECT pattern,kind,min(expected),min(played),count(DISTINCT played),sum(source='games'),sum(source='study'),max(day)
-         FROM selected WHERE kind!='none'
+         FROM selected
          GROUP BY pattern,kind ORDER BY max(sum(source='games'),sum(source='study')) DESC,
           (sum(source='games')>0 AND sum(source='study')>0) DESC,max(day) DESC,pattern
          LIMIT {} OFFSET ?8", PAGE + 1))?;
