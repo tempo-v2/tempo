@@ -383,6 +383,8 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
     check_boundary daily_store::opening_pass::tests::ordinary_spanish_chain_survives_restart_and_charges_each_issued_target
     check_boundary daily_store::opening_pass::tests::ordinary_spanish_mixes_reviews_and_allocated_introductions
+    check_boundary daily_store::opening_pass::tests::retained_review_advances_with_paused_stale_intake_and_no_unrelated_catalog_read
+    check_boundary daily_store::opening_pass::tests::dependent_introduction_mix_uses_only_current_ready_lanes
     check_boundary daily_store::opening_pass::tests::published_independent_route_retry_preempts_prepared_introduction
     check_boundary daily_store::game_openings::tests::game_opening_pass_prepares_reviews_and_introductions_before_study
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available

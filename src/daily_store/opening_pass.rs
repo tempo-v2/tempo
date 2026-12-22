@@ -1077,6 +1077,87 @@ mod tests {
     }
 
     #[test]
+    fn retained_review_advances_with_paused_stale_intake_and_no_unrelated_catalog_read() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("review-pass.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Review pair".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main, start_at: 0,
+        }, None)?;
+        db.execute("INSERT INTO learning SELECT id,5,3,?1,?1 FROM active_cards", [now - 172_800])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let view = serde_json::to_value(review::next_at(&mut db,
+            study::Next { after: None, dataset: None }, now)?.context("issued review pair")?)?;
+        let command = |view: &serde_json::Value, action| serde_json::from_value(json!({
+            "dataset": view["dataset"], "run": view["opening"]["run"],
+            "revision": view["opening"]["revision"], "action": action,
+        }));
+        let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        db.execute("UPDATE new_opening_settings SET paused=1", [])?;
+        db.execute("UPDATE daily_day SET openings_version=NULL", [])?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext| match event.action {
+            AuthAction::Read { table_name: "active_cards", .. } if event.accessor.is_none() => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let next = review::opening_command_at(&mut db,
+            command(&accepted["view"], json!({"kind":"advance"}))?, now)?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(next["view"]["opening"]["run"], view["opening"]["run"]);
+        assert_eq!(next["view"]["opening"]["role"], "scheduled");
+        assert_eq!(next["view"]["opening"]["phase"], "prompt");
+        Ok(())
+    }
+
+    #[test]
+    fn dependent_introduction_mix_uses_only_current_ready_lanes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("mix-pass.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Introduction chain".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 *")?.main, start_at: 0,
+        }, None)?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('due-tactic','tactic','Due','white',?1,'due-tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        db.execute("INSERT INTO learning VALUES('due-tactic',5,3,?1,?1)", [now - 172_800])?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=3,tactic_limit=0", [])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        db.execute("UPDATE daily_day SET mix_balance=1000000 WHERE day=?1", [&day])?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let mut view = serde_json::to_value(review::next_at(&mut db,
+            study::Next { after: None, dataset: None }, now)?.context("issued chain")?)?;
+        let run = view["opening"]["run"].clone();
+        let balance = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT mix_balance FROM daily_day WHERE day=?1", [&day], |r| r.get(0))?)
+        };
+        let command = |db: &mut Connection, view: &serde_json::Value, action| -> Result<serde_json::Value> {
+            Ok(review::opening_command_at(db, serde_json::from_value(json!({
+                "dataset": view["dataset"], "run": view["opening"]["run"],
+                "revision": view["opening"]["revision"], "action": action,
+            }))?, now)?["view"].clone())
+        };
+        for movement in ["e2e4", "g1f3"] {
+            let before = balance(&db)?;
+            view = command(&mut db, &view, json!({"kind":"play","movement":movement}))?;
+            assert_eq!(view["opening"]["feedback"]["rating"], "Good");
+            view = command(&mut db, &view, json!({"kind":"advance"}))?;
+            assert_eq!(view["opening"]["run"], run);
+            assert_eq!(balance(&db)?, crate::daily_plan::opening_pass_balance(before, 1, 1, true));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn published_independent_route_retry_preempts_prepared_introduction() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("priority-pass.sqlite3"))?;
