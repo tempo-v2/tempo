@@ -646,7 +646,7 @@ pub(super) async fn extend_introductions(
     }
     let row: Option<(Option<String>, usize)> = db.query_row(
         "SELECT CASE WHEN octet_length(route)<=?2 THEN route END,start_at FROM active_opening_routes WHERE id=?1",
-        (&pass.line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES), |r| Ok((r.get(0)?, r.get(1)?)),
+        (&pass.line, (*remaining).min(crate::catalog::MAX_PUBLISHED_ROUTE_BYTES)), |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;
     let Some((Some(raw), start_at)) = row else { return Ok(None) };
     *remaining = remaining.checked_sub(raw.len()).ok_or(Preparing)?;
@@ -690,9 +690,9 @@ pub(super) async fn extend_introductions(
         // The stored list describes dependencies outstanding when this slot
         // was allocated. Only still-unintroduced earlier targets count.
         let parents: Option<String> = db.query_row(
-            "SELECT CASE WHEN octet_length(parents)<=4096 THEN parents END
+            "SELECT CASE WHEN octet_length(parents)<=?4 THEN parents END
              FROM daily_new WHERE day=?1 AND generation=?2 AND card_id=?3 AND committed=0",
-            (&day.key, day.opening_head, card), |r| r.get(0),
+            (&day.key, day.opening_head, card, (*remaining).min(4096)), |r| r.get(0),
         ).optional()?.flatten();
         let Some(parents) = parents else { continue };
         *remaining = remaining.checked_sub(parents.len()).ok_or(Preparing)?;

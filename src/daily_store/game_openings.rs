@@ -741,10 +741,7 @@ impl Goal {
         match grouped {
             Ok(Some(offer)) => Ok(Some(offer)),
             Ok(None) => Ok(fallback.map(Offer::Ready)),
-            Err(error) if fallback.is_some() && (resumable(&error)
-                || error.is::<PrefixDeferred>() || error.is::<catalog::RouteUnavailable>()) => {
-                Ok(fallback.map(Offer::Ready))
-            }
+            Err(_) if fallback.is_some() => Ok(fallback.map(Offer::Ready)),
             Err(error) => Err(error),
         }
     }
