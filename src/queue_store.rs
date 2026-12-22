@@ -1171,7 +1171,7 @@ fn game_offer_current(
         Err(error) if error.is::<Preparing>() => return Ok(false),
         Err(error) => return Err(error),
     };
-    let Some(opening_pass::Payload { pass, .. }) = decoded_opening_payload(data, &prepared) else {
+    let Some(opening_pass::Payload { pass, prepared }) = decoded_opening_payload(data, &prepared) else {
         return Ok(false);
     };
 
@@ -1180,7 +1180,11 @@ fn game_offer_current(
     else {
         return Ok(false);
     };
-    if !crate::opening_catalog::study_content::current_line(db, &pass.line, &pass.version)?
+    let Some(reply) = prepared.step(member.ply).and_then(|step| step.reply.as_ref()) else {
+        return Ok(false);
+    };
+    if crate::opening_catalog::reply_epoch(db, &member.card)? != Some(reply.epoch)
+        || !crate::opening_catalog::study_content::current_line(db, &pass.line, &pass.version)?
         || !opening_pass_allowed(db, &pass, member)? {
         return Ok(false);
     }
