@@ -30,10 +30,12 @@ plies must be at or after the selected line's authored start. It reads only
 the addressed slot's bounded prerequisite record (4 KiB), compares its current
 waiting count with the earlier unresolved targets, and compiles the suffix
 within the existing 250 ms grouping, capture byte and 64-target limits.
+Catalog reads current memberships through the full indexed publication key,
+so retained route history cannot increase exact read work.
 The original prepared offer is kept if optional extension fails. Each
 ordinary introduction charges when issued. For a successor outside the
 current order head, Queue computes the mix effect from maintained ready lane
-counters at issuance.
+counters at issuance only when their opening and due coverage versions are current.
 
 The background Game opening offer prepares eligible reviews and unseen
 introductions along its authored goal route within the same target limit and
@@ -45,7 +47,9 @@ Queue validates the retained successor's day, focus, exact member and route
 retry gate, current eligibility, holds, pause, schedule and availability.
 Game work also checks the goal generation. Ordinary work checks the published
 priority head; when the order is unavailable it uses indexed pending and
-possible retry readiness probes and the retained published Game offer.
+possible retry readiness probes and the retained published Game offer. The bounded pending probe honors
+current availability, holds, confirmation eligibility and exact route/retry
+deferrals.
 An ordinary successor outside the current head fences the ordinary order,
 including an in-flight capture, for rebuilding. Game selections share the
 first Game lease's existing membership-trigger and retry-spacing fences,
