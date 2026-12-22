@@ -1867,7 +1867,13 @@ mod tests {
             }));
             let accepted = study_command(&mut db, now, &view, json!({"kind":"play","movement":"e2e4"}))?;
             db.progress_handler(0, None::<fn() -> bool>);
-            assert_eq!(accepted["opening"]["phase"], "complete");
+            assert_eq!(accepted["opening"]["phase"], "accepted");
+            assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+            assert_eq!(accepted["opening"]["run"], view["opening"]["run"]);
+            assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT json_array_length(plan,'$.members') FROM queue_opening_pass",
+                [], |r| r.get::<_, i64>(0))?, 3);
             assert_eq!(db.query_row("SELECT count(*) FROM opening_priority_introduction", [], |r| r.get::<_, i64>(0))?, 1);
             work.push(steps.load(Ordering::Relaxed));
         }
