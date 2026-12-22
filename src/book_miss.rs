@@ -1489,7 +1489,12 @@ mod tests {
             let answer = review::answer(&mut db, study::AnswerIntentV1 {
                 dataset: first.dataset.clone(), attempt: first.attempt, action: study::AnswerAction::Reveal,
             })?;
-            assert_eq!(serde_json::to_value(answer)?["rating"], "Again");
+            assert_eq!(serde_json::to_value(&answer)?["rating"], "Again");
+            let correction = answer.correction.context("required correction")?;
+            crate::review::correct_tactic(&mut db, crate::tactic_correction::Command {
+                dataset: first.dataset.clone(), activity: first.attempt, step: correction.step,
+                played: correction.guide.context("correction move")?,
+            }, "answer", true)?;
             let selected = |db: &Connection| -> Result<i64> {
                 Ok(db.query_row("SELECT selected FROM queue_state", [], |row| row.get(0))?)
             };

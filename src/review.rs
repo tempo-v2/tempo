@@ -47,6 +47,28 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
     Ok(accepted)
 }
 
+/// Route the addressed ungraded command through Study's active identity or the
+/// full-line play's surface. The correction store receives only that address.
+pub(crate) fn correct_tactic(
+    db: &mut Connection, input: crate::tactic_correction::Command, kind: &str, study: bool,
+) -> Result<crate::tactic_correction::View> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    crate::study::check_dataset(Some(&input.dataset), &db::dataset(&tx)?)?;
+    if kind == "puzzle" {
+        full_line_store::check_surface(&tx, input.activity,
+            if study { full_line::Surface::Study } else { full_line::Surface::Tactics })?;
+    }
+    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? { return Ok(reply); }
+    if study {
+        let attempt = if kind == "answer" { input.activity }
+            else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
+        anyhow::ensure!(study_store::state(&tx)? == Some(attempt), Conflict::Attempt);
+    }
+    let reply = crate::tactic_correction::advance(&tx, kind, &input)?;
+    tx.commit()?;
+    Ok(reply)
+}
+
 pub enum FullLineSurface {
     Study,
     Tactics {
@@ -1316,7 +1338,7 @@ mod tests {
             let mut correction = finish.view.correction.clone().expect("miss requires correction");
             assert_eq!(next(&mut db, Next { after: Some(issued.attempt), dataset: Some(issued.dataset.clone()) })?.unwrap().attempt, issued.attempt);
             while let Some(played) = correction.guide.clone() {
-                correction = crate::tactic_correction::apply(&mut db, crate::tactic_correction::Command {
+                correction = correct_tactic(&mut db, crate::tactic_correction::Command {
                     dataset: issued.dataset.clone(), activity: finish.view.play, step: correction.step, played,
                 }, "puzzle", true)?;
             }
@@ -1789,11 +1811,11 @@ mod tests {
         assert_eq!(next(&mut db, continuation())?.unwrap().attempt, review.attempt);
         let correction = || crate::tactic_correction::Command { dataset: "fixture".into(), activity: review.attempt, step: 0, played: "e2e4".into() };
         let changes = db.total_changes();
-        let fixed = crate::tactic_correction::apply(&mut db, correction(), "answer", true)?;
+        let fixed = correct_tactic(&mut db, correction(), "answer", true)?;
         assert!(fixed.guide.is_none());
         assert_eq!(db.total_changes(), changes + 2);
         let changes = db.total_changes();
-        crate::tactic_correction::apply(&mut db, correction(), "answer", true)?;
+        correct_tactic(&mut db, correction(), "answer", true)?;
         assert_eq!(db.total_changes(), changes);
         assert!(matches!(next(&mut db, continuation()), Err(error) if error.is::<Preparing>()));
         assert_eq!(

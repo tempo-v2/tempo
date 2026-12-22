@@ -2381,18 +2381,18 @@ impl OpeningPatterns {
 operation_state!(AnswerCorrection { writer: writer::Writer });
 impl AnswerCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(self.writer.study(move |db| crate::tactic_correction::apply(db,input,"answer",true)).await.map_err(ApiError)?)
+        command_json(self.writer.study(move |db| crate::review::correct_tactic(db,input,"answer",true)).await.map_err(ApiError)?)
     }
 }
 operation_state!(StudyCorrection { writer: writer::Writer });
 impl StudyCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(self.writer.study(move |db| crate::tactic_correction::apply(db,input,"puzzle",true)).await.map_err(ApiError)?)
+        command_json(self.writer.study(move |db| crate::review::correct_tactic(db,input,"puzzle",true)).await.map_err(ApiError)?)
     }
 }
 operation_state!(PracticeCorrection { writer: writer::Writer });
 impl PracticeCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(self.writer.foreground(move |db| crate::tactic_correction::apply(db,input,"puzzle",false)).await.map_err(ApiError)?)
+        command_json(self.writer.foreground(move |db| crate::review::correct_tactic(db,input,"puzzle",false)).await.map_err(ApiError)?)
     }
 }

@@ -268,9 +268,7 @@ handling does not retain an old exercise interpreter.
 
 Opening Leave retains its acknowledged handoff until Next resolves. Receipt
 replay must cause no additional server effect. Showing or restoring feedback
-sends no additional grading command. The automatic correction and the user's
-guided restoration both use addressed progression commands against the existing
-run revision.
+sends no additional grading command. The learner's guided restoration uses an addressed Play command against the existing run revision.
 
 Tactics checks a restored play's exact dataset, play and step in the journal
 before enabling input. If a replay's fresh play read advances to a different

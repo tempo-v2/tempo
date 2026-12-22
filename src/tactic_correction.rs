@@ -1,7 +1,7 @@
 //! Ungraded practice of the remaining issued tactic solution.
 use crate::{chess, study::Conflict};
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -97,38 +97,19 @@ pub fn pending(db: &Connection, kind: &str, id: i64) -> Result<bool> {
        (kind,id), |r| r.get(0))?)
 }
 
-pub fn apply(db: &mut Connection, input: Command, kind: &str, study: bool) -> Result<View> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    crate::study::check_dataset(Some(&input.dataset), &crate::db::dataset(&tx)?)?;
-    if kind == "puzzle" {
-        crate::full_line_store::check_surface(
-            &tx,
-            input.activity,
-            if study {
-                crate::full_line::Surface::Study
-            } else {
-                crate::full_line::Surface::Tactics
-            },
-        )?;
-    }
-    if let Some((played,reply)) = tx.query_row("SELECT played,reply FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3",
-        (kind,input.activity,input.step), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
-        ensure!(played == input.played, Conflict::Submission);
-        return Ok(serde_json::from_str(&reply)?);
-    }
-    if study {
-        let attempt = if kind == "answer" {
-            input.activity
-        } else {
-            crate::full_line_store::review_for_play(&tx, input.activity)?
-                .ok_or(Conflict::Attempt)?
-        };
-        ensure!(
-            crate::study_store::state(&tx)? == Some(attempt),
-            Conflict::Attempt
-        );
-    }
-    let (route, step) = load(&tx, kind, input.activity)?.ok_or(Conflict::Attempt)?;
+pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Option<View>> {
+    let saved = tx.query_row("SELECT played,reply FROM tactic_correction_receipt WHERE kind=?1 AND activity=?2 AND step=?3",
+        (kind,input.activity,input.step), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    saved
+        .map(|(played, reply)| {
+            ensure!(played == input.played, Conflict::Submission);
+            Ok(serde_json::from_str(&reply)?)
+        })
+        .transpose()
+}
+
+pub fn advance(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<View> {
+    let (route, step) = load(tx, kind, input.activity)?.ok_or(Conflict::Attempt)?;
     ensure!(step == input.step, Conflict::Attempt);
     ensure!(
         route.moves.get(step) == Some(&input.played),
@@ -150,10 +131,9 @@ pub fn apply(db: &mut Connection, input: Command, kind: &str, study: bool) -> Re
             kind,
             input.activity,
             step,
-            input.played,
+            &input.played,
             serde_json::to_string(&reply)?,
         ),
     )?;
-    tx.commit()?;
     Ok(reply)
 }
