@@ -637,6 +637,44 @@ fn unlock_children(
     Ok(more)
 }
 
+/// Apply already accepted parent unlocks to just the next addressed member.
+/// The worker retains its marker and all other children. Only a matching
+/// deferred parent record authorizes the decrement; a retained pass alone
+/// is insufficient evidence of acceptance.
+pub(crate) fn resolve_pass_unlocks(
+    db: &Connection, key: &str, card: &str, prior: &[opening_pass::Member],
+) -> Result<()> {
+    let Some(day) = day(db, key)? else { return Ok(()) };
+    if day.opening_head == 0 || !day.openings_ready(&clock(db)?)
+        || pending_unlock(db, day.opening_head)?.is_none()
+    {
+        return Ok(());
+    }
+    let generation = day.opening_head;
+    let mut applied = 0;
+    for parent in prior.iter().take(opening_pass::MAX_GROUP_MEMBERS)
+        .filter(|member| member.introduction)
+    {
+        if applied == ANSWER_UNLOCK_BATCH { break }
+        let removed = db.execute(
+            "DELETE FROM daily_new_parent WHERE (generation,parent,child)=(?1,?2,?3)
+             AND EXISTS(SELECT 1 FROM daily_new_unlock WHERE (generation,parent)=(?1,?2))
+             AND EXISTS(SELECT 1 FROM daily_new WHERE day=?4 AND generation=?1
+                        AND card_id=?3 AND committed=0 AND waiting>0)",
+            (generation, &parent.card, card, key),
+        )?;
+        if removed != 0 {
+            db.execute(
+                "UPDATE daily_new SET waiting=waiting-1 WHERE day=?1 AND generation=?2
+                 AND card_id=?3 AND committed=0 AND waiting>0",
+                (key, generation, card),
+            )?;
+            applied += removed;
+        }
+    }
+    Ok(())
+}
+
 fn drain_unlock(db: &mut Connection, day: &str, generation: i64, parent: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let clock = clock(&tx)?;

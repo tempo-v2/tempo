@@ -73,12 +73,13 @@ pub(crate) fn routes_after(
 
 pub(crate) struct StudyRoutes {
     pub routes: Vec<RouteRow>,
+    pub examined: usize,
     pub budget_exhausted: bool,
     pub next: Option<String>,
 }
 
 /// Catalog route candidates for one current reply. Check current publication
-/// before limiting witnesses, so archived versions cannot exhaust the limit.
+/// after bounding the addressed references, with a cursor even for archived pages.
 pub(crate) fn study_routes(
     db: &Connection,
     card: &str,
@@ -93,44 +94,55 @@ pub(crate) fn study_routes(
     if let Some(line) = exact {
         let overhead = std::mem::size_of::<RouteRow>() + line.len();
         let Some(budget) = remaining.checked_sub(overhead) else {
-            return Ok(StudyRoutes { routes: Vec::new(), budget_exhausted: true, next: None });
+            return Ok(StudyRoutes { routes: Vec::new(), examined: 0, budget_exhausted: true, next: None });
         };
         let Some(row) = exact_route(db, repertoire, color, line, budget)? else {
-            return Ok(StudyRoutes { routes: Vec::new(), budget_exhausted: false, next: None });
+            return Ok(StudyRoutes { routes: Vec::new(), examined: 0, budget_exhausted: false, next: None });
         };
         if row.route.is_none() && budget < MAX_PUBLISHED_ROUTE_BYTES {
-            return Ok(StudyRoutes { routes: Vec::new(), budget_exhausted: true, next: None });
+            return Ok(StudyRoutes { routes: Vec::new(), examined: 1, budget_exhausted: true, next: None });
         }
         *remaining = budget - row.route.as_ref().map_or(0, String::len);
-        return Ok(StudyRoutes { routes: vec![row], budget_exhausted: false, next: None });
+        return Ok(StudyRoutes { routes: vec![row], examined: 1, budget_exhausted: false, next: None });
     }
-    let sql = "SELECT m.line,CASE WHEN octet_length(o.canonical_route)<=?4 THEN o.canonical_route END,o.start_at
-         FROM opening_catalog_head h
-         CROSS JOIN opening_reply_line c
-         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,c.line)
-         CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color)=(?2,?3) AND c.card=?1 AND c.line>?5
-         ORDER BY c.line LIMIT ?6";
+    // Page the reference addresses first. Even an entirely archived page
+    // consumes its probe allowance and advances to its last examined key.
+    let sql = "WITH refs AS MATERIALIZED (
+            SELECT line FROM opening_reply_line WHERE card=?1 AND line>?5
+            ORDER BY line LIMIT ?6
+         )
+         SELECT refs.line,CASE WHEN octet_length(o.canonical_route)<=?4 THEN o.canonical_route END,
+                o.start_at,m.line IS NOT NULL
+         FROM refs CROSS JOIN opening_catalog_head h
+         LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,refs.line)
+         LEFT JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?2,?3)
+         ORDER BY refs.line";
     let mut stmt = db.prepare_cached(sql)?;
     let mut rows = stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?;
     let mut routes = Vec::new();
+    let mut examined = 0;
+    let mut last = None;
     while let Some(row) = rows.next()? {
+        examined += 1;
         let line = row.get_ref(0)?.as_str()?;
         let route = row.get_ref(1)?.as_str().ok();
         let bytes = std::mem::size_of::<RouteRow>() + line.len() + route.map_or(0, str::len);
         let Some(left) = remaining.checked_sub(bytes) else {
-            return Ok(StudyRoutes { routes, budget_exhausted: true, next: None });
+            return Ok(StudyRoutes { routes, examined, budget_exhausted: true, next: None });
         };
         *remaining = left;
-        routes.push(RouteRow {
-            line: line.to_owned(),
-            route: route.map(str::to_owned),
-            start_at: row.get(2)?,
-        });
+        last = Some(line.to_owned());
+        if row.get::<_, bool>(3)? {
+            routes.push(RouteRow {
+                line: line.to_owned(),
+                route: route.map(str::to_owned),
+                start_at: row.get(2)?,
+            });
+        }
     }
-    let next = (exact.is_none() && limit != 0 && routes.len() == limit)
-        .then(|| routes.last().expect("full witness page").line.clone());
-    Ok(StudyRoutes { routes, budget_exhausted: false, next })
+    let next = (examined == limit && limit != 0).then_some(last).flatten();
+    Ok(StudyRoutes { routes, examined, budget_exhausted: false, next })
 }
 
 pub(crate) struct ReplyRow {

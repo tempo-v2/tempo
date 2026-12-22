@@ -1115,10 +1115,7 @@ fn pass_member_current(
     }
     let current = match &member.game {
         Some(work) => daily_store::game_openings::current(db, day, member, work)?,
-        None => match opening_pass::member_current(db, day, member, focus) {
-            Err(error) if error.is::<Preparing>() => false,
-            result => result?,
-        },
+        None => opening_pass::member_current(db, day, member, focus)?,
     };
     Ok(current && opening_current(db, &member.card)?)
 }
@@ -1350,6 +1347,9 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
         {
             return Ok(None);
         }
+    }
+    if member.game.is_none() && member.introduction {
+        daily_store::resolve_pass_unlocks(db, &day, &member.card, &plan.members[..cursor])?;
     }
     let balance = if member.game.is_none() && addressed_head.is_none() && plan.focus.is_none() {
         daily_store::continuation_balance(db, &day, member.introduction)?

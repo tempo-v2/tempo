@@ -16,7 +16,7 @@ use std::{
 
 const MAX_PASS_BYTES: usize = 262144;
 pub(super) const MAX_GROUP_MEMBERS: usize = study_content::MAX_TARGETS;
-const ALTERNATE_ROUTES: usize = 32;
+pub(super) const MAX_GROUP_ROUTE_PROBES: usize = 32;
 // One board has at most 64 pieces and a single piece has at most 27
 // destinations (including promotion alternatives and castling). A compact
 // JSON array of every distinct legal UCI move fits within this limit.
@@ -434,12 +434,13 @@ pub(super) async fn alternate_routes<'a>(
     cards: impl Iterator<Item = &'a str>,
     witnesses: &HashMap<String, Witness>,
     remaining: &mut usize,
+    group_probes: &mut usize,
     deadline: Instant,
     quantum: &super::Quantum,
 ) -> Result<Vec<RouteContent>> {
     let mut routes = Vec::new();
     let mut examined = HashSet::new();
-    let mut probes = ALTERNATE_ROUTES;
+    let mut probes = (*group_probes).min(MAX_GROUP_ROUTE_PROBES / 2);
     let mut scopes = HashMap::new();
     for witness in witnesses.values().filter(|witness| witness.member.pending_after.is_none()) {
         *scopes.entry((witness.content.repertoire.as_str(), witness.content.color.as_str()))
@@ -459,9 +460,10 @@ pub(super) async fn alternate_routes<'a>(
             db, card, &content.repertoire, &content.color, None, "",
             probes.min(8), remaining,
         )?;
-        // A row rejected at the byte limit was still fetched within this
-        // page's SQL LIMIT. Stop rather than probing the remaining cards.
-        probes -= page.routes.len() + usize::from(page.budget_exhausted);
+        // Historical references and rows rejected at the byte limit consume
+        // the same shared probe allowance.
+        probes -= page.examined;
+        *group_probes -= page.examined;
         if page.budget_exhausted {
             break;
         }
@@ -637,15 +639,17 @@ pub(super) async fn extend_introductions(
     payload: &Payload,
     limit: usize,
     remaining: &mut usize,
+    group_probes: &mut usize,
     deadline: Instant,
     quantum: &super::Quantum,
 ) -> Result<Option<Payload>> {
     let mut pass = payload.pass.clone();
-    if pass.members.len() >= limit.min(MAX_GROUP_MEMBERS) || day.opening_paused || day.opening_limit == 0 {
+    if *group_probes == 0 || pass.members.len() >= limit.min(MAX_GROUP_MEMBERS) || day.opening_paused || day.opening_limit == 0 {
         return Ok(None);
     }
     let overhead = pass.line.len() + std::mem::size_of::<daily_reads::RouteRow>();
     let budget = remaining.checked_sub(overhead).ok_or(Preparing)?;
+    *group_probes -= 1;
     let Some(row) = daily_reads::exact_route(db, &payload.prepared.repertoire,
         &payload.prepared.color, &pass.line, budget)? else { return Ok(None) };
     let Some(raw) = row.route else { return Ok(None) };
@@ -937,6 +941,7 @@ mod tests {
             cards,
             &witnesses,
             &mut remaining,
+            &mut MAX_GROUP_ROUTE_PROBES.clone(),
             Instant::now() + Duration::from_secs(3),
             &quantum,
         ))?;

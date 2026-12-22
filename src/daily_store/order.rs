@@ -1194,20 +1194,21 @@ impl Input {
         });
         self.lanes_ready &= !unavailable;
         let grouping = (Instant::now() + OPENING_GROUP_BUDGET).min(group_deadline);
+        let mut group_probes = opening_pass::MAX_GROUP_ROUTE_PROBES;
         let alternate_deadline = grouping.min(Instant::now() + OPENING_GROUP_BUDGET / 2);
         quantum.limit_sql(db, alternate_deadline, stop);
         let alternates = if self.lanes_ready && self.focus.as_ref().is_none_or(|scope| scope.line.is_none()) {
             opening_pass::alternate_routes(
                 db,
                 self.review[0].iter().chain(&self.intro[0]).map(|entry| entry.card.as_str()),
-                &witnesses, &mut self.remaining, alternate_deadline, quantum,
+                &witnesses, &mut self.remaining, &mut group_probes, alternate_deadline, quantum,
             ).await.unwrap_or_default()
         } else {
             Vec::new()
         };
         quantum.limit_sql(db, grouping, stop);
         let (entries, complete, failed) =
-            self.build_prepared(db, witnesses, &alternates, grouping, quantum).await;
+            self.build_prepared(db, witnesses, &alternates, &mut group_probes, grouping, quantum).await;
         quantum.limit_sql(db, deadline, stop);
         (entries, complete && !self.retry_scan_pending && self.paused_witnesses.is_empty(),
          unavailable || failed)
@@ -1215,7 +1216,7 @@ impl Input {
 
     async fn extend_entry(
         &mut self, db: &Connection, entry: &mut Entry, limit: usize,
-        grouping: Instant, quantum: &super::Quantum,
+        group_probes: &mut usize, grouping: Instant, quantum: &super::Quantum,
     ) {
         if limit <= 1 || Instant::now() >= grouping {
             return;
@@ -1226,7 +1227,7 @@ impl Input {
             return;
         };
         let Ok(Some(extended)) = opening_pass::extend_introductions(
-            db, &self.day, &payload, limit, &mut self.remaining, grouping, quantum,
+            db, &self.day, &payload, limit, &mut self.remaining, group_probes, grouping, quantum,
         ).await else { return };
         let Ok((plan, prepared)) = extended.encode() else { return };
         let fallback = if entry.opening_singleton.is_none() {
@@ -1254,6 +1255,7 @@ impl Input {
         db: &Connection,
         mut witnesses: HashMap<String, opening_pass::Witness>,
         alternates: &[opening_pass::RouteContent],
+        group_probes: &mut usize,
         grouping: Instant,
         quantum: &super::Quantum,
     ) -> (Vec<Entry>, bool, bool) {
@@ -1318,7 +1320,7 @@ impl Input {
                         for row in &rows {
                             witnesses.remove(&row.card);
                         }
-                        self.extend_entry(db, &mut rows[0], limit, grouping, quantum).await;
+                        self.extend_entry(db, &mut rows[0], limit, group_probes, grouping, quantum).await;
                         entries.extend(rows);
                         self.last = Some("opening".to_owned());
                         continue;
@@ -1338,7 +1340,7 @@ impl Input {
                         entry.opening_pass = Some(pass);
                         entry.opening_prepared = Some(prepared);
                         if entry.pending_after.is_none() {
-                            self.extend_entry(db, &mut entry, limit, grouping, quantum).await;
+                            self.extend_entry(db, &mut entry, limit, group_probes, grouping, quantum).await;
                         }
                     }
                     Err(_) => {
