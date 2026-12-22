@@ -51,19 +51,24 @@ Queue validates the retained successor's day, focus, exact member and route
 retry gate, current eligibility, holds, pause, schedule and availability.
 Game work also checks the goal generation. Ordinary work checks the published
 priority head; when the order is unavailable it uses indexed pending and
-possible retry readiness probes and the retained published Game offer. The bounded pending probe honors
-current availability, holds, confirmation eligibility and exact route/retry
-deferrals.
+possible retry readiness probes and the retained published Game offer. The
+bounded pending probe honors current availability, holds, confirmation
+eligibility and exact route/retry deferrals. An unwitnessed possible opening
+priority or unexamined tail requires background preparation and leaves the
+exact Advance unaccepted.
 An ordinary successor outside the current head fences the ordinary order,
 including an in-flight capture, for rebuilding. Game selections share the
 first Game lease's existing membership-trigger and retry-spacing fences,
-leaving independent valid ordinary work available. Earlier accepted assessments remain valid. For an accepted parent's deferred
+leaving independent valid ordinary work available. Earlier accepted
+assessments remain valid. For an accepted parent's deferred
 unlock, Queue may apply at most twelve exact prerequisite records addressed
 by the preceding prepared members and the durable accepted-parent marker.
 The worker retains the other dependencies. A successor still awaiting that
 worker returns Preparing without accepting Advance. Study's visible client
 retries the immutable Advance with the existing bounded retry interval,
-pausing on hidden or covered views and stopping if the scope changes.
+pausing on hidden or covered views and stopping if the pre-delivery Focus
+or mounted activity changes. Recovery continues the same immutable journal
+entry after reload.
 No route discovery or compilation occurs during continuation.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
