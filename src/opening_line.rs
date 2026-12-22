@@ -7,20 +7,19 @@
 use crate::{
     chess, db,
     learning::{self, Rating},
-    opening_catalog::study_content::{self, MAX_TARGETS, Prepared},
+    opening_catalog::study_content::{self, MAX_TARGETS, Prepared, bounded_label, decode_label},
     opening_learning_store,
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_CONTEXT_BYTES: usize = 32768;
 const MAX_EXERCISE_BYTES: usize = study_content::MAX_BYTES;
-const MAX_REPERTOIRE_LABEL_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,20 +172,6 @@ fn read_content(
     .transpose()
 }
 
-fn bounded_label(label: &str) -> Option<&str> {
-    (label.len() <= MAX_REPERTOIRE_LABEL_BYTES && !label.trim().is_empty()).then_some(label)
-}
-
-fn decode_label(value: ValueRef<'_>) -> Option<String> {
-    let ValueRef::Text(bytes) = value else {
-        return None;
-    };
-    if bytes.len() > MAX_REPERTOIRE_LABEL_BYTES {
-        return None;
-    }
-    bounded_label(std::str::from_utf8(bytes).ok()?).map(str::to_owned)
-}
-
 /// The published chess facts and addressed assessment positions for one pass.
 pub(crate) struct PassContent {
     pub line: String,
@@ -234,12 +219,9 @@ fn scheduled_label(
     template: &Prepared,
     reply: &study_content::Reply,
 ) -> Result<Option<String>> {
-    ensure!(study_content::current_target(db, template, reply)?, ContextUnavailable);
-    db.query_row(
-        "SELECT study_label FROM current_opening_catalog_reply WHERE card=?1",
-        [&reply.card],
-        |row| Ok(decode_label(row.get_ref(0)?)),
-    ).map_err(Into::into)
+    study_content::current_target(db, template, reply, true)?
+        .map(|target| target.label)
+        .ok_or_else(|| ContextUnavailable.into())
 }
 
 fn hydrate(

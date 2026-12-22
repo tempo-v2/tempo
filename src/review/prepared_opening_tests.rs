@@ -187,7 +187,35 @@ fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<
         ],
         "the background order must group the independently authored occurrences",
     );
-    let first = fixture.next()?;
+    // Observe executed statements, including cached statements, during real Next.
+    // The callback lives only for the synchronous call and is removed before
+    // propagating its result.
+    use rusqlite::ffi;
+    use std::ffi::{CStr, c_void};
+    unsafe extern "C" fn observe(
+        _: u32, context: *mut c_void, _: *mut c_void, sql: *mut c_void,
+    ) -> i32 {
+        let sql = unsafe { CStr::from_ptr(sql.cast()) }.to_string_lossy();
+        if sql.contains("study_label") {
+            let counts = unsafe { &mut *context.cast::<(usize, usize)>() };
+            counts.0 += 1;
+            if !sql.contains("answer_version") || !sql.contains("fen") {
+                counts.1 += 1;
+            }
+        }
+        0
+    }
+    let mut counts = (0usize, 0usize);
+    unsafe {
+        ffi::sqlite3_trace_v2(fixture.db.handle(), ffi::SQLITE_TRACE_STMT as u32,
+            Some(observe), (&mut counts as *mut (usize, usize)).cast());
+    }
+    let issued = fixture.next();
+    unsafe {
+        ffi::sqlite3_trace_v2(fixture.db.handle(), 0, None, std::ptr::null_mut());
+    }
+    let first = issued?;
+    assert_eq!(counts, (2, 0), "each scheduled target uses its required lookup for the label");
     let run = first["opening"]["run"].clone();
     assert_eq!(fixture.charged()?, 0);
     let c3 = fixture.reach_c3(first)?;
