@@ -218,12 +218,12 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave, interrupted, retained, edited } of [
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance } of [
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true }, { edited: true },
+      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true },
     ]) {
       let baseline;
-      for (const title of earlyLeave || edited ? titles.slice(0, 1) : titles) {
+      for (const title of earlyLeave || edited || preparingAdvance ? titles.slice(0, 1) : titles) {
         desktop = title(6) !== undefined;
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -242,12 +242,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
-        const probeMenu = !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
+        const probeMenu = !preparingAdvance && !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
         const nextReply = probeMenu ? Promise.withResolvers() : null;
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
+        let waitingAdvance;
         let lostOpeningReceipt;
         let retryOpeningReply;
         let firstCurrent = true;
@@ -331,6 +332,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const [expected, view, effect] = steps[trace.commands.length];
               const action = expected.kind === "play" ? { ...expected, repertoire_retry: true } : expected;
               assert.deepEqual(intent, { dataset, run, revision: current.opening.revision, action });
+              if (preparingAdvance && action.kind === "advance" && !waitingAdvance) {
+                waitingAdvance = intent;
+                return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
+              }
+              if (waitingAdvance?.revision === intent.revision) {
+                assert.deepEqual(intent, waitingAdvance, "the same immutable Advance is retried");
+              }
               trace.commands.push(intent);
               if (effect) trace.effects.push(effect);
               current = view;
@@ -570,6 +578,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
           const deliveries = trace.commands.flatMap((intent, index) =>
             (index === 0 && (miss || nudge)) || malformedAdvanceReceipt?.revision === intent.revision
+              || waitingAdvance?.revision === intent.revision
               ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
