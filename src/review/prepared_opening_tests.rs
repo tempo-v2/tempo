@@ -373,6 +373,23 @@ fn retained_source_validation_does_constant_work_across_historical_membership() 
          WHERE (m.repertoire,m.color,m.generation,m.line)=(?1,?2,?3,?4)",
         (&repertoire,&color,generation,&line),
     )?;
+    let new_generation = generation + 3000;
+    fixture.db.execute(
+        "INSERT INTO opening_catalog_line
+         SELECT repertoire,color,?4,line,drill_root,drill_path FROM opening_catalog_line
+         WHERE (repertoire,color,generation)=(?1,?2,?3)",
+        (&repertoire,&color,generation,new_generation),
+    )?;
+    fixture.db.execute(
+        "INSERT INTO opening_catalog_reply
+         SELECT repertoire,color,?4,card,position,quarantined,epoch,context,title
+         FROM opening_catalog_reply WHERE (repertoire,color,generation)=(?1,?2,?3)",
+        (&repertoire,&color,generation,new_generation),
+    )?;
+    fixture.db.execute(
+        "UPDATE opening_catalog_head SET generation=?4 WHERE (repertoire,color,generation)=(?1,?2,?3)",
+        (&repertoire,&color,generation,new_generation),
+    )?;
     let after = measure(&mut fixture)?;
     let exact_after = exact(&fixture.db)?;
     assert!(after <= first + 32, "retained Study work grew from {first} to {after}");
