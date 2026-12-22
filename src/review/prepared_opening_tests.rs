@@ -598,7 +598,7 @@ fn retained_pending_successor_waits_for_current_order_then_issues_exact_member()
 
 #[test]
 fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<()> {
-    use crate::{daily_store::{game_openings, order}, opening_catalog};
+    use crate::{catalog, daily_store::{game_openings, order}, opening_catalog};
     let mut fixture = Italian::new(false, true)?;
     let first = fixture.next()?;
     let run = first["opening"]["run"].clone();
