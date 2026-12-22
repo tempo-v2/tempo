@@ -712,7 +712,7 @@ fn compatible_opening_prefix(
     }
     let mut prefix = Vec::new();
     for (ordinal, member) in (cursor..size).zip(plan.members.into_iter().skip(next))
-        .take(opening_pass::MAX_GROUP_MEMBERS - 1)
+        .take(3)
     {
         ensure!(!expired(), Preparing);
         let Some(mut entry) = read_entry(db, generation, ordinal)? else { break };

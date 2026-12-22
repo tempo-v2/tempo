@@ -1284,8 +1284,14 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
             Err(error) => return Err(error),
         }
     };
+    let head_retry = head.as_ref().and_then(|entry| entry.opening_pass.as_deref())
+        .and_then(|data| serde_json::from_str::<opening_pass::Pass>(data).ok())
+        .and_then(|pass| pass.members.first().and_then(|first| first.opening_retry));
+    if head_retry.is_some() && head_retry != member.opening_retry {
+        return Ok(None);
+    }
     let addressed_head = head.as_ref().filter(|entry| member.matches(entry)
-        && entry.ordinal != daily_store::order::GAME_ORDINAL);
+        && entry.ordinal != daily_store::order::GAME_ORDINAL && head_retry == member.opening_retry);
     if member.game.is_none() && addressed_head.is_none() {
         // Expected accepted effects can change the ordinary prepared order.
         // New ready priority work still wins. When order readiness is lost,
