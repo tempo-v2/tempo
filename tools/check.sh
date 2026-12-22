@@ -380,6 +380,8 @@ case "${1:-develop}" in
     check_boundary review::tests::opening_acceptance_ignores_legacy_summary_bucket_and_replays_receipt
     check_boundary review::tests::next_consumes_the_published_target_without_reading_mix_inputs
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
+    check_boundary daily_store::opening_pass::tests::ordinary_spanish_chain_survives_restart_and_charges_each_issued_target
+    check_boundary daily_store::game_openings::tests::game_opening_pass_prepares_reviews_and_introductions_before_study
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
     check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim
     check_boundary tactic_audit::tests::retained_repair_verifies_without_writing_and_rejects_a_mismatched_receipt

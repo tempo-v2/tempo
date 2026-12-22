@@ -883,11 +883,8 @@ pub(crate) fn current(db: &Connection, day: &str, member: &Member, work: &Work) 
 /// A retained, prepared Game pass can continue across its own accepted
 /// effects. Higher-priority immediate work and a changed focus end that pass.
 pub(crate) fn continuation_current(
-    db: &Connection, day: &str, plan: &Pass, work: &Work,
+    db: &Connection, plan: &Pass, work: &Work,
 ) -> Result<bool> {
-    if super::focus::active_request(db, day)? != plan.focus {
-        return Ok(false);
-    }
     if !plan.members.iter().all(|member| member.game.as_ref() == Some(work)) {
         return Ok(false);
     }

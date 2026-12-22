@@ -116,6 +116,18 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
     Ok(Some(regular.ok_or(Preparing)?))
 }
 
+/// An already published Game offer may outlive an ordinary order revision.
+pub(crate) fn retained_game_offer(db: &Connection, key: &str) -> Result<Option<Entry>> {
+    let generation = db.query_row(
+        "SELECT head FROM study_order_state WHERE singleton=1 AND day=?1 AND head IS NOT NULL",
+        [key], |row| row.get::<_, i64>(0),
+    ).optional()?;
+    match generation {
+        Some(generation) => read_entry(db, generation, GAME_ORDINAL),
+        None => Ok(None),
+    }
+}
+
 fn read_entry(db: &Connection, generation: i64, ordinal: i64) -> Result<Option<Entry>> {
     Ok(db.query_row(
         "SELECT card,kind,availability,schedule,balance,pending_after,pending_accepted_at,obligation,opening_pass,affects_kind_order
@@ -1191,14 +1203,63 @@ impl Input {
         };
         quantum.limit_sql(db, grouping, stop);
         let (entries, complete, failed) =
-            self.build_prepared(witnesses, &alternates, grouping, quantum).await;
+            self.build_prepared(db, witnesses, &alternates, grouping, quantum).await;
         quantum.limit_sql(db, deadline, stop);
         (entries, complete && !self.retry_scan_pending && self.paused_witnesses.is_empty(),
          unavailable || failed)
     }
 
+    async fn extend_entry(
+        &mut self, db: &Connection, entry: &mut Entry, limit: usize,
+        grouping: Instant, quantum: &super::Quantum,
+    ) {
+        if limit <= 1 || Instant::now() >= grouping {
+            return;
+        }
+        let Some(payload) = entry.opening_pass.as_deref().zip(entry.opening_prepared.as_deref())
+            .and_then(|(plan, prepared)| opening_pass::Payload::decode(plan, prepared))
+        else {
+            return;
+        };
+        let Ok(Some(mut extended)) = opening_pass::extend_introductions(
+            db, &self.day, &payload, limit, &mut self.remaining, grouping, quantum,
+        ).await else { return };
+        // The projected effect is spent only if this suffix actually issues.
+        // The other ready rows retain their original balance until reordering.
+        if self.lanes_ready && self.focus.is_none() {
+            let first = payload.pass.members.len();
+            let mut balance = self.balance;
+            let mut introductions = self.introductions + (extended.pass.members.len() - first) as i64;
+            for value in &mut extended.pass.balances[first..] {
+                balance = daily_plan::opening_pass_balance(balance, self.reviews, introductions, true);
+                *value = Some(balance);
+                introductions -= 1;
+            }
+        }
+        let Ok((plan, prepared)) = extended.encode() else { return };
+        let fallback = if entry.opening_singleton.is_none() {
+            let Ok(fallback) = serde_json::to_string(&(entry.opening_pass.as_deref(), entry.opening_prepared.as_deref())) else {
+                return;
+            };
+            if fallback.len() > 1_310_720 { return }
+            Some(fallback)
+        } else {
+            None
+        };
+        let bytes = plan.len() + prepared.len() + fallback.as_ref().map_or(0, String::len);
+        if let Some(remaining) = self.remaining.checked_sub(bytes) {
+            self.remaining = remaining;
+            if let Some(fallback) = fallback {
+                entry.opening_singleton = Some(fallback);
+            }
+            entry.opening_pass = Some(plan);
+            entry.opening_prepared = Some(prepared);
+        }
+    }
+
     async fn build_prepared(
         &mut self,
+        db: &Connection,
         mut witnesses: HashMap<String, opening_pass::Witness>,
         alternates: &[opening_pass::RouteContent],
         grouping: Instant,
@@ -1252,7 +1313,7 @@ impl Input {
                     if let Ok(Some(group)) = opening_pass::connect(
                         &entry.card, &ready, &witnesses, alternates, limit, grouping, quantum,
                     ).await
-                        && let Some(rows) = self.take_group(
+                        && let Some(mut rows) = self.take_group(
                             group, &entry, &witnesses, before, selected, async || {
                                 if Instant::now() >= grouping {
                                     return None;
@@ -1265,6 +1326,7 @@ impl Input {
                         for row in &rows {
                             witnesses.remove(&row.card);
                         }
+                        self.extend_entry(db, &mut rows[0], limit, grouping, quantum).await;
                         entries.extend(rows);
                         self.last = Some("opening".to_owned());
                         continue;
@@ -1283,6 +1345,9 @@ impl Input {
                     Ok((pass, prepared)) => {
                         entry.opening_pass = Some(pass);
                         entry.opening_prepared = Some(prepared);
+                        if entry.pending_after.is_none() {
+                            self.extend_entry(db, &mut entry, limit, grouping, quantum).await;
+                        }
                     }
                     Err(_) => {
                         unavailable = true;

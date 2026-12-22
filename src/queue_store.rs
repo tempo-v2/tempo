@@ -1269,50 +1269,61 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     if !opening_pass_allowed(db, &plan, member)? {
         return Ok(None);
     }
-    if let Some(game) = &member.game {
-        // The background game offer already chose this exact authored suffix.
-        // Recheck the addressed goal and priority fence; its accepted prefix
-        // may have invalidated the ordinary prepared order.
-        if !daily_store::game_openings::continuation_current(db, &day, &plan, game)? {
+    if daily_store::focus::active_request(db, &day)? != plan.focus {
+        return Ok(None);
+    }
+    let head = if let Some(game) = &member.game {
+        if !daily_store::game_openings::continuation_current(db, &plan, game)? {
             return Ok(None);
         }
-        let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
-        else {
-            return Ok(None);
-        };
-        // The ordinary order may include this target or rely on the previous
-        // selection count. The background planner will republish that order.
-        db.execute(
-            "UPDATE study_order_state SET basis=NULL,revision=revision+1
-             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
-            [],
-        )?;
-        db.execute(
-            "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
-            [selected.work],
-        )?;
-        return Ok(Some(selected.work));
-    }
-    // Only the first member has a lease. Every continuation must consume
-    // the current published head, including passes saved by older releases.
-    let head = match valid_order_head(db, &day) {
-        Ok(Some(entry)) if member.matches(&entry) => entry,
-        Ok(_) => return Ok(None),
-        Err(error) if error.is::<Preparing>() => return Ok(None),
-        Err(error) => return Err(error),
+        None
+    } else {
+        match valid_order_head(db, &day) {
+            Ok(head) => head,
+            Err(error) if error.is::<Preparing>() => None,
+            Err(error) => return Err(error),
+        }
     };
-    let Ok(current) = head.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
-        .transpose() else { return Ok(None) };
-    let current_game = current.as_ref().and_then(|pass| pass.members.first())
-        .and_then(|member| member.game.as_ref());
-    if current_game != member.game.as_ref() {
-        return Ok(None);
+    let addressed_head = head.as_ref().filter(|entry| member.matches(entry)
+        && entry.ordinal != daily_store::order::GAME_ORDINAL);
+    if member.game.is_none() && addressed_head.is_none() {
+        // Expected accepted effects can change the ordinary prepared order.
+        // New ready priority work still wins. When order readiness is lost,
+        // conservatively defer to preparation if a priority might be ready.
+        if member.pending_after.is_some() || member.opening_retry.is_some()
+            || head.as_ref().is_some_and(|entry|
+                entry.pending_after.is_some() || entry.ordinal == daily_store::order::GAME_ORDINAL)
+            || head.is_none() && (
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM queue_pending INDEXED BY queue_pending_order
+                     WHERE available_after<=(SELECT selected FROM queue_state WHERE singleton=1))",
+                    [], |row| row.get::<_, bool>(0),
+                )? || opening_retry::possibly_ready(db)?
+                || match daily_store::order::retained_game_offer(db, &day)? {
+                    Some(entry) => game_offer_current(db, &day, &entry)?,
+                    None => false,
+                }
+            )
+        {
+            return Ok(None);
+        }
     }
     let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
     else {
         return Ok(None);
     };
-    daily_store::order::advance(db, &day, &head)?;
+    if let Some(head) = addressed_head.filter(|_| member.game.is_none()) {
+        daily_store::order::advance(db, &day, head)?;
+    } else {
+        if member.game.is_none() && let Some(balance) = plan.balances.get(cursor).copied().flatten() {
+            db.execute("UPDATE daily_day SET mix_balance=?2 WHERE day=?1", (&day, balance))?;
+        }
+        db.execute(
+            "UPDATE study_order_state SET basis=NULL,revision=revision+1
+             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+            [],
+        )?;
+    }
     db.execute(
         "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
         [selected.work],

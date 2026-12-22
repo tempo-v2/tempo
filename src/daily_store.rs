@@ -3572,7 +3572,7 @@ mod tests {
             (Lane::Order, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
             (Lane::Order, false, "daily_due") => &["card_id", "day", "generation", "kind", "ordinal", "schedule_version"],
             (Lane::Order, false, "daily_due_size") => &["day", "generation", "remaining"],
-            (Lane::Order, false, "daily_new") => &["availability_version", "card_id", "committed", "day", "generation", "kind", "ordinal", "waiting"],
+            (Lane::Order, false, "daily_new") => &["availability_version", "card_id", "committed", "day", "generation", "kind", "ordinal", "parents", "waiting"],
             // Order assesses ready/total counters for the current candidate lane.
             (Lane::Order, false, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
             (Lane::Order, false, "daily_new_unlock") => &["generation", "parent"],

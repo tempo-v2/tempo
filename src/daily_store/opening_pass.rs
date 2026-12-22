@@ -628,6 +628,93 @@ pub(super) async fn connect(
     }))
 }
 
+/// Extend an already compiled ordinary presentation using only today's
+/// allocated slots on its exact authored suffix. Failure leaves the caller's
+/// original payload available.
+pub(super) async fn extend_introductions(
+    db: &Connection,
+    day: &Day,
+    payload: &Payload,
+    limit: usize,
+    remaining: &mut usize,
+    deadline: Instant,
+    quantum: &super::Quantum,
+) -> Result<Option<Payload>> {
+    let mut pass = payload.pass.clone();
+    if pass.members.len() >= limit.min(MAX_GROUP_MEMBERS) || day.opening_paused || day.opening_limit == 0 {
+        return Ok(None);
+    }
+    let raw: Option<String> = db.query_row(
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END FROM active_opening_routes WHERE id=?1",
+        (&pass.line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES), |r| r.get(0),
+    ).optional()?.flatten();
+    let Some(raw) = raw else { return Ok(None) };
+    *remaining = remaining.checked_sub(raw.len()).ok_or(Preparing)?;
+    if chess::id(&[&raw]) != pass.version {
+        return Ok(None);
+    }
+    let mut route: chess::Route = serde_json::from_str(&raw)?;
+    let last = pass.members.last().ok_or(Preparing)?.ply;
+    if route.moves.len() <= last + 2 {
+        return Ok(None);
+    }
+    let board = chess::position(&route.fen)?;
+    let color = &payload.prepared.color;
+    let first_learner = usize::from(chess::color_name(board.turn()) != *color);
+    if route.moves.len() % 2 == first_learner {
+        route.moves.pop();
+    }
+    let mut prepared = study_content::prepare(
+        db, &payload.prepared.repertoire, color, &route, remaining, async || {
+            quantum.checkpoint().await;
+            ensure!(Instant::now() < deadline, Preparing);
+            Ok(())
+        },
+    ).await?;
+    let mut seen: HashSet<String> = pass.members.iter().map(|m| m.card.clone()).collect();
+    let mut introduced: HashSet<String> = pass.members.iter().filter(|m| m.introduction)
+        .map(|m| m.card.clone()).collect();
+    for (ply, card) in prepared.authored_occurrences().filter(|(ply, _)| *ply > last) {
+        quantum.checkpoint().await;
+        ensure!(Instant::now() < deadline, Preparing);
+        if pass.members.len() == limit.min(MAX_GROUP_MEMBERS) {
+            break;
+        }
+        if seen.contains(card) {
+            continue;
+        }
+        let Some(work) = eligible(db, day, card, ply, true, pass.focus.as_deref())? else { continue };
+        if !work.member.introduction || work.member.pending_after.is_some() || work.waiting == 0 {
+            continue;
+        }
+        // The stored list describes dependencies outstanding when this slot
+        // was allocated. Only still-unintroduced earlier targets count.
+        let parents: Option<String> = db.query_row(
+            "SELECT CASE WHEN octet_length(parents)<=4096 THEN parents END
+             FROM daily_new WHERE day=?1 AND generation=?2 AND card_id=?3 AND committed=0",
+            (&day.key, day.opening_head, card), |r| r.get(0),
+        ).optional()?.flatten();
+        let Some(parents) = parents else { continue };
+        *remaining = remaining.checked_sub(parents.len()).ok_or(Preparing)?;
+        let parents: Vec<String> = serde_json::from_str(&parents)?;
+        if parents.iter().filter(|parent| introduced.contains(*parent)).count() != work.waiting as usize {
+            continue;
+        }
+        seen.insert(card.to_owned());
+        introduced.insert(card.to_owned());
+        pass.members.push(work.member);
+        pass.balances.push(None);
+    }
+    if pass.members.last().ok_or(Preparing)?.ply == last {
+        return Ok(None);
+    }
+    let through = pass.members.last().ok_or(Preparing)?.ply;
+    route.moves.truncate(through + 1);
+    prepared.retain_through(through)?;
+    pass.route = route;
+    Ok(Some(Payload { pass, prepared }))
+}
+
 async fn legal_alternatives(
     board: &pgn_reader::shakmaty::Chess,
     answers: &[String],
@@ -652,7 +739,7 @@ async fn legal_alternatives(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{daily_store, queue_store, review, study, study_store};
+    use crate::{daily_store, queue_store, review, study};
     use anyhow::Context;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::json;
@@ -878,9 +965,10 @@ mod tests {
             None,
         )?;
         let now = chrono::Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
         db.execute(
             "INSERT INTO learning
-             SELECT id,5,3,?1,CASE WHEN answers=json_array('c2c3') THEN ?2 ELSE ?1 END
+             SELECT id,5,3,?1,CASE WHEN answers IN (json_array('c2c3'),json_array('b2b4')) THEN ?2 ELSE ?1 END
              FROM active_cards WHERE kind='opening'",
             (now - 172_800, now + 172_800),
         )?;
@@ -905,6 +993,69 @@ mod tests {
         let issued = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
             .context("issued shortest pass")?;
         assert_eq!(serde_json::to_value(issued)?["opening"]["prompts"], 5);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_spanish_chain_survives_restart_and_charges_each_issued_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("ordinary-spanish.sqlite3");
+        let mut db = crate::db::Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=8,tactic_limit=0", [])?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Open Spanish".into(), color: "white".into(),
+            route: chess::parse_gap_pgn(
+                "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Nxe4 6. d4 b5 7. Bb3 d5 8. dxe5 Be6 9. c3 *",
+            )?.main,
+            start_at: 0,
+        }, None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let entry = daily_store::order::head(&db, &day)?.context("prepared ordinary pass")?;
+        let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("prepared members")?)?;
+        assert_eq!(pass.members.iter().map(|member| member.ply).collect::<Vec<_>>(),
+            [0, 2, 4, 6, 8, 10, 12, 14]);
+        let charged = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1",
+                [&day], |row| row.get(0))?)
+        };
+        assert_eq!(charged(&db)?, 0);
+        let mut view = serde_json::to_value(review::next_at(&mut db,
+            study::Next { after: None, dataset: None }, now)?.context("issued ordinary Spanish")?)?;
+        let run = view["opening"]["run"].clone();
+        let dataset = view["dataset"].clone();
+        let command = |db: &mut Connection, view: &serde_json::Value, action| -> Result<serde_json::Value> {
+            Ok(review::opening_command_at(db, serde_json::from_value(json!({
+                "dataset": dataset, "run": view["opening"]["run"],
+                "revision": view["opening"]["revision"], "action": action,
+            }))?, now)?["view"].clone())
+        };
+        for (index, movement) in ["e2e4","g1f3","f1b5","b5a4","e1g1","d2d4","a4b3","d4e5"].into_iter().enumerate() {
+            assert_eq!(view["opening"]["run"], run);
+            assert_eq!(charged(&db)?, index as i64 + 1);
+            view = command(&mut db, &view, json!({"kind":"play","movement":movement}))?;
+            assert_eq!(view["opening"]["feedback"]["rating"], "Good");
+            assert_eq!(charged(&db)?, index as i64 + 1);
+            if index == 2 {
+                drop(db);
+                db = crate::db::Database::open(&path)?;
+            }
+            if index != 7 {
+                db.flush_prepared_statement_cache();
+                db.authorizer(Some(|event: AuthContext| match event.action {
+                    AuthAction::Read { table_name: "opening_catalog_line", column_name: "drill_path" | "drill_root" }
+                    | AuthAction::Read { table_name: "daily_new", column_name: "parents" } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                view = command(&mut db, &view, json!({"kind":"advance"}))?;
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            }
+        }
+        assert_eq!(charged(&db)?, 8);
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [],
+            |row| row.get::<_,i64>(0))?, 8);
         Ok(())
     }
 
@@ -941,9 +1092,15 @@ mod tests {
         daily_store::order::prepare_test(&mut db, now)?;
         let entry = daily_store::order::head(&db, &day)?.context("ready parent")?;
         let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("parent witness")?)?;
-        assert_eq!(pass.members.len(), 1, "a waiting prerequisite cannot enter the group");
+        assert_eq!(pass.members.len(), 1, "unavailable optional prerequisite evidence leaves the parent");
         assert_ne!(pass.members[0].card, child);
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let entry = daily_store::order::head(&db, &day)?.context("prepared parent and child")?;
+        let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("group witness")?)?;
+        assert_eq!(pass.members.len(), 2);
+        assert_eq!(pass.members[1].card, child);
 
         let active = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
             .context("parent attempt")?;
@@ -955,11 +1112,17 @@ mod tests {
         let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         assert_eq!(child_slot(&db)?, (child.clone(), ordinal, 0));
-        review::opening_command_at(&mut db, command(&accepted["view"], json!({"kind":"leave"}))?, now)?;
-        daily_store::order::prepare_test(&mut db, now)?;
-        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
-            .context("unlocked child")?;
-        assert_eq!(study_store::test_attempt_card(&db, next.attempt)?, child);
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext| match context.action {
+            AuthAction::Read { table_name: "opening_catalog_line", column_name: "drill_path" | "drill_root" }
+            | AuthAction::Read { table_name: "daily_new", column_name: "parents" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let next = review::opening_command_at(&mut db, command(&accepted["view"], json!({"kind":"advance"}))?, now)?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(next["view"]["opening"]["run"], view["opening"]["run"]);
+        assert_eq!(next["view"]["opening"]["role"], "teach");
+        assert_eq!(db.query_row("SELECT card_id FROM queue_issued WHERE kind='opening'", [], |row| row.get::<_, String>(0))?, child);
         Ok(())
     }
 }
