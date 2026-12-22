@@ -315,7 +315,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       await deliverPuzzleCommand(scope, item.command);
       view = await read();
     }
-    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) remember(view, entry);
+    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) {
+      remember(view, entry);
+      return view;
+    }
   }
 
   async function start(entry, prior, jump) {
@@ -489,7 +492,22 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   useEffect(() => {
     if (!startAt || startAt.dataset !== dataset || deliveryState.foreground >= 2 || openedAddress.current === startAt) return;
     openedAddress.current = startAt;
-    void start(startAt, undefined, startAt).finally(() => onJumpSettled?.(startAt));
+    async function openRequested() {
+      if (play?.view.correction?.guide) return;
+      let saved;
+      try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
+      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
+        try {
+          const previous = await loadPlay(saved.play, saved.entry, undefined, selection.current);
+          if (previous?.correction?.guide) return;
+        } catch (error) {
+          if (mounted.current) setRestoreIssue({ message: error.message, saved });
+          return;
+        }
+      }
+      if (mounted.current && requested.current === startAt) await start(startAt, undefined, startAt);
+    }
+    void openRequested().finally(() => onJumpSettled?.(startAt));
   }, [startAt, dataset, startSlots]);
 
   const rows = visible?.page?.rows ?? [];
