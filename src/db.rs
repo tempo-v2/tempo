@@ -313,7 +313,9 @@ impl Database {
         }
         // Later cache and Spar tables must also be absent before schema 100.
         db.execute_batch(
-            "DROP TABLE IF EXISTS stockfish_cache;
+            "DROP TABLE IF EXISTS main.tactic_correction_receipt;
+             DROP TABLE IF EXISTS main.tactic_correction;
+             DROP TABLE IF EXISTS stockfish_cache;
              DROP TABLE IF EXISTS spar_review_observations;
              DROP TABLE IF EXISTS spar_review_runs;
              DROP TABLE IF EXISTS spar_ply_evidence;
