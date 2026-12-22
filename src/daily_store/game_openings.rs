@@ -882,18 +882,8 @@ pub(crate) fn current(db: &Connection, day: &str, member: &Member, work: &Work) 
 
 /// A retained, prepared Game pass can continue across its own accepted
 /// effects. Higher-priority immediate work and a changed focus end that pass.
-pub(crate) fn continuation_current(
-    db: &Connection, plan: &Pass, work: &Work,
-) -> Result<bool> {
-    if !plan.members.iter().all(|member| member.game.as_ref() == Some(work)) {
-        return Ok(false);
-    }
-    Ok(!db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM queue_pending INDEXED BY queue_pending_order
-           WHERE available_after<=?1)",
-        [crate::queue_store::GAME_PUZZLE_MISS_PRIORITY],
-        |row| row.get::<_, bool>(0),
-    )?)
+pub(crate) fn continuation_current(plan: &Pass, work: &Work) -> bool {
+    plan.members.iter().all(|member| member.game.as_ref() == Some(work))
 }
 
 pub(crate) fn reserve(db: &Connection, lease: i64, member: &Member, work: &Work) -> Result<()> {

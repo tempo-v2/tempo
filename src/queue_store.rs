@@ -1244,6 +1244,38 @@ pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
     Ok(())
 }
 
+/// A missing prepared order may conceal ready pending work. Examine at most
+/// 65 indexed rows, treating any unexamined tail as requiring preparation.
+fn continuation_pending(
+    db: &Connection, day: &str, focus: Option<&str>, immediate_only: bool,
+) -> Result<bool> {
+    let threshold = if immediate_only { GAME_PUZZLE_MISS_PRIORITY } else {
+        db.query_row("SELECT selected FROM queue_state WHERE singleton=1", [], |row| row.get(0))?
+    };
+    let source = if focus.is_some() {
+        "queue_pending INDEXED BY queue_opening_focus_pending WHERE opening_focus=?3 AND kind='opening' AND available_after<=?1"
+    } else {
+        "queue_pending INDEXED BY queue_pending_order WHERE available_after<=?1"
+    };
+    let sql = format!(
+        "WITH page AS MATERIALIZED (
+            SELECT card_id,availability FROM {source}
+            ORDER BY available_after,accepted_at,card_id LIMIT 65
+         )
+         SELECT (SELECT count(*) FROM page)>64 OR EXISTS(
+            SELECT 1 FROM page q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+            WHERE p.active=1 AND p.availability_version=q.availability
+             AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
+             AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
+                  AND (h.until_day IS NULL OR h.until_day>?2)))"
+    );
+    if let Some(focus) = focus {
+        Ok(db.query_row(&sql, (threshold, day, focus), |row| row.get(0))?)
+    } else {
+        Ok(db.query_row(&sql, (threshold, day), |row| row.get(0))?)
+    }
+}
+
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
     let day = daily_store::day_at(now)?;
     let Some((plan, cursor)) = db
@@ -1273,7 +1305,8 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
         return Ok(None);
     }
     let head = if let Some(game) = &member.game {
-        if !daily_store::game_openings::continuation_current(db, &plan, game)? {
+        if !daily_store::game_openings::continuation_current(&plan, game)
+            || continuation_pending(db, &day, plan.focus.as_deref(), true)? {
             return Ok(None);
         }
         None
@@ -1300,11 +1333,8 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
             || head.as_ref().is_some_and(|entry|
                 entry.pending_after.is_some() || entry.ordinal == daily_store::order::GAME_ORDINAL)
             || head.is_none() && (
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM queue_pending INDEXED BY queue_pending_order
-                     WHERE available_after<=(SELECT selected FROM queue_state WHERE singleton=1))",
-                    [], |row| row.get::<_, bool>(0),
-                )? || opening_retry::possibly_ready(db)?
+                continuation_pending(db, &day, plan.focus.as_deref(), false)?
+                || opening_retry::possibly_ready(db)?
                 || match daily_store::order::retained_game_offer(db, &day)? {
                     Some(entry) => game_offer_current(db, &day, &entry)?,
                     None => false,
