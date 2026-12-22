@@ -6206,6 +6206,9 @@ mod tests {
         // membership has been withdrawn. Keep the active reply and canonical
         // payload intact while removing just the current route membership.
         db.execute("UPDATE openings SET canonical_route=route", [])?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (false, 1, 1));
         assert_eq!(db.execute(
             "DELETE FROM opening_catalog_line WHERE (repertoire,color,generation) IN
                 (SELECT repertoire,color,generation FROM opening_catalog_head)", [],
