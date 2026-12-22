@@ -29,9 +29,13 @@ prerequisite belongs to an earlier introduction in the pass. Newly appended
 plies must be at or after the selected line's authored start. It reads only
 the addressed slot's bounded prerequisite record (4 KiB), compares its current
 waiting count with the earlier unresolved targets, and compiles the suffix
-within the existing 250 ms grouping, capture byte and 64-target limits.
+within the existing shared 32-route-probe, 250 ms grouping, capture byte and
+64-target limits. Alternate witnesses and exact suffix extension draw from
+the same probe budget.
 Catalog reads current memberships through the full indexed publication key,
-so retained route history cannot increase exact read work.
+so retained route history cannot increase exact read work. Nonexact searches
+page reference addresses before checking current memberships and advance
+through archived references using the last examined key.
 The original prepared offer is kept if optional extension fails. Each
 ordinary introduction charges when issued. For a successor outside the
 current order head, Queue computes the mix effect from maintained ready lane
@@ -53,7 +57,13 @@ deferrals.
 An ordinary successor outside the current head fences the ordinary order,
 including an in-flight capture, for rebuilding. Game selections share the
 first Game lease's existing membership-trigger and retry-spacing fences,
-leaving independent valid ordinary work available. Earlier accepted assessments remain valid.
+leaving independent valid ordinary work available. Earlier accepted assessments remain valid. For an accepted parent's deferred
+unlock, Queue may apply at most twelve exact prerequisite records addressed
+by the preceding prepared members and the durable accepted-parent marker.
+The worker retains the other dependencies. A successor still awaiting that
+worker returns Preparing without accepting Advance. Study's visible client
+retries the immutable Advance with the existing bounded retry interval,
+pausing on hidden or covered views and stopping if the scope changes.
 No route discovery or compilation occurs during continuation.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
