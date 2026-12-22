@@ -34,6 +34,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
       const rejection = path === "/api/drill/filter" && await filterReply(body);
       if (rejection) return rejection;
       if (reply) return reply(path, body);
+      if (path === "/api/drill/stop") return Response.json({ stopped: true });
       return Response.json({ session_id: body.session_id, incarnation: "issued",
         color: "white", revision: revision++, status: "empty", fen: "", legal_moves: [] });
     },
@@ -82,7 +83,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
       ResizeObserver: class { observe() {} disconnect() {} },
     },
     reply: async (path, body) => {
-      if (path === "/api/drill/stop") return Response.json(null);
+      if (path === "/api/drill/stop") return Response.json({stopped:true});
       const session = { session_id: body.session_id, incarnation: "issued", color: "white", status: "playing" };
       if (path === "/api/drill/start") return Response.json({
         ...session, revision: 0, fen: before, revealed_uci: "e2e4", legal_moves: ["e2e4"],
@@ -257,5 +258,28 @@ test("mounted Drill recovers an expired filter command with the last confirmed s
     assert.notEqual(commands[3].body.session_id, commands[0].body.session_id);
     await click(button("Repertoires (1)"));
     assert.deepEqual([...document.querySelectorAll("input")].map(input => input.checked), [true, false]);
+  });
+});
+
+test("Drill keeps the session address until Stop is acknowledged", async () => {
+  let stops = 0;
+  await withDrill({
+    reply: async (path, body) => {
+      if (path === "/api/drill/stop") {
+        if (++stops === 1) return Response.json({error:"Stop unavailable"}, {status:503});
+        return Response.json({stopped:true});
+      }
+      return Response.json({session_id:body.session_id,incarnation:"issued",revision:0,
+        color:"white",status:"empty",fen:"",legal_moves:[]});
+    },
+  }, async ({calls,click,button}) => {
+    await click(button("White"));
+    await click(button("Stop"));
+    assert.ok(button("Retry stop"));
+    assert.equal(button("White"),undefined);
+    await click(button("Retry stop"));
+    assert.ok(button("White"));
+    const deliveries = calls.filter(call=>call.path === "/api/drill/stop");
+    assert.deepEqual(deliveries[0],deliveries[1]);
   });
 });

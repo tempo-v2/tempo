@@ -86,7 +86,12 @@ function drillPlayback(view, operation, body, issued) {
 function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
-  const startSelection = useRef([]);
+  const storageKey = JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  const startSelection = useRef(null);
+  if (startSelection.current === null) {
+    try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
+    catch { startSelection.current = []; }
+  }
   const [response, show] = useState(null);
   const view = response?.view;
   const [busy, setBusy] = useState(true);
@@ -95,12 +100,18 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const active = useRef(null);
   const latest = useRef(null);
   const mounted = useRef(true);
-  const storageKey = JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
   const [sessionId, setSessionId] = useState(() => {
     try { return sessionStorage.getItem(storageKey) || crypto.randomUUID().replaceAll("-", ""); }
     catch { return crypto.randomUUID().replaceAll("-", ""); }
   });
-  useEffect(() => { try { sessionStorage.setItem(storageKey, sessionId); } catch {} }, [storageKey, sessionId]);
+  const [stopFailure, setStopFailure] = useState(null);
+  const [stopping, setStopping] = useState(false);
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(storageKey, sessionId);
+      sessionStorage.setItem(storageKey + "/scope", JSON.stringify(startSelection.current));
+    } catch {}
+  }, [storageKey, sessionId]);
   const send = useCallback(async (operation, body) => {
     if (active.current) return;
     const issued = latest.current;
@@ -133,17 +144,58 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
   }, []);
-  const start = useCallback(() => {
+  const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
       : ids.length ? { repertoire_ids: ids } : {};
-    return send("start", { session_id: sessionId, color, ...scope });
-  }, [send, color, opening, sessionId]);
+    return { session_id: sessionId, color, ...scope };
+  }, [color, opening, sessionId]);
+  const start = useCallback(() => send("start", startBody()), [send, startBody]);
+  const finishStop = useCallback(async saved => {
+    setStopping(true);
+    setStopFailure(null);
+    try {
+      let address = saved;
+      if (!address) {
+        const current = await api("drill/start", startBody(), AbortSignal.timeout(2000), { requireJson: true });
+        address = cursor(current);
+      }
+      try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(address)); } catch {}
+      let receipt;
+      try {
+        receipt = await api("drill/stop", address, AbortSignal.timeout(2000), { requireJson: true });
+      } catch (error) {
+        if (error.code === "drill_revision_conflict") {
+          const current = await api("drill/start", startBody(), AbortSignal.timeout(2000), { requireJson: true });
+          if (current.incarnation === address.incarnation) {
+            address = cursor(current);
+            try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(address)); } catch {}
+            receipt = await api("drill/stop", address, AbortSignal.timeout(2000), { requireJson: true });
+          } else receipt = { stopped: true };
+        } else if (error.code === "drill_session_expired") receipt = { stopped: true };
+        else throw error;
+      }
+      if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
+      try {
+        sessionStorage.removeItem(storageKey);
+        sessionStorage.removeItem(storageKey + "/scope");
+        sessionStorage.removeItem(storageKey + "/stop");
+      } catch {}
+      if (mounted.current) stop();
+    } catch (error) {
+      if (mounted.current) setStopFailure(error.message);
+    } finally {
+      if (mounted.current) { setStopping(false); setBusy(false); }
+    }
+  }, [startBody, storageKey, stop]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
     show(null);
-    start();
+    let pendingStop;
+    try { pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+    if (pendingStop) void finishStop(pendingStop);
+    else start();
     return () => {
       mounted.current = false;
     };
@@ -157,14 +209,14 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     fen: view.fen, playback: response.playback, restore: view.status === "wrong", instant: true,
     lastMove: view.last_move && [view.last_move.slice(0, 2), view.last_move.slice(2, 4)],
   }, { pauseMs: playbackDelayMs ?? openingPause.min, overlay: overlayOpen, blocked: busy || !!failure });
-  const locked = busy || !!failure || motion.held || motion.moving || motion.previewed || !playing;
+  const locked = busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || motion.previewed || !playing;
   const outcome = view?.status === "wrong" || view?.revealed_uci ? "wrong"
     : view?.status === "complete" ? "correct" : null;
   const cue = useLearningFeedback(outcome ? `${view.session_id}/${view.incarnation}/${view.revision}` : null,
     outcome, busy || !!failure || motion.held || motion.moving || motion.previewed);
   useEffect(() => {
     if (opening?.line && view?.status === "complete") return;
-    if (!["complete", "preparing"].includes(view?.status) || busy || failure || motion.held || motion.moving || cue.waiting) return;
+    if (!["complete", "preparing"].includes(view?.status) || busy || stopping || stopFailure || failure || motion.held || motion.moving || cue.waiting) return;
     const preparing = view.status === "preparing";
     let timer;
     function schedule() {
@@ -177,7 +229,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line, cue.waiting]);
+  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line, cue.waiting, stopping, stopFailure]);
   function playMove(uci) {
     if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
@@ -202,7 +254,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
     {opening && <p>Recall introduced moves without changing your review schedule.</p>}
-    {!opening && <button aria-expanded={filterOpen} disabled={busy || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
+    {!opening && <button aria-expanded={filterOpen} disabled={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}
     {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
@@ -218,18 +270,16 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
         playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
       {playing && !view.revealed_uci && <button disabled={locked} onClick={() => command("reveal")}>Show move</button>}
-      {view && view.status !== "preparing" && <button disabled={busy || !!failure || motion.held || motion.moving || Boolean(view.revealed_uci) || cue.waiting}
+      {view && view.status !== "preparing" && <button disabled={busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || Boolean(view.revealed_uci) || cue.waiting}
         onClick={() => command("restart")}>
         {view.status === "complete" ? opening?.line ? "Practice again" : "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
       </button>}
-      <button onClick={() => {
-        try { sessionStorage.removeItem(storageKey); } catch {}
-        const finalView = active.current ?? Promise.resolve(latest.current);
-        void finalView.catch(() => latest.current).then(view => {
-          if (view?.session_id === sessionId) return api("drill/stop", cursor(view), AbortSignal.timeout(2000));
-        }).catch(() => {});
-        stop();
-      }}>{opening ? "Back to study options" : "Stop"}</button>
+      {stopFailure && <p role="alert">{stopFailure}</p>}
+      <button disabled={busy || stopping} onClick={() => {
+        let address;
+        try { address = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+        void finishStop(address ?? (latest.current ? cursor(latest.current) : null));
+      }}>{stopping ? "Stopping…" : stopFailure ? "Retry stop" : opening ? "Back to study options" : "Stop"}</button>
     </div>
   </ExerciseLayout>;
 }

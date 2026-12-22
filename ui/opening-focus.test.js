@@ -296,7 +296,7 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/tactics/packs": return Response.json({ dataset, revision: null, themes: [] });
           case "/api/drill/restart":
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
-          case "/api/drill/stop": return Response.json(null);
+          case "/api/drill/stop": return Response.json({stopped:true});
           default:
             if (url.pathname.startsWith("/api/study/add-new/") && ["poll", "worker", "missing"].includes(scenario.recoverAddition)) {
               const addressDataset = url.searchParams.get("dataset");
