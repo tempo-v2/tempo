@@ -935,17 +935,19 @@ mod tests {
             .map(String::as_str)
             .inspect(|_| addressed.set(addressed.get() + 1));
         let mut remaining = 0;
+        let mut group_probes = MAX_GROUP_ROUTE_PROBES;
         let quantum = super::super::Quantum::default();
         let alternates = crate::daily_plan::complete_inline(alternate_routes(
             &db,
             cards,
             &witnesses,
             &mut remaining,
-            &mut MAX_GROUP_ROUTE_PROBES.clone(),
+            &mut group_probes,
             Instant::now() + Duration::from_secs(3),
             &quantum,
         ))?;
         assert!(alternates.is_empty());
+        assert_eq!(group_probes, MAX_GROUP_ROUTE_PROBES - 1);
         assert_eq!(
             addressed.get(),
             1,
@@ -1229,6 +1231,7 @@ mod tests {
         }, None)?;
         let now = chrono::Utc::now().timestamp();
         let day = daily_store::day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=21", [])?;
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
         let child_slot = |db: &Connection| -> Result<(String, i64, i64)> {
@@ -1270,6 +1273,14 @@ mod tests {
         let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         assert_eq!(child_slot(&db)?, (child.clone(), ordinal, 0));
+        // Represent the accepted parent's deferred tail using the actual
+        // staged-generation dependency and accepted-parent worker marker.
+        let generation = daily_store::day(&db, &day)?.context("day")?.opening_head;
+        assert!(generation > 0);
+        db.execute("UPDATE daily_new SET waiting=1 WHERE day=?1 AND generation=?2 AND card_id=?3", (&day,generation,&child))?;
+        db.execute("INSERT INTO daily_new_parent VALUES(?1,?2,?3)", (generation,&pass.members[0].card,&child))?;
+        db.execute("INSERT INTO daily_new_unlock VALUES(?1,?2)", (generation,&pass.members[0].card))?;
+
         // A pending confirmation which is still waiting cannot preempt the
         // already prepared introduction, even when it invalidates the order.
         db.execute(
@@ -1291,6 +1302,10 @@ mod tests {
         assert_eq!(next["view"]["opening"]["run"], view["opening"]["run"]);
         assert_eq!(next["view"]["opening"]["role"], "teach");
         assert_eq!(db.query_row("SELECT card_id FROM queue_issued WHERE kind='opening'", [], |row| row.get::<_, String>(0))?, child);
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM daily_new_parent WHERE (generation,parent,child)=(?1,?2,?3))",
+            (generation,&pass.members[0].card,&child), |row| row.get::<_,bool>(0))?);
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |row| row.get::<_,i64>(0))?, 2);
+
         Ok(())
     }
 }

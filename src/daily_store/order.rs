@@ -2790,7 +2790,17 @@ mod tests {
         db.execute("INSERT INTO learning VALUES(?1,3,2,?2,?2)", (&card, now - 86_400))?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
-        db.execute("UPDATE openings SET canonical_route=NULL WHERE id<>?1", [&last])?;
+        // Retired references remain in the reply-to-line address index.
+        // The first page must consume only those references and yield its
+        // examined-key cursor even though there are no current routes.
+        db.execute("DELETE FROM opening_catalog_line WHERE line<>?1", [&last])?;
+        let mut remaining = super::super::CAPTURE_BYTES;
+        let page = crate::opening_catalog::daily_reads::study_routes(
+            &db, &card, &book, "white", None, "", 32, &mut remaining,
+        )?;
+        assert_eq!(page.examined, 32);
+        assert!(page.routes.is_empty());
+        assert!(page.next.is_some());
         queue_store::invalidate_saved_order(&db)?;
         prepare_test(&mut db, now)?;
         let entry = head(&db, &key)?.context("later authored witness must remain reachable")?;
