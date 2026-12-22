@@ -701,7 +701,7 @@ pub(crate) fn defer_opening_head(
     db: &Connection, card: &str, now: i64,
 ) -> Result<DeferredHead> {
     let day = daily_store::day_at(now)?;
-    let Some(entry) = valid_order_head(db, &day)?
+    let Some(entry) = daily_store::order::head(db, &day)?
         .filter(|entry| entry.kind == "opening" && entry.card == card)
     else {
         return Ok(DeferredHead::Missing);
@@ -719,6 +719,18 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
 pub(crate) fn select_without_group(db: &Connection, now: i64, card: &str) -> Result<Option<Selected>> {
     select_order(db, now, Some(card))
 }
+
+/// The addressed optional offer vanished while retrying its singleton.
+/// The application can release that restriction and select the next head
+/// within the same transaction.
+#[derive(Debug)]
+pub(crate) struct DiscardedOptionalOffer;
+impl std::fmt::Display for DiscardedOptionalOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Discarded unavailable optional opening offer")
+    }
+}
+impl std::error::Error for DiscardedOptionalOffer {}
 
 fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Option<Selected>> {
     if let Some(mut lease) = resumable_selection(db, now)? {
@@ -750,11 +762,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
         anyhow::ensure!(prepared(db)?, Preparing);
         let key = daily_store::day_at(now)?;
         loop {
-            let head = if singleton.is_some() {
-                valid_order_head(db, &key)?
-            } else {
-                daily_store::order::head(db, &key)?
-            };
+            let head = daily_store::order::head(db, &key)?;
             let Some(entry) = head else {
                 return Ok(None);
             };
@@ -768,6 +776,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                     Ok(content) => content,
                     Err(error) if error.is::<Preparing>() && game => {
                         daily_store::order::discard_game_entry(db, &entry)?;
+                        if singleton.is_some() { return Err(DiscardedOptionalOffer.into()) }
                         continue;
                     }
                     Err(error) if error.is::<Preparing>() => {
@@ -814,6 +823,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 let Some(payload) = payload else {
                     if game {
                         daily_store::order::discard_game_entry(db, &entry)?;
+                        if singleton.is_some() { return Err(DiscardedOptionalOffer.into()) }
                         continue;
                     }
                     rejected_head = Some(entry);
@@ -850,6 +860,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 let Some(mut selected) = selected else {
                     if game {
                         daily_store::order::discard_game_entry(db, &entry)?;
+                        if singleton.is_some() { return Err(DiscardedOptionalOffer.into()) }
                         continue;
                     }
                     rejected_head = Some(entry);
@@ -870,6 +881,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
             }
             if game {
                 daily_store::order::discard_game_entry(db, &entry)?;
+                if singleton.is_some() { return Err(DiscardedOptionalOffer.into()) }
                 continue;
             }
             if !is_immediate_priority(entry.pending_after) {
@@ -884,6 +896,10 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
         Ok(selected) => {
             db.execute_batch("RELEASE queue_select")?;
             Ok(selected)
+        }
+        Err(error) if error.is::<DiscardedOptionalOffer>() => {
+            db.execute_batch("RELEASE queue_select")?;
+            Err(error)
         }
         Err(error) => {
             db.execute_batch("ROLLBACK TO queue_select; RELEASE queue_select")?;

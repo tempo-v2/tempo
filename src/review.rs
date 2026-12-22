@@ -441,6 +441,11 @@ fn next_with_source(
             (None, None) => queue_store::select(&tx, now),
         };
         let selected = match selection {
+            Err(error) if error.is::<queue_store::DiscardedOptionalOffer>() => {
+                tx.execute_batch("RELEASE hydrate_selection")?;
+                singleton = None;
+                continue;
+            }
             Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
                 tx.execute_batch("RELEASE hydrate_selection")?;
                 tx.commit()?;
