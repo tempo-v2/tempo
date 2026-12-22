@@ -429,6 +429,11 @@ fn ready_work(db: &Connection, day: &Day) -> Result<ReadyWork> {
 /// outside the current prepared order. Read only maintained lane counters.
 pub(crate) fn continuation_balance(db: &Connection, key: &str, introduction: bool) -> Result<Option<i64>> {
     let Some(day) = day(db, key)? else { return Ok(None) };
+    // The general planner may inspect retained unseen commitments when the
+    // opening projection is stale. Mix accounting needs only current counts.
+    if !day.openings_ready(&clock(db)?) {
+        return Ok(None);
+    }
     let work = ready_work(db, &day)?;
     if day.due_head.is_none() || work.openings_pending || work.tactics_pending {
         return Ok(None);
