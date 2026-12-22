@@ -183,10 +183,16 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::prepared_pass_connects_due_and_new_before_the_intervening_tactic
     check_boundary review::prepared_opening_tests::transposed_saved_continuation_keeps_the_ordinary_queue_order
     check_boundary review::prepared_opening_tests::prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads
+    check_boundary review::prepared_opening_tests::retained_source_validation_does_constant_work_across_historical_membership
     check_boundary review::prepared_opening_tests::compatible_queue_refill_keeps_issued_pass_successor
     check_boundary review::prepared_opening_tests::schema_88_opening_pass_migrates_with_its_active_run_and_receipt
     check_boundary review::prepared_opening_tests::malformed_prepared_opening_recovers_without_charging_unissued_work
     check_boundary review::prepared_opening_tests::malformed_prepared_game_offer_yields_to_the_ordinary_tactic
+    check_boundary review::prepared_opening_tests::unusable_grouped_game_singleton_yields_to_the_ordinary_tactic
+    check_boundary review::prepared_opening_tests::discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery
+    check_boundary review::prepared_opening_tests::retired_game_offer_does_not_end_independent_retained_review_pass
+    check_boundary review::prepared_opening_tests::stale_game_reply_does_not_end_independent_retained_review_pass
+    check_boundary review::prepared_opening_tests::retained_pending_successor_waits_for_current_order_then_issues_exact_member
     check_boundary review::prepared_opening_tests::malformed_queue_only_opening_lease_returns_to_pending
     check_boundary review::prepared_opening_tests::malformed_retained_queue_pass_preserves_the_active_study_receipt
     check_boundary review::prepared_opening_tests::stale_queue_only_opening_lease_recovers_the_exact_work
@@ -380,6 +386,15 @@ case "${1:-develop}" in
     check_boundary review::tests::opening_acceptance_ignores_legacy_summary_bucket_and_replays_receipt
     check_boundary review::tests::next_consumes_the_published_target_without_reading_mix_inputs
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
+    check_boundary daily_store::opening_pass::tests::ordinary_spanish_chain_survives_restart_and_charges_each_issued_target
+    check_boundary daily_store::opening_pass::tests::ordinary_spanish_mixes_reviews_and_allocated_introductions
+    check_boundary daily_store::opening_pass::tests::retained_review_advances_with_paused_stale_intake_and_no_unrelated_catalog_read
+    check_boundary daily_store::opening_pass::tests::dependent_introduction_mix_uses_only_current_ready_lanes
+    check_boundary daily_store::opening_pass::tests::published_independent_route_retry_preempts_prepared_introduction
+    check_boundary daily_store::opening_pass::tests::held_possible_retry_does_not_accept_changed_for_valid_retained_advance
+    check_boundary daily_store::opening_pass::tests::obsolete_spacing_checkpoint_does_not_delay_retained_advance
+    check_boundary daily_store::opening_pass::tests::unwitnessed_pending_opening_does_not_accept_changed_for_retained_advance
+    check_boundary daily_store::game_openings::tests::game_opening_pass_prepares_reviews_and_introductions_before_study
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
     check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim
     check_boundary tactic_audit::tests::retained_repair_verifies_without_writing_and_rejects_a_mismatched_receipt

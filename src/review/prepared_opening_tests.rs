@@ -187,7 +187,35 @@ fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<
         ],
         "the background order must group the independently authored occurrences",
     );
-    let first = fixture.next()?;
+    // Observe executed statements, including cached statements, during real Next.
+    // The callback lives only for the synchronous call and is removed before
+    // propagating its result.
+    use rusqlite::ffi;
+    use std::ffi::{CStr, c_void};
+    unsafe extern "C" fn observe(
+        _: u32, context: *mut c_void, _: *mut c_void, sql: *mut c_void,
+    ) -> i32 {
+        let sql = unsafe { CStr::from_ptr(sql.cast()) }.to_string_lossy();
+        if sql.contains("study_label") {
+            let counts = unsafe { &mut *context.cast::<(usize, usize)>() };
+            counts.0 += 1;
+            if !sql.contains("answer_version") || !sql.contains("fen") {
+                counts.1 += 1;
+            }
+        }
+        0
+    }
+    let mut counts = (0usize, 0usize);
+    unsafe {
+        ffi::sqlite3_trace_v2(fixture.db.handle(), ffi::SQLITE_TRACE_STMT as u32,
+            Some(observe), (&mut counts as *mut (usize, usize)).cast());
+    }
+    let issued = fixture.next();
+    unsafe {
+        ffi::sqlite3_trace_v2(fixture.db.handle(), 0, None, std::ptr::null_mut());
+    }
+    let first = issued?;
+    assert_eq!(counts, (2, 0), "each scheduled target uses its required lookup for the label");
     let run = first["opening"]["run"].clone();
     assert_eq!(fixture.charged()?, 0);
     let c3 = fixture.reach_c3(first)?;
@@ -295,10 +323,12 @@ fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> R
                 Authorization::Deny
             }
             AuthAction::Read {
-                table_name: "openings" | "opening_catalog_line" | "opening_catalog_head"
+                table_name: "opening_catalog_line" | "opening_catalog_head"
                     | "opening_catalog_reply",
                 ..
             } if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "openings", column_name }
+                if context.accessor.is_none() && !matches!(column_name, "id" | "canonical_route") => Authorization::Deny,
             AuthAction::Read { table_name: "cards", column_name: "answers" }
                 if context.accessor.is_none() => Authorization::Deny,
             AuthAction::Read { table_name: "learning", column_name } if column_name != "card_id" => {
@@ -323,6 +353,83 @@ fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> R
     let issued = issued?;
     assert_eq!(issued["opening"]["role"], "recall");
     assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn retained_source_validation_does_constant_work_across_historical_membership() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+    let mut fixture = Italian::new(false, false)?;
+    let issued = fixture.next()?;
+    let (repertoire, color, generation, line, version): (String, String, i64, String, String) =
+        fixture.db.query_row(
+            "SELECT h.repertoire,h.color,h.generation,json_extract(r.exercise,'$.source[0]'),
+                json_extract(r.exercise,'$.source[1]')
+             FROM opening_session_run r CROSS JOIN opening_catalog_head h
+             WHERE r.id=?1 AND (h.repertoire,h.color)=
+                (json_extract(r.exercise,'$.repertoire'),json_extract(r.exercise,'$.color'))",
+            [issued["opening"]["run"].as_i64().context("run")?],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        )?;
+    let measure = |fixture: &mut Italian| -> Result<usize> {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let count = steps.clone();
+        fixture.db.progress_handler(1, Some(move || { count.fetch_add(1, Relaxed); false }));
+        let read = fixture.next();
+        fixture.db.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(read?["opening"]["run"], issued["opening"]["run"]);
+        Ok(steps.load(Relaxed))
+    };
+    let exact = |db: &Connection| -> Result<usize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let measured = count.clone();
+        db.progress_handler(1, Some(move || { measured.fetch_add(1, Relaxed); false }));
+        let result = crate::opening_catalog::daily_reads::exact_route(
+            db, &repertoire, &color, &line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES);
+        db.progress_handler(0, None::<fn() -> bool>);
+        let raw = result?.context("exact current membership")?.route.context("route payload")?;
+        assert_eq!(chess::id(&[&raw]), version);
+        Ok(count.load(Relaxed))
+    };
+    let first = measure(&mut fixture)?;
+    let exact_first = exact(&fixture.db)?;
+    fixture.db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1000) UNION ALL SELECT i+1 FROM n WHERE i<2999)
+         INSERT INTO opening_catalog_line
+         SELECT m.repertoire,m.color,m.generation+n.i,m.line,m.drill_root,m.drill_path
+         FROM opening_catalog_line m CROSS JOIN n
+         WHERE (m.repertoire,m.color,m.generation,m.line)=(?1,?2,?3,?4)",
+        (&repertoire,&color,generation,&line),
+    )?;
+    let new_generation = generation + 3000;
+    fixture.db.execute(
+        "INSERT INTO opening_catalog_line
+         SELECT repertoire,color,?4,line,drill_root,drill_path FROM opening_catalog_line
+         WHERE (repertoire,color,generation)=(?1,?2,?3)",
+        (&repertoire,&color,generation,new_generation),
+    )?;
+    fixture.db.execute(
+        "INSERT INTO opening_catalog_reply
+         SELECT repertoire,color,?4,card,position,quarantined,epoch,context,title
+         FROM opening_catalog_reply WHERE (repertoire,color,generation)=(?1,?2,?3)",
+        (&repertoire,&color,generation,new_generation),
+    )?;
+    fixture.db.execute(
+        "UPDATE opening_catalog_head SET generation=?4 WHERE (repertoire,color,generation)=(?1,?2,?3)",
+        (&repertoire,&color,generation,new_generation),
+    )?;
+    let after = measure(&mut fixture)?;
+    let exact_after = exact(&fixture.db)?;
+    assert!(after <= first + 32, "retained Study work grew from {first} to {after}");
+    assert!(exact_after <= exact_first + 32, "exact route work grew from {exact_first} to {exact_after}");
+    let count = Arc::new(AtomicUsize::new(0));
+    let measured = count.clone();
+    fixture.db.progress_handler(1, Some(move || { measured.fetch_add(1, Relaxed); false }));
+    let old: String = fixture.db.query_row(
+        "SELECT route FROM active_opening_routes WHERE id=?1", [&line], |row| row.get(0))?;
+    fixture.db.progress_handler(0, None::<fn() -> bool>);
+    assert_eq!(chess::id(&[&old]), version);
+    assert!(count.load(Relaxed) > exact_after + 1000, "historical growth probe must detect the original lookup");
     Ok(())
 }
 
@@ -485,7 +592,166 @@ fn malformed_prepared_opening_recovers_without_charging_unissued_work() -> Resul
 }
 
 #[test]
+fn retained_pending_successor_waits_for_current_order_then_issues_exact_member() -> Result<()> {
+    let mut fixture = Italian::new(false, true)?;
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    // Restore the retained representation of an interrupted, spaced pending
+    // successor. Its target content and schedule identity remain unchanged.
+    fixture.db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+         SELECT card_id,kind,availability_version,0,?2 FROM prepared_queue WHERE card_id=?1",
+        (&fixture.b4,fixture.now),
+    )?;
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET plan=json_set(plan,'$.members[1].pending_after',0,
+             '$.members[1].pending_accepted_at',?1) WHERE singleton=1",
+        [fixture.now],
+    )?;
+    let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    let accepted = fixture.play(&d4, "recall", "d2d4")?;
+    let action = json!({"kind":"advance"});
+    assert!(matches!(fixture.command(&accepted["view"], action.clone()),
+        Err(error) if error.is::<Preparing>()));
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    let b4 = fixture.command(&accepted["view"], action)?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["role"], "scheduled");
+    assert_eq!(fixture.db.query_row("SELECT card_id FROM queue_issued WHERE kind='opening'",
+        [], |r| r.get::<_,String>(0))?, fixture.b4);
+    Ok(())
+}
+
+#[test]
+fn retired_game_offer_does_not_end_independent_retained_review_pass() -> Result<()> {
+    obsolete_game_offer(false)
+}
+
+#[test]
+fn stale_game_reply_does_not_end_independent_retained_review_pass() -> Result<()> {
+    obsolete_game_offer(true)
+}
+
+fn obsolete_game_offer(stale_reply: bool) -> Result<()> {
+    use crate::{catalog, daily_store::{game_openings, order}, opening_catalog};
+    let mut fixture = Italian::new(false, true)?;
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    let (line, repertoire, raw): (String, String, String) = fixture.db.query_row(
+        "SELECT o.id,o.repertoire_id,o.route FROM opening_reply_line r
+         JOIN active_opening_routes o ON o.id=r.line WHERE r.card=?1",
+        [&fixture.ng5], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    let mut alternative: chess::Route = serde_json::from_str(&raw)?;
+    alternative.moves.extend(["d7d5".into(), "e4d5".into()]);
+    catalog::save_opening(&fixture.db, &catalog::OpeningInput {
+        name: "Independent continuing Two Knights".into(), color: "white".into(),
+        route: alternative, start_at: 0,
+    }, Some(&repertoire))?;
+    let route: chess::Route = serde_json::from_str(&raw)?;
+    let epoch = opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game epoch")?;
+    game_openings::accept(&fixture.db, &fixture.ng5, epoch, &opening_catalog::MissRoute {
+        line: line.clone(), root: chess::position_id(&chess::board_at(&route, 0)?), moves: route.moves,
+    })?;
+    while !queue_store::seed_batch(&mut fixture.db)? {}
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    let game = order::head(&fixture.db, &fixture.day)?.context("published game priority")?;
+    assert_eq!(game.ordinal, order::GAME_ORDINAL);
+    let pass: daily_store::opening_pass::Pass = serde_json::from_str(game.opening_pass.as_deref().context("game pass")?)?;
+    assert_eq!(pass.line, line);
+    let member = &pass.members[0];
+    if stale_reply {
+        let (prepared, _) = order::opening_content(&fixture.db, &game, false)?;
+        let mut payload = daily_store::opening_pass::Payload::decode(
+            game.opening_pass.as_deref().context("Game plan")?, &prepared,
+        ).context("Game prepared content")?;
+        let reply = payload.prepared.steps.iter_mut().find(|step| step.ply == member.ply)
+            .and_then(|step| step.reply.as_mut()).context("Game reply")?;
+        reply.version.push_str("-obsolete");
+        let (plan, prepared) = payload.encode()?;
+        fixture.db.execute(
+            "UPDATE study_order_entry SET opening_pass=?3,opening_prepared=?4 WHERE (generation,ordinal)=(?1,?2)",
+            (game.generation,game.ordinal,plan,prepared),
+        )?;
+    } else {
+        opening_catalog::archive_line(&fixture.db, &line)?;
+    }
+    assert!(game_openings::current(&fixture.db, &fixture.day, member, member.game.as_ref().context("game work")?)?,
+        "the shared first reply remains currently eligible");
+    let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    let accepted = fixture.play(&d4, "recall", "d2d4")?;
+    let b4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["role"], "scheduled");
+    assert_eq!(b4["opening"]["phase"], "prompt");
+    Ok(())
+}
+
+#[test]
+fn discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery() -> Result<()> {
+    use crate::{daily_store::{game_openings, order}, opening_catalog};
+    let mut fixture = Italian::new(false, false)?;
+    let ordinary = order::head(&fixture.db, &fixture.day)?.context("ordinary group")?;
+    assert_eq!(ordinary.card, fixture.c3);
+    let (line, route): (String, String) = fixture.db.query_row(
+        "SELECT o.id,o.route FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line
+         WHERE r.card=?1",
+        [&fixture.ng5], |row| Ok((row.get(0)?,row.get(1)?)),
+    )?;
+    let route: chess::Route = serde_json::from_str(&route)?;
+    let epoch = opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game reply epoch")?;
+    let (goal, _) = game_openings::accept(&fixture.db, &fixture.ng5, epoch, &opening_catalog::MissRoute {
+        line, root: chess::position_id(&chess::board_at(&route,0)?), moves: route.moves,
+    })?;
+    game_openings::prepare_test(&mut fixture.db, fixture.now)?;
+    let game = order::head(&fixture.db, &fixture.day)?.context("published Game offer")?;
+    assert_eq!(game.ordinal, order::GAME_ORDINAL);
+    fixture.db.execute(
+        "UPDATE study_order_entry SET opening_prepared='{}' WHERE (generation,ordinal)=(?1,?2)",
+        (game.generation,game.ordinal),
+    )?;
+    let (prepared, _) = order::opening_content(&fixture.db, &ordinary, false)?;
+    let mut payload = daily_store::opening_pass::Payload::decode(
+        ordinary.opening_pass.as_deref().context("ordinary plan")?, &prepared,
+    ).context("ordinary prepared group")?;
+    assert_eq!(payload.pass.members.len(), 2);
+    let suffix = payload.pass.members[1].ply;
+    let reply = payload.prepared.steps.iter_mut().find(|step| step.ply == suffix)
+        .and_then(|step| step.reply.as_mut()).context("suffix reply")?;
+    reply.epoch += 1;
+    let (plan, prepared) = payload.encode()?;
+    fixture.db.execute(
+        "UPDATE study_order_entry SET opening_pass=?3,opening_prepared=?4 WHERE (generation,ordinal)=(?1,?2)",
+        (ordinary.generation,ordinary.ordinal,plan,prepared),
+    )?;
+    let active = fixture.next()?;
+    assert_eq!(active["opening"]["prompts"], 4);
+    assert!(!fixture.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study_order_entry WHERE (generation,ordinal)=(?1,?2))",
+        (game.generation,game.ordinal), |row| row.get::<_,bool>(0),
+    )?);
+    assert_eq!(fixture.db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_,String>(0))?, fixture.c3);
+    assert!(fixture.db.query_row("SELECT EXISTS(SELECT 1 FROM opening_game_goals WHERE id=?1)",
+        [goal], |r| r.get::<_,bool>(0))?);
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
 fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
+    rejected_game_offer(false)
+}
+
+#[test]
+fn unusable_grouped_game_singleton_yields_to_the_ordinary_tactic() -> Result<()> {
+    rejected_game_offer(true)
+}
+
+fn rejected_game_offer(grouped: bool) -> Result<()> {
     use crate::{
         daily_store::{game_openings, order},
         opening_catalog,
@@ -502,10 +768,11 @@ fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
     let ordinary = order::head(&fixture.db, &fixture.day)?.context("ordinary tactic head")?;
     assert_eq!(ordinary.card, "tactic");
 
+    let target = if grouped { &fixture.b4 } else { &fixture.ng5 };
     let (line, route): (String, String) = fixture.db.query_row(
         "SELECT o.id,o.route FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line
          WHERE r.card=?1",
-        [&fixture.ng5],
+        [target],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let route: chess::Route = serde_json::from_str(&route)?;
@@ -515,8 +782,8 @@ fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
         moves: route.moves,
     };
     let epoch =
-        opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game reply epoch")?;
-    let (goal, created) = game_openings::accept(&fixture.db, &fixture.ng5, epoch, &goal)?;
+        opening_catalog::reply_epoch(&fixture.db, target)?.context("game reply epoch")?;
+    let (goal, created) = game_openings::accept(&fixture.db, target, epoch, &goal)?;
     assert!(created);
     game_openings::prepare_test(&mut fixture.db, fixture.now)?;
     let game = order::head(&fixture.db, &fixture.day)?.context("Game opening head")?;
@@ -524,10 +791,27 @@ fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
         (game.generation, game.ordinal),
         (ordinary.generation, order::GAME_ORDINAL)
     );
-    fixture.db.execute(
-        "UPDATE study_order_entry SET opening_prepared='{}' WHERE (generation,ordinal)=(?1,?2)",
-        (game.generation, game.ordinal),
-    )?;
+    if grouped {
+        let (prepared, _) = order::opening_content(&fixture.db, &game, false)?;
+        let mut payload = daily_store::opening_pass::Payload::decode(
+            game.opening_pass.as_deref().context("game plan")?, &prepared,
+        ).context("verified game payload")?;
+        assert!(payload.pass.members.len() > 1);
+        let first = payload.pass.members[0].ply;
+        let reply = payload.prepared.steps.iter_mut().find(|step| step.ply == first)
+            .and_then(|step| step.reply.as_mut()).context("first target reply")?;
+        reply.epoch += 1;
+        let (plan, prepared) = payload.encode()?;
+        fixture.db.execute(
+            "UPDATE study_order_entry SET opening_pass=?3,opening_prepared=?4 WHERE (generation,ordinal)=(?1,?2)",
+            (game.generation, game.ordinal, plan, prepared),
+        )?;
+    } else {
+        fixture.db.execute(
+            "UPDATE study_order_entry SET opening_prepared='{}' WHERE (generation,ordinal)=(?1,?2)",
+            (game.generation, game.ordinal),
+        )?;
+    }
 
     let tactic = fixture.next()?;
     assert_eq!(tactic["kind"], "tactic");

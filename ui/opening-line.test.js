@@ -115,6 +115,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
                };
                export const saveOpeningAction = entry => globalThis.openingJournal.save(entry);
                export const resolveOpeningAction = intent => globalThis.openingJournal.resolve(intent);
+               export const hasPendingOpeningAction = async intent => {
+                 const pending = globalThis.openingJournal.pending?.intent;
+                 return !!pending && JSON.stringify(pending) === JSON.stringify(intent);
+               };
                export const hasPendingOpeningLeave = async () => !!globalThis.openingJournal.pending;
                export const acknowledgeOpeningLeave = intent => globalThis.openingJournal.handoff(intent);
                export const hasOpeningLeave = async () => !!globalThis.openingJournal.leave;
@@ -218,12 +222,12 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave, interrupted, retained, edited } of [
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance } of [
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true }, { edited: true },
+      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
     ]) {
       let baseline;
-      for (const title of earlyLeave || edited ? titles.slice(0, 1) : titles) {
+      for (const title of earlyLeave || edited || preparingAdvance ? titles.slice(0, 1) : titles) {
         desktop = title(6) !== undefined;
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -242,12 +246,16 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
-        const probeMenu = !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
+        const probeMenu = !preparingAdvance && !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
         const nextReply = probeMenu ? Promise.withResolvers() : null;
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
+        let waitingAdvance;
+        let preparingReplies = 0;
+        const focusAdvanceReply = preparingAdvance === "focus-change" ? Promise.withResolvers() : null;
+        let openingFocus = null;
         let lostOpeningReceipt;
         let retryOpeningReply;
         let firstCurrent = true;
@@ -289,6 +297,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 firstCurrent = false;
               }
               return Response.json(current);
+            case "/api/study/opening-focus": return Response.json({ focus: openingFocus });
+            case "/api/study/opening-focus/availability": return Response.json({ request: openingFocus?.request, unseen: true });
             case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
             case "/api/study/counts":
               return Response.json({ dataset, day, reviews: 1, new: 1, captured: 0, games: 0, immediate: 0, preparing: false });
@@ -331,6 +341,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const [expected, view, effect] = steps[trace.commands.length];
               const action = expected.kind === "play" ? { ...expected, repertoire_retry: true } : expected;
               assert.deepEqual(intent, { dataset, run, revision: current.opening.revision, action });
+              if (preparingAdvance && action.kind === "advance" &&
+                  preparingReplies < (preparingAdvance === "reload" ? 2 : 1)) {
+                if (waitingAdvance) assert.deepEqual(intent, waitingAdvance, "reload replays the pending Advance");
+                else waitingAdvance = intent;
+                preparingReplies += 1;
+                if (focusAdvanceReply) await focusAdvanceReply.promise;
+                return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
+              }
+              if (waitingAdvance?.revision === intent.revision) {
+                assert.deepEqual(intent, waitingAdvance, "the same immutable Advance is retried");
+              }
               trace.commands.push(intent);
               if (effect) trace.effects.push(effect);
               current = view;
@@ -364,8 +385,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
         const root = createRoot(document.querySelector("main"));
         try {
           const sounds = { play() {}, cancel() {} };
+          let mountKey = 0;
           const render = (overlayOpen = false) => root.render(createElement(Notifications, null,
-            createElement(Study, { sounds, overlayOpen, openingEdited: edited ? { dataset } : undefined, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
+            createElement(Study, { key: mountKey, sounds, overlayOpen, openingEdited: edited ? { dataset } : undefined, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
             createElement(ToastOutlet, { surface: "page" })));
           await act(async () => render());
           if (edited) {
@@ -503,6 +525,34 @@ test("mounted Study delivers the same opening commands and effects for every tit
             }
             await move("c2c3");
           }
+          if (focusAdvanceReply) {
+            await until(() => preparingReplies === 1, "Advance is in flight under the original Focus basis");
+            openingFocus = { dataset, request: "replacement-focus", day,
+              scope: { repertoire: "italian", color: "white", line: null }, remaining_slots: 1, paused: false };
+            for (const hidden of [true, false]) {
+              await act(async () => {
+                document.hidden = hidden;
+                document.dispatchEvent(new window.Event("visibilitychange"));
+              });
+            }
+            await openMenu();
+            await until(() => document.querySelector("dialog[open]")?.textContent.includes("Learning new moves from a repertoire"), "replacement Focus arrives before Preparing");
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            await act(async () => focusAdvanceReply.resolve());
+            await act(() => new Promise(resolve => setTimeout(resolve, 450)));
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["play", "advance"]);
+            assert.deepEqual(trace.effects, [[21, "Good"]]);
+            assert.deepEqual(globalThis.openingJournal.pending.intent, waitingAdvance);
+            continue;
+          }
+          if (preparingAdvance === "reload") {
+            await until(() => preparingReplies === 1 &&
+              document.querySelector("main").textContent.includes("Preparing the next move"), "the first Advance is journaled and preparing");
+            assert.deepEqual(globalThis.openingJournal.pending.intent, waitingAdvance);
+            mountKey += 1;
+            await act(async () => render());
+            await until(() => preparingReplies === 2, "a fresh Study replays the pending Advance and gets Preparing");
+          }
           if (playReply) {
             await until(() => trace.posted.length === 1, "the opening Play is in flight");
             await openMenu();
@@ -562,8 +612,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.deepEqual(trace.resolved, trace.commands);
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
           const deliveries = trace.commands.flatMap((intent, index) =>
-            (index === 0 && (miss || nudge)) || malformedAdvanceReceipt?.revision === intent.revision
-              ? [intent, intent] : [intent]);
+            waitingAdvance?.revision === intent.revision
+              ? Array.from({ length: preparingReplies + 1 }, () => intent)
+              : (index === 0 && (miss || nudge)) || malformedAdvanceReceipt?.revision === intent.revision
+                ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
           if (nextReply) {
@@ -581,6 +633,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           else baseline = trace;
         } finally {
           if (retained) delete document.hidden;
+          focusAdvanceReply?.resolve();
           retryOpeningReply?.resolve();
           playReply?.resolve();
           leaveReply?.resolve();

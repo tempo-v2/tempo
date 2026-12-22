@@ -22,7 +22,54 @@ exercise recalls e4, Nf3 and Bc4 and then tests c3 after ...Bc5. The second repl
 the shared prefix and asks its selected fourth move after ...Nf6. When both
 4. c3 and 6. b4 are eligible on one authored route, the background Queue can
 prepare them in one pass. Ordinary intervening tactics resume after the pass.
-Ready retries and published Game opening work keep priority.
+Ready retries and published Game opening work keep priority. Ordinary
+preparation can extend an already witnessed presentation along the same exact
+authored suffix with today's allocated introductions when every outstanding
+prerequisite belongs to an earlier introduction in the pass. Newly appended
+plies must be at or after the selected line's authored start. It reads only
+the addressed slot's bounded prerequisite record (4 KiB), compares its current
+waiting count with the earlier unresolved targets, and compiles the suffix
+within the existing shared 32-route-probe, 250 ms grouping, capture byte and
+64-target limits. Alternate witnesses and exact suffix extension draw from
+the same probe budget.
+Catalog reads current memberships through the full indexed publication key,
+so retained route history cannot increase exact read work. Nonexact searches
+page reference addresses before checking current memberships and advance
+through archived references using the last examined key.
+The original prepared offer is kept if optional extension fails. Each
+ordinary introduction charges when issued. For a successor outside the
+current order head, Queue computes the mix effect from maintained ready lane
+counters at issuance only when their opening and due coverage versions are current.
+
+The background Game opening offer prepares eligible reviews and unseen
+introductions along its authored goal route within the same target limit and
+existing byte and time limits. Its previously compiled first target remains
+available if extension expires. Each Game introduction retains its daily
+allowance exemption.
+
+Queue validates the retained successor's day, focus, exact member and route
+retry gate, current eligibility, holds, pause, schedule and availability.
+Game work also checks the goal generation. Ordinary work checks the published
+priority head; when the order is unavailable it uses indexed pending and
+possible retry readiness probes and the retained published Game offer. The
+bounded pending probe honors current availability, holds, confirmation
+eligibility and exact route/retry deferrals. An unwitnessed possible opening
+priority or unexamined tail requires background preparation and leaves the
+exact Advance unaccepted.
+An ordinary successor outside the current head fences the ordinary order,
+including an in-flight capture, for rebuilding. Game selections share the
+first Game lease's existing membership-trigger and retry-spacing fences,
+leaving independent valid ordinary work available. Earlier accepted
+assessments remain valid. For an accepted parent's deferred
+unlock, Queue may apply at most twelve exact prerequisite records addressed
+by the preceding prepared members and the durable accepted-parent marker.
+The worker retains the other dependencies. A successor still awaiting that
+worker returns Preparing without accepting Advance. Study's visible client
+retries the immutable Advance with the existing bounded retry interval,
+pausing on hidden or covered views and stopping if the pre-delivery Focus
+or mounted activity changes. Recovery continues the same immutable journal
+entry after reload.
+No route discovery or compilation occurs during continuation.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
 mix-up gets a reminder and leaves the same blind prompt open. Other blind

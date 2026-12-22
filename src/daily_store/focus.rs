@@ -101,7 +101,7 @@ pub(super) fn scope(db: &Connection, day: &str) -> Result<Option<Scope>> {
         .optional()?)
 }
 
-pub(super) fn active_request(db: &Connection, day: &str) -> Result<Option<String>> {
+pub(crate) fn active_request(db: &Connection, day: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
             "SELECT request FROM opening_study_focus WHERE active=1 AND day=?1",

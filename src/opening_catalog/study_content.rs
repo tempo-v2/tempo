@@ -9,14 +9,14 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
 use super::daily_reads::RouteReadBudgetExceeded;
 
 pub(crate) const MAX_BYTES: usize = 1024 * 1024;
 /// Number of scheduled reply addresses an issuance may validate.
-pub(crate) const MAX_TARGETS: usize = 4;
+pub(crate) const MAX_TARGETS: usize = 64;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Prepared {
@@ -86,14 +86,60 @@ impl Step {
 pub(crate) fn current_line(db: &Connection, line: &str, version: &str) -> Result<bool> {
     let route = db
         .query_row(
-            "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
-             FROM active_opening_routes WHERE id=?1",
+            "SELECT CASE WHEN octet_length(o.canonical_route)<=?2 THEN o.canonical_route END
+             FROM active_opening_route_identity i CROSS JOIN openings o ON o.id=i.id
+             WHERE i.id=?1",
             (line, MAX_PUBLISHED_ROUTE_BYTES),
             |row| row.get::<_, Option<String>>(0),
         )
         .optional()?
         .flatten();
     Ok(route.is_some_and(|route| chess::id(&[&route]) == version))
+}
+
+const MAX_REPERTOIRE_LABEL_BYTES: usize = 4096;
+
+pub(crate) fn bounded_label(label: &str) -> Option<&str> {
+    (label.len() <= MAX_REPERTOIRE_LABEL_BYTES && !label.trim().is_empty()).then_some(label)
+}
+
+pub(crate) fn decode_label(value: ValueRef<'_>) -> Option<String> {
+    let ValueRef::Text(bytes) = value else {
+        return None;
+    };
+    if bytes.len() > MAX_REPERTOIRE_LABEL_BYTES {
+        return None;
+    }
+    bounded_label(std::str::from_utf8(bytes).ok()?).map(str::to_owned)
+}
+
+pub(crate) struct CurrentTarget {
+    pub(crate) label: Option<String>,
+}
+
+/// Validate the exact published reply and its issued position. Study can
+/// receive the label in the required lookup; Queue omits that projection.
+pub(crate) fn current_target(
+    db: &Connection, template: &Prepared, reply: &Reply, include_label: bool,
+) -> Result<Option<CurrentTarget>> {
+    let label = if include_label { "published.study_label" } else { "NULL" };
+    let sql = format!(
+        "SELECT CASE WHEN octet_length(c.fen)<=256 THEN c.fen END, {label}
+         FROM active_cards c
+         CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
+         WHERE c.id=?1 AND c.kind='opening' AND c.repertoire_id=?2 AND c.color=?3
+           AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6"
+    );
+    let row = db.prepare_cached(&sql)?.query_row(
+        (&reply.card, &template.repertoire, &template.color, &reply.position, &reply.version, reply.epoch),
+        |row| Ok((row.get_ref(0)?.as_str().ok().map(str::to_owned), decode_label(row.get_ref(1)?))),
+    ).optional()?;
+    Ok(row.and_then(|(fen, label)| {
+        let board = chess::position(fen.as_deref()?).ok()?;
+        (chess::position_id(&board) == reply.position
+            && chess::color_name(board.turn()) == template.color)
+            .then_some(CurrentTarget { label })
+    }))
 }
 
 fn charge(remaining: &mut usize, bytes: usize) -> Result<()> {

@@ -669,103 +669,141 @@ impl Goal {
             Instant::now() >= deadline
         };
         let last = self.route.moves.len() - 1;
-        for (ply, movement) in self.route.moves.iter().enumerate() {
-            quantum.checkpoint().await;
-            ensure!(Instant::now() < deadline, Preparing);
-            if chess::color_name(board.turn()) == target.color {
-                let position = chess::position_id(&board);
-                let terminal = ply == last;
-                let reply = self.authorized_reply(
-                    db, &authored, &position, ply, movement, remaining, progress, &stopped,
-                ).await?;
-                if let Some(card) = reply {
-                    if terminal && card != self.target {
-                        return Ok(None);
-                    }
-                    let work = Work {
-                        goal: self.id,
-                        generation: self.generation,
-                    };
-                    if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
-                        match candidate {
-                            Candidate::Held => return Ok(None),
-                            Candidate::AfterLease(work) => {
-                                return Ok(Some(Offer::AfterLease(work)));
-                            }
-                            Candidate::Ready(member) => {
-                                if member.introduction && day.opening_paused {
-                                    return Ok(None);
+        let mut members = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut fallback = None;
+        let mut group_deadline = deadline;
+        let grouped: Result<Option<Offer>> = async {
+            for (ply, movement) in self.route.moves.iter().enumerate() {
+                quantum.checkpoint().await;
+                ensure!(Instant::now() < group_deadline, Preparing);
+                if chess::color_name(board.turn()) == target.color {
+                    let position = chess::position_id(&board);
+                    let terminal = ply == last;
+                    let reply = self.authorized_reply(
+                        db, &authored, &position, ply, movement, remaining, progress, &stopped,
+                    ).await?;
+                    if let Some(card) = reply {
+                        if terminal && card != self.target {
+                            return Ok(None);
+                        }
+                        let work = Work {
+                            goal: self.id,
+                            generation: self.generation,
+                        };
+                        if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
+                            match candidate {
+                                Candidate::Held => break,
+                                Candidate::AfterLease(work) if members.is_empty() => {
+                                    return Ok(Some(Offer::AfterLease(work)));
                                 }
-                                if !daily_reads::issued_position_available(
-                                    db,
-                                    &card,
-                                    &position,
-                                    &target.color,
-                                )? {
-                                    return Ok(None);
+                                Candidate::AfterLease(_) => break,
+                                Candidate::Ready(member) => {
+                                    if member.introduction && day.opening_paused {
+                                        break;
+                                    }
+                                    if !daily_reads::issued_position_available(
+                                        db, &card, &position, &target.color,
+                                    )? {
+                                        break;
+                                    }
+                                    if seen.insert(card) {
+                                        members.push(member);
+                                        if members.len() == 1 {
+                                            fallback = compile_offer(db, &authored, members.clone(), focus.clone(), remaining, deadline, quantum).await?;
+                                            if fallback.is_none() {
+                                                return Ok(None);
+                                            }
+                                            group_deadline = deadline.min(Instant::now() + Duration::from_millis(150));
+                                        }
+                                    }
+                                    if members.len() == study_content::MAX_TARGETS {
+                                        break;
+                                    }
                                 }
-                                let mut route = authored.route;
-                                route.moves.truncate(ply + 1);
-                                let prepared = match study_content::prepare(
-                                    db, &target.repertoire_id, &target.color, &route, remaining, async || {
-                                        quantum.checkpoint().await;
-                                        ensure!(Instant::now() < deadline, Preparing);
-                                        Ok(())
-                                    },
-                                ).await {
-                                    Ok(prepared) if prepared.contains(ply, &card) => prepared,
-                                    Ok(_) => return Ok(None),
-                                    Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
-                                    Err(error) => return Err(error),
-                                };
-                                let payload = Payload {
-                                    pass: Pass {
-                                        line: authored.line,
-                                        version: authored.version,
-                                        route,
-                                        members: vec![member.clone()],
-                                        balances: vec![None],
-                                        prepared_digest: None,
-                                        focus,
-                                        exhausted_focus_repeat: false,
-                                    },
-                                    prepared,
-                                };
-                                let (opening_pass, opening_prepared) = payload.encode()?;
-                                let entry = Entry {
-                                    card: member.card.clone(),
-                                    kind: "opening".into(),
-                                    availability: member.availability,
-                                    schedule: member.schedule,
-                                    affects_kind_order: false,
-                                    balance: None,
-                                    pending_after: member.pending_after,
-                                    pending_accepted_at: member.pending_accepted_at,
-                                    obligation: member.obligation,
-                                    opening_retry: None,
-                                    generation: 0,
-                                    ordinal: 0,
-                                    opening_pass: Some(opening_pass),
-                                    opening_prepared: Some(opening_prepared),
-                                    opening_singleton: None,
-                                };
-                                let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
-                                *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
-                                return Ok(Some(Offer::Ready(entry)));
                             }
                         }
+                    } else if terminal {
+                        return Ok(None);
                     }
-                } else if terminal {
-                    return Ok(None);
                 }
+                let Ok(movement) = chess::parse_move(&board, movement) else {
+                    return Ok(None);
+                };
+                board.play_unchecked(movement);
             }
-            let Ok(movement) = chess::parse_move(&board, movement) else {
+            if members.len() < 2 {
                 return Ok(None);
-            };
-            board.play_unchecked(movement);
+            }
+            Ok(compile_offer(db, &authored, members, focus, remaining, group_deadline, quantum)
+                .await?.map(Offer::Ready))
+        }.await;
+        match grouped {
+            Ok(Some(offer)) => Ok(Some(offer)),
+            Ok(None) => Ok(fallback.map(Offer::Ready)),
+            Err(_) if fallback.is_some() => Ok(fallback.map(Offer::Ready)),
+            Err(error) => Err(error),
         }
-        Ok(None)
     }
+}
+
+async fn compile_offer(
+    db: &Connection, authored: &PublishedRoute, members: Vec<Member>, focus: Option<String>,
+    remaining: &mut usize, deadline: Instant, quantum: &Quantum,
+) -> Result<Option<Entry>> {
+    let Some(first) = members.first() else {
+        return Ok(None);
+    };
+    let mut route = authored.route.clone();
+    let target = &authored.target;
+    route.moves.truncate(members.last().expect("nonempty pass").ply + 1);
+    let prepared = match study_content::prepare(
+        db, &target.repertoire_id, &target.color, &route, remaining, async || {
+            quantum.checkpoint().await;
+            ensure!(Instant::now() < deadline, Preparing);
+            Ok(())
+        },
+    ).await {
+        Ok(prepared) if members.iter().all(|member| prepared.contains(member.ply, &member.card)) => prepared,
+        Ok(_) => return Ok(None),
+        Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut entry = Entry {
+        card: first.card.clone(),
+        kind: "opening".into(),
+        availability: first.availability,
+        schedule: first.schedule,
+        affects_kind_order: false,
+        balance: None,
+        pending_after: first.pending_after,
+        pending_accepted_at: first.pending_accepted_at,
+        obligation: first.obligation,
+        opening_retry: None,
+        generation: 0,
+        ordinal: 0,
+        opening_pass: None,
+        opening_prepared: None,
+        opening_singleton: None,
+    };
+    let payload = Payload {
+        pass: Pass {
+            line: authored.line.clone(),
+            version: authored.version.clone(),
+            route,
+            balances: vec![None; members.len()],
+            members,
+            prepared_digest: None,
+            focus,
+            exhausted_focus_repeat: false,
+        },
+        prepared,
+    };
+    let (plan, prepared) = payload.encode()?;
+    *remaining = remaining.checked_sub(plan.len()).ok_or(Preparing)?;
+    entry.opening_pass = Some(plan);
+    entry.opening_prepared = Some(prepared);
+    Ok(Some(entry))
 }
 
 enum Candidate {
@@ -839,6 +877,12 @@ pub(crate) fn current(db: &Connection, day: &str, member: &Member, work: &Work) 
     )?)
 }
 
+/// A retained, prepared Game pass can continue across its own accepted
+/// effects. Higher-priority immediate work and a changed focus end that pass.
+pub(crate) fn continuation_current(plan: &Pass, work: &Work) -> bool {
+    plan.members.iter().all(|member| member.game.as_ref() == Some(work))
+}
+
 pub(crate) fn reserve(db: &Connection, lease: i64, member: &Member, work: &Work) -> Result<()> {
     db.execute(
         "INSERT INTO opening_game_lease VALUES(1,?1,?2,?3,?4)
@@ -889,7 +933,81 @@ mod tests {
     use super::*;
     use crate::{daily_store, db::Database, queue_store, review, study::Next};
     use anyhow::Context;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::{Value, json};
+
+    #[test]
+    fn game_opening_pass_prepares_reviews_and_introductions_before_study() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("spanish-pass.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        let route = chess::parse_gap_pgn(
+            "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Nxe4 6. d4 b5 7. Bb3 d5 8. dxe5 Be6 9. c3 *",
+        )?.main;
+        let line = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Open Spanish".into(), color: "white".into(), route: route.clone(), start_at: 0,
+        }, None)?;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,
+               CASE WHEN answers=json_array('e2e4') THEN ?2 ELSE ?1 END
+             FROM active_cards WHERE json_extract(answers,'$[0]') IN ('e2e4','g1f3','f1b5','b5a4','e1g1')",
+            (now - 172_800, now + 172_800),
+        )?;
+        let target: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('c2c3')", [], |row| row.get(0),
+        )?;
+        let epoch = opening_catalog::reply_epoch(&db, &target)?.context("current target epoch")?;
+        let (goal, _) = accept(&db, &target, epoch, &MissRoute {
+            line, root: chess::position_id(&chess::position(&route.fen)?), moves: route.moves,
+        })?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        let entry = order::head(&db, &day)?.context("prepared Game pass")?;
+        let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("prepared members")?)?;
+        assert_eq!(pass.members.iter().map(|member| member.ply).collect::<Vec<_>>(),
+            [2, 4, 6, 8, 10, 12, 14, 16]);
+        // The consumer may check the issued route/version and exact goal
+        // generation, but must never rediscover the goal's route or members.
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name: "opening_game_goals", .. }
+            | AuthAction::Read { table_name: "opening_priority", column_name: "game_prefix" }
+            | AuthAction::Read { table_name: "opening_catalog_line", column_name: "drill_path" | "drill_root" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let mut view = serde_json::to_value(review::next_at(&mut db, Next {
+            after: None, dataset: None,
+        }, now)?.context("issued Spanish pass")?)?;
+        let run = view["opening"]["run"].clone();
+        let dataset = crate::db::dataset(&db)?;
+        let command = |db: &mut Connection, view: &Value, action: Value| -> Result<Value> {
+            Ok(review::opening_command_at(db, serde_json::from_value(json!({
+                "dataset":dataset, "run":view["opening"]["run"], "revision":view["opening"]["revision"],
+                "action":action,
+            }))?, now)?["view"].clone())
+        };
+        // First recall or replay of the contextual e4.
+        view = if view["opening"]["role"] == "recall" {
+            command(&mut db, &view, json!({"kind":"play","movement":"e2e4"}))?
+        } else {
+            command(&mut db, &view, json!({"kind":"replay"}))?
+        };
+        view = command(&mut db, &view, json!({"kind":"advance"}))?;
+        for (index, movement) in ["g1f3","f1b5","b5a4","e1g1","d2d4","a4b3","d4e5","c2c3"].into_iter().enumerate() {
+            assert_eq!(view["opening"]["run"], run);
+            view = command(&mut db, &view, json!({"kind":"play","movement":movement}))?;
+            assert_eq!(view["opening"]["feedback"]["rating"], "Good");
+            if index != 7 {
+                view = command(&mut db, &view, json!({"kind":"advance"}))?;
+            }
+        }
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(db.query_row("SELECT state FROM opening_priority WHERE id=?1", [goal], |row| row.get::<_, String>(0))?, "fulfilled");
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |row| row.get::<_, i64>(0))?, 8);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn paused_earlier_game_route_leaves_later_goal_issuable() -> Result<()> {

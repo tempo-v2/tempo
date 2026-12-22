@@ -28,6 +28,22 @@ pub(crate) struct RouteRow {
     pub start_at: usize,
 }
 
+/// Address one published membership through the full current scope key.
+/// The ordered joins prevent retired generations from multiplying work.
+pub(crate) fn exact_route(
+    db: &Connection, repertoire: &str, color: &str, line: &str, byte_limit: usize,
+) -> Result<Option<RouteRow>> {
+    Ok(db.query_row(
+        "SELECT m.line,CASE WHEN octet_length(o.canonical_route)<=?4 THEN o.canonical_route END,o.start_at
+         FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,?3)
+         CROSS JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?1,?2)",
+        (repertoire, color, line, byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES)),
+        |row| Ok(RouteRow { line: row.get(0)?, route: row.get(1)?, start_at: row.get(2)? }),
+    ).optional()?)
+}
+
 pub(crate) fn routes_after(
     db: &Connection,
     repertoire: &str,
@@ -36,14 +52,12 @@ pub(crate) fn routes_after(
     exact: Option<&str>,
     byte_limit: usize,
 ) -> Result<Vec<RouteRow>> {
-    let sql = if exact.is_some() {
-        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
-         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?1,?2,?3)"
-    } else {
-        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+    if let Some(line) = exact {
+        return Ok(exact_route(db, repertoire, color, line, byte_limit)?.into_iter().collect());
+    }
+    let sql = "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
          FROM active_opening_routes WHERE (repertoire_id,color)=(?1,?2) AND id>?3
-         ORDER BY id LIMIT ?5"
-    };
+         ORDER BY id LIMIT ?5";
     let mut stmt = db.prepare_cached(sql)?;
     let byte_limit = byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES);
     let decode = |row: &rusqlite::Row<'_>| {
@@ -53,21 +67,19 @@ pub(crate) fn routes_after(
             start_at: row.get(2)?,
         })
     };
-    let rows = match exact {
-        Some(line) => stmt.query_map((repertoire, color, line, byte_limit), decode)?,
-        None => stmt.query_map((repertoire, color, after, byte_limit, PAGE), decode)?,
-    };
+    let rows = stmt.query_map((repertoire, color, after, byte_limit, PAGE), decode)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) struct StudyRoutes {
     pub routes: Vec<RouteRow>,
+    pub examined: usize,
     pub budget_exhausted: bool,
     pub next: Option<String>,
 }
 
 /// Catalog route candidates for one current reply. Check current publication
-/// before limiting witnesses, so archived versions cannot exhaust the limit.
+/// after bounding the addressed references, with a cursor even for archived pages.
 pub(crate) fn study_routes(
     db: &Connection,
     card: &str,
@@ -79,39 +91,58 @@ pub(crate) fn study_routes(
     remaining: &mut usize,
 ) -> Result<StudyRoutes> {
     let limit = limit.min(STUDY_ROUTE_PAGE);
-    let sql = if exact.is_some() {
-        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
-         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?2,?3,?1)"
-    } else {
-        "SELECT r.id,CASE WHEN octet_length(r.route)<=?4 THEN r.route END,r.start_at
-         FROM opening_reply_line c CROSS JOIN active_opening_routes r ON r.id=c.line
-         WHERE c.card=?1 AND r.repertoire_id=?2 AND r.color=?3 AND c.line>?5
-         ORDER BY c.line LIMIT ?6"
-    };
+    if let Some(line) = exact {
+        let overhead = std::mem::size_of::<RouteRow>() + line.len();
+        let Some(budget) = remaining.checked_sub(overhead) else {
+            return Ok(StudyRoutes { routes: Vec::new(), examined: 0, budget_exhausted: true, next: None });
+        };
+        let Some(row) = exact_route(db, repertoire, color, line, budget)? else {
+            return Ok(StudyRoutes { routes: Vec::new(), examined: 0, budget_exhausted: false, next: None });
+        };
+        if row.route.is_none() && budget < MAX_PUBLISHED_ROUTE_BYTES {
+            return Ok(StudyRoutes { routes: Vec::new(), examined: 1, budget_exhausted: true, next: None });
+        }
+        *remaining = budget - row.route.as_ref().map_or(0, String::len);
+        return Ok(StudyRoutes { routes: vec![row], examined: 1, budget_exhausted: false, next: None });
+    }
+    // Page the reference addresses first. Even an entirely archived page
+    // consumes its probe allowance and advances to its last examined key.
+    let sql = "WITH refs AS MATERIALIZED (
+            SELECT line FROM opening_reply_line WHERE card=?1 AND line>?5
+            ORDER BY line LIMIT ?6
+         )
+         SELECT refs.line,CASE WHEN octet_length(o.canonical_route)<=?4 THEN o.canonical_route END,
+                o.start_at,m.line IS NOT NULL
+         FROM refs CROSS JOIN opening_catalog_head h
+         LEFT JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,refs.line)
+         LEFT JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color)=(?2,?3)
+         ORDER BY refs.line";
     let mut stmt = db.prepare_cached(sql)?;
-    let mut rows = if let Some(line) = exact {
-        stmt.query((line, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES))?
-    } else {
-        stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?
-    };
+    let mut rows = stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?;
     let mut routes = Vec::new();
+    let mut examined = 0;
+    let mut last = None;
     while let Some(row) = rows.next()? {
+        examined += 1;
         let line = row.get_ref(0)?.as_str()?;
         let route = row.get_ref(1)?.as_str().ok();
         let bytes = std::mem::size_of::<RouteRow>() + line.len() + route.map_or(0, str::len);
         let Some(left) = remaining.checked_sub(bytes) else {
-            return Ok(StudyRoutes { routes, budget_exhausted: true, next: None });
+            return Ok(StudyRoutes { routes, examined, budget_exhausted: true, next: None });
         };
         *remaining = left;
-        routes.push(RouteRow {
-            line: line.to_owned(),
-            route: route.map(str::to_owned),
-            start_at: row.get(2)?,
-        });
+        last = Some(line.to_owned());
+        if row.get::<_, bool>(3)? {
+            routes.push(RouteRow {
+                line: line.to_owned(),
+                route: route.map(str::to_owned),
+                start_at: row.get(2)?,
+            });
+        }
     }
-    let next = (exact.is_none() && limit != 0 && routes.len() == limit)
-        .then(|| routes.last().expect("full witness page").line.clone());
-    Ok(StudyRoutes { routes, budget_exhausted: false, next })
+    let next = (examined == limit && limit != 0).then_some(last).flatten();
+    Ok(StudyRoutes { routes, examined, budget_exhausted: false, next })
 }
 
 pub(crate) struct ReplyRow {

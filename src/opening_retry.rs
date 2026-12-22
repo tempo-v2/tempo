@@ -127,6 +127,32 @@ pub(crate) fn ready(miss: &Miss, recent: &[(String, i64)]) -> bool {
     threshold(recent, &miss.card, miss.required) > miss.after
 }
 
+/// An order invalidated by an accepted prefix can still continue unless a
+/// spacing threshold may now have admitted higher-priority work. Probe at
+/// most thirteen indexed ranges; preparation resolves uncertain candidates.
+pub(crate) fn possibly_ready(db: &Connection) -> Result<bool> {
+    let recent = recent(db)?;
+    // An archived checkpoint can remain in the spacing index indefinitely.
+    // Inspect at most sixteen addresses per range; a full page is uncertain.
+    let mut query = db.prepare_cached(
+        "WITH candidates AS MATERIALIZED (
+             SELECT line,version FROM opening_route_miss INDEXED BY opening_route_miss_spacing
+             WHERE required_completions=?1 AND after_completion<?2
+             ORDER BY after_completion,assessment LIMIT 16
+         )
+         SELECT count(*)=16 OR EXISTS(SELECT 1 FROM candidates c
+             WHERE EXISTS(SELECT 1 FROM current_opening_route_pause p
+                          WHERE (p.line,p.version)=(c.line,c.version)))
+         FROM candidates",
+    )?;
+    for required in MIN_COMPLETIONS..=MAX_COMPLETIONS.min(recent.len()) {
+        if query.query_row((required, recent[required - 1].1), |row| row.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn offer(
     db: &Connection, assessment: i64, card: &str,
 ) -> Result<Option<Miss>> {

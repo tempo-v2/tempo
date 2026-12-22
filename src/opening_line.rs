@@ -7,20 +7,19 @@
 use crate::{
     chess, db,
     learning::{self, Rating},
-    opening_catalog::study_content::{self, MAX_TARGETS, Prepared},
+    opening_catalog::study_content::{self, MAX_TARGETS, Prepared, bounded_label, decode_label},
     opening_learning_store,
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_CONTEXT_BYTES: usize = 32768;
 const MAX_EXERCISE_BYTES: usize = study_content::MAX_BYTES;
-const MAX_REPERTOIRE_LABEL_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,20 +172,6 @@ fn read_content(
     .transpose()
 }
 
-fn bounded_label(label: &str) -> Option<&str> {
-    (label.len() <= MAX_REPERTOIRE_LABEL_BYTES && !label.trim().is_empty()).then_some(label)
-}
-
-fn decode_label(value: ValueRef<'_>) -> Option<String> {
-    let ValueRef::Text(bytes) = value else {
-        return None;
-    };
-    if bytes.len() > MAX_REPERTOIRE_LABEL_BYTES {
-        return None;
-    }
-    bounded_label(std::str::from_utf8(bytes).ok()?).map(str::to_owned)
-}
-
 /// The published chess facts and addressed assessment positions for one pass.
 pub(crate) struct PassContent {
     pub line: String,
@@ -234,39 +219,9 @@ fn scheduled_label(
     template: &Prepared,
     reply: &study_content::Reply,
 ) -> Result<Option<String>> {
-    let (fen, label) = db
-        .query_row(
-            "SELECT CASE WHEN octet_length(c.fen)<=256 THEN c.fen END,
-                    published.study_label
-             FROM active_cards c
-             CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
-             WHERE c.id=?1 AND c.kind='opening' AND c.repertoire_id=?2 AND c.color=?3
-               AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6",
-            (
-                &reply.card,
-                &template.repertoire,
-                &template.color,
-                &reply.position,
-                &reply.version,
-                reply.epoch,
-            ),
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    decode_label(row.get_ref(1)?),
-                ))
-            },
-        )
-        .optional()?
-        .ok_or(ContextUnavailable)?;
-    let fen = fen.ok_or(ContextUnavailable)?;
-    let board = chess::position(&fen).context(ContextUnavailable)?;
-    ensure!(
-        chess::position_id(&board) == reply.position
-            && chess::color_name(board.turn()) == template.color,
-        ContextUnavailable
-    );
-    Ok(label)
+    study_content::current_target(db, template, reply, true)?
+        .map(|target| target.label)
+        .ok_or_else(|| ContextUnavailable.into())
 }
 
 fn hydrate(

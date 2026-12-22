@@ -701,7 +701,7 @@ pub(crate) fn defer_opening_head(
     db: &Connection, card: &str, now: i64,
 ) -> Result<DeferredHead> {
     let day = daily_store::day_at(now)?;
-    let Some(entry) = valid_order_head(db, &day)?
+    let Some(entry) = daily_store::order::head(db, &day)?
         .filter(|entry| entry.kind == "opening" && entry.card == card)
     else {
         return Ok(DeferredHead::Missing);
@@ -719,6 +719,18 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
 pub(crate) fn select_without_group(db: &Connection, now: i64, card: &str) -> Result<Option<Selected>> {
     select_order(db, now, Some(card))
 }
+
+/// An unavailable optional offer was discarded before issuing another head.
+/// The application can settle that discard and select the next head
+/// within the same transaction.
+#[derive(Debug)]
+pub(crate) struct DiscardedOptionalOffer;
+impl std::fmt::Display for DiscardedOptionalOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Discarded unavailable optional opening offer")
+    }
+}
+impl std::error::Error for DiscardedOptionalOffer {}
 
 fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Option<Selected>> {
     if let Some(mut lease) = resumable_selection(db, now)? {
@@ -749,141 +761,139 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
         db.execute("DELETE FROM queue_issued", [])?;
         anyhow::ensure!(prepared(db)?, Preparing);
         let key = daily_store::day_at(now)?;
-        loop {
-            let head = if singleton.is_some() {
-                valid_order_head(db, &key)?
-            } else {
-                daily_store::order::head(db, &key)?
-            };
-            let Some(entry) = head else {
-                return Ok(None);
-            };
-            if let Some(card) = singleton {
-                anyhow::ensure!(entry.kind == "opening" && entry.card == card, Preparing);
-            }
-            let game = entry.ordinal == daily_store::order::GAME_ORDINAL;
-            if entry.kind == "opening" {
-                let data = entry.opening_pass.as_deref().unwrap_or_default();
-                let (prepared, fallback) = match daily_store::order::opening_content(db, &entry, singleton.is_some()) {
-                    Ok(content) => content,
-                    Err(error) if error.is::<Preparing>() && game => {
-                        daily_store::order::discard_game_entry(db, &entry)?;
-                        continue;
-                    }
-                    Err(error) if error.is::<Preparing>() => {
-                        rejected_head = Some(entry);
-                        return Err(error);
-                    }
-                    Err(error) => return Err(error),
-                };
-                let mut payload = decoded_opening_payload(data, &prepared).filter(|payload| {
-                    let first = &payload.pass.members[0];
-                    first.matches(&entry) && first.game.is_some() == game
-                        && (!game || payload.pass.members.len() == 1)
-                });
-                let mut trimmed = None;
-                if !game && (singleton.is_some() || payload.is_none()) {
-                    let fallback = if singleton.is_some() {
-                        fallback
-                    } else {
-                        daily_store::order::opening_content(db, &entry, true)?.1
-                    };
-                    let single = fallback.as_deref()
-                        .and_then(|raw| {
-                            let (plan, prepared): (String, String) = serde_json::from_str(raw).ok()?;
-                            decoded_opening_payload(&plan, &prepared)
-                        })
-                        .filter(|payload| {
-                            payload.pass.members.len() == 1
-                                && prepared_first(payload).is_some_and(|first| {
-                                    first.game.is_none() && first.matches(&entry)
-                                })
-                        });
-                    if single.is_some() {
-                        payload = single;
-                    }
-                    let encoded = payload.as_mut().and_then(|payload| {
-                        payload.retain_first(&entry.card).ok()?;
-                        payload.encode().ok()
-                    });
-                    if encoded.is_none() {
-                        payload = None;
-                    }
-                    trimmed = encoded;
+        let head = daily_store::order::head(db, &key)?;
+        let Some(entry) = head else {
+            return Ok(None);
+        };
+        if let Some(card) = singleton {
+            anyhow::ensure!(entry.kind == "opening" && entry.card == card, Preparing);
+        }
+        let game = entry.ordinal == daily_store::order::GAME_ORDINAL;
+        if entry.kind == "opening" {
+            let data = entry.opening_pass.as_deref().unwrap_or_default();
+            let (prepared, fallback) = match daily_store::order::opening_content(db, &entry, singleton.is_some()) {
+                Ok(content) => content,
+                Err(error) if error.is::<Preparing>() && game => {
+                    daily_store::order::discard_game_entry(db, &entry)?;
+                    return Err(DiscardedOptionalOffer.into());
                 }
-                let Some(payload) = payload else {
-                    if game {
-                        daily_store::order::discard_game_entry(db, &entry)?;
-                        continue;
-                    }
+                Err(error) if error.is::<Preparing>() => {
                     rejected_head = Some(entry);
-                    return Err(Preparing.into());
-                };
-                let (data, prepared) = trimmed.as_ref()
-                    .map_or((data, prepared.as_str()), |(plan, content)| (plan.as_str(), content.as_str()));
-                let pass = &payload.pass;
-                let first = &pass.members[0];
-                let single = pass.members.len() == 1 && pass.focus.is_none() && first.game.is_none();
-                let selected = if !opening_pass_allowed(db, pass, first)? {
-                    None
-                } else if first.opening_retry.is_some() {
-                    let selected = issue_opening_retry(db, first, now)?;
-                    if single && selected.is_some() {
-                        daily_store::order::advance(db, &key, &entry)?;
-                    }
-                    selected
-                } else if single {
-                    daily_store::commit_slot(db, &entry.card, now)?;
-                    let selected = issue(db, &entry, now, None, false)?;
-                    daily_store::order::advance(db, &key, &entry)?;
-                    Some(selected)
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            let mut payload = decoded_opening_payload(data, &prepared).filter(|payload| {
+                let first = &payload.pass.members[0];
+                first.matches(&entry) && first.game.is_some() == game
+                    && (!game || payload.pass.members.iter().all(|member| member.game == first.game))
+            });
+            let mut trimmed = None;
+            if singleton.is_some() || (!game && payload.is_none()) {
+                let fallback = if singleton.is_some() {
+                    fallback
                 } else {
-                    issue_pass_member(
-                        db,
-                        &key,
-                        first,
-                        now,
-                        pass.exhausted_focus_repeat && pass.members.len() == 1,
-                        pass.focus.as_deref(),
-                    )?
+                    daily_store::order::opening_content(db, &entry, true)?.1
                 };
-                let Some(mut selected) = selected else {
-                    if game {
-                        daily_store::order::discard_game_entry(db, &entry)?;
-                        continue;
-                    }
-                    rejected_head = Some(entry);
-                    return Err(Preparing.into());
-                };
-                db.execute(
-                    "INSERT INTO queue_opening_pass(singleton,day,work,plan,cursor,opening_prepared)
-                     VALUES(1,?1,?2,?3,1,?4)
-                     ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
-                       plan=excluded.plan,cursor=excluded.cursor,opening_prepared=excluded.opening_prepared",
-                    (&key, selected.work, data, prepared),
-                )?;
-                if !single {
+                let single = fallback.as_deref()
+                    .and_then(|raw| {
+                        let (plan, prepared): (String, String) = serde_json::from_str(raw).ok()?;
+                        decoded_opening_payload(&plan, &prepared)
+                    })
+                    .filter(|payload| {
+                        payload.pass.members.len() == 1
+                            && prepared_first(payload).is_some_and(|first| {
+                                first.game.is_none() && first.matches(&entry)
+                            })
+                    });
+                if single.is_some() {
+                    payload = single;
+                }
+                let encoded = payload.as_mut().and_then(|payload| {
+                    payload.retain_first(&entry.card).ok()?;
+                    payload.encode().ok()
+                });
+                if encoded.is_none() {
+                    payload = None;
+                }
+                trimmed = encoded;
+            }
+            let Some(payload) = payload else {
+                if game {
+                    daily_store::order::discard_game_entry(db, &entry)?;
+                    return Err(DiscardedOptionalOffer.into());
+                }
+                rejected_head = Some(entry);
+                return Err(Preparing.into());
+            };
+            let (data, prepared) = trimmed.as_ref()
+                .map_or((data, prepared.as_str()), |(plan, content)| (plan.as_str(), content.as_str()));
+            let pass = &payload.pass;
+            let first = &pass.members[0];
+            let single = pass.members.len() == 1 && pass.focus.is_none() && first.game.is_none();
+            let selected = if !opening_pass_allowed(db, pass, first)? {
+                None
+            } else if first.opening_retry.is_some() {
+                let selected = issue_opening_retry(db, first, now)?;
+                if single && selected.is_some() {
                     daily_store::order::advance(db, &key, &entry)?;
                 }
-                selected.opening_pass = Some(payload.into());
-                return Ok(Some(selected));
-            }
-            if game {
-                daily_store::order::discard_game_entry(db, &entry)?;
-                continue;
-            }
-            if !is_immediate_priority(entry.pending_after) {
+                selected
+            } else if single {
                 daily_store::commit_slot(db, &entry.card, now)?;
+                let selected = issue(db, &entry, now, None, false)?;
+                daily_store::order::advance(db, &key, &entry)?;
+                Some(selected)
+            } else {
+                issue_pass_member(
+                    db,
+                    &key,
+                    first,
+                    now,
+                    pass.exhausted_focus_repeat && pass.members.len() == 1,
+                    pass.focus.as_deref(),
+                )?
+            };
+            let Some(mut selected) = selected else {
+                if game {
+                    daily_store::order::discard_game_entry(db, &entry)?;
+                    return Err(DiscardedOptionalOffer.into());
+                }
+                rejected_head = Some(entry);
+                return Err(Preparing.into());
+            };
+            db.execute(
+                "INSERT INTO queue_opening_pass(singleton,day,work,plan,cursor,opening_prepared)
+                 VALUES(1,?1,?2,?3,1,?4)
+                 ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
+                   plan=excluded.plan,cursor=excluded.cursor,opening_prepared=excluded.opening_prepared",
+                (&key, selected.work, data, prepared),
+            )?;
+            if !single {
+                daily_store::order::advance(db, &key, &entry)?;
             }
-            let selected = issue(db, &entry, now, None, false)?;
-            daily_store::order::advance(db, &key, &entry)?;
+            selected.opening_pass = Some(payload.into());
             return Ok(Some(selected));
         }
+        if game {
+            daily_store::order::discard_game_entry(db, &entry)?;
+            return Err(DiscardedOptionalOffer.into());
+        }
+        if !is_immediate_priority(entry.pending_after) {
+            daily_store::commit_slot(db, &entry.card, now)?;
+        }
+        let selected = issue(db, &entry, now, None, false)?;
+        daily_store::order::advance(db, &key, &entry)?;
+        return Ok(Some(selected));
     })();
     match selected {
         Ok(selected) => {
             db.execute_batch("RELEASE queue_select")?;
             Ok(selected)
+        }
+        Err(error) if error.is::<DiscardedOptionalOffer>() => {
+            db.execute_batch("RELEASE queue_select")?;
+            Err(error)
         }
         Err(error) => {
             db.execute_batch("ROLLBACK TO queue_select; RELEASE queue_select")?;
@@ -1115,10 +1125,7 @@ fn pass_member_current(
     }
     let current = match &member.game {
         Some(work) => daily_store::game_openings::current(db, day, member, work)?,
-        None => match opening_pass::member_current(db, day, member, focus) {
-            Err(error) if error.is::<Preparing>() => false,
-            result => result?,
-        },
+        None => opening_pass::member_current(db, day, member, focus)?,
     };
     Ok(current && opening_current(db, &member.card)?)
 }
@@ -1174,18 +1181,23 @@ fn game_offer_current(
         Err(error) if error.is::<Preparing>() => return Ok(false),
         Err(error) => return Err(error),
     };
-    let Some(opening_pass::Payload { pass, .. }) = decoded_opening_payload(data, &prepared) else {
+    let Some(opening_pass::Payload { pass, prepared }) = decoded_opening_payload(data, &prepared) else {
         return Ok(false);
     };
-    if pass.members.len() != 1 {
-        return Ok(false);
-    }
+
     let Some(member) = pass.members.first()
         .filter(|member| member.game.is_some() && member.matches(entry))
     else {
         return Ok(false);
     };
-    if !opening_pass_allowed(db, &pass, member)? {
+    let Some(reply) = prepared.step(member.ply).and_then(|step| step.reply.as_ref()) else {
+        return Ok(false);
+    };
+    if pass.focus != daily_store::focus::active_request(db, day)?
+        || !daily_store::game_openings::continuation_current(&pass, member.game.as_ref().expect("Game member"))
+        || crate::opening_catalog::study_content::current_target(db, &prepared, reply, false)?.is_none()
+        || !crate::opening_catalog::study_content::current_line(db, &pass.line, &pass.version)?
+        || !opening_pass_allowed(db, &pass, member)? {
         return Ok(false);
     }
     pass_member_current(db, day, member, false, pass.focus.as_deref())
@@ -1246,6 +1258,54 @@ pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
     Ok(())
 }
 
+/// A missing prepared order may conceal ready pending work. Examine at most
+/// 65 indexed rows, treating any unexamined tail as requiring preparation.
+fn continuation_pending(
+    db: &Connection, day: &str, focus: Option<&str>, immediate_only: bool,
+) -> Result<bool> {
+    let threshold = if immediate_only { GAME_PUZZLE_MISS_PRIORITY } else {
+        db.query_row("SELECT selected FROM queue_state WHERE singleton=1", [], |row| row.get(0))?
+    };
+    let source = if focus.is_some() {
+        "queue_pending INDEXED BY queue_opening_focus_pending WHERE opening_focus=?3 AND kind='opening' AND available_after<=?1"
+    } else {
+        "queue_pending INDEXED BY queue_pending_order WHERE available_after<=?1"
+    };
+    let sql = format!(
+        "WITH page AS MATERIALIZED (
+            SELECT card_id,availability FROM {source}
+            ORDER BY available_after,accepted_at,card_id LIMIT 65
+         )
+         , eligible AS MATERIALIZED (
+            SELECT p.kind FROM page q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+            WHERE p.active=1 AND p.availability_version=q.availability
+             AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
+             AND NOT EXISTS(SELECT 1 FROM study_order_route_defer d
+                WHERE (d.day,d.card,d.availability,d.schedule,d.authoring)=
+                  (?2,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
+             AND NOT EXISTS(SELECT 1 FROM study_order_retry_defer d
+                WHERE (d.day,d.card,d.availability,d.schedule,d.authoring,d.epoch)=
+                  (?2,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock),
+                   (SELECT epoch FROM study_order_retry_state)))
+             AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
+                  AND (h.until_day IS NULL OR h.until_day>?2))
+         )
+         SELECT (SELECT count(*) FROM page)>64,
+             EXISTS(SELECT 1 FROM eligible WHERE kind='tactic'),
+             EXISTS(SELECT 1 FROM eligible WHERE kind='opening')"
+    );
+    let decode = |row: &rusqlite::Row<'_>| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?));
+    let (unexamined, ready_tactic, possible_opening) = if let Some(focus) = focus {
+        db.query_row(&sql, (threshold, day, focus), decode)?
+    } else {
+        db.query_row(&sql, (threshold, day), decode)?
+    };
+    // A tactic's current eligibility is sufficient. An ordinary opening
+    // needs an authored witness, even when no deferral has been published.
+    ensure!(ready_tactic || !(unexamined || possible_opening), Preparing);
+    Ok(ready_tactic)
+}
+
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
     let day = daily_store::day_at(now)?;
     let Some((plan, cursor)) = db
@@ -1271,26 +1331,88 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     if !opening_pass_allowed(db, &plan, member)? {
         return Ok(None);
     }
-    // Only the first member has a lease. Every continuation must consume
-    // the current published head, including passes saved by older releases.
-    let head = match valid_order_head(db, &day) {
-        Ok(Some(entry)) if member.matches(&entry) => entry,
-        Ok(_) => return Ok(None),
-        Err(error) if error.is::<Preparing>() => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let Ok(current) = head.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
-        .transpose() else { return Ok(None) };
-    let current_game = current.as_ref().and_then(|pass| pass.members.first())
-        .and_then(|member| member.game.as_ref());
-    if current_game != member.game.as_ref() {
+    if daily_store::focus::active_request(db, &day)? != plan.focus {
         return Ok(None);
     }
+    let (head, order_ready) = if let Some(game) = &member.game {
+        if !daily_store::game_openings::continuation_current(&plan, game) {
+            return Ok(None);
+        }
+        let immediate = match daily_store::order::head(db, &day) {
+            Ok(head) => head.as_ref().is_some_and(|entry| is_immediate_priority(entry.pending_after)),
+            Err(error) if error.is::<Preparing>() => {
+                continuation_pending(db, &day, plan.focus.as_deref(), true)?
+            }
+            Err(error) => return Err(error),
+        };
+        if immediate {
+            return Ok(None);
+        }
+        (None, false)
+    } else {
+        match valid_order_head(db, &day) {
+            Ok(head) => (head, true),
+            Err(error) if error.is::<Preparing>() => (None, false),
+            Err(error) => return Err(error),
+        }
+    };
+    let head_retry = head.as_ref().and_then(|entry| entry.opening_pass.as_deref())
+        .and_then(|data| serde_json::from_str::<opening_pass::Pass>(data).ok())
+        .and_then(|pass| pass.members.first().and_then(|first| first.opening_retry));
+    if head_retry.is_some() && head_retry != member.opening_retry {
+        return Ok(None);
+    }
+    let addressed_head = head.as_ref().filter(|entry| member.matches(entry)
+        && entry.ordinal != daily_store::order::GAME_ORDINAL && head_retry == member.opening_retry);
+    if member.game.is_none() && addressed_head.is_none() {
+        if member.pending_after.is_some() || member.opening_retry.is_some() {
+            ensure!(order_ready, Preparing);
+            return Ok(None);
+        }
+        if head.as_ref().is_some_and(|entry|
+                entry.pending_after.is_some() || entry.ordinal == daily_store::order::GAME_ORDINAL)
+        {
+            return Ok(None);
+        }
+        if !order_ready {
+            if continuation_pending(db, &day, plan.focus.as_deref(), false)? {
+                return Ok(None);
+            }
+            // An index threshold or a retained Game offer is only possible
+            // priority until the worker can publish its actual current head.
+            let possible_game = match daily_store::order::retained_game_offer(db, &day)? {
+                Some(entry) => game_offer_current(db, &day, &entry)?,
+                None => false,
+            };
+            ensure!(!possible_game && !opening_retry::possibly_ready(db)?, Preparing);
+        }
+    }
+    if member.game.is_none() && member.introduction {
+        daily_store::resolve_pass_unlocks(db, &day, &member.card, &plan.members[..cursor])?;
+    }
+    let balance = if member.game.is_none() && addressed_head.is_none() && plan.focus.is_none() {
+        daily_store::continuation_balance(db, &day, member.introduction)?
+    } else {
+        None
+    };
     let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
     else {
         return Ok(None);
     };
-    daily_store::order::advance(db, &day, &head)?;
+    if let Some(head) = addressed_head.filter(|_| member.game.is_none()) {
+        daily_store::order::advance(db, &day, head)?;
+    } else if member.game.is_some() {
+        daily_store::order::advance_game_selection(db, &day)?;
+    } else {
+        if let Some(balance) = balance {
+            db.execute("UPDATE daily_day SET mix_balance=?2 WHERE day=?1", (&day, balance))?;
+        }
+        db.execute(
+            "UPDATE study_order_state SET basis=NULL,revision=revision+1
+             WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+            [],
+        )?;
+    }
     db.execute(
         "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
         [selected.work],

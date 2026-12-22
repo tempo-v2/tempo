@@ -425,6 +425,25 @@ fn ready_work(db: &Connection, day: &Day) -> Result<ReadyWork> {
     })
 }
 
+/// Compute the actual mix effect for an eligible retained ordinary member
+/// outside the current prepared order. Read only maintained lane counters.
+pub(crate) fn continuation_balance(db: &Connection, key: &str, introduction: bool) -> Result<Option<i64>> {
+    let Some(day) = day(db, key)? else { return Ok(None) };
+    // The general planner may inspect retained unseen commitments when the
+    // opening projection is stale. Mix accounting needs only current counts.
+    let clock = clock(db)?;
+    if !day.openings_ready(&clock) || day.due_coverage != Some(clock.coverage) {
+        return Ok(None);
+    }
+    let work = ready_work(db, &day)?;
+    if day.due_head.is_none() || work.openings_pending || work.tactics_pending {
+        return Ok(None);
+    }
+    Ok(Some(daily_plan::opening_pass_balance(
+        day.mix_balance, work.reviews, work.introductions, introduction,
+    )))
+}
+
 pub fn commit_slot(db: &Connection, card: &str, now: i64) -> Result<()> {
     let day = day_at(now)?;
     // Day creation and carryover belong to the background planner. A first
@@ -616,6 +635,44 @@ fn unlock_children(
         remove.execute((generation, parent, &child))?;
     }
     Ok(more)
+}
+
+/// Apply already accepted parent unlocks to just the next addressed member.
+/// The worker retains its marker and all other children. Only a matching
+/// deferred parent record authorizes the decrement; a retained pass alone
+/// is insufficient evidence of acceptance.
+pub(crate) fn resolve_pass_unlocks(
+    db: &Connection, key: &str, card: &str, prior: &[opening_pass::Member],
+) -> Result<()> {
+    let Some(day) = day(db, key)? else { return Ok(()) };
+    if day.opening_head == 0 || !day.openings_ready(&clock(db)?)
+        || pending_unlock(db, day.opening_head)?.is_none()
+    {
+        return Ok(());
+    }
+    let generation = day.opening_head;
+    let mut applied = 0;
+    for parent in prior.iter().take(opening_pass::MAX_GROUP_MEMBERS)
+        .filter(|member| member.introduction)
+    {
+        if applied == ANSWER_UNLOCK_BATCH { break }
+        let removed = db.execute(
+            "DELETE FROM daily_new_parent WHERE (generation,parent,child)=(?1,?2,?3)
+             AND EXISTS(SELECT 1 FROM daily_new_unlock WHERE (generation,parent)=(?1,?2))
+             AND EXISTS(SELECT 1 FROM daily_new WHERE day=?4 AND generation=?1
+                        AND card_id=?3 AND committed=0 AND waiting>0)",
+            (generation, &parent.card, card, key),
+        )?;
+        if removed != 0 {
+            db.execute(
+                "UPDATE daily_new SET waiting=waiting-1 WHERE day=?1 AND generation=?2
+                 AND card_id=?3 AND committed=0 AND waiting>0",
+                (key, generation, card),
+            )?;
+            applied += removed;
+        }
+    }
+    Ok(())
 }
 
 fn drain_unlock(db: &mut Connection, day: &str, generation: i64, parent: &str) -> Result<()> {
@@ -3572,7 +3629,7 @@ mod tests {
             (Lane::Order, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
             (Lane::Order, false, "daily_due") => &["card_id", "day", "generation", "kind", "ordinal", "schedule_version"],
             (Lane::Order, false, "daily_due_size") => &["day", "generation", "remaining"],
-            (Lane::Order, false, "daily_new") => &["availability_version", "card_id", "committed", "day", "generation", "kind", "ordinal", "waiting"],
+            (Lane::Order, false, "daily_new") => &["availability_version", "card_id", "committed", "day", "generation", "kind", "ordinal", "parents", "waiting"],
             // Order assesses ready/total counters for the current candidate lane.
             (Lane::Order, false, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
             (Lane::Order, false, "daily_new_unlock") => &["generation", "parent"],
@@ -6129,22 +6186,39 @@ mod tests {
         assert_eq!(retained_day.tactics, tactic_version);
         assert!(matches!(queue_store::select(&db, now), Err(error) if error.is::<Preparing>()));
 
-        // A publication substitution holds the underlying canonical value fixed
-        // and leaves only the published route unavailable.
-        db.execute(
-            "UPDATE openings SET canonical_route=route WHERE canonical_route IS NULL",
-            [],
-        )?;
-        db.execute_batch(
-            "CREATE TEMP VIEW active_opening_routes AS
-             SELECT id,repertoire_id,color,NULL AS route,start_at
-             FROM main.active_opening_routes;",
-        )?;
+        // The Catalog reader now addresses the current publication head and
+        // membership directly. Remove its canonical payload while preserving
+        // the original archived route, which must not become a fallback.
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openings WHERE route IS NOT NULL AND canonical_route IS NULL)",
+            [], |row| row.get::<_, bool>(0),
+        )?);
         // Schema 108 fenced the Due generation. Publish its owner projection
         // before checking Order against the deliberately unavailable route.
         let current_day = day(&db, &key)?.unwrap();
         let current_clock = clock(&db)?;
         prepare_test_due(&mut db, &current_day, &current_clock)?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (true, 0, 1));
+        assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
+        // A retained payload alone is also insufficient when its publication
+        // membership has been withdrawn. Keep the active reply and canonical
+        // payload intact while removing just the current route membership.
+        db.execute("UPDATE openings SET canonical_route=route", [])?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (false, 1, 1));
+        assert_eq!(db.execute(
+            "DELETE FROM opening_catalog_line WHERE (repertoire,color,generation) IN
+                (SELECT repertoire,color,generation FROM opening_catalog_head)", [],
+        )?, 1);
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openings WHERE canonical_route IS NOT NULL)
+                AND EXISTS(SELECT 1 FROM active_cards WHERE kind='opening')",
+            [], |row| row.get::<_, bool>(0),
+        )?);
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         order::prepare_test(&mut db, now)?;
         assert_eq!(read_order(&db)?, (true, 0, 1));
         assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");

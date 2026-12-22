@@ -478,6 +478,11 @@ fn next_with_source(
             (None, None) => queue_store::select(&tx, now),
         };
         let selected = match selection {
+            Err(error) if error.is::<queue_store::DiscardedOptionalOffer>() => {
+                tx.execute_batch("RELEASE hydrate_selection")?;
+                singleton = None;
+                continue;
+            }
             Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
                 tx.execute_batch("RELEASE hydrate_selection")?;
                 tx.commit()?;
@@ -509,7 +514,12 @@ fn next_with_source(
                             return Err(Preparing.into());
                         }
                         match queue_store::defer_opening_head(&tx, &target.card, now)? {
-                            queue_store::DeferredHead::RetrySelection => continue,
+                            queue_store::DeferredHead::RetrySelection => {
+                                // The optional offer was discarded. Its
+                                // singleton retry no longer owns the head.
+                                singleton = None;
+                                continue;
+                            }
                             queue_store::DeferredHead::Preparing => {
                                 tx.commit()?;
                                 return Err(Preparing.into());
@@ -2682,12 +2692,28 @@ mod tests {
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
         assert_eq!(evans_next(&mut db, now)?, retained);
-        // The underlying route is still present, but Catalog no longer
-        // supplies it through the published contract.
-        db.execute_batch(
-            "CREATE TEMP VIEW active_opening_routes AS
-             SELECT id,repertoire_id,color,NULL AS route,start_at
-             FROM main.active_opening_routes;",
+        // Only the canonical payload is available to the Catalog reader.
+        // Keep the raw archival route to prove it cannot revive the exercise.
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openings WHERE route IS NOT NULL AND canonical_route IS NULL)",
+            [], |row| row.get::<_, bool>(0),
+        )?);
+        let before = db.total_changes();
+        assert_eq!(evans_next(&mut db, now)?["opening"]["phase"], "changed");
+        assert_eq!(
+            opening_command_at(&mut db, evans_command(&first, action.clone())?, now)?,
+            receipt
+        );
+        assert_eq!(db.total_changes(), before);
+
+        // Restoring the canonical payload restores the read-only view, but
+        // withdrawing current membership makes the retained version unavailable.
+        db.execute("UPDATE openings SET canonical_route=route", [])?;
+        assert_eq!(evans_next(&mut db, now)?, retained);
+        db.execute(
+            "DELETE FROM opening_catalog_line WHERE (repertoire,color,generation) IN
+                (SELECT repertoire,color,generation FROM opening_catalog_head)", [],
         )?;
         let before = db.total_changes();
         assert_eq!(evans_next(&mut db, now)?["opening"]["phase"], "changed");

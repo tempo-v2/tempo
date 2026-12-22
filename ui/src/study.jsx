@@ -592,7 +592,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     waiting.current = true;
     cancelRecovery();
     retry.current = op;
-    setError(previous => previous?.studyNext ? previous : null);
+    setError(previous => previous?.studyNext || previous?.openingAdvance ? previous : null);
     setPending(true);
     try { await op(failedNext); retry.current = null; setError(null); }
     catch (error) {
@@ -606,24 +606,28 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const nextUnavailable = error?.studyNext && [
     "study_preparing", "writer_busy", "study_preparation_unavailable", "study_unavailable",
   ].includes(error.code);
-  const retryWindow = error?.nextRecovery;
+  const retryWindow = error?.nextRecovery ?? error?.openingRecovery;
   const retryDelay = retryWindow && nextRetryDelaysMs[Math.min(retryWindow.retries, nextRetryDelaysMs.length - 1)];
   useEffect(() => {
-    const dataset = error?.studyNext?.dataset;
+    const dataset = error?.studyNext?.dataset ?? error?.openingAdvance?.dataset;
     const op = retry.current;
     if (retryDelay === undefined || pending || staleDataset || dataset !== recoveryDataset || !op) return;
     let timer;
     let active = true;
+    const currentAdvance = () => !error?.openingAdvance ||
+      (shownCard.current?.dataset === dataset &&
+       shownCard.current?.opening?.run === error.openingAdvance.run &&
+       shownCard.current?.opening?.revision === error.openingAdvance.revision);
     function schedule() {
       clearTimeout(timer);
-      if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+      if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset) || !currentAdvance()) return;
       if (focusRequestFor(dataset) !== retryWindow.focusRequest) {
-        setError(current => current === error ? { ...error, nextRecovery: undefined } : current);
+        setError(current => current === error ? { ...error, nextRecovery: undefined, openingRecovery: undefined } : current);
         return;
       }
       if (document.hidden || covered.current || actionMenuShown.current || waiting.current) return;
       timer = setTimeout(() => {
-        if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+        if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset) || !currentAdvance()) return;
         if (document.hidden || covered.current || actionMenuShown.current || waiting.current ||
             focusRequestFor(dataset) !== retryWindow.focusRequest) {
           schedule();
@@ -875,8 +879,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
     }
     if (!mounted.current || !replay) return;
-    retry.current = async () => {
-      const view = await replay();
+    retry.current = async previousFailure => {
+      const focusRequest = previousFailure?.openingRecovery
+        ? previousFailure.openingRecovery.focusRequest : focusRequestFor(dataset);
+      let view;
+      try { view = await replay(); }
+      catch (error) {
+        classifyOpeningPreparation(error, openingIntent, previousFailure, focusRequest);
+        throw error;
+      }
       if (!mounted.current) return;
       refreshStudySummaries();
       if (active.activity_mode === "opening_line" && view === null) {
@@ -1239,10 +1250,28 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
 
-  async function applyOpeningAction(active, action) {
+  function classifyOpeningPreparation(error, intent, previousFailure, focusRequest) {
+    if (intent?.action.kind !== "advance" || error.code !== "study_preparing") return;
+    const previous = previousFailure?.openingRecovery;
+    error.openingAdvance = intent;
+    error.openingRecovery = {
+      retries: previous ? previous.retries + 1 : 0,
+      focusRequest,
+    };
+  }
+
+  async function applyOpeningAction(active, action, previousFailure) {
     const intent = { dataset: active.dataset, run: active.opening.run, revision: active.opening.revision, action };
-    retry.current = () => applyOpeningAction(active, action);
-    const view = await openingActionDelivery(intent, active, invalidateDataset)();
+    retry.current = failure => applyOpeningAction(active, action, failure);
+    const focusRequest = previousFailure?.openingRecovery
+      ? previousFailure.openingRecovery.focusRequest : focusRequestFor(intent.dataset);
+    let view;
+    try {
+      view = await openingActionDelivery(intent, active, invalidateDataset)();
+    } catch (error) {
+      classifyOpeningPreparation(error, intent, previousFailure, focusRequest);
+      throw error;
+    }
     if (!mounted.current) return;
     if (view === null) {
       invalidateCorrections.current?.();
@@ -1405,7 +1434,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const countsUpdating = countsReadState === "updating" ||
     countsReadState === "ready" && (!counts?.fresh || partialFields.length > 0);
   const nextPreparing = retryDelay !== undefined;
-  const summaryStatus = nextPreparing ? (error.code === "study_preparing" ? "Preparing the next card…" : "Reconnecting to Study…")
+  const summaryStatus = nextPreparing ? (error.code === "study_preparing" ? (error.openingAdvance ? "Preparing the next move…" : "Preparing the next card…") : "Reconnecting to Study…")
     : generalSummary && (countsUpdating || corrections.state === "updating") ? "Updating counts…"
       : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
         : null;
