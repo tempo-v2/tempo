@@ -6186,22 +6186,36 @@ mod tests {
         assert_eq!(retained_day.tactics, tactic_version);
         assert!(matches!(queue_store::select(&db, now), Err(error) if error.is::<Preparing>()));
 
-        // A publication substitution holds the underlying canonical value fixed
-        // and leaves only the published route unavailable.
-        db.execute(
-            "UPDATE openings SET canonical_route=route WHERE canonical_route IS NULL",
-            [],
-        )?;
-        db.execute_batch(
-            "CREATE TEMP VIEW active_opening_routes AS
-             SELECT id,repertoire_id,color,NULL AS route,start_at
-             FROM main.active_opening_routes;",
-        )?;
+        // The Catalog reader now addresses the current publication head and
+        // membership directly. Remove its canonical payload while preserving
+        // the original archived route, which must not become a fallback.
+        db.execute("UPDATE openings SET canonical_route=NULL", [])?;
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openings WHERE route IS NOT NULL AND canonical_route IS NULL)",
+            [], |row| row.get::<_, bool>(0),
+        )?);
         // Schema 108 fenced the Due generation. Publish its owner projection
         // before checking Order against the deliberately unavailable route.
         let current_day = day(&db, &key)?.unwrap();
         let current_clock = clock(&db)?;
         prepare_test_due(&mut db, &current_day, &current_clock)?;
+        order::prepare_test(&mut db, now)?;
+        assert_eq!(read_order(&db)?, (true, 0, 1));
+        assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
+        // A retained payload alone is also insufficient when its publication
+        // membership has been withdrawn. Keep the active reply and canonical
+        // payload intact while removing just the current route membership.
+        db.execute("UPDATE openings SET canonical_route=route", [])?;
+        assert_eq!(db.execute(
+            "DELETE FROM opening_catalog_line WHERE (repertoire,color,generation) IN
+                (SELECT repertoire,color,generation FROM opening_catalog_head)", [],
+        )?, 1);
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM openings WHERE canonical_route IS NOT NULL)
+                AND EXISTS(SELECT 1 FROM active_cards WHERE kind='opening')",
+            [], |row| row.get::<_, bool>(0),
+        )?);
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         order::prepare_test(&mut db, now)?;
         assert_eq!(read_order(&db)?, (true, 0, 1));
         assert_eq!(order::head(&db, &key)?.unwrap().card, "independent-tactic");
