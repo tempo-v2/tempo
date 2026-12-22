@@ -25,13 +25,15 @@ prepare them in one pass. Ordinary intervening tactics resume after the pass.
 Ready retries and published Game opening work keep priority. Ordinary
 preparation can extend an already witnessed presentation along the same exact
 authored suffix with today's allocated introductions when every outstanding
-prerequisite belongs to an earlier introduction in the pass. It reads only
+prerequisite belongs to an earlier introduction in the pass. Newly appended
+plies must be at or after the selected line's authored start. It reads only
 the addressed slot's bounded prerequisite record (4 KiB), compares its current
 waiting count with the earlier unresolved targets, and compiles the suffix
 within the existing 250 ms grouping, capture byte and 64-target limits.
 The original prepared offer is kept if optional extension fails. Each
-ordinary introduction charges when issued, and its planned mix effect applies
-only at that issuance.
+ordinary introduction charges when issued. For a successor outside the
+current order head, Queue computes the mix effect from maintained ready lane
+counters at issuance.
 
 The background Game opening offer prepares eligible reviews and unseen
 introductions along its authored goal route within the same target limit and
@@ -44,8 +46,10 @@ retry gate, current eligibility, holds, pause, schedule and availability.
 Game work also checks the goal generation. Ordinary work checks the published
 priority head; when the order is unavailable it uses indexed pending and
 possible retry readiness probes and the retained published Game offer.
-A successor outside the current head fences the ordinary order, including an
-in-flight capture, for rebuilding. Earlier accepted assessments remain valid.
+An ordinary successor outside the current head fences the ordinary order,
+including an in-flight capture, for rebuilding. Game selections share the
+first Game lease's existing membership-trigger and retry-spacing fences,
+leaving independent valid ordinary work available. Earlier accepted assessments remain valid.
 No route discovery or compilation occurs during continuation.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
