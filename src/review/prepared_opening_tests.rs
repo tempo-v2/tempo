@@ -652,7 +652,7 @@ fn discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery()
     )?;
     let route: chess::Route = serde_json::from_str(&route)?;
     let epoch = opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game reply epoch")?;
-    game_openings::accept(&fixture.db, &fixture.ng5, epoch, &opening_catalog::MissRoute {
+    let (goal, _) = game_openings::accept(&fixture.db, &fixture.ng5, epoch, &opening_catalog::MissRoute {
         line, root: chess::position_id(&chess::board_at(&route,0)?), moves: route.moves,
     })?;
     game_openings::prepare_test(&mut fixture.db, fixture.now)?;
@@ -683,6 +683,8 @@ fn discarded_game_offer_stays_removed_during_ordinary_group_hydration_recovery()
         (game.generation,game.ordinal), |row| row.get::<_,bool>(0),
     )?);
     assert_eq!(fixture.db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_,String>(0))?, fixture.c3);
+    assert!(fixture.db.query_row("SELECT EXISTS(SELECT 1 FROM opening_game_goals WHERE id=?1)",
+        [goal], |r| r.get::<_,bool>(0))?);
     assert_eq!(fixture.charged()?, 0);
     Ok(())
 }
