@@ -1247,6 +1247,10 @@ mod tests {
         while !queue_store::seed_batch(&mut db)? {}
         if obsolete {
             db.execute("UPDATE opening_route_miss SET route_epoch=route_epoch+1 WHERE assessment=?1", [assessment])?;
+            daily_store::prepare_test_day(&mut db, now)?;
+            assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM opening_route_miss WHERE assessment=?1)",
+                [assessment], |row| row.get::<_,bool>(0))?);
+            assert!(!opening_retry::possibly_ready(&db)?);
             db.execute("UPDATE study_order_state SET basis=NULL", [])?;
             let resumed = review::opening_command_at(&mut db,
                 command(&accepted["view"], json!({"kind":"advance"}))?, now)?;
