@@ -160,6 +160,11 @@ struct Cursor {
     revision: u64,
 }
 #[derive(Deserialize)]
+struct Resume {
+    session_id: String,
+    incarnation: Option<String>,
+}
+#[derive(Deserialize)]
 struct Move {
     #[serde(flatten)]
     cursor: Cursor,
@@ -240,6 +245,7 @@ pub(super) fn routes() -> Router<App> {
             "/api/drill/continue",
             post(continue_page).layer(DefaultBodyLimit::max(1024)),
         )
+        .route("/api/drill/resume", post(resume).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/api/drill/stop",
             post(stop).layer(DefaultBodyLimit::max(1024)),
@@ -758,6 +764,21 @@ async fn continue_page(
 ) -> Result<Response, ApiError> {
     run(s, cmd.admission, cmd.input, Action::Continue).await
 }
+/// Read the existing session, including after a lost reply. Unlike Start,
+/// this cannot allocate a new session or reset its issued route.
+async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<Response, ApiError> {
+    let slot = service.slot(&cmd.input.session_id, false).map_err(ApiError)?;
+    let state = slot.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
+    let session = state.as_ref().ok_or_else(|| ApiError(Conflict::Expired.into()))?;
+    if cmd.input.incarnation.as_ref().is_some_and(|id| id != &session.view.incarnation) {
+        return Err(ApiError(Conflict::Expired.into()));
+    }
+    if Instant::now() >= cmd.deadline {
+        return Err(ApiError(optional_read::Unavailable.into()));
+    }
+    Ok(Json(session.view.clone()).into_response())
+}
+
 async fn stop(
     State(s): State<Service>,
     cmd: Command<Cursor>,

@@ -211,7 +211,7 @@ mod tests {
         } else {
             result?;
             let db = Database::init(&path)?;
-            assert_eq!(Database::version(&db)?, 108);
+            assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
             assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 2);
             assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |row| row.get::<_,i64>(0))?, 1);
             assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_candidates", [], |row| row.get::<_,i64>(0))?, 2);

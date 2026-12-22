@@ -304,7 +304,25 @@ test("Drill revision conflict resumes the same session", async () => {
     await click(button("Apply"));
     await click(button("Retry"));
     const starts = calls.filter(call => call.path === "/api/drill/start");
-    assert.equal(starts.length,2);
-    assert.deepEqual(starts[0],starts[1]);
+    assert.equal(starts.length,1);
+    assert.deepEqual(calls.find(call => call.path === "/api/drill/resume")?.body,
+      {session_id:starts[0].body.session_id,incarnation:"issued"});
+  });
+});
+
+test("Stop settles an expired session without allocating a replacement", async () => {
+  await withDrill({
+    reply: async (path, body) => {
+      if (path === "/api/drill/stop") return Response.json({code:"drill_revision_conflict",error:"Session advanced"},{status:409});
+      if (path === "/api/drill/resume") return Response.json({code:"drill_session_expired",error:"Session expired"},{status:409});
+      assert.equal(path,"/api/drill/start");
+      return Response.json({session_id:body.session_id,incarnation:"issued",revision:0,color:"white",
+        status:"empty",fen:"",legal_moves:[]});
+    },
+  }, async ({calls,click,button}) => {
+    await click(button("White"));
+    await click(button("Stop"));
+    assert.ok(button("White"));
+    assert.deepEqual(calls.map(call => call.path), ["/api/drill/start","/api/drill/stop","/api/drill/resume"]);
   });
 });

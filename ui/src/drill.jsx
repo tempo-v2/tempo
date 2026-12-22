@@ -155,25 +155,34 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     setStopping(true);
     setStopFailure(null);
     try {
-      let address = saved;
-      if (!address) {
-        const current = await api("drill/start", startBody(), AbortSignal.timeout(2000), { requireJson: true });
-        address = cursor(current);
+      async function existingAddress(incarnation) {
+        try {
+          const current = await api("drill/resume", { session_id: sessionId, incarnation },
+            AbortSignal.timeout(2000), { requireJson: true });
+          return cursor(current);
+        } catch (error) {
+          if (error.code === "drill_session_expired") return null;
+          throw error;
+        }
       }
-      try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(address)); } catch {}
+      let address = saved ?? await existingAddress();
+      async function terminate(target) {
+        if (!target) return { stopped: true };
+        try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
+        try {
+          return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
+        } catch (error) {
+          if (error.code === "drill_session_expired") return { stopped: true };
+          throw error;
+        }
+      }
       let receipt;
       try {
-        receipt = await api("drill/stop", address, AbortSignal.timeout(2000), { requireJson: true });
+        receipt = await terminate(address);
       } catch (error) {
-        if (error.code === "drill_revision_conflict") {
-          const current = await api("drill/start", startBody(), AbortSignal.timeout(2000), { requireJson: true });
-          if (current.incarnation === address.incarnation) {
-            address = cursor(current);
-            try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(address)); } catch {}
-            receipt = await api("drill/stop", address, AbortSignal.timeout(2000), { requireJson: true });
-          } else receipt = { stopped: true };
-        } else if (error.code === "drill_session_expired") receipt = { stopped: true };
-        else throw error;
+        if (error.code !== "drill_revision_conflict") throw error;
+        address = await existingAddress(address.incarnation);
+        receipt = await terminate(address);
       }
       if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
       try {
@@ -187,7 +196,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     } finally {
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [startBody, storageKey, stop]);
+  }, [sessionId, storageKey, stop]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -244,7 +253,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   function retry() {
     if (failure.code === "drill_revision_conflict") {
       setFilterOpen(false);
-      void start();
+      void send("resume", { session_id: sessionId, incarnation: latest.current?.incarnation });
     } else if (failure.code === "drill_session_expired") {
       startSelection.current = selected;
       setFilterOpen(false);
