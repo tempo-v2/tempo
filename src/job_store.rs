@@ -336,6 +336,10 @@ pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub(crate) fn has_scan_receipt(db:&Connection,job:i64,game:&str)->Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM job_games WHERE job_id=?1 AND game_id=?2 AND scanned=1)",params![job,game],|r|r.get(0))?)
+}
+
 pub(crate) fn pending_tactic_game(db: &Connection, job: i64) -> Result<Option<String>> {
     Ok(db.query_row(&crate::game_tactics_cutoff::query(db,
         "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1")?,

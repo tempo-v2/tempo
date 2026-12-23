@@ -116,6 +116,8 @@ case "${1:-develop}" in
     check_boundary db::tests::stockfish_cache_upgrade_preserves_malformed_retained_qualification
     check_boundary db::tests::stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes
     check_boundary game_tactics_cutoff::tests::repair_pages_ignore_unrelated_jobs_and_bound_same_game_assignments
+    check_boundary game_tactics_cutoff::tests::repair_qualification_updates_seek_exact_keys_and_reuse_failure_cannot_undo_repair
+    check_boundary jobs::activity_progress::tests::tactic_archive_progress_never_treats_newly_eligible_skipped_game_as_scanned
     check_boundary jobs::activity_progress::tests::opening_scan_completion_ignores_dirty_tactic_scope
     check_boundary game_pipeline::tests::excluded_sealed_mate_archives_observations_without_changing_published_material
     check_boundary jobs::tests::excluded_paced_seals_keep_the_four_observation_apply_budget

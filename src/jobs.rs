@@ -133,6 +133,7 @@ pub fn worker(
     let mut next_mate_seed = Some(Instant::now());
     let mut next_collection_scan = Instant::now();
     let mut next_collection_reuse = next_collection_scan;
+    let mut next_cutoff_repair = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
@@ -179,9 +180,16 @@ pub fn worker(
             }
             next_collection_scan = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
+        if Instant::now() >= next_cutoff_repair {
+            match writer.archive_write(Instant::now() + CLAIM_WAIT,crate::game_pipeline::advance_tactic_scope) {
+                Ok(()) => {},
+                Err(error) if turn_can_resume(&error) => {},
+                Err(error) => eprintln!("Could not repair game tactic scope: {error:#}"),
+            }
+            next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+        }
         if Instant::now() >= next_collection_reuse {
             match writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
-                crate::game_pipeline::advance_tactic_scope(tx)?;
                 crate::capture_publication::simplest::advance_collection_reuse(
                     tx,
                     Utc::now().timestamp(),
@@ -435,8 +443,15 @@ fn detector_turn(
             db.prepare_material_audits(&batch, deadline)?
         };
         let pace_mate = mate_maintenance_job && !batch.findings.is_empty();
-        let admissions = if paced_writer {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?
+        let admissions = if paced_writer || excluded {
+            writer.archive_write(deadline, move |tx| {
+                // An enriched date may have made previously retired work
+                // eligible after its audit preparation was skipped.
+                if excluded {
+                    ensure!(crate::game_tactics_cutoff::excluded(tx, &batch.game)?, crate::writer::Unavailable);
+                }
+                game_pipeline::apply_detector_in(tx, &batch, &audits)
+            })?
         } else {
             writer.background_until(deadline, move |db| game_pipeline::apply_prepared_detector(db, &batch, &audits))?
         };
@@ -649,10 +664,8 @@ pub(crate) fn run_feedback_turn_for_test(
 }
 
 fn detector_batch_limit(detector: Detector, paced: bool, excluded: bool) -> usize {
-    let mut limit = game_pipeline::max_findings_per_apply(detector);
-    if paced { limit=limit.min(ARCHIVE_APPLY_FINDINGS); }
-    if excluded { limit=limit.min(8); }
-    limit
+    let limit = game_pipeline::max_findings_per_apply(detector);
+    if paced || excluded { limit.min(ARCHIVE_APPLY_FINDINGS) } else { limit }
 }
 
 fn read_detector_batch(
@@ -1364,7 +1377,11 @@ mod tests {
         let mut db=Database::init(&path)?;
         let finding=Observation::Simple(crate::scanner::SimpleFinding{ply:0,position:"fixture".into(),fen:"fixture".into(),played:"e2e4".into(),legal:vec![],captures:vec![],forks:vec![],lines:vec![],exchange:None});
         let mut line=serde_json::to_vec(&finding)?;line.push(b'\n');
+        crate::games::test_puzzle_game(&db,"older",Some("2026.08.31"))?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status,tactic_detector,detector_version) VALUES('archive','','simple_tactics_all','running','simple',?1)",[Detector::Simple.current_version()])?;
+        let job=db.last_insert_rowid();
         game_payload_store::stage_fixture(&mut db,"old-batch",Kind::Detector,&line.repeat(9))?;
+        game_pipeline::seal_detector(&mut db,job,"older","old-batch")?;
         let read=JobReads::open(&path)?;
         let deadline=Instant::now()+Duration::from_secs(5);
         let (batch,offset,finished)=read_detector_batch(&read,"old-batch",0,detector_batch_limit(Detector::Simple,true,true),deadline)?;

@@ -55,8 +55,8 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// This is a Games-owned fact; the qualification queues' flags are only
-/// indexed projections of the fact. Historical schema code is used for finite
+/// The tactic scope applies the fixed rule to the Games-owned archived source
+/// day. Runner and qualification flags are only indexed projections of scope. Historical schema code is used for finite
 /// migration and predecessor fixtures, never an alternative live selector.
 pub(crate) fn excluded(db: &Connection, game: &str) -> Result<bool> {
     #[cfg(test)]
@@ -138,10 +138,24 @@ pub(crate) fn advance(tx: &Transaction<'_>) -> Result<Option<RunnerRepair>> {
     };
     let target = excluded(tx, &game)?;
     for &(table, key) in TABLES.iter().filter(|(table, _)| *table != "job_games") {
-        let changed = tx.execute(&format!("UPDATE {table} SET cutoff_excluded=?2 WHERE game_id=?1
-            AND {key} IN (SELECT {key} FROM {table} WHERE game_id=?1 AND cutoff_excluded=(NOT ?2) LIMIT 24)"),
-            params![game, target])?;
-        if changed > 0 {
+        let mut page=tx.prepare(&format!("SELECT {key} FROM {table} INDEXED BY {table}_cutoff_repair WHERE game_id=?1 AND cutoff_excluded=(NOT ?2) LIMIT 24"))?;
+        let keys = page
+            .query_map(params![game, target], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for address in &keys {
+            if key == "id" {
+                tx.execute(
+                    &format!("UPDATE {table} SET cutoff_excluded=?2 WHERE id=?1"),
+                    params![address, target],
+                )?;
+            } else {
+                tx.execute(
+                    &format!("UPDATE {table} SET cutoff_excluded=?3 WHERE game_id=?1 AND ply=?2"),
+                    params![game, address, target],
+                )?;
+            }
+        }
+        if !keys.is_empty() {
             return Ok(None);
         }
     }
@@ -179,11 +193,7 @@ pub(crate) fn query(db: &Connection, sql: &str) -> Result<String> {
         return Ok(sql
             .replace("cutoff_excluded=0 AND ", "")
             .replace("AND cutoff_excluded=0", "")
-            .replace(" INDEXED BY simple_tactic_census", "")
-            .replace(
-                "(done.scanned=1 OR done.cutoff_excluded=1)",
-                "done.scanned=1",
-            ));
+            .replace(" INDEXED BY simple_tactic_census", ""));
     }
     let _ = db;
     Ok(sql.to_owned())
@@ -208,6 +218,98 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn repair_qualification_updates_seek_exact_keys_and_reuse_failure_cannot_undo_repair()
+    -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("qualification-repair"))?;
+        games::test_puzzle_game(&db, "addressed", Some("2026.08.31"))?;
+        db.execute(
+            "INSERT INTO game_tactic_cutoff_exclusions VALUES('addressed')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO game_tactic_cutoff_repair(game_id) VALUES('addressed')",
+            [],
+        )?;
+        db.execute_batch("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<48)
+         INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,cutoff_excluded)
+         SELECT 'addressed',0,x,1,'fixture','e2e4','fixture','{}','[]',x>24 FROM n;")?;
+        let measure = |db: &mut Connection| -> Result<usize> {
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            );
+            let tx = db.transaction()?;
+            crate::game_pipeline::advance_tactic_scope(&tx)?;
+            tx.commit()?;
+            db.progress_handler(0, None::<fn() -> bool>);
+            Ok(steps.load(Ordering::Relaxed))
+        };
+        let baseline = measure(&mut db)?;
+        db.execute(
+            "UPDATE simple_game_tactic_work SET cutoff_excluded=0 WHERE revision<=24",
+            [],
+        )?;
+        db.execute_batch("WITH RECURSIVE n(x) AS (VALUES(49) UNION ALL SELECT x+1 FROM n WHERE x<16000)
+         INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,cutoff_excluded)
+         SELECT 'addressed',0,x,1,'fixture','e2e4','fixture','{}','[]',1 FROM n;")?;
+        let grown = measure(&mut db)?;
+        println!("qualification repair VM steps: {baseline}, {grown}");
+        assert!(
+            grown <= baseline + 500 && grown < 6000,
+            "{baseline} versus {grown}"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM simple_game_tactic_work WHERE cutoff_excluded=0",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        // With all qualification rows repaired, the independent Runner repair
+        // commits even when optional collection-reuse reads are forbidden.
+        db.execute("INSERT INTO jobs(id,provider,username,operation,status,tactic_detector) VALUES(1,'archive','','mate_new','done','mate')",[])?;
+        db.execute(
+            "INSERT INTO job_games(job_id,game_id) VALUES(1,'addressed')",
+            [],
+        )?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "game_puzzle_reuse_pending",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let tx = db.transaction()?;
+        crate::game_pipeline::advance_tactic_scope(&tx)?;
+        tx.commit()?;
+        let tx = db.transaction()?;
+        assert!(
+            crate::capture_publication::simplest::advance_collection_reuse(
+                &tx,
+                0,
+                crate::capture_publication::CollectionAdmission::RecentAndArchive
+            )
+            .is_err()
+        );
+        tx.rollback()?;
+        assert!(db.query_row(
+            "SELECT cutoff_excluded FROM job_games WHERE job_id=1",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    }
 
     #[test]
     fn repair_pages_ignore_unrelated_jobs_and_bound_same_game_assignments() -> Result<()> {
@@ -257,6 +359,7 @@ mod tests {
             SELECT x,'archive','','mate_new','done','mate' FROM n;",
         )?;
         let grown = measure(&mut db)?;
+        println!("repair VM steps before and after 65,536 unrelated jobs: {baseline}, {grown}");
         assert!(
             grown <= baseline + 200 && grown < 3000,
             "{baseline} versus {grown} VM steps"

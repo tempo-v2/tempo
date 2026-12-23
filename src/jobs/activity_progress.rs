@@ -68,7 +68,12 @@ impl Observer {
                     if let Some(mut scan) = work.pop_front() {
                         let deadline = began + Duration::from_millis(100);
                         db.progress_handler(100, Some(move || Instant::now() >= deadline));
-                        let finished = scan.observe(&db).unwrap_or(false);
+                        let finished = (|| -> anyhow::Result<bool> {
+                            let snapshot=db.unchecked_transaction()?;
+                            let result=scan.observe(&snapshot)?;
+                            snapshot.commit()?;
+                            Ok(result)
+                        })().unwrap_or(false);
                         db.progress_handler(0, None::<fn() -> bool>);
                         if !finished {
                             work.push_back(scan);
@@ -151,6 +156,7 @@ impl Count {
         target: i64,
         legacy_after: Option<&str>,
         tactics: bool,
+        receipt_job: Option<i64>,
     ) -> anyhow::Result<()> {
         if self.through >= target {
             return Ok(());
@@ -160,6 +166,7 @@ impl Count {
         for game in &page {
             if legacy_after.is_none_or(|after| game.id.as_str() > after)
                 && (!tactics || !crate::game_tactics_cutoff::excluded(db, &game.id)?) {
+                if let Some(job) = receipt_job && !crate::job_store::has_scan_receipt(db, job,&game.id)? { continue; }
                 games += 1;
             }
         }
@@ -265,15 +272,15 @@ impl Scan {
             self.archive_baseline = false;
         }
         if self.total.through < v2.through {
-            self.total.advance(db, v2.through, legacy, tactics)?;
+            self.total.advance(db, v2.through, legacy, tactics, None)?;
         } else {
-            self.completed.advance(db, v2.after_ordinal, legacy, tactics)?;
+            self.completed.advance(db, v2.after_ordinal, legacy, tactics, tactics.then_some(self.address.id))?;
         }
         let caught_up =
             self.total.through >= v2.through && self.completed.through >= v2.after_ordinal;
         self.archive_baseline |= caught_up;
         let total = self.archive_baseline.then_some(self.total.games);
-        let completed = if state == ProgressState::Done && caught_up {
+        let completed = if !tactics && state == ProgressState::Done && caught_up {
             total.unwrap_or(self.completed.games)
         } else {
             self.completed.games
@@ -349,7 +356,9 @@ impl OrdinaryCount {
             if self.scope_revision != revision {
                 *self = Self { scope_revision: revision, ..Self::default() };
             }
-            if crate::game_tactics_cutoff::pending(db)? { return Ok(None); }
+            if crate::game_tactics_cutoff::pending(db)? {
+                return Ok(Some((0,None,ProgressState::Running)));
+            }
         }
         if frozen != self.frozen {
             self.after.clear();
@@ -391,7 +400,7 @@ impl OrdinaryCount {
         }
         let total = frozen.then_some(self.total);
         self.exact_total = total;
-        let completed = if frozen && state == ProgressState::Done {
+        let completed = if !tactics && frozen && state == ProgressState::Done {
             self.total
         } else {
             self.seen_completed
@@ -414,6 +423,28 @@ impl OrdinaryCount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tactic_archive_progress_never_treats_newly_eligible_skipped_game_as_scanned() -> anyhow::Result<()> {
+        let dir=tempfile::tempdir()?;
+        let mut db=Database::init(&dir.path().join("scope-progress"))?;
+        games::test_puzzle_game(&db,"scanned",Some("2026.09.01"))?;
+        games::test_puzzle_game(&db,"skipped",Some("2026.08.31"))?;
+        db.execute("INSERT INTO game_tactic_cutoff_exclusions VALUES('skipped')",[])?;
+        db.execute("INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor) VALUES(1,'archive','','mate_all','done',2,'{\"v2\":{\"through\":2,\"after_ordinal\":2,\"legacy_after_id\":null}}')",[])?;
+        db.execute("INSERT INTO job_games(job_id,game_id,scanned) VALUES(1,'scanned',1)",[])?;
+        let mut scan=Scan::new(Address{id:1,operation:Operation::MateScan,whole_archive:true,collection:false});
+        scan.observe(&db)?;scan.observe(&db)?;
+        assert_eq!(scan.last_report,Some((1,Some(1),ProgressState::Done)));
+        let tx=db.transaction()?;
+        tx.execute("UPDATE games SET played_on='2026.09.01' WHERE id='skipped'",[])?;
+        assert!(crate::game_tactics_cutoff::refresh(&tx,"skipped",false)?);
+        tx.commit()?;
+        scan.observe(&db)?;scan.observe(&db)?;
+        assert_eq!(scan.last_report,Some((1,Some(2),ProgressState::Done)));
+        assert!(!crate::job_store::has_scan_receipt(&db,1,"skipped")?);
+        Ok(())
+    }
 
     #[test]
     fn opening_scan_completion_ignores_dirty_tactic_scope() -> anyhow::Result<()> {
@@ -454,7 +485,8 @@ mod tests {
                       (11,'unrelated','w','b','white',zeroblob(8),'[]','*');
              INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor)
                VALUES (1,'archive','','fork_all','running',1,
-                '{\"v2\":{\"through\":9,\"after_ordinal\":1,\"legacy_after_id\":null}}');",
+                '{\"v2\":{\"through\":9,\"after_ordinal\":1,\"legacy_after_id\":null}}');
+             INSERT INTO job_games(job_id,game_id,scanned) VALUES(1,'a',1);",
         )?;
         let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -463,6 +495,10 @@ mod tests {
             | AuthAction::Read {
                 table_name: "jobs", ..
             }
+            | AuthAction::Read { table_name:"job_games",column_name:"job_id"|"game_id"|"scanned",.. }
+            | AuthAction::Read { table_name:"game_tactic_cutoff_exclusions", column_name:"game_id",.. }
+            | AuthAction::Read { table_name:"game_tactic_cutoff_revision", column_name:"singleton"|"revision",.. }
+            | AuthAction::Pragma { pragma_name:"user_version",.. }
             | AuthAction::Read {
                 table_name: "games",
                 column_name: "id" | "ordinal",
@@ -493,6 +529,7 @@ mod tests {
             rejected.rollback()?;
         }
         let advance = writer.transaction()?;
+        crate::job_store::mark_scanned(&advance,1,"b")?;
         crate::job_store::yield_turn(
             &advance,
             1,
