@@ -46,6 +46,11 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
             [],
         )?;
     }
+    db.execute(
+        "UPDATE game_puzzle_reuse_pending SET cutoff_excluded=1 WHERE work IN
+        (SELECT id FROM simple_game_tactic_work WHERE cutoff_excluded=1)",
+        [],
+    )?;
     db.execute_batch(include_str!("game_tactics_cutoff_indexes.sql"))?;
     db.execute_batch("UPDATE capture_status SET unresolved=(SELECT count(*) FROM capture_qualification
         WHERE outcome IS NULL AND cutoff_excluded=0), retrying=(SELECT count(*) FROM capture_qualification
@@ -95,9 +100,9 @@ pub(crate) fn refresh(tx: &Transaction<'_>, game: &str, added: bool) -> Result<b
                 [],
             )?;
             tx.execute(
-                "INSERT INTO game_tactic_cutoff_repair(game_id) VALUES (?1)
-                 ON CONFLICT(game_id) DO UPDATE SET after_job=0",
-                [game],
+                "INSERT INTO game_tactic_cutoff_repair(game_id,target_excluded) VALUES (?1,?2)
+                 ON CONFLICT(game_id) DO UPDATE SET after_job=0,core_done=0,after_work=0,reuse_done=0,target_excluded=excluded.target_excluded",
+                params![game,excluded],
             )?;
         }
     }
@@ -110,7 +115,7 @@ pub(crate) fn pending(db: &Connection) -> Result<bool> {
         return Ok(false);
     }
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_tactic_cutoff_repair)",
+        "SELECT EXISTS(SELECT 1 FROM game_tactic_cutoff_repair WHERE core_done=0)",
         [],
         |row| row.get(0),
     )?)
@@ -128,7 +133,7 @@ pub(crate) struct RunnerRepair {
 pub(crate) fn advance(tx: &Transaction<'_>) -> Result<Option<RunnerRepair>> {
     let game: Option<(String, i64)> = tx
         .query_row(
-            "SELECT game_id,after_job FROM game_tactic_cutoff_repair ORDER BY game_id LIMIT 1",
+            "SELECT game_id,after_job FROM game_tactic_cutoff_repair WHERE core_done=0 ORDER BY game_id LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -178,11 +183,81 @@ pub(crate) fn save_runner_repair(
         )?;
     } else {
         tx.execute(
-            "DELETE FROM game_tactic_cutoff_repair WHERE game_id=?1",
+            "UPDATE game_tactic_cutoff_repair SET core_done=1 WHERE game_id=?1",
+            [&repair.game],
+        )?;
+        tx.execute(
+            "DELETE FROM game_tactic_cutoff_repair WHERE game_id=?1 AND reuse_done=1",
             [&repair.game],
         )?;
     }
     Ok(())
+}
+
+/// Optional retained-collection projection progresses independently of core
+/// qualification, even when the retained-collection storage is unavailable.
+pub(crate) fn reuse_pending(db: &Connection) -> Result<bool> {
+    #[cfg(test)]
+    if db::Database::version(db)? < db::GAME_TACTICS_CUTOFF_SCHEMA {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_tactic_cutoff_repair WHERE reuse_done=0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn advance_reuse(tx: &Transaction<'_>) -> Result<()> {
+    let marker:Option<(String,i64)>=tx.query_row("SELECT game_id,after_work FROM game_tactic_cutoff_repair WHERE reuse_done=0 ORDER BY game_id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((game, after_work)) = marker else {
+        return Ok(());
+    };
+    let target = excluded(tx, &game)?;
+    let mut page=tx.prepare("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT 24")?;
+    let work = page
+        .query_map(params![game, after_work], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &work {
+        tx.execute("UPDATE game_puzzle_reuse_pending SET cutoff_excluded=?2 WHERE work=?1 AND cutoff_excluded<>?2",params![id,target])?;
+    }
+    if let Some(last) = work.last() {
+        tx.execute(
+            "UPDATE game_tactic_cutoff_repair SET after_work=?2 WHERE game_id=?1",
+            params![game, last],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE game_tactic_cutoff_repair SET reuse_done=1 WHERE game_id=?1",
+            [&game],
+        )?;
+        tx.execute(
+            "DELETE FROM game_tactic_cutoff_repair WHERE game_id=?1 AND core_done=1",
+            [&game],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) const STATUS_REPAIR_PAGE: usize = 24;
+
+/// Only currently eligible games with a pending projection may temporarily
+/// hide eligible work. The extra row signals that a bounded status read cannot
+/// establish absence across the remaining repair addresses.
+pub(crate) fn dirty_eligible(db: &Connection, reuse: bool) -> Result<Vec<(String, i64)>> {
+    #[cfg(test)]
+    if db::Database::version(db)? < db::GAME_TACTICS_CUTOFF_SCHEMA {
+        return Ok(Vec::new());
+    }
+    let sql = if reuse {
+        "SELECT game_id,after_work FROM game_tactic_cutoff_repair INDEXED BY tactic_cutoff_reuse_eligible WHERE reuse_done=0 AND target_excluded=0 ORDER BY game_id LIMIT ?1"
+    } else {
+        "SELECT game_id,after_work FROM game_tactic_cutoff_repair INDEXED BY tactic_cutoff_core_eligible WHERE core_done=0 AND target_excluded=0 ORDER BY game_id LIMIT ?1"
+    };
+    let mut statement = db.prepare_cached(sql)?;
+    Ok(statement
+        .query_map([STATUS_REPAIR_PAGE + 1], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Predecessor test fixtures exercise old persisted receipts before migration.
@@ -275,8 +350,21 @@ mod tests {
             )?,
             0
         );
-        // With all qualification rows repaired, the independent Runner repair
-        // commits even when optional collection-reuse reads are forbidden.
+        // Qualification and Runner repair stay independent even when the
+        // optional reuse projection itself is unavailable.
+        let work: i64 = db.query_row(
+            "SELECT min(id) FROM simple_game_tactic_work WHERE game_id='addressed'",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO game_puzzle_reuse_pending(work,archive) VALUES(?1,1)",
+            [work],
+        )?;
+        db.execute(
+            "UPDATE simple_game_tactic_work SET cutoff_excluded=0 WHERE id=?1",
+            [work],
+        )?;
         db.execute("INSERT INTO jobs(id,provider,username,operation,status,tactic_detector) VALUES(1,'archive','','mate_new','done','mate')",[])?;
         db.execute(
             "INSERT INTO job_games(job_id,game_id) VALUES(1,'addressed')",
@@ -290,9 +378,15 @@ mod tests {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
+        while pending(&db)? {
+            let tx = db.transaction()?;
+            crate::game_pipeline::advance_tactic_scope(&tx)?;
+            tx.commit()?;
+        }
+        assert!(reuse_pending(&db)?);
         let tx = db.transaction()?;
-        crate::game_pipeline::advance_tactic_scope(&tx)?;
-        tx.commit()?;
+        assert!(advance_reuse(&tx).is_err());
+        tx.rollback()?;
         let tx = db.transaction()?;
         assert!(
             crate::capture_publication::simplest::advance_collection_reuse(
@@ -308,6 +402,16 @@ mod tests {
             [],
             |r| r.get::<_, bool>(0)
         )?);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let tx = db.transaction()?;
+        advance_reuse(&tx)?;
+        tx.commit()?;
+        assert!(db.query_row(
+            "SELECT cutoff_excluded FROM game_puzzle_reuse_pending WHERE work=?1",
+            [work],
+            |r| r.get::<_, bool>(0)
+        )?);
+        assert!(!pending(&db)?);
         Ok(())
     }
 

@@ -81,6 +81,9 @@ impl JobReads {
         games::archive_page(&self.0, after, through, limit)
     }
 
+    pub fn cutoff_repair_pending(&self)->Result<bool> {crate::game_tactics_cutoff::pending(&self.0)}
+    pub fn cutoff_reuse_pending(&self)->Result<bool> {crate::game_tactics_cutoff::reuse_pending(&self.0)}
+
     pub fn cutoff_revision(&self) -> Result<i64> {
         crate::game_tactics_cutoff::revision(&self.0)
     }

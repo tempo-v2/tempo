@@ -134,6 +134,7 @@ pub fn worker(
     let mut next_collection_scan = Instant::now();
     let mut next_collection_reuse = next_collection_scan;
     let mut next_cutoff_repair = next_collection_scan;
+    let mut next_cutoff_reuse = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
@@ -181,12 +182,24 @@ pub fn worker(
             next_collection_scan = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
         if Instant::now() >= next_cutoff_repair {
-            match writer.archive_write(Instant::now() + CLAIM_WAIT,crate::game_pipeline::advance_tactic_scope) {
-                Ok(()) => {},
-                Err(error) if turn_can_resume(&error) => {},
-                Err(error) => eprintln!("Could not repair game tactic scope: {error:#}"),
-            }
             next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+            if db.cutoff_repair_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now() + CLAIM_WAIT,crate::game_pipeline::advance_tactic_scope) {
+                    Ok(()) => {},
+                    Err(error) if turn_can_resume(&error) => {},
+                    Err(error) => eprintln!("Could not repair game tactic scope: {error:#}"),
+                }
+            }
+        }
+        if Instant::now() >= next_cutoff_reuse {
+            next_cutoff_reuse=Instant::now()+COLLECTION_INTAKE_INTERVAL;
+            if db.cutoff_reuse_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now()+CLAIM_WAIT,crate::game_tactics_cutoff::advance_reuse) {
+                    Ok(())=>{},
+                    Err(error) if turn_can_resume(&error)=>{},
+                    Err(error)=>eprintln!("Could not repair retained collection scope: {error:#}"),
+                }
+            }
         }
         if Instant::now() >= next_collection_reuse {
             match writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {

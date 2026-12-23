@@ -30,3 +30,10 @@ CREATE INDEX job_cutoff_progress ON job_games(job_id,game_id) WHERE cutoff_exclu
 CREATE INDEX simple_tactic_census ON simple_game_tactic_work(id) WHERE cutoff_excluded=0 AND outcome IS NULL;
 DROP INDEX game_puzzle_reuse_ready;
 CREATE INDEX game_puzzle_reuse_ready ON game_puzzle_reuse_pending(archive,retry_at,work) WHERE cutoff_excluded=0;
+CREATE INDEX simple_tactic_cutoff_game_work ON simple_game_tactic_work(game_id,id);
+CREATE INDEX tactic_cutoff_core_pending ON game_tactic_cutoff_repair(game_id) WHERE core_done=0;
+CREATE INDEX tactic_cutoff_reuse_pending ON game_tactic_cutoff_repair(game_id) WHERE reuse_done=0;
+CREATE INDEX tactic_cutoff_core_eligible ON game_tactic_cutoff_repair(game_id) WHERE core_done=0 AND target_excluded=0;
+CREATE INDEX tactic_cutoff_reuse_eligible ON game_tactic_cutoff_repair(game_id) WHERE reuse_done=0 AND target_excluded=0;
+CREATE INDEX simple_tactic_hidden_scope ON simple_game_tactic_work(game_id,id) WHERE cutoff_excluded=1 AND outcome IS NULL;
+CREATE INDEX reuse_hidden_archive ON game_puzzle_reuse_pending(archive,work) WHERE cutoff_excluded=1;

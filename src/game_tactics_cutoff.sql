@@ -9,7 +9,11 @@ CREATE TABLE game_tactic_cutoff_revision (
 INSERT INTO game_tactic_cutoff_revision VALUES(1,0);
 CREATE TABLE game_tactic_cutoff_repair (
     game_id TEXT PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
-    after_job INTEGER NOT NULL DEFAULT 0
+    after_job INTEGER NOT NULL DEFAULT 0,
+    core_done INTEGER NOT NULL DEFAULT 0 CHECK(core_done IN (0,1)),
+    target_excluded INTEGER NOT NULL DEFAULT 0 CHECK(target_excluded IN (0,1)),
+    after_work INTEGER NOT NULL DEFAULT 0,
+    reuse_done INTEGER NOT NULL DEFAULT 0 CHECK(reuse_done IN (0,1))
 ) STRICT, WITHOUT ROWID;
 -- Keep completed old detector bytes as evidence without executing a new verdict.
 CREATE TABLE game_tactic_cutoff_retired_seals (
@@ -30,10 +34,6 @@ ALTER TABLE fork_payoff_recheck ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFA
 ALTER TABLE line_tactic_findings ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
 ALTER TABLE job_games ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
 ALTER TABLE game_puzzle_reuse_pending ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE TRIGGER game_puzzle_reuse_cutoff_refresh AFTER UPDATE OF cutoff_excluded ON simple_game_tactic_work
-WHEN new.cutoff_excluded<>old.cutoff_excluded BEGIN
-    UPDATE game_puzzle_reuse_pending SET cutoff_excluded=new.cutoff_excluded WHERE work=new.id;
-END;
 CREATE TRIGGER capture_qualification_cutoff_status AFTER UPDATE OF cutoff_excluded ON capture_qualification
 WHEN old.cutoff_excluded<>new.cutoff_excluded AND old.outcome IS NULL BEGIN
     UPDATE capture_status SET unresolved=unresolved+old.cutoff_excluded-new.cutoff_excluded, retrying=retrying+(old.cutoff_excluded-new.cutoff_excluded)*(new.last_error IS NOT NULL) WHERE singleton=1;
