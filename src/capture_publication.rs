@@ -2171,6 +2171,7 @@ pub(crate) fn publish_capture_feedback(
 }
 
 pub fn status(db: &Connection) -> Result<Value> {
+    ensure!(!crate::game_tactics_cutoff::pending(db)?, Unavailable);
     let mut status = db.query_row(
         "SELECT kept,narrowed,capture_status.published,removed,rejected_unpublished,capture_status.unresolved,retrying,
            f.found,f.published,f.unresolved
@@ -2331,8 +2332,11 @@ mod tests {
         assert_eq!(enriched, unknown);
         assert!(!cutoff::excluded(&db, &enriched)?);
         assert!(cutoff::pending(&db)?);
+        assert!(status(&db).err().context("Dirty aggregate must be unavailable")?.is::<Unavailable>());
+        assert_eq!(offer(&db)?["work"]["game"],inclusive);
         while cutoff::pending(&db)? { let tx = db.transaction()?; crate::game_pipeline::advance_tactic_scope(&tx)?; tx.commit()?; }
         assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND tactic_detector IS NOT NULL",[enriched_job], |r| r.get::<_,u64>(0))?,2);
+        assert!(status(&db).is_ok());
         Ok(())
     }
 

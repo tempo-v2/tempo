@@ -356,9 +356,6 @@ impl OrdinaryCount {
             if self.scope_revision != revision {
                 *self = Self { scope_revision: revision, ..Self::default() };
             }
-            if crate::game_tactics_cutoff::pending(db)? {
-                return Ok(Some((0,None,ProgressState::Running)));
-            }
         }
         if frozen != self.frozen {
             self.after.clear();
@@ -367,17 +364,19 @@ impl OrdinaryCount {
             self.frozen = frozen;
             self.exact_total = None;
         }
-        let sql = if tactics {
-            crate::game_tactics_cutoff::query(db, "SELECT game_id,scanned FROM job_games WHERE cutoff_excluded=0 AND job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3")?
-        } else { "SELECT game_id,scanned FROM job_games WHERE job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3".to_owned() };
-        let mut query = db.prepare_cached(&sql)?;
+        let mut query = db.prepare_cached("SELECT game_id,scanned FROM job_games WHERE job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3")?;
         let mut rows = query.query((id, &self.after, PAGE))?;
         let mut count = 0;
+        let mut eligible = 0;
         let mut scanned = 0;
         let mut last = None;
         while let Some(row) = rows.next()? {
-            last = Some(row.get::<_, String>(0)?);
-            scanned += u64::from(row.get::<_, bool>(1)?);
+            let game: String = row.get(0)?;
+            if !tactics || !crate::game_tactics_cutoff::excluded(db,&game)? {
+                scanned += u64::from(row.get::<_,bool>(1)?);
+                eligible += 1;
+            }
+            last=Some(game);
             count += 1;
         }
         // A preparation/step failure discards the entire page, including its cursor.
@@ -385,7 +384,7 @@ impl OrdinaryCount {
             self.after = last;
         }
         self.scanned += scanned;
-        self.total += u64::from(count);
+        self.total += eligible;
         self.seen_completed = self.seen_completed.max(self.scanned);
         if count == PAGE {
             return Ok(Some((
@@ -423,6 +422,25 @@ impl OrdinaryCount {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_tactic_progress_keeps_its_terminal_state_during_other_repairs() -> anyhow::Result<()> {
+        let dir=tempfile::tempdir()?;
+        let db=Database::init(&dir.path().join("ordinary-scope"))?;
+        games::test_puzzle_game(&db,"eligible",Some("2026.09.01"))?;
+        games::test_puzzle_game(&db,"older",Some("2026.08.31"))?;
+        games::test_puzzle_game(&db,"unrelated",Some("2026.09.01"))?;
+        db.execute("INSERT INTO game_tactic_cutoff_exclusions VALUES('older')",[])?;
+        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES('unrelated')",[])?;
+        db.execute_batch("INSERT INTO jobs(id,provider,username,operation,status) VALUES(1,'archive','','mate_new','done'),(2,'archive','','mate_new','failed');
+            INSERT INTO job_games(job_id,game_id,scanned,cutoff_excluded) VALUES(1,'eligible',1,1),(1,'older',0,0),(2,'eligible',0,1),(2,'older',0,0);")?;
+        for (job,state,completed) in [(1,ProgressState::Done,1),(2,ProgressState::Failed,0)] {
+            let mut scan=Scan::new(Address{id:job,operation:Operation::MateScan,whole_archive:false,collection:false});
+            scan.observe(&db)?;
+            assert_eq!(scan.last_report,Some((completed,Some(1),state)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn tactic_archive_progress_never_treats_newly_eligible_skipped_game_as_scanned() -> anyhow::Result<()> {

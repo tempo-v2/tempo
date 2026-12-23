@@ -383,6 +383,9 @@ impl Database {
     /// Restore the collection-free predecessor layout in a disposable migration fixture.
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
+        if Self::version(db)? >= GAME_TACTICS_CUTOFF_SCHEMA {
+            crate::game_tactics_cutoff::remove_fixture(db)?;
+        }
         db.execute_batch(
             "DROP TABLE game_puzzle_tactics_grade;
              DROP TABLE game_puzzle_study_seed;

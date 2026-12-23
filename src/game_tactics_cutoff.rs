@@ -286,6 +286,76 @@ pub(crate) fn revision(db: &Connection) -> Result<i64> {
     )?)
 }
 
+/// Historical migration fixtures deliberately reconstruct a schema predating
+/// the cutoff. Restore the actual earlier indexes/triggers as well as columns.
+/// This helper never participates in migration or serving.
+#[cfg(test)]
+pub(crate) fn remove_fixture(db: &Connection) -> Result<()> {
+    let indexes = include_str!("game_tactics_cutoff_indexes.sql");
+    let prior: std::collections::BTreeSet<_> = indexes
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("DROP INDEX ")
+                .map(|name| name.trim_end_matches(';'))
+        })
+        .collect();
+    let mut restore = Vec::new();
+    for line in indexes
+        .lines()
+        .filter(|line| line.starts_with("CREATE INDEX "))
+    {
+        let name = line.split_whitespace().nth(2).expect("fixture index name");
+        db.execute_batch(&format!("DROP INDEX {name};"))?;
+        if prior.contains(name) {
+            restore.push(
+                line.replace(" WHERE cutoff_excluded=0 AND ", " WHERE ")
+                    .replace(" WHERE cutoff_excluded=0;", ";"),
+            );
+        }
+    }
+    db.execute_batch(
+        "DROP TRIGGER capture_qualification_cutoff_status;
+        DROP TRIGGER fork_findings_cutoff_status;
+        DROP TRIGGER capture_answer_recheck_cutoff_status;
+        DROP TRIGGER capture_status_transition;
+        DROP TRIGGER fork_status_transition;
+        DROP TRIGGER capture_answer_recheck_done;
+        DROP TABLE game_tactic_cutoff_retired_seals;
+        DROP TABLE game_tactic_cutoff_repair;
+        DROP TABLE game_tactic_cutoff_revision;
+        DROP TABLE game_tactic_cutoff_exclusions;",
+    )?;
+    for &(table, _) in TABLES {
+        db.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN cutoff_excluded;"))?;
+    }
+    db.execute_batch("ALTER TABLE game_puzzle_reuse_pending DROP COLUMN cutoff_excluded;")?;
+    for sql in restore {
+        db.execute_batch(&sql)?;
+    }
+    let fork = include_str!("fork_findings.sql");
+    for (name, end) in [
+        ("capture_status_transition", "CREATE TABLE fork_status"),
+        ("fork_status_transition", "DROP INDEX jobs_visible_latest"),
+    ] {
+        let start = format!("CREATE TRIGGER {name}");
+        let body = fork
+            .split_once(&start)
+            .expect("predecessor trigger")
+            .1
+            .split_once(end)
+            .expect("trigger boundary")
+            .0;
+        db.execute_batch(&format!("{start}{body}"))?;
+    }
+    let name = "CREATE TRIGGER capture_answer_recheck_done";
+    let body = include_str!("capture_answer_recheck.sql")
+        .split_once(name)
+        .expect("predecessor trigger")
+        .1;
+    db.execute_batch(&format!("{name}{body}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

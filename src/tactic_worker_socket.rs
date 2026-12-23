@@ -421,7 +421,8 @@ fn dispatch(
         Request::Status => {
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
-            Ok(json!({"status":"ok","counts":capture_publication::status(&db)?}))
+            let snapshot=db.unchecked_transaction()?;
+            Ok(json!({"status":"ok","counts":capture_publication::status(&snapshot)?}))
         }
         Request::GlyphStatus | Request::GlyphNext => {
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;

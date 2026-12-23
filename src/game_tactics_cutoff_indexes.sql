@@ -26,7 +26,6 @@ CREATE INDEX fork_payoff_recheck_ready ON fork_payoff_recheck(retry_at,game_id,p
 DROP INDEX line_tactic_findings_ready;
 CREATE INDEX line_tactic_findings_ready ON line_tactic_findings(retry_at,game_id,ply,id) WHERE cutoff_excluded=0 AND outcome IS NULL;
 CREATE INDEX job_pending_cutoff_games ON job_games(job_id,scanned,game_id) WHERE cutoff_excluded=0;
-CREATE INDEX job_cutoff_progress ON job_games(job_id,game_id) WHERE cutoff_excluded=0;
 CREATE INDEX simple_tactic_census ON simple_game_tactic_work(id) WHERE cutoff_excluded=0 AND outcome IS NULL;
 DROP INDEX game_puzzle_reuse_ready;
 CREATE INDEX game_puzzle_reuse_ready ON game_puzzle_reuse_pending(archive,retry_at,work) WHERE cutoff_excluded=0;
