@@ -344,6 +344,7 @@ impl Database {
     /// earlier schema. Preserve its saved settings, revision, and frozen days.
     #[cfg(test)]
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
+        crate::game_tactics_cutoff::remove_fixture(db)?;
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(
             "DROP TRIGGER new_opening_settings_revision;

@@ -4919,14 +4919,15 @@ mod tests {
         let played = "h1g1";
         let best = "b5c7";
         let other = "b5d4";
+        let now = chrono::Utc::now().timestamp();
+        let today = crate::daily_store::day_at(now)?;
+        let source_day = today.replace('-', ".");
         let pgn = format!(
-            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kg1 1/2-1/2"
+            "[White \"Learner\"]\n[Date \"{source_day}\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kg1 1/2-1/2"
         );
         let game =
             crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         let game_id = &game.game.id;
-        let now = chrono::Utc::now().timestamp();
-        let today = crate::daily_store::day_at(now)?;
         let old_day = crate::daily_store::day_at(now - 180 * 86_400)?;
         let board = chess::position(fen)?;
         let position = chess::position_id(&board);

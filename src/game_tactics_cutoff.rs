@@ -291,6 +291,16 @@ pub(crate) fn revision(db: &Connection) -> Result<i64> {
 /// This helper never participates in migration or serving.
 #[cfg(test)]
 pub(crate) fn remove_fixture(db: &Connection) -> Result<()> {
+    // Several historical fixture teardown helpers run together. Only rewind
+    // this schema once, before any dependent tables are removed.
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='game_tactic_cutoff_exclusions')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !installed {
+        return Ok(());
+    }
     let indexes = include_str!("game_tactics_cutoff_indexes.sql");
     let prior: std::collections::BTreeSet<_> = indexes
         .lines()

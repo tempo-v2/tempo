@@ -1566,8 +1566,8 @@ mod tests {
             let scanned = chess::Route { fen: fen.into(), moves: vec!["e1d2".into()] };
             for (id, route) in [("pending", &pending), ("scanned", &scanned)] {
                 old.execute(
-                    "INSERT INTO games(id,white,black,learner_color,route)
-                     VALUES (?1,'Learner','Opponent','white',?2)",
+                    "INSERT INTO games(id,white,black,learner_color,route,played_on)
+                     VALUES (?1,'Learner','Opponent','white',?2,'2026.12.01')",
                     params![id, serde_json::to_string(route)?],
                 )?;
             }
