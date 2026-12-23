@@ -329,7 +329,7 @@ const MAX_ARCHIVE_SCAN_LANES: usize = 16;
 pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT game_id FROM job_games WHERE job_id=?1 AND scanned=0 ORDER BY game_id LIMIT 1",
+            &crate::game_tactics_cutoff::query(db, "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1")?,
             [job],
             |row| row.get(0),
         )
@@ -1223,17 +1223,22 @@ pub(crate) fn record_archive_result(
     added: bool,
 ) -> Result<QueueAdmissions> {
     let mut admissions = QueueAdmissions::default();
-    if tx.execute(
+    let was_excluded = !added && crate::game_tactics_cutoff::excluded(tx, game_id)?;
+    let tactic_eligible = crate::game_tactics_cutoff::refresh(tx, game_id, added)?;
+    let first_import = tx.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
         params![job, game_id],
-    )? == 1
-    {
+    )? == 1;
+    if first_import {
         tx.execute(
             "UPDATE jobs SET added=added+?1,existing=existing+?2 WHERE id=?3",
             params![added, !added, job],
         )?;
-        if added {
-            for detector in scan_detectors(tx)? {
+    }
+    if (first_import && added) || (was_excluded && tactic_eligible) {
+        for detector in scan_detectors(tx)? {
+            if (detector == Detector::Repertoire && added)
+                || (detector != Detector::Repertoire && tactic_eligible) {
                 enqueue(tx, job, detector, game_id, &mut admissions)?;
             }
         }
@@ -1378,6 +1383,37 @@ pub(crate) fn settle_detector_window(
     Ok(())
 }
 
+/// Advance the runner past an excluded game without recording a completed scan.
+pub(crate) fn skip_cutoff_game(tx: &Transaction<'_>, job: i64, game: &str, cursor: Option<&str>) -> Result<()> {
+    ensure!(crate::game_tactics_cutoff::excluded(tx, game)?, crate::writer::Unavailable);
+    tx.execute("INSERT INTO job_games(job_id,game_id,cutoff_excluded) VALUES (?1,?2,1)
+        ON CONFLICT(job_id,game_id) DO UPDATE SET cutoff_excluded=1", params![job,game])?;
+    game_payload_store::release_empty_output(tx, job, false)?;
+    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [job])?;
+    yield_turn(tx, job, cursor, 0)
+}
+
+pub(crate) fn skip_cutoff_page(tx: &Transaction<'_>, job: i64, cursor: &str, revision: i64) -> Result<()> {
+    ensure!(crate::game_tactics_cutoff::revision(tx)? == revision, crate::writer::Unavailable);
+    game_payload_store::release_empty_output(tx, job, false)?;
+    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [job])?;
+    yield_turn(tx, job, Some(cursor), 0)
+}
+
+pub(crate) fn settle_cutoff_proposal(tx: &Transaction<'_>, job: i64, game: &str) -> Result<()> {
+    use game_payload_store::{Kind, OutputProposal};
+    ensure!(crate::game_tactics_cutoff::excluded(tx, game)?, crate::writer::Unavailable);
+    match game_payload_store::recover_output(tx, job, Kind::Detector)? {
+        Some(OutputProposal::Complete { id, basis }) if basis==game => seal_detector(tx, job, game, &id),
+        Some(OutputProposal::Partial { id, basis, .. }) if basis==game => {
+            game_payload_store::retire_output(tx, job, &id)?;
+            tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [job])?;
+            yield_turn(tx, job, None, 0)
+        }
+        _ => Err(game_payload_store::Unavailable.into()),
+    }
+}
+
 pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> {
     db.execute(
         "INSERT INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)
@@ -1389,19 +1425,25 @@ pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> 
 
 pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, archive: bool) -> Result<()> {
     mark_scanned(db, job, game)?;
+    let excluded = crate::game_tactics_cutoff::excluded(db, game)?;
+    if excluded && db.query_row("SELECT tactic_detector IS NOT NULL FROM jobs WHERE id=?1", [job], |r| r.get::<_,bool>(0))? {
+        db.execute("UPDATE job_games SET cutoff_excluded=1 WHERE job_id=?1 AND game_id=?2", params![job, game])?;
+        return Ok(());
+    }
     if archive {
         db.execute(
-            "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
+            &crate::game_tactics_cutoff::query(db, "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
              AND NOT EXISTS (
                 SELECT 1 FROM jobs sibling
                 WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
                   AND sibling.archive_scan_child=1
+                  AND NOT (?3 AND sibling.tactic_detector IS NOT NULL)
                   AND NOT EXISTS (
                     SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
-                      AND done.game_id=?2 AND done.scanned=1
+                      AND done.game_id=?2 AND (done.scanned=1 OR done.cutoff_excluded=1)
                   )
-             )",
-            params![job, game],
+             )")?,
+            params![job, game, excluded],
         )?;
     }
     Ok(())

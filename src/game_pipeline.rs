@@ -290,6 +290,8 @@ pub(crate) fn apply_detector_in(
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
+    let excluded = batch.detector != scanner::Detector::Repertoire
+        && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
     let collection_scope = job_store::collection_scan_scope(tx, batch.job)?;
     let collection_only = collection_scope.is_some();
     let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
@@ -321,7 +323,7 @@ pub(crate) fn apply_detector_in(
                     false,
                 )?;
             }
-            Observation::NoShortMate { .. } if collection_only => {}
+            Observation::NoShortMate { .. } if collection_only || excluded => {}
             Observation::NoShortMate { ply, capture } => {
                 admissions.findings += capture_publication::finish_material_audit(
                     tx,
@@ -408,13 +410,18 @@ pub(crate) fn apply_detector_in(
                 admissions.findings += inserted as u64;
             }
         }
+        if excluded {
+            crate::game_tactics_cutoff::retain_excluded_finding(tx, &batch.game, observation)?;
+        }
     }
     job_store::settle_detector_window(tx, &checkpoint, found, batch.cursor.as_deref())?;
     ensure!(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "scan apply exceeds row budget"
     );
-    Ok(admissions)
+    // Completed pre-cutoff detector bytes remain recorded, but produce no new
+    // qualification admissions. Their indexed scope flags are set at intake.
+    Ok(if excluded { QueueAdmissions::default() } else { admissions })
 }
 
 /// One addressed feeder step. It shares the explicit comparison's durable
@@ -590,7 +597,7 @@ pub(crate) mod tests {
             [],
         )?;
         let import = db.last_insert_rowid();
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let game = archived.game.id.clone();
         archive_upload(&mut db, &archived, import, pgn.len() as u64)?;
@@ -726,7 +733,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained-seal.sqlite3");
         let mut db = Database::predecessor(&path, 88)?;
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 Kf7 2. Ke1 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 Kf7 2. Ke1 1/2-1/2";
         let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
             panic!("fixture game should be added")
@@ -811,7 +818,7 @@ pub(crate) mod tests {
             [],
         )?;
         let job = db.last_insert_rowid();
-        let text = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let text = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         let counts = |db: &Connection| -> Result<(u64, u64, u64, u64, u64, Option<String>)> {
             Ok(db.query_row(
@@ -860,7 +867,7 @@ pub(crate) mod tests {
         let db = Database::predecessor(&path, 46)?;
         let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
         let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ke2 1/2-1/2"
+            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ke2 1/2-1/2"
         );
         let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         let game_id = game.game.id.clone();
@@ -1082,7 +1089,7 @@ pub(crate) mod tests {
             let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
             let old_answer = "d6e6";
             let pgn = format!(
-                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
+                "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
             );
             let game =
                 games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
@@ -1231,7 +1238,7 @@ pub(crate) mod tests {
             "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')",
             [],
         )?;
-        let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n1. Ra2 1/2-1/2");
+        let pgn = format!("[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n1. Ra2 1/2-1/2");
         let saved = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         let address = &saved.game.id;
@@ -1267,7 +1274,7 @@ pub(crate) mod tests {
         let path = directory.path().join("sealed-fork.sqlite3");
         let mut db = crate::db::Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         let mut batch = fork_batch(&mut db, &saved.game.id, 1, false)?;
@@ -1312,6 +1319,7 @@ pub(crate) mod tests {
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
         let pgn = r#"[White "Learner"]
+[Date "2026.12.01"]
 [Black "Opponent"]
 [Result "1/2-1/2"]
 [SetUp "1"]
@@ -1464,7 +1472,7 @@ pub(crate) mod tests {
         let path = dir.path().join("db");
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         let batch = fork_batch(&mut db, &saved.game.id, 1, false)?;
@@ -1616,7 +1624,7 @@ pub(crate) mod tests {
         let mut db = crate::db::Database::init(&directory.path().join("row-budget.sqlite3"))?;
         let game = games::archive_game(
             chess::parse_pgn(
-                "[White \"Learner\"]\n[Black \"Opponent\"]\n\n1. e4 e5 1-0",
+                "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n\n1. e4 e5 1-0",
                 false,
                 1,
             )?
@@ -1686,7 +1694,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("tempo.sqlite3"))?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let text = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let text = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &game, 1, 10)?;
         archive_upload(&mut db, &game, 1, 20)?;

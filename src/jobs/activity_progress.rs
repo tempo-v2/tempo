@@ -150,15 +150,20 @@ impl Count {
         db: &Connection,
         target: i64,
         legacy_after: Option<&str>,
+        tactics: bool,
     ) -> anyhow::Result<()> {
         if self.through >= target {
             return Ok(());
         }
         let page = games::archive_page(db, self.through, target, PAGE)?;
-        self.games += page
-            .iter()
-            .filter(|game| legacy_after.is_none_or(|after| game.id.as_str() > after))
-            .count() as u64;
+        let mut games = 0;
+        for game in &page {
+            if legacy_after.is_none_or(|after| game.id.as_str() > after)
+                && (!tactics || !crate::game_tactics_cutoff::excluded(db, &game.id)?) {
+                games += 1;
+            }
+        }
+        self.games += games;
         self.through = if page.len() < usize::from(PAGE) {
             target
         } else {
@@ -174,7 +179,7 @@ struct Scan {
     total: Count,
     completed: Count,
     last_terminal: Option<u64>,
-    scope: Option<(i64, Option<String>)>,
+    scope: Option<(i64, Option<String>, i64)>,
     last_report: Option<(u64, Option<u64>, ProgressState)>,
     ordinary: OrdinaryCount,
     archive_baseline: bool,
@@ -241,21 +246,23 @@ impl Scan {
         };
         // Report the remaining legacy scope if a retained ID cursor was converted.
         let legacy = v2.legacy_after_id.as_deref();
+        let tactics = self.address.operation != Operation::OpeningScan;
+        let revision = if tactics { crate::game_tactics_cutoff::revision(db)? } else { 0 };
         if !self
             .scope
             .as_ref()
-            .is_some_and(|(through, after)| *through == v2.through && after.as_deref() == legacy)
+            .is_some_and(|(through, after, seen)| *through == v2.through && after.as_deref() == legacy && *seen == revision)
         {
-            self.scope = Some((v2.through, v2.legacy_after_id.clone()));
+            self.scope = Some((v2.through, v2.legacy_after_id.clone(), revision));
             self.total = Count::default();
             self.completed = Count::default();
             self.last_report = None;
             self.archive_baseline = false;
         }
         if self.total.through < v2.through {
-            self.total.advance(db, v2.through, legacy)?;
+            self.total.advance(db, v2.through, legacy, tactics)?;
         } else {
-            self.completed.advance(db, v2.after_ordinal, legacy)?;
+            self.completed.advance(db, v2.after_ordinal, legacy, tactics)?;
         }
         let caught_up =
             self.total.through >= v2.through && self.completed.through >= v2.after_ordinal;
@@ -320,6 +327,7 @@ struct OrdinaryCount {
     frozen: bool,
     seen_completed: u64,
     exact_total: Option<u64>,
+    scope_revision: i64,
 }
 
 impl OrdinaryCount {
@@ -330,6 +338,11 @@ impl OrdinaryCount {
         frozen: bool,
         state: ProgressState,
     ) -> anyhow::Result<Option<(u64, Option<u64>, ProgressState)>> {
+        let revision = crate::game_tactics_cutoff::revision(db)?;
+        if self.scope_revision != revision {
+            *self = Self { scope_revision: revision, ..Self::default() };
+        }
+        if crate::game_tactics_cutoff::pending(db)? { return Ok(None); }
         if frozen != self.frozen {
             self.after.clear();
             self.scanned = 0;
@@ -338,7 +351,7 @@ impl OrdinaryCount {
             self.exact_total = None;
         }
         let mut query = db.prepare_cached(
-            "SELECT game_id,scanned FROM job_games WHERE job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3",
+            &crate::game_tactics_cutoff::query(db, "SELECT game_id,scanned FROM job_games WHERE cutoff_excluded=0 AND job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3")?,
         )?;
         let mut rows = query.query((id, &self.after, PAGE))?;
         let mut count = 0;

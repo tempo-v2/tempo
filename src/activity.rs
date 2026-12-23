@@ -1403,7 +1403,7 @@ mod tests {
                 let upload = db.last_insert_rowid();
                 let game = |moves| {
                     let text = format!(
-                        "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. {moves} 1-0"
+                        "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. {moves} 1-0"
                     );
                     crate::games::archive_game(crate::chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")
                 };

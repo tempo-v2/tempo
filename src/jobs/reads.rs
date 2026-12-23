@@ -81,6 +81,14 @@ impl JobReads {
         games::archive_page(&self.0, after, through, limit)
     }
 
+    pub fn cutoff_revision(&self) -> Result<i64> {
+        crate::game_tactics_cutoff::revision(&self.0)
+    }
+
+    pub fn cutoff_excluded(&self, game: &str) -> Result<bool> {
+        crate::game_tactics_cutoff::excluded(&self.0, game)
+    }
+
     pub fn archive_ordinal(&self, id: &str) -> Result<i64> {
         games::archive_ordinal(&self.0, id)
     }
