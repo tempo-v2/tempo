@@ -481,16 +481,18 @@ no evidence or cursor is replaced, and an exact accepted submission still
 replays. A newly offered or retried excluded occurrence cannot advance its
 score or publication cursor. The Activity census and sampled readiness use the
 same eligible unfinished rows. Old archive cursor spans are passed in pages of
-at most 64 headers without invoking Chess. Completely written retained detector
-payloads settle their saved findings, with excluded candidates unavailable for
-qualification; partial disposable output is reclaimed through the staging
+at most 64 headers without invoking Chess. Completely written retained detector payloads preserve their saved observations
+in an addressable evidence archive without publishing new verdicts or withdrawing
+existing material; partial disposable output is reclaimed through the staging
 owner. Previously accepted mate-review recovery restores its saved verdicts.
 
 When a duplicate import supplies a more precise archived date that changes the
 scope, the Games import commits the new eligibility fact and an addressed
-repair marker. The Runner repairs up to 24 readiness rows per turn; the
-qualification offer and exact progress total wait for the projection to become
-coherent, while Games import and Study acceptance remain available. The
+repair marker. The Runner repairs up to 24 readiness rows per turn. Each indexed qualification
+lane validates its addressed head against the current scope, allowing clean
+lanes to continue while stale heads are repaired. Exact progress totals wait
+for the projection to become coherent while Games import and Study acceptance
+remain available. The
 qualification writer fences obsolete receipts against the authoritative scope.
 An import that establishes a previously unknown eligible date admits the usual
 current tactic lanes. The Activity census resets when the scope revision

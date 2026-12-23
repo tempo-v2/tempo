@@ -46,6 +46,7 @@ pub(crate) fn install(db: &Connection) -> Result<()> {
             [],
         )?;
     }
+    db.execute_batch(include_str!("game_tactics_cutoff_indexes.sql"))?;
     db.execute_batch("UPDATE capture_status SET unresolved=(SELECT count(*) FROM capture_qualification
         WHERE outcome IS NULL AND cutoff_excluded=0), retrying=(SELECT count(*) FROM capture_qualification
         WHERE outcome IS NULL AND cutoff_excluded=0 AND last_error IS NOT NULL);
@@ -94,7 +95,8 @@ pub(crate) fn refresh(tx: &Transaction<'_>, game: &str, added: bool) -> Result<b
                 [],
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO game_tactic_cutoff_repair(game_id) VALUES (?1)",
+                "INSERT INTO game_tactic_cutoff_repair(game_id) VALUES (?1)
+                 ON CONFLICT(game_id) DO UPDATE SET after_job=0",
                 [game],
             )?;
         }
@@ -117,35 +119,55 @@ pub(crate) fn pending(db: &Connection) -> Result<bool> {
 /// One bounded transaction updates an addressed game's stale work flags.
 /// Each row can update at most one count or one reuse flag. A change during
 /// repair changes the target; the next indexed turn reads the new target.
-pub(crate) fn advance(tx: &Transaction<'_>) -> Result<()> {
-    let game: Option<String> = tx
+pub(crate) struct RunnerRepair {
+    pub(crate) game: String,
+    pub(crate) after_job: i64,
+    pub(crate) target: bool,
+}
+
+pub(crate) fn advance(tx: &Transaction<'_>) -> Result<Option<RunnerRepair>> {
+    let game: Option<(String, i64)> = tx
         .query_row(
-            "SELECT game_id FROM game_tactic_cutoff_repair ORDER BY game_id LIMIT 1",
+            "SELECT game_id,after_job FROM game_tactic_cutoff_repair ORDER BY game_id LIMIT 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(game) = game else {
-        return Ok(());
+    let Some((game, after_job)) = game else {
+        return Ok(None);
     };
     let target = excluded(tx, &game)?;
-    for &(table, key) in TABLES {
-        let jobs = if table == "job_games" {
-            "AND job_id IN (SELECT id FROM jobs WHERE tactic_detector IS NOT NULL)"
-        } else {
-            ""
-        };
+    for &(table, key) in TABLES.iter().filter(|(table, _)| *table != "job_games") {
         let changed = tx.execute(&format!("UPDATE {table} SET cutoff_excluded=?2 WHERE game_id=?1
-            AND {key} IN (SELECT {key} FROM {table} WHERE game_id=?1 AND cutoff_excluded=(NOT ?2) {jobs} LIMIT 24)"),
+            AND {key} IN (SELECT {key} FROM {table} WHERE game_id=?1 AND cutoff_excluded=(NOT ?2) LIMIT 24)"),
             params![game, target])?;
         if changed > 0 {
-            return Ok(());
+            return Ok(None);
         }
     }
-    tx.execute(
-        "DELETE FROM game_tactic_cutoff_repair WHERE game_id=?1",
-        [game],
-    )?;
+    Ok(Some(RunnerRepair {
+        game,
+        after_job,
+        target,
+    }))
+}
+
+pub(crate) fn save_runner_repair(
+    tx: &Transaction<'_>,
+    repair: &RunnerRepair,
+    after_job: Option<i64>,
+) -> Result<()> {
+    if let Some(after_job) = after_job {
+        tx.execute(
+            "UPDATE game_tactic_cutoff_repair SET after_job=?2 WHERE game_id=?1",
+            params![repair.game, after_job],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM game_tactic_cutoff_repair WHERE game_id=?1",
+            [&repair.game],
+        )?;
+    }
     Ok(())
 }
 
@@ -179,26 +201,90 @@ pub(crate) fn revision(db: &Connection) -> Result<i64> {
     )?)
 }
 
-/// Set the retired scope for an already sealed observation. No fresh work was
-/// performed for this retired game, and its saved candidate remains available.
-pub(crate) fn retain_excluded_finding(
-    tx: &Transaction<'_>,
-    game: &str,
-    observation: &crate::scanner::Observation,
-) -> Result<()> {
-    use crate::scanner::Observation;
-    let (table, ply) = match observation {
-        Observation::Fork { ply, .. } => ("fork_findings", *ply),
-        Observation::Capture(finding) => ("capture_qualification", finding.ply),
-        Observation::Simple(finding) => ("simple_game_tactic_work", finding.ply),
-        Observation::Material(finding) => ("line_tactic_findings", finding.ply),
-        _ => return Ok(()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
     };
-    tx.execute(
-        &format!(
-            "UPDATE {table} SET cutoff_excluded=1 WHERE game_id=?1 AND ply=?2 AND cutoff_excluded=0"
-        ),
-        params![game, ply],
-    )?;
-    Ok(())
+
+    #[test]
+    fn repair_pages_ignore_unrelated_jobs_and_bound_same_game_assignments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("repair"))?;
+        games::test_puzzle_game(&db, "addressed", Some("2026.08.31"))?;
+        db.execute(
+            "INSERT INTO game_tactic_cutoff_exclusions VALUES ('addressed')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO game_tactic_cutoff_repair(game_id) VALUES ('addressed')",
+            [],
+        )?;
+        db.execute_batch(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100)
+            INSERT INTO jobs(id,provider,username,operation,status,tactic_detector)
+            SELECT x,'archive','','compare_new','done',CASE WHEN x=100 THEN 'mate' END FROM n;
+            INSERT INTO job_games(job_id,game_id) SELECT id,'addressed' FROM jobs;",
+        )?;
+        let measure = |db: &mut Connection| -> Result<usize> {
+            db.execute("UPDATE game_tactic_cutoff_repair SET after_job=0", [])?;
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counter = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            );
+            let tx = db.transaction()?;
+            crate::game_pipeline::advance_tactic_scope(&tx)?;
+            tx.commit()?;
+            db.progress_handler(0, None::<fn() -> bool>);
+            Ok(steps.load(Ordering::Relaxed))
+        };
+        let baseline = measure(&mut db)?;
+        assert_eq!(
+            db.query_row("SELECT after_job FROM game_tactic_cutoff_repair", [], |r| r
+                .get::<_, i64>(0))?,
+            24
+        );
+        db.execute_batch(
+            "WITH RECURSIVE n(x) AS (VALUES(101) UNION ALL SELECT x+1 FROM n WHERE x<65636)
+            INSERT INTO jobs(id,provider,username,operation,status,tactic_detector)
+            SELECT x,'archive','','mate_new','done','mate' FROM n;",
+        )?;
+        let grown = measure(&mut db)?;
+        assert!(
+            grown <= baseline + 200 && grown < 3000,
+            "{baseline} versus {grown} VM steps"
+        );
+        let mut turns = 0;
+        while pending(&db)? {
+            let tx = db.transaction()?;
+            crate::game_pipeline::advance_tactic_scope(&tx)?;
+            tx.commit()?;
+            turns += 1;
+            assert!(turns <= 6);
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM job_games WHERE cutoff_excluded=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT cutoff_excluded FROM job_games WHERE job_id=100",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            true
+        );
+        Ok(())
+    }
 }

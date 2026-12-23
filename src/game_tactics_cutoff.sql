@@ -8,48 +8,28 @@ CREATE TABLE game_tactic_cutoff_revision (
 ) STRICT;
 INSERT INTO game_tactic_cutoff_revision VALUES(1,0);
 CREATE TABLE game_tactic_cutoff_repair (
-    game_id TEXT PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE
+    game_id TEXT PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+    after_job INTEGER NOT NULL DEFAULT 0
+) STRICT, WITHOUT ROWID;
+-- Keep completed old detector bytes as evidence without executing a new verdict.
+CREATE TABLE game_tactic_cutoff_retired_seals (
+    job INTEGER NOT NULL REFERENCES jobs(id),
+    payload TEXT NOT NULL,
+    game_id TEXT NOT NULL REFERENCES games(id),
+    detector_version INTEGER NOT NULL,
+    before_offset INTEGER NOT NULL,
+    after_offset INTEGER NOT NULL,
+    observations TEXT NOT NULL CHECK(octet_length(observations)<=524320),
+    PRIMARY KEY(job,payload,before_offset)
 ) STRICT, WITHOUT ROWID;
 ALTER TABLE simple_game_tactic_work ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX simple_game_tactic_work_cutoff_repair ON simple_game_tactic_work(game_id,cutoff_excluded);
 ALTER TABLE capture_qualification ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX capture_qualification_cutoff_repair ON capture_qualification(game_id,cutoff_excluded);
 ALTER TABLE capture_answer_recheck ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX capture_answer_recheck_cutoff_repair ON capture_answer_recheck(game_id,cutoff_excluded);
 ALTER TABLE fork_findings ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX fork_findings_cutoff_repair ON fork_findings(game_id,cutoff_excluded);
 ALTER TABLE fork_payoff_recheck ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX fork_payoff_recheck_cutoff_repair ON fork_payoff_recheck(game_id,cutoff_excluded);
 ALTER TABLE line_tactic_findings ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX line_tactic_findings_cutoff_repair ON line_tactic_findings(game_id,cutoff_excluded);
 ALTER TABLE job_games ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-CREATE INDEX job_games_cutoff_repair ON job_games(game_id,cutoff_excluded);
 ALTER TABLE game_puzzle_reuse_pending ADD COLUMN cutoff_excluded INTEGER NOT NULL DEFAULT 0 CHECK(cutoff_excluded IN (0,1));
-DROP INDEX simple_tactic_review_ready;
-CREATE INDEX simple_tactic_review_ready ON simple_game_tactic_work(archive,retry_at,id) WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0;
-DROP INDEX simple_tactic_review_continuation;
-CREATE INDEX simple_tactic_review_continuation ON simple_game_tactic_work(archive,retry_at,id) WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0;
-DROP INDEX simple_tactic_study_ready;
-CREATE INDEX simple_tactic_study_ready ON simple_game_tactic_work(archive,retry_at,id) WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1;
-DROP INDEX simple_collection_archive_pending;
-CREATE INDEX simple_collection_archive_pending ON simple_game_tactic_work(id) WHERE cutoff_excluded=0 AND collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL;
-DROP INDEX simple_tactic_study_unpaused_archive;
-CREATE INDEX simple_tactic_study_unpaused_archive ON simple_game_tactic_work(retry_at,id) WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL;
-DROP INDEX capture_qualification_ready;
-CREATE INDEX capture_qualification_ready ON capture_qualification(retry_at,game_id,ply) WHERE cutoff_excluded=0 AND outcome IS NULL;
-DROP INDEX capture_answer_recheck_ready;
-CREATE INDEX capture_answer_recheck_ready ON capture_answer_recheck(retry_at,game_id,ply) WHERE cutoff_excluded=0 AND outcome IS NULL;
-DROP INDEX fork_findings_ready;
-CREATE INDEX fork_findings_ready ON fork_findings(retry_at,game_id,ply) WHERE cutoff_excluded=0 AND outcome IS NULL;
-DROP INDEX fork_payoff_recheck_ready;
-CREATE INDEX fork_payoff_recheck_ready ON fork_payoff_recheck(retry_at,game_id,ply) WHERE cutoff_excluded=0 AND outcome IS NULL AND awaiting_mate=0;
-DROP INDEX line_tactic_findings_ready;
-CREATE INDEX line_tactic_findings_ready ON line_tactic_findings(retry_at,game_id,ply,id) WHERE cutoff_excluded=0 AND outcome IS NULL;
-CREATE INDEX job_pending_cutoff_games ON job_games(job_id,scanned,game_id) WHERE cutoff_excluded=0;
-CREATE INDEX job_cutoff_progress ON job_games(job_id,game_id) WHERE cutoff_excluded=0;
-CREATE INDEX simple_tactic_census ON simple_game_tactic_work(id) WHERE cutoff_excluded=0 AND outcome IS NULL;
-DROP INDEX game_puzzle_reuse_ready;
-CREATE INDEX game_puzzle_reuse_ready ON game_puzzle_reuse_pending(archive,retry_at,work) WHERE cutoff_excluded=0;
 CREATE TRIGGER game_puzzle_reuse_cutoff_refresh AFTER UPDATE OF cutoff_excluded ON simple_game_tactic_work
 WHEN new.cutoff_excluded<>old.cutoff_excluded BEGIN
     UPDATE game_puzzle_reuse_pending SET cutoff_excluded=new.cutoff_excluded WHERE work=new.id;

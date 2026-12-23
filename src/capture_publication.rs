@@ -353,7 +353,12 @@ pub(crate) fn observe_search_backlog(
     deadline: Instant,
 ) -> Result<()> {
     let snapshot = db.unchecked_transaction()?;
-    ensure!(!crate::game_tactics_cutoff::pending(&snapshot)?, Unavailable);
+    if crate::game_tactics_cutoff::pending(&snapshot)? {
+        tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(tempo_activity_wire::EngineBacklog {
+            more: true, status_partial: true, ..Default::default()
+        }));
+        return Ok(());
+    }
     let retained: u64 = snapshot.query_row(
         "SELECT capture_status.unresolved + fork_status.unresolved +
             (SELECT unresolved FROM capture_answer_recheck_status WHERE singleton=1)
@@ -390,14 +395,17 @@ pub(crate) fn worker_shared_offer(
 }
 
 fn next_candidate(db: &Connection, now: i64) -> Result<Option<Candidate>> {
-    if crate::game_tactics_cutoff::pending(db)? { return Ok(None); }
     let head = |table: &str, readiness: &str| -> Result<Option<(i64, String, usize)>> {
-        Ok(db.query_row(
+        let head: Option<(i64,String,usize)> = db.query_row(
             &crate::game_tactics_cutoff::query(db, &format!("SELECT retry_at,game_id,ply FROM {table} WHERE cutoff_excluded=0 AND outcome IS NULL AND retry_at<=?1 {readiness}
                       ORDER BY retry_at,game_id,ply LIMIT 1"))?,
             [now],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).optional()?)
+        ).optional()?;
+        if let Some((_,game,_)) = &head && crate::game_tactics_cutoff::excluded(db, game)? {
+            return Ok(None);
+        }
+        Ok(head)
     };
     let Some(((_, game, ply), kind)) = [
         (head("capture_qualification", "")?, FindingKind::Capture),
@@ -2303,6 +2311,10 @@ mod tests {
         // the exact earlier game through the real worker offer and census.
         let tx = db.transaction()?;
         tx.execute("UPDATE simple_game_tactic_work SET cutoff_excluded=0 WHERE game_id=?1", [&old])?;
+        tx.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES (?1)", [&old])?;
+        // A stale continuation head cannot suppress the eligible untouched lane.
+        assert_eq!(offer(&tx)?["work"]["game"], inclusive);
+        tx.execute("DELETE FROM game_tactic_cutoff_exclusions WHERE game_id=?1", [&old])?;
         assert_eq!(offer(&tx)?["work"]["game"], old);
         assert_eq!(simplest::search_backlog(&tx, 0, CollectionAdmission::RecentAndArchive, deadline)?.searches, 5);
         tx.rollback()?;
@@ -2319,7 +2331,7 @@ mod tests {
         assert_eq!(enriched, unknown);
         assert!(!cutoff::excluded(&db, &enriched)?);
         assert!(cutoff::pending(&db)?);
-        while cutoff::pending(&db)? { let tx = db.transaction()?; cutoff::advance(&tx)?; tx.commit()?; }
+        while cutoff::pending(&db)? { let tx = db.transaction()?; crate::game_pipeline::advance_tactic_scope(&tx)?; tx.commit()?; }
         assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND tactic_detector IS NOT NULL",[enriched_job], |r| r.get::<_,u64>(0))?,2);
         Ok(())
     }

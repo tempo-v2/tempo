@@ -170,6 +170,10 @@ impl JobReads {
         job_store::detector_checkpoint(&self.0, job)
     }
 
+    pub fn pending_tactic_game(&self, job:i64) -> Result<Option<String>> {
+        job_store::pending_tactic_game(&self.0,job)
+    }
+
     pub fn pending_game(&self, job: i64) -> Result<Option<String>> {
         job_store::pending_game(&self.0, job)
     }

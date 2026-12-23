@@ -181,7 +181,7 @@ pub fn worker(
         }
         if Instant::now() >= next_collection_reuse {
             match writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
-                crate::game_tactics_cutoff::advance(tx)?;
+                crate::game_pipeline::advance_tactic_scope(tx)?;
                 crate::capture_publication::simplest::advance_collection_reuse(
                     tx,
                     Utc::now().timestamp(),
@@ -394,13 +394,7 @@ fn detector_turn(
             db,
             &file,
             job.window_offset,
-            if excluded {
-                8.min(game_pipeline::max_findings_per_apply(detector))
-            } else if paced_writer {
-                ARCHIVE_APPLY_FINDINGS.min(game_pipeline::max_findings_per_apply(detector))
-            } else {
-                game_pipeline::max_findings_per_apply(detector)
-            },
+            detector_batch_limit(detector,paced_writer,excluded),
             deadline,
         )?;
         let cursor = cursor
@@ -494,7 +488,7 @@ fn detector_turn(
             } else {
                 match db.output_basis(id)? {
                     Some(game) => Some(game),
-                    None => db.pending_game(id)?,
+                    None => db.pending_tactic_game(id)?,
                 }
             };
             (game, None)
@@ -652,6 +646,13 @@ pub(crate) fn run_feedback_turn_for_test(
         }
         feedback_turn(&reads, writer, &Staging::default(), job, deadline)
     })
+}
+
+fn detector_batch_limit(detector: Detector, paced: bool, excluded: bool) -> usize {
+    let mut limit = game_pipeline::max_findings_per_apply(detector);
+    if paced { limit=limit.min(ARCHIVE_APPLY_FINDINGS); }
+    if excluded { limit=limit.min(8); }
+    limit
 }
 
 fn read_detector_batch(
@@ -1353,6 +1354,24 @@ mod tests {
         })();
         writer.close();
         verify
+    }
+
+    #[test]
+    fn excluded_paced_seals_keep_the_four_observation_apply_budget() -> Result<()> {
+        use crate::{Database,game_payload_store::{self,Kind}};
+        let folder=tempfile::tempdir()?;
+        let path=folder.path().join("sealed-budget");
+        let mut db=Database::init(&path)?;
+        let finding=Observation::Simple(crate::scanner::SimpleFinding{ply:0,position:"fixture".into(),fen:"fixture".into(),played:"e2e4".into(),legal:vec![],captures:vec![],forks:vec![],lines:vec![],exchange:None});
+        let mut line=serde_json::to_vec(&finding)?;line.push(b'\n');
+        game_payload_store::stage_fixture(&mut db,"old-batch",Kind::Detector,&line.repeat(9))?;
+        let read=JobReads::open(&path)?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let (batch,offset,finished)=read_detector_batch(&read,"old-batch",0,detector_batch_limit(Detector::Simple,true,true),deadline)?;
+        assert_eq!((batch.len(),offset,finished),(4,(4*line.len()) as u64,false));
+        let (old,_,_)=read_detector_batch(&read,"old-batch",0,8,deadline)?;
+        assert!(old.len()>ARCHIVE_APPLY_FINDINGS,"former excluded limit must exceed pacing");
+        Ok(())
     }
 
     #[test]

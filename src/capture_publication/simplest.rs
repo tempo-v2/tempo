@@ -111,7 +111,6 @@ pub(crate) fn advance_collection_reuse(
     collection: CollectionAdmission,
 ) -> Result<tempo_activity_wire::QueueAdmissions> {
     let mut admissions = tempo_activity_wire::QueueAdmissions::default();
-    if crate::game_tactics_cutoff::pending(tx)? { return Ok(admissions); }
     let origins: &[bool] = match collection {
         CollectionAdmission::RecentOnly => &[false],
         CollectionAdmission::RecentAndArchive => &[false, true],
@@ -124,6 +123,8 @@ pub(crate) fn advance_collection_reuse(
         let work = query.query_map(params![archive, now], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in work {
+            let game: String = tx.query_row("SELECT game_id FROM simple_game_tactic_work WHERE id=?1",[id],|r|r.get(0))?;
+            if crate::game_tactics_cutoff::excluded(tx,&game)? { continue; }
             if reuse_shared_frame(tx, id, archive)? == 0 {
                 let inserted = tx.execute(
                     "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
@@ -375,7 +376,7 @@ pub(super) fn offer(
     now: i64,
     collection: CollectionAdmission,
 ) -> Result<Value> {
-    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA || crate::game_tactics_cutoff::pending(db)? {
+    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
         return Ok(json!({"status":"ok", "work":null}));
     }
     let reviewed_first: bool = db.query_row(
@@ -433,15 +434,15 @@ fn next_id(
         )?;
         let archive_first = deferred_archive.map_or(fresh_turns >= FRESH_TURNS, |archive| !archive);
         let queries: &[&str] = if reviewed {
-            &["SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
+            &["SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
                WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=?1 AND retry_at<=?2
                ORDER BY retry_at,id LIMIT 1"]
         } else {
             &[
-                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
+                "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
                  WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0 AND archive=?1 AND retry_at<=?2
                  ORDER BY retry_at,id LIMIT 1",
-                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
+                "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
                  WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0 AND archive=?1 AND retry_at<=?2
                  ORDER BY retry_at,id LIMIT 1",
             ]
@@ -449,18 +450,18 @@ fn next_id(
         for archive in [archive_first, !archive_first] {
             for sql in queries {
                 let archive_unavailable = reviewed && archive && exclude_collection_archive;
-                let head = if archive_unavailable {
+                let head: Option<(i64,String)> = if archive_unavailable {
                     db.query_row(
-                        &crate::game_tactics_cutoff::query(db, "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
+                        &crate::game_tactics_cutoff::query(db, "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
                          WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
                          ORDER BY retry_at,id LIMIT 1")?,
-                        [now], |row| row.get(0),
+                        [now], |row| Ok((row.get(0)?,row.get(1)?)),
                     ).optional()?
                 } else {
-                    db.query_row(&crate::game_tactics_cutoff::query(db, sql)?, params![archive, now], |row| row.get(0)).optional()?
+                    db.query_row(&crate::game_tactics_cutoff::query(db, sql)?, params![archive, now], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
                 };
-                if head.is_some() {
-                    return Ok(head);
+                if let Some((id,game))=head && !crate::game_tactics_cutoff::excluded(db,&game)? {
+                    return Ok(Some(id));
                 }
             }
         }

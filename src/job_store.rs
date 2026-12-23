@@ -329,11 +329,17 @@ const MAX_ARCHIVE_SCAN_LANES: usize = 16;
 pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            &crate::game_tactics_cutoff::query(db, "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1")?,
+            "SELECT game_id FROM job_games WHERE job_id=?1 AND scanned=0 ORDER BY game_id LIMIT 1",
             [job],
             |row| row.get(0),
         )
         .optional()?)
+}
+
+pub(crate) fn pending_tactic_game(db: &Connection, job: i64) -> Result<Option<String>> {
+    Ok(db.query_row(&crate::game_tactics_cutoff::query(db,
+        "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1")?,
+        [job], |row|row.get(0)).optional()?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1351,6 +1357,7 @@ pub(crate) fn settle_detector_window(
     batch: &DetectorCheckpoint<'_>,
     found: usize,
     cursor: Option<&str>,
+    cutoff_excluded: bool,
 ) -> Result<()> {
     if found != 0 {
         tx.execute(
@@ -1366,6 +1373,9 @@ pub(crate) fn settle_detector_window(
     }
     if batch.finished {
         complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
+        if cutoff_excluded {
+            tx.execute("UPDATE job_games SET cutoff_excluded=1 WHERE job_id=?1 AND game_id=?2", params![batch.job,batch.game])?;
+        }
         if batch.detector.tactic().is_some() {
             // If staging reclaimed an empty proposal before this checkpoint,
             // there will be no later physical-delete callback to release it.
@@ -1425,28 +1435,40 @@ pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> 
 
 pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, archive: bool) -> Result<()> {
     mark_scanned(db, job, game)?;
-    let excluded = crate::game_tactics_cutoff::excluded(db, game)?;
-    if excluded && db.query_row("SELECT tactic_detector IS NOT NULL FROM jobs WHERE id=?1", [job], |r| r.get::<_,bool>(0))? {
-        db.execute("UPDATE job_games SET cutoff_excluded=1 WHERE job_id=?1 AND game_id=?2", params![job, game])?;
-        return Ok(());
-    }
     if archive {
+        // Count genuinely completed scans across all admitted lanes. Passing
+        // over a retired, unscanned game never inflates this count.
         db.execute(
-            &crate::game_tactics_cutoff::query(db, "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
+            "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
              AND NOT EXISTS (
                 SELECT 1 FROM jobs sibling
                 WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
                   AND sibling.archive_scan_child=1
-                  AND NOT (?3 AND sibling.tactic_detector IS NOT NULL)
                   AND NOT EXISTS (
                     SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
-                      AND done.game_id=?2 AND (done.scanned=1 OR done.cutoff_excluded=1)
+                      AND done.game_id=?2 AND done.scanned=1
                   )
-             )")?,
-            params![job, game, excluded],
+             )",
+            params![job, game],
         )?;
     }
     Ok(())
+}
+
+/// Bounded page of a game's accepted assignments. The game/job index bounds
+/// the read before looking up the exact owning jobs.
+pub(crate) fn repair_cutoff_page(tx: &Transaction<'_>, game: &str, after_job: i64, target: bool) -> Result<Option<i64>> {
+    let mut page = tx.prepare("SELECT jg.job_id,j.tactic_detector IS NOT NULL,jg.cutoff_excluded
+        FROM job_games jg INDEXED BY job_games_cutoff_repair CROSS JOIN jobs j ON j.id=jg.job_id
+        WHERE jg.game_id=?1 AND jg.job_id>?2 ORDER BY jg.job_id LIMIT 24")?;
+    let assignments = page.query_map(params![game,after_job], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for &(job, tactics, excluded) in &assignments {
+        if tactics && excluded != target {
+            tx.execute("UPDATE job_games SET cutoff_excluded=?3 WHERE job_id=?1 AND game_id=?2", params![job,game,target])?;
+        }
+    }
+    Ok(assignments.last().map(|(job,_,_)|*job))
 }
 
 #[cfg(test)]

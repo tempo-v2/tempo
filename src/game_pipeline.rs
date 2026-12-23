@@ -19,6 +19,16 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
+/// Compose the qualification-owned projection repair with the Runner's bounded
+/// assignment page. Neither work owner reads the other's private lifecycle.
+pub(crate) fn advance_tactic_scope(tx:&rusqlite::Transaction<'_>)->Result<()> {
+    if let Some(repair)=crate::game_tactics_cutoff::advance(tx)? {
+        let next=job_store::repair_cutoff_page(tx,&repair.game,repair.after_job,repair.target)?;
+        crate::game_tactics_cutoff::save_runner_repair(tx,&repair,next)?;
+    }
+    Ok(())
+}
+
 pub fn archive_staged_record(
     db: &mut Connection,
     game: &Candidate,
@@ -292,6 +302,20 @@ pub(crate) fn apply_detector_in(
     job_store::advance_detector_window(tx, &checkpoint)?;
     let excluded = batch.detector != scanner::Detector::Repertoire
         && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
+    if excluded {
+        // These bytes were produced before the cutoff. Archive the sealed
+        // observations without invoking publication or changing saved findings.
+        for observation in &batch.findings {
+            ensure!(batch.detector.accepts(batch.version, observation), "unexpected detector observation");
+        }
+        if let Some(payload) = &batch.file {
+            tx.execute("INSERT INTO game_tactic_cutoff_retired_seals(job,payload,game_id,detector_version,before_offset,after_offset,observations)
+                VALUES (?1,?2,?3,?4,?5,?6,?7)",rusqlite::params![batch.job,payload,batch.game,batch.version,batch.before,batch.after,serde_json::to_string(&batch.findings)?])?;
+        }
+        job_store::settle_detector_window(tx,&checkpoint,0,batch.cursor.as_deref(),true)?;
+        ensure!(tx.total_changes()-before<=MAX_APPLY_ROWS,"scan apply exceeds row budget");
+        return Ok(QueueAdmissions::default());
+    }
     let collection_scope = job_store::collection_scan_scope(tx, batch.job)?;
     let collection_only = collection_scope.is_some();
     let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
@@ -323,7 +347,7 @@ pub(crate) fn apply_detector_in(
                     false,
                 )?;
             }
-            Observation::NoShortMate { .. } if collection_only || excluded => {}
+            Observation::NoShortMate { .. } if collection_only => {}
             Observation::NoShortMate { ply, capture } => {
                 admissions.findings += capture_publication::finish_material_audit(
                     tx,
@@ -410,18 +434,13 @@ pub(crate) fn apply_detector_in(
                 admissions.findings += inserted as u64;
             }
         }
-        if excluded {
-            crate::game_tactics_cutoff::retain_excluded_finding(tx, &batch.game, observation)?;
-        }
     }
-    job_store::settle_detector_window(tx, &checkpoint, found, batch.cursor.as_deref())?;
+    job_store::settle_detector_window(tx, &checkpoint, found, batch.cursor.as_deref(), false)?;
     ensure!(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "scan apply exceeds row budget"
     );
-    // Completed pre-cutoff detector bytes remain recorded, but produce no new
-    // qualification admissions. Their indexed scope flags are set at intake.
-    Ok(if excluded { QueueAdmissions::default() } else { admissions })
+    Ok(admissions)
 }
 
 /// One addressed feeder step. It shares the explicit comparison's durable
@@ -1071,6 +1090,59 @@ pub(crate) mod tests {
                 .get::<_, usize>(0))?,
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_sealed_mate_archives_observations_without_changing_published_material() -> Result<()> {
+        use crate::{db::Database, game_payload_store::{self,Kind}};
+        use rusqlite::hooks::{AuthAction,AuthContext,Authorization};
+        let folder=tempfile::tempdir()?;
+        let path=folder.path().join("retired-mate");
+        let mut db=Database::predecessor(&path,109)?;
+        let fen="4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let pgn=format!("[White \"Learner\"]\n[Date \"2026.08.31\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2");
+        let candidate=games::archive_game(chess::parse_pgn(&pgn,false,1)?.remove(0)?,"Learner")?;
+        let Acceptance::Added(game)=games::accept_game(&db,&candidate)? else { panic!("fixture game"); };
+        let answer="d6e6";
+        let plan=catalog::prepare_tactic(catalog::TacticInput{name:"Earlier material",route:&chess::Route{fen:fen.into(),moves:vec![answer.into()]},answers:&[answer.into()],source:Some((&game,0,"d6c6"))})?;
+        let card=catalog::apply_tactic(&db,&plan)?;
+        db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1",[&card])?;
+        let prior=|db:&Connection| db.query_row("SELECT t.name,t.route,t.retired,c.answers,c.retired FROM tactics t JOIN cards c ON c.id=t.id WHERE t.id=?1",[&card],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)));
+        let saved=prior(&db)?;
+        let revision=Detector::Mate.current_version();
+        let bytes=prepare_tactics(&db,&game,Detector::Mate,revision,Instant::now()+std::time::Duration::from_secs(5))?;
+        let findings=serde_json::Deserializer::from_slice(&bytes).into_iter::<Observation>().collect::<std::result::Result<Vec<_>,_>>()?;
+        assert!(findings.iter().any(|finding| matches!(finding,Observation::Mate(m) if m.ply==0)));
+        db.execute("INSERT INTO jobs(provider,username,operation,status,tactic_detector,detector_version) VALUES ('archive','','mate_new','running','mate',?1)",[revision])?;
+        let job=db.last_insert_rowid();
+        db.execute("INSERT INTO job_games(job_id,game_id) VALUES (?1,?2)",rusqlite::params![job,game])?;
+        let file="sealed-retired-mate";
+        game_payload_store::stage_fixture(&mut db,file,Kind::Detector,&bytes)?;
+        seal_detector(&mut db,job,&game,file)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db=Database::init(&path)?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1",[job])?;
+        let batch=DetectorBatch{job,detector:Detector::Mate,version:revision,game:game.clone(),file:Some(file.into()),before:0,after:bytes.len() as u64,findings,finished:true,cursor:None,prefixes:Default::default()};
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context:AuthContext<'_>| match context.action {
+            AuthAction::Read{table_name:"tactics"|"cards"|"learning",..} | AuthAction::Update{table_name:"tactics"|"cards"|"learning",..} => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        // Former publication path crosses this boundary for the same address.
+        let tx=db.transaction()?;
+        let mate=batch.findings.iter().find_map(|finding|match finding {Observation::Mate(m) if m.ply==0=>Some(m),_=>None}).unwrap();
+        assert!(game_mates::publish_shared(&tx,&game,mate).is_err());
+        tx.rollback()?;
+        apply_prepared_detector(&mut db,&batch,&MaterialAudits::new())?;
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        assert_eq!(prior(&db)?,saved);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings WHERE game_id=?1",[&game],|r|r.get::<_,u64>(0))?,0);
+        let archived:String=db.query_row("SELECT observations FROM game_tactic_cutoff_retired_seals WHERE job=?1 AND payload=?2 AND before_offset=0",rusqlite::params![job,file],|r|r.get(0))?;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&archived)?,serde_json::to_value(&batch.findings)?);
+        assert!(apply_prepared_detector(&mut db,&batch,&MaterialAudits::new()).is_err());
+        assert_eq!(prior(&db)?,saved);
         Ok(())
     }
 
