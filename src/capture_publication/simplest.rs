@@ -94,84 +94,131 @@ pub(crate) fn record_collection(
 /// Whether the archive still has a material verdict or shared score receipt to settle.
 /// The indexed projection may be temporarily stale during a date correction.
 /// A stale head is unavailable, never evidence of a qualification backlog.
-fn pending_head(db:&Connection,sql:&str)->Result<Option<bool>> {
-    let game:Option<String>=db.query_row(&crate::game_tactics_cutoff::query(db,sql)?,[],|r|r.get(0)).optional()?;
-    game.map(|game|crate::game_tactics_cutoff::excluded(db,&game).map(|excluded|!excluded)).transpose()
+fn pending_head(db: &Connection, sql: &str) -> Result<Option<bool>> {
+    let game: Option<String> = db
+        .query_row(&crate::game_tactics_cutoff::query(db, sql)?, [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    game.map(|game| crate::game_tactics_cutoff::excluded(db, &game).map(|excluded| !excluded))
+        .transpose()
 }
 
 #[derive(Clone, Copy)]
-enum PendingScope { Review, Archive, Collection }
+enum PendingScope {
+    Review,
+    Archive,
+    Collection,
+}
 
 /// During an eligible date correction the old flag can hide real work. Inspect
 /// only addressed dirty eligible games and bounded unfinished-row pages. More
 /// unexplored addresses mean the exact optional status is unavailable.
-fn hidden_core_pending(db:&Connection,scope:PendingScope)->Result<bool> {
-    use crate::game_tactics_cutoff::{self as cutoff,STATUS_REPAIR_PAGE as PAGE};
-    let games=cutoff::dirty_eligible(db,false)?;
-    let mut incomplete=games.len()>PAGE;
-    for (game,_) in games.iter().take(PAGE) {
-        if cutoff::excluded(db,game)? {continue;}
-        let mut query=db.prepare_cached("SELECT archive,review_saved,collection_detector_revision IS NOT NULL
-            FROM simple_game_tactic_work INDEXED BY simple_tactic_hidden_scope
-            WHERE game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2")?;
-        let rows=query.query_map(params![game,PAGE+1],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        for &(archive,reviewed,collection) in rows.iter().take(PAGE) {
-            let relevant=match scope {PendingScope::Review=>!reviewed,PendingScope::Archive=>archive,PendingScope::Collection=>archive&&collection};
-            if relevant {return Ok(true);}
+fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
+    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    let games = cutoff::dirty_eligible(db, false)?;
+    let mut incomplete = games.len() > PAGE;
+    for (game, _) in games.iter().take(PAGE) {
+        if cutoff::excluded(db, game)? {
+            continue;
         }
-        incomplete|=rows.len()>PAGE;
+        let mut query = db.prepare_cached(
+            "SELECT archive,review_saved,collection_detector_revision IS NOT NULL
+            FROM simple_game_tactic_work INDEXED BY simple_tactic_hidden_scope
+            WHERE game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2",
+        )?;
+        let rows = query
+            .query_map(params![game, PAGE + 1], |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for &(archive, reviewed, collection) in rows.iter().take(PAGE) {
+            let relevant = match scope {
+                PendingScope::Review => !reviewed,
+                PendingScope::Archive => archive,
+                PendingScope::Collection => archive && collection,
+            };
+            if relevant {
+                return Ok(true);
+            }
+        }
+        incomplete |= rows.len() > PAGE;
     }
-    ensure!(!incomplete,Unavailable);
+    ensure!(!incomplete, Unavailable);
     Ok(false)
 }
 
-fn hidden_reuse_pending(db:&Connection)->Result<bool> {
-    use crate::game_tactics_cutoff::{self as cutoff,STATUS_REPAIR_PAGE as PAGE};
-    let games=cutoff::dirty_eligible(db,true)?;
-    if games.is_empty() {return Ok(false);}
+fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
+    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    let games = cutoff::dirty_eligible(db, true)?;
+    if games.is_empty() {
+        return Ok(false);
+    }
     let any:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_reuse_pending INDEXED BY reuse_hidden_archive WHERE cutoff_excluded=1 AND archive=1)",[],|r|r.get(0))?;
-    if !any {return Ok(false);}
-    let mut incomplete=games.len()>PAGE;
-    for (game,after_work) in games.iter().take(PAGE) {
-        if cutoff::excluded(db,game)? {continue;}
+    if !any {
+        return Ok(false);
+    }
+    let mut incomplete = games.len() > PAGE;
+    for (game, after_work) in games.iter().take(PAGE) {
+        if cutoff::excluded(db, game)? {
+            continue;
+        }
         let mut query=db.prepare_cached("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
-        let work=query.query_map(params![game,after_work,PAGE+1],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let work = query
+            .query_map(params![game, after_work, PAGE + 1], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in work.iter().take(PAGE) {
             if db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_reuse_pending WHERE work=?1 AND cutoff_excluded=1 AND archive=1)",[id],|r|r.get::<_,bool>(0))? {return Ok(true);}
         }
-        incomplete|=work.len()>PAGE;
+        incomplete |= work.len() > PAGE;
     }
-    ensure!(!incomplete,Unavailable);
+    ensure!(!incomplete, Unavailable);
     Ok(false)
 }
 
-fn pending_heads(db:&Connection,queries:&[&str],scope:PendingScope)->Result<bool> {
-    let mut stale=false;
+fn pending_heads(db: &Connection, queries: &[&str], scope: PendingScope) -> Result<bool> {
+    let mut stale = false;
     for sql in queries {
-        match pending_head(db,sql)? {
-            Some(true)=>return Ok(true),
-            Some(false)=>stale=true,
-            None=>{},
+        match pending_head(db, sql)? {
+            Some(true) => return Ok(true),
+            Some(false) => stale = true,
+            None => {}
         }
     }
-    if hidden_core_pending(db,scope)? {return Ok(true);}
-    ensure!(!stale,Unavailable);
+    if hidden_core_pending(db, scope)? {
+        return Ok(true);
+    }
+    ensure!(!stale, Unavailable);
     Ok(false)
 }
 
 pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
     let simple=pending_head(db,"SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
         WHERE cutoff_excluded=0 AND collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL LIMIT 1")?;
-    if simple==Some(true) {return Ok(true);}
-    let work:Option<i64>=db.query_row(&crate::game_tactics_cutoff::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0))?.optional()?;
-    let mut stale=simple==Some(false);
-    if let Some(work)=work {
-        let game:String=db.query_row("SELECT game_id FROM simple_game_tactic_work WHERE id=?1",[work],|r|r.get(0))?;
-        if !crate::game_tactics_cutoff::excluded(db,&game)? {return Ok(true);}
-        stale=true;
+    if simple == Some(true) {
+        return Ok(true);
     }
-    if hidden_core_pending(db,PendingScope::Collection)? || hidden_reuse_pending(db)? {return Ok(true);}
-    ensure!(!stale,Unavailable);
+    let work:Option<i64>=db.query_row(&crate::game_tactics_cutoff::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0)).optional()?;
+    let mut stale = simple == Some(false);
+    if let Some(work) = work {
+        let game: String = db.query_row(
+            "SELECT game_id FROM simple_game_tactic_work WHERE id=?1",
+            [work],
+            |r| r.get(0),
+        )?;
+        if !crate::game_tactics_cutoff::excluded(db, &game)? {
+            return Ok(true);
+        }
+        stale = true;
+    }
+    if hidden_core_pending(db, PendingScope::Collection)? || hidden_reuse_pending(db)? {
+        return Ok(true);
+    }
+    ensure!(!stale, Unavailable);
     Ok(false)
 }
 

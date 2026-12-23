@@ -491,9 +491,10 @@ scope, the Games import commits the new eligibility fact and an addressed
 repair marker. The Runner repairs up to 24 readiness rows per turn. Each indexed qualification
 lane validates its addressed head against the current scope, allowing clean
 lanes to continue while stale heads are repaired. Exact progress totals wait
-for the projection to become coherent while Games import and Study acceptance
-remain available. The
-qualification writer fences obsolete receipts against the authoritative scope.
+for the relevant projection to become coherent while Games import and Study
+acceptance remain available. The retained collection repairs its own scope
+cursor in a separate transaction. An unrelated repair marker never implies
+collection control authority or a qualification backlog. The qualification writer fences obsolete receipts against the authoritative scope.
 An import that establishes a previously unknown eligible date admits the usual
 current tactic lanes. The Activity census resets when the scope revision
 changes.
