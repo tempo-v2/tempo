@@ -1430,14 +1430,14 @@ pub(crate) fn skip_cutoff_game(tx: &Transaction<'_>, job: i64, game: &str, curso
     tx.execute("INSERT INTO job_games(job_id,game_id,cutoff_excluded) VALUES (?1,?2,1)
         ON CONFLICT(job_id,game_id) DO UPDATE SET cutoff_excluded=1", params![job,game])?;
     game_payload_store::release_empty_output(tx, job, false)?;
-    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [job])?;
+    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
     yield_turn(tx, job, cursor, 0)
 }
 
 pub(crate) fn skip_cutoff_page(tx: &Transaction<'_>, job: i64, cursor: &str, revision: i64) -> Result<()> {
     ensure!(crate::game_tactics_cutoff::revision(tx)? == revision, crate::writer::Unavailable);
     game_payload_store::release_empty_output(tx, job, false)?;
-    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [job])?;
+    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
     yield_turn(tx, job, Some(cursor), 0)
 }
 
@@ -1448,7 +1448,7 @@ pub(crate) fn settle_cutoff_proposal(tx: &Transaction<'_>, job: i64, game: &str)
         Some(OutputProposal::Complete { id, basis }) if basis==game => seal_detector(tx, job, game, &id),
         Some(OutputProposal::Partial { id, basis, .. }) if basis==game => {
             game_payload_store::retire_output(tx, job, &id)?;
-            tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [job])?;
+            tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
             yield_turn(tx, job, None, 0)
         }
         _ => Err(game_payload_store::Unavailable.into()),

@@ -3644,6 +3644,7 @@ mod tests {
             let unrelated = existing(&db, Some(FEN))?;
             let pgn = format!(
                 r#"[White "Learner"]
+[Date "2026.12.01"]
 [Black "Opponent"]
 [SetUp "1"]
 [FEN "{fen}"]
@@ -3888,12 +3889,17 @@ mod tests {
                 } => Authorization::Allow,
                 AuthAction::Read {
                     table_name: "capture_answer_recheck",
-                    column_name: "game_id" | "ply" | "outcome" | "retry_at",
+                    column_name: "game_id" | "ply" | "outcome" | "retry_at" | "cutoff_excluded",
                     ..
                 }
                 | AuthAction::Read {
                     table_name: "line_tactic_findings",
-                    column_name: "retry_at" | "game_id" | "ply" | "id" | "outcome",
+                    column_name: "retry_at" | "game_id" | "ply" | "id" | "outcome" | "cutoff_excluded",
+                    ..
+                }
+                | AuthAction::Read {
+                    table_name: "game_tactic_cutoff_exclusions",
+                    column_name: "game_id",
                     ..
                 } => Authorization::Allow,
                 AuthAction::Read { .. }
@@ -4187,7 +4193,7 @@ mod tests {
 
     fn insert_unproved_fork(db: &Connection) -> Result<String> {
         let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{UNPROVED_FEN}\"]\n\n19. b3 1/2-1/2"
+            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{UNPROVED_FEN}\"]\n\n19. b3 1/2-1/2"
         );
         let game =
             crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
@@ -4422,7 +4428,7 @@ mod tests {
                 ("Opponent", "Learner")
             };
             let pgn = format!(
-                "[White \"{white}\"]\n[Black \"{black}\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{san} 1/2-1/2"
+                "[White \"{white}\"]\n[Date \"2026.12.01\"]\n[Black \"{black}\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{san} 1/2-1/2"
             );
             let game = crate::games::archive_game(
                 chess::parse_pgn(&pgn, false, 1)?.remove(0)?,
@@ -4603,7 +4609,7 @@ mod tests {
                 Database::init(&path)?
             };
             let pgn = format!(
-                "[White \"Opponent\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Qxd4 1/2-1/2"
+                "[White \"Opponent\"]\n[Date \"2026.12.01\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... Qxd4 1/2-1/2"
             );
             let game = crate::games::archive_game(
                 chess::parse_pgn(&pgn, false, 1)?.remove(0)?,
@@ -4776,7 +4782,7 @@ mod tests {
         let fork_move = "d8h4";
         let capture_move = "d8d4";
         let pgn = format!(
-            "[White \"Opponent\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... a6 1/2-1/2"
+            "[White \"Opponent\"]\n[Date \"2026.12.01\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n15... a6 1/2-1/2"
         );
         let game =
             crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
@@ -4914,7 +4920,7 @@ mod tests {
         let best = "b5c7";
         let other = "b5d4";
         let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kg1 1/2-1/2"
+            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kg1 1/2-1/2"
         );
         let game =
             crate::games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;

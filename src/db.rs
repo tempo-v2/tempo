@@ -2704,8 +2704,8 @@ mod tests {
         let db = Database::create(&path, 46)?;
         let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
         db.execute(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             VALUES ('game','w','b','white',zeroblob(8),'fixture','*')",
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome,played_on)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*','2026.12.01')",
             [],
         )?;
         db.execute(
@@ -2734,8 +2734,8 @@ mod tests {
         let board = crate::chess::position(fen)?;
         let position = crate::chess::position_id(&board);
         db.execute_batch(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             VALUES ('game','w','b','white',zeroblob(8),'fixture','*');",
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome,played_on)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*','2026.12.01');",
         )?;
         let roots = r#"[{"movement":"c7b8","piece":"king","targets":["a7","b7"]}]"#;
         for ply in [0, 2, 4, 6] {

@@ -23,7 +23,7 @@ enum AcceptanceOrder {
 fn open_fixture(path: &std::path::Path) -> Result<(Connection, String, Work, Evidence)> {
     let mut db = db::Database::predecessor(path, db::OPENING_CORRECTION_SCHEMA)?;
     let pgn = format!(
-        "[White \"Opponent\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n15... Re6 1/2-1/2"
+        "[White \"Opponent\"]\n[Date \"2026.12.01\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n15... Re6 1/2-1/2"
     );
     let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
     let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
@@ -218,7 +218,7 @@ fn schema_95_migration_preserves_empty_verdict_authority_without_worker_replay()
     let mut db = db::Database::predecessor(&path, 95)?;
     let tx = db.transaction()?;
     games::test_puzzle_game(&tx, "settled", None)?;
-    games::test_puzzle_game(&tx, "pending", None)?;
+    games::test_puzzle_game(&tx, "pending", Some("2026-12-01"))?;
     let board = chess::position(FEN)?;
     let finding = SimpleFinding {
         exchange: None,
