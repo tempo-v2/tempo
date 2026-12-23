@@ -1363,6 +1363,24 @@ pub(crate) fn advance_detector_window(
     Ok(())
 }
 
+/// Retain an excluded detector window at its original receipt address. The
+/// window and evidence commit together in the caller's Runner transaction.
+pub(crate) fn archive_cutoff_seal(
+    tx: &Transaction<'_>,
+    batch: &DetectorCheckpoint<'_>,
+    observations: &str,
+) -> Result<()> {
+    if let Some(payload) = batch.file {
+        tx.execute(
+            "INSERT INTO game_tactic_cutoff_retired_seals
+             (job,payload,game_id,detector_version,before_offset,after_offset,observations)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![batch.job,payload,batch.game,batch.version,batch.before,batch.after,observations],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn settle_detector_window(
     tx: &Transaction<'_>,
     batch: &DetectorCheckpoint<'_>,

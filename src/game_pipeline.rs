@@ -315,10 +315,7 @@ pub(crate) fn apply_detector_in(
         for observation in &batch.findings {
             ensure!(batch.detector.accepts(batch.version, observation), "unexpected detector observation");
         }
-        if let Some(payload) = &batch.file {
-            tx.execute("INSERT INTO game_tactic_cutoff_retired_seals(job,payload,game_id,detector_version,before_offset,after_offset,observations)
-                VALUES (?1,?2,?3,?4,?5,?6,?7)",rusqlite::params![batch.job,payload,batch.game,batch.version,batch.before,batch.after,serde_json::to_string(&batch.findings)?])?;
-        }
+        job_store::archive_cutoff_seal(tx,&checkpoint,&serde_json::to_string(&batch.findings)?)?;
         job_store::settle_detector_window(tx,&checkpoint,0,batch.cursor.as_deref(),true)?;
         ensure!(tx.total_changes()-before<=MAX_APPLY_ROWS,"scan apply exceeds row budget");
         return Ok(QueueAdmissions::default());
