@@ -484,7 +484,7 @@ same eligible unfinished rows. Old archive cursor spans are passed in pages of
 at most 64 headers without invoking Chess. Completely written retained detector payloads preserve their saved observations
 in an addressable evidence archive without publishing new verdicts or withdrawing
 existing material; partial disposable output is reclaimed through the staging
-owner. Previously accepted mate-review recovery restores its saved verdicts.
+owner. Previously accepted mate-review findings remain saved. Recovery only reproves eligible occurrences; excluded old addresses advance the retained cursor without a proof search or new verdict.
 
 When a duplicate import supplies a more precise archived date that changes the
 scope, the Games import commits the new eligibility fact and an addressed

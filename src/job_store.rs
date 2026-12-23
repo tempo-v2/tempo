@@ -1208,11 +1208,18 @@ fn enqueue(db: &Connection, parent: i64, detector: Detector, game: &str, admissi
     let operation = scan_operation(detector, false);
     let (job, inserted) = stage_at_revision(db, parent, operation, detector, detector.current_version(), None)?;
     admissions.scan_jobs += inserted;
-    if db.execute(
+    let new_assignment = db.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id) VALUES (?1,?2)",
         params![job, game],
-    )? == 1
-    {
+    )? == 1;
+    // The import may enrich an assignment previously excluded as undated.
+    // Reopen an exact unfinished child even if the parent already knew it.
+    let reactivated = if !new_assignment && detector != Detector::Repertoire
+        && crate::db::Database::version(db)? >= crate::db::GAME_TACTICS_CUTOFF_SCHEMA {
+        db.execute("UPDATE job_games SET cutoff_excluded=0 WHERE job_id=?1 AND game_id=?2 AND scanned=0
+            AND (cutoff_excluded=1 OR EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='done'))",params![job,game])?==1
+    } else { false };
+    if new_assignment || reactivated {
         admissions.scan_games += 1;
         // An unfinished parent can resume after its earlier child batch completed.
         let reopened = db.execute(
@@ -1376,16 +1383,18 @@ pub(crate) fn settle_detector_window(
         }
     }
     if batch.finished {
-        complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
         if cutoff_excluded {
-            tx.execute("UPDATE job_games SET cutoff_excluded=1 WHERE job_id=?1 AND game_id=?2", params![batch.job,batch.game])?;
+            tx.execute("INSERT INTO job_games(job_id,game_id,cutoff_excluded) VALUES (?1,?2,1)
+                ON CONFLICT(job_id,game_id) DO UPDATE SET cutoff_excluded=1", params![batch.job,batch.game])?;
+        } else {
+            complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
         }
         if batch.detector.tactic().is_some() {
             // If staging reclaimed an empty proposal before this checkpoint,
             // there will be no later physical-delete callback to release it.
             game_payload_store::release_empty_output(tx, batch.job, false)?;
         }
-        if batch.detector == Detector::Mate {
+        if batch.detector == Detector::Mate && !cutoff_excluded {
             tx.execute(
                 "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
                 [batch.job],

@@ -119,6 +119,8 @@ case "${1:-develop}" in
     check_boundary game_tactics_cutoff::tests::repair_qualification_updates_seek_exact_keys_and_reuse_failure_cannot_undo_repair
     check_boundary jobs::activity_progress::tests::tactic_archive_progress_never_treats_newly_eligible_skipped_game_as_scanned
     check_boundary jobs::activity_progress::tests::opening_scan_completion_ignores_dirty_tactic_scope
+    check_boundary game_pipeline::tests::retained_unknown_assignment_reopens_the_same_child_after_date_enrichment
+    check_boundary game_pipeline::tests::retained_mate_recovery_skips_excluded_proofs_and_advances_their_exact_address
     check_boundary game_pipeline::tests::excluded_sealed_mate_archives_observations_without_changing_published_material
     check_boundary jobs::tests::excluded_paced_seals_keep_the_four_observation_apply_budget
     check_boundary capture_publication::tests::cutoff_migration_and_import_preserve_evidence_and_offer_only_eligible_work
