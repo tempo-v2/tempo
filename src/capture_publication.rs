@@ -3642,6 +3642,8 @@ mod tests {
             let path = directory.path().join("retained.db");
             let mut db = Database::predecessor(&path, 63)?;
             let unrelated = existing(&db, Some(FEN))?;
+            // This sibling must remain eligible after the predecessor migration.
+            db.execute("UPDATE games SET played_on='2026.12.01' WHERE id='game'", [])?;
             let pgn = format!(
                 r#"[White "Learner"]
 [Date "2026.12.01"]
