@@ -67,7 +67,7 @@ pub(crate) fn publish_qualified_game_tactic(
         exclude_material(tx, game, ply)?;
         return Ok(false);
     }
-    if mate && !crate::game_puzzles::eligible_mate(tx, game, ply)? {
+    if mate && !crate::games::missed_tactics::eligible_mate(tx, game, ply)? {
         missed_tactics::publish(tx, missed_tactics::Finding {
             game, ply, played, motif: label, continuation: demonstration,
         }, Verdict::Mate)?;

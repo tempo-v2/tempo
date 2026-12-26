@@ -356,7 +356,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
     let played = proof.accepts(&finding.played);
     let theme = if proof.distance == 1 { chess::PuzzleTheme::MateInOne } else { chess::PuzzleTheme::MateInTwo };
     let label = theme.label();
-    let eligible = !played && crate::game_puzzles::eligible_mate(tx, game, finding.ply)?;
+    let eligible = !played && crate::games::missed_tactics::eligible_mate(tx, game, finding.ply)?;
     let (outcome, card) = if !eligible {
         crate::games::missed_tactics::withdraw_material_review(tx, game, finding.ply)?;
         crate::game_tactic_publication::exclude_material(tx, game, finding.ply)?;
@@ -433,7 +433,7 @@ pub(crate) fn record_reconciled_mate(
     let missed = crate::game_puzzles::missed(exercise, played);
     let (outcome, card) = if !missed {
         ("played", None)
-    } else if !crate::game_puzzles::eligible_mate(tx, game, ply)? {
+    } else if !crate::games::missed_tactics::eligible_mate(tx, game, ply)? {
         ("covered", None)
     } else {
         ("published", Some(card))

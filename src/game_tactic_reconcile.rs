@@ -124,7 +124,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         && let Some(saved) = full_line_store::game_exercise(tx, puzzle, version)?
         && let Some(played) = archived_move(tx, game, ply, &saved.route().fen)?
     {
-        if !game_puzzles::missed(&saved, &played) || !game_puzzles::eligible_mate(tx, game, ply)? {
+        if !game_puzzles::missed(&saved, &played) || !games::missed_tactics::eligible_mate(tx, game, ply)? {
             return game_tactic_publication::exclude_training(tx, game, ply);
         }
         let key = full_line_store::current_game_exercise_key(tx, card)?;
@@ -195,7 +195,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         && let Some(played) = archived_move(tx, game, ply, &exercise.route().fen)?
     {
         if !game_puzzles::missed(&exercise, &played)
-            || (*mate && !game_puzzles::eligible_mate(tx, game, ply)?)
+            || (*mate && !games::missed_tactics::eligible_mate(tx, game, ply)?)
         {
             return game_tactic_publication::exclude_training(tx, game, ply);
         }
@@ -309,7 +309,7 @@ fn link(
         crate::game_mates::record_reconciled_mate(tx, game, ply, played, card, exercise)?;
     }
     if !game_puzzles::missed(exercise, played)
-        || (mate && !game_puzzles::eligible_mate(tx, game, ply)?)
+        || (mate && !games::missed_tactics::eligible_mate(tx, game, ply)?)
     {
         return if mate {
             game_tactic_publication::exclude_training(tx, game, ply)

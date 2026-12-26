@@ -132,15 +132,6 @@ pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Re
     )?)
 }
 
-/// Test a verified miss against prior misses, independent of arrival order.
-pub(crate) fn eligible_mate(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM game_mate_findings
-         WHERE game_id=?1 AND ply<?2 AND outcome!='played')",
-        params![game, ply], |row| row.get(0),
-    )?)
-}
-
 /// Remove one training source. Keep the exact card and version for replay
 /// and for a later qualifying miss at the same position.
 pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {

@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 
 const PAGE_SIZE: usize = 25;
 
+/// Test a verified miss against prior misses, independent of arrival order.
+pub(crate) fn eligible_mate(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM game_mate_findings
+         WHERE game_id=?1 AND ply<?2 AND outcome!='played')",
+        params![game, ply], |row| row.get(0),
+    )?)
+}
+
 pub(crate) struct Finding<'a> {
     pub game: &'a str,
     pub ply: usize,
