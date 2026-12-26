@@ -2040,8 +2040,8 @@ mod tests {
         full_line_store::bind_existing_card(&tx, &legacy, &card)?;
         full_line_store::publish(&tx, &collection)?;
         tx.execute(
-            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate)
-             VALUES ('held-game',7,?1,?2,?3,'Mate in 1',1)",
+            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
+             VALUES ('held-game',7,?1,?2,?3,0,'Mate in 1',1)",
             (collection.key(), collection.version(), game_day.to_string()),
         )?;
         tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now - 600, now - 300))?;
