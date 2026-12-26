@@ -2,7 +2,11 @@ pub(crate) mod interactive;
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}},
+    time::{Duration, Instant},
+};
 
 pub(crate) const CAPTURE_ANSWER_SCHEMA: i32 = 72;
 const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
@@ -44,7 +48,7 @@ const CAPTURE_RECALL_SCHEMA: i32 = 107;
 const RETENTION_SCHEMA: i32 = 108;
 const TACTIC_CORRECTION_SCHEMA: i32 = 109;
 pub(crate) const GAME_TACTICS_CUTOFF_SCHEMA: i32 = 110;
-pub(crate) const SCHEMA: i32 = GAME_TACTICS_CUTOFF_SCHEMA;
+pub(crate) const SCHEMA: i32 = 111;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
 const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
@@ -157,6 +161,38 @@ fn upgrade_drill(db: &Connection) -> Result<()> {
     crate::games::miss_counts::upgrade(db)
 }
 
+pub(crate) const READ_SETUP_STEPS: u32 = 32_768;
+
+pub(crate) struct ReadSetup {
+    pub(crate) deadline: Instant,
+    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) steps: Arc<AtomicU32>,
+}
+
+impl ReadSetup {
+    fn check(&self) -> Result<()> {
+        ensure!(Instant::now() < self.deadline && !self.cancelled.load(Ordering::Relaxed),
+                "Read setup interrupted");
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, db: &Connection) -> Result<()> {
+        self.check()?;
+        let deadline = self.deadline;
+        let cancelled = self.cancelled.clone();
+        let count = self.steps.clone();
+        db.progress_handler(1, Some(move || {
+            let steps = count.fetch_add(1, Ordering::Relaxed) + 1;
+            steps >= READ_SETUP_STEPS || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
+        }));
+        let result = Database::require_complete_schema(db);
+        db.progress_handler(0, None::<fn() -> bool>);
+        result?;
+        ensure!(self.steps.load(Ordering::Relaxed) < READ_SETUP_STEPS, "Read setup exceeded its VM budget");
+        self.check()
+    }
+}
+
 pub struct Database;
 
 impl Database {
@@ -167,8 +203,6 @@ impl Database {
     pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Self::open_for_migration(path, busy_timeout)?;
         Self::require_complete_schema(&db)?;
-        // Resolve the writable schema before the first bounded transaction.
-        db.prepare(DATASET_SQL)?;
         Ok(db)
     }
 
@@ -188,10 +222,20 @@ impl Database {
     }
 
     pub fn read_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
+        let setup = ReadSetup {
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: Arc::default(),
+            steps: Arc::default(),
+        };
+        Self::read_with_setup(path, busy_timeout, &setup)
+    }
+
+    pub(crate) fn read_with_setup(path: &Path, busy_timeout: Duration, setup: &ReadSetup) -> Result<Connection> {
+        setup.check()?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(busy_timeout)?;
+        db.busy_timeout(busy_timeout.min(setup.deadline.saturating_duration_since(Instant::now())))?;
         Self::configure_connection_policies(&db)?;
-        Self::require_complete_schema(&db)?;
+        setup.resolve(&db)?;
         Ok(db)
     }
 
@@ -200,6 +244,10 @@ impl Database {
         ensure!(version != GAME_PAYLOAD_INCOMPLETE,
             "Database migration is incomplete; stop Tempo and resume migrate-games");
         ensure!(version <= SCHEMA, "this Tempo database requires a newer release");
+        // Resolve SQLite's lazy schema once during connection setup. Optional
+        // readers hold their physical slot and deadline here, before attaching
+        // the operation's VM counter and authorizer. No dataset row is read.
+        db.prepare(DATASET_SQL)?;
         Ok(())
     }
 
@@ -215,6 +263,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
+            Self::require_mistake_layout(&db)?;
             ensure!(
                 Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?
                     && !crate::game_tactic_reconcile::pending(&db)?,
@@ -223,6 +272,30 @@ impl Database {
             return Ok(db);
         }
         Self::create(path, SCHEMA)
+    }
+
+    fn require_cutoff_layout(db: &Connection) -> Result<()> {
+        let complete: bool = db.query_row(
+            "SELECT 4=(SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name IN
+                ('game_tactic_cutoff_exclusions','game_tactic_cutoff_revision',
+                 'game_tactic_cutoff_repair','game_tactic_cutoff_retired_seals'))
+             AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
+                        WHERE name='cutoff_excluded')",
+            [], |row| row.get(0),
+        )?;
+        ensure!(complete, "Missing game-tactics cutoff schema");
+        Ok(())
+    }
+
+    fn require_mistake_layout(db: &Connection) -> Result<()> {
+        Self::require_cutoff_layout(db)?;
+        let complete: bool = db.query_row(
+            "SELECT 3=(SELECT count(*) FROM main.sqlite_schema WHERE type='table' AND name IN
+                ('mistake_notes','mistake_note_receipts','mistake_import_receipts'))",
+            [], |row| row.get(0),
+        )?;
+        ensure!(complete, "Missing opening mistake-note schema");
+        Ok(())
     }
 
     fn current_game_layout(db: &Connection) -> Result<bool> {
@@ -342,11 +415,21 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE IF EXISTS main.mistake_notes;
+             DROP TABLE IF EXISTS main.mistake_note_receipts;
+             DROP TABLE IF EXISTS main.mistake_import_receipts;",
+        )?;
+        crate::game_tactics_cutoff::remove_fixture(db)
+    }
+
     /// Rewind Queue preferences on a disposable fixture before emulating an
     /// earlier schema. Preserve its saved settings, revision, and frozen days.
     #[cfg(test)]
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
-        crate::game_tactics_cutoff::remove_fixture(db)?;
+        Self::remove_cutoff_fixture(db)?;
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(
             "DROP TRIGGER new_opening_settings_revision;
@@ -387,7 +470,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
         if Self::version(db)? >= GAME_TACTICS_CUTOFF_SCHEMA {
-            crate::game_tactics_cutoff::remove_fixture(db)?;
+            Self::remove_cutoff_fixture(db)?;
         }
         db.execute_batch(
             "DROP TABLE game_puzzle_tactics_grade;
@@ -910,6 +993,7 @@ impl Database {
         }
         if version >= TACTIC_CORRECTION_SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
         if version >= GAME_TACTICS_CUTOFF_SCHEMA { crate::game_tactics_cutoff::install(&db)?; }
+        if version >= SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         // Current test consumers can seed real historical files without adding
@@ -976,6 +1060,7 @@ impl Database {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         if version == SCHEMA {
+            Self::require_mistake_layout(&db)?;
             ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                     "earlier candidate layout is unsupported");
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -985,14 +1070,19 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
-        if previous == TACTIC_CORRECTION_SCHEMA {
-            crate::game_tactics_cutoff::install(&tx)?;
+        if matches!(previous, TACTIC_CORRECTION_SCHEMA | GAME_TACTICS_CUTOFF_SCHEMA) {
+            if previous == TACTIC_CORRECTION_SCHEMA {
+                crate::game_tactics_cutoff::install(&tx)?;
+            }
+            Self::require_cutoff_layout(&tx)?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
         if previous == RETENTION_SCHEMA {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1007,6 +1097,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1023,6 +1114,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1040,6 +1132,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1058,6 +1151,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1086,6 +1180,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1138,6 +1233,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
         tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -2046,6 +2142,77 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mistake_notes_preserve_schema_110_cutoff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cutoff.sqlite");
+        let mut db = Database::create(&path, GAME_TACTICS_CUTOFF_SCHEMA)?;
+        let identity = dataset(&db)?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status)
+                    VALUES ('pgn','Learner','upload','running')", [])?;
+        let job = db.last_insert_rowid();
+        let pgn = "[White \"Learner\"]\n[Black \"Old\"]\n[Date \"2026.08.31\"]\n\n1. e4 e5 1/2-1/2";
+        let game = crate::games::archive_game(crate::chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        crate::game_pipeline::archive_upload(&mut db, &game, job, 50)?;
+        let id: String = db.query_row("SELECT game_id FROM job_games WHERE job_id=?1", [job], |r| r.get(0))?;
+        assert!(crate::game_tactics_cutoff::excluded(&db, &id)?);
+        db.execute("UPDATE game_tactic_cutoff_revision SET revision=17", [])?;
+        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id,after_job,target_excluded)
+                    VALUES(?1,?2,1)", (&id,job))?;
+        assert!(db.prepare("SELECT * FROM mistake_notes").is_err());
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        assert_eq!(dataset(&db)?, identity);
+        assert!(crate::game_tactics_cutoff::excluded(&db, &id)?);
+        assert_eq!(db.query_row("SELECT revision FROM game_tactic_cutoff_revision", [], |r| r.get::<_,i64>(0))?, 17);
+        assert_eq!(db.query_row("SELECT after_job,target_excluded FROM game_tactic_cutoff_repair WHERE game_id=?1",
+            [&id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?, (job,true));
+        assert_eq!(db.query_row("SELECT count(*) FROM mistake_notes", [], |r| r.get::<_,i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mistake_notes_reject_incomplete_current_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["mistake_notes","mistake_note_receipts","mistake_import_receipts"] {
+            let path = dir.path().join(name);
+            let db = Database::init(&path)?;
+            db.execute_batch(&format!("DROP TABLE {name}"))?;
+            drop(db);
+            assert!(Database::init(&path).is_err());
+            assert!(Database::migrate_games(&path).is_err());
+            assert_eq!(Database::version(&Database::open(&path)?)?, SCHEMA);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mistake_notes_preserve_schema_109_study() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("predecessor.sqlite");
+        let db = Database::create(&path, 109)?;
+        let identity = dataset(&db)?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+            VALUES('old','tactic','Retained','white',?1,'old','[\"e2e4\"]')",
+            [crate::chess::fen(&crate::chess::position("")?)])?;
+        db.execute("INSERT INTO study_card_annotations(card,version,revision,notes)
+            VALUES('old','v',7,'{}')", [])?;
+        let before = db.query_row("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'mistake_%'", [], |r| r.get::<_,i64>(0))?;
+        assert_eq!(before, 0);
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(dataset(&db)?, identity);
+        assert_eq!(db.query_row("SELECT revision FROM study_card_annotations WHERE card='old'", [], |r| r.get::<_,i64>(0))?, 7);
+        assert_eq!(db.query_row("SELECT count(*) FROM mistake_notes", [], |r| r.get::<_,i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_session_receipt", [], |r| r.get::<_,i64>(0))?, 0);
+        Ok(())
+    }
+
     #[test]
     fn spar_schema_105_retains_existing_line_game_report_and_evidence() -> Result<()> {
         let dir=tempfile::tempdir()?;

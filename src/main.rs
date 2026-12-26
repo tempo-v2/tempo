@@ -49,6 +49,8 @@ mod opening_edit;
 mod opening_engine;
 mod threat_analysis;
 mod opening_line;
+mod repertoire_notes;
+mod mistake_notes;
 mod opening_retry;
 mod capture_recall;
 mod opening_learning_store;
@@ -149,6 +151,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let Some(rejection) = self.0.downcast_ref::<axum::extract::rejection::JsonRejection>() {
             return (rejection.status(), rejection.body_text()).into_response();
+        }
+        if let Some(error) = self.0.downcast_ref::<repertoire_notes::Rejected>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":"mistake_import_rejected", "error":error.to_string()
+            }))).into_response();
         }
         if let Some(conflict) = self.0.downcast_ref::<learning_store::SettingsConflict>() {
             return (StatusCode::CONFLICT, Json(json!({
@@ -1426,6 +1433,13 @@ async fn opening_handoff(
         api.read(step).await.into_response(),
     )
 }
+async fn save_mistake(
+    State(api): State<application::SaveMistake>,
+    Json(input): Json<crate::mistake_notes::SaveMistake>,
+) -> ApiResult {
+    api.apply(input).await
+}
+
 async fn study_card_action(
     State(api): State<application::StudyCardAction>,
     Json(input): Json<study_card_actions::Command>,
@@ -2385,6 +2399,12 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/spar", get(spar_read).post(spar_command).layer(DefaultBodyLimit::max(16 * 1024)))
         .merge(drill::routes())
         .route("/api/openings/repertoires", get(repertoires))
+        .route("/api/openings/mistake-notes", get(export_mistake_notes))
+        .merge(Router::new()
+            .route("/api/openings/mistake-notes", post(import_mistake_notes))
+            .route("/api/openings/mistake-notes/preview", post(preview_mistake_notes))
+            .layer(DefaultBodyLimit::max(1024 * 1024))
+            .layer(middleware::from_fn_with_state(app.note_receive(), receive_note_import)))
         .route(
             "/api/openings/patterns",
             get(opening_patterns_read).post(opening_patterns_prepare),
@@ -2466,6 +2486,8 @@ fn browser_routes(app: &App) -> Router<App> {
             get(preview_opening_removal),
         )
         .route("/api/study/marked/card", get(marked_card_detail))
+        .route("/api/openings/mistake", get(browse_mistake))
+        .route("/api/study/mistake", get(mistake).post(save_mistake).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/api/study/card-notes", get(study_card_notes))
         .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))
@@ -2914,6 +2936,45 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn mistake_save_body_budget() -> Result<()> {
+        use axum::body::{Body, to_bytes};
+        async fn send<S>(mut routes: S, path: &str, body: String) -> Result<Response>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = Request::builder().uri(path).method("POST")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(body))?;
+            Ok(routes.call(request).await?)
+        }
+
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("notes.sqlite3");
+        let db = Database::init(&database)?;
+        let request = "a".repeat(32);
+        let payload = json!({
+            "request":request,"step":{"dataset":db::dataset(&db)?,"run":1,"revision":2},
+            "expected":0,"note":{"text":"\0".repeat(4096),"shapes":vec![["a1","h8"];32]}
+        });
+        let command: mistake_notes::SaveMistake = serde_json::from_value(payload.clone())?;
+        db.execute("INSERT INTO mistake_note_receipts(request,command,revision) VALUES(?1,?2,1)",
+            (&request, serde_json::to_string(&command)?))?;
+        let writer = writer::Writer::start(db,None)?;
+        let routes = router(root.path(),0,Arc::new(Runtime::new(database,writer,None)));
+        let body = payload.to_string();
+        assert!(body.len() > 16 * 1024 && body.len() < 32 * 1024);
+        let path = "/api/study/mistake";
+        let response = send(routes.clone(), path, body.clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt: Value = serde_json::from_slice(&to_bytes(response.into_body(),4096).await?)?;
+        assert_eq!(receipt, json!({"request":request,"revision":1}));
+        let oversized = format!("{body:32769}");
+        assert_eq!(send(routes.clone(),path,oversized).await?.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(send(routes,"/api/settings/learning",body).await?.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn learning_settings_route_fences_stale_dataset_and_revision() -> Result<()> {
@@ -7799,4 +7860,40 @@ mod preview_tests {
             io::ErrorKind::TimedOut
         );
     }
+}
+
+async fn mistake(State(api): State<application::Mistake>, Query(query): Query<opening_line::StepQuery>) -> ViewResult {
+    api.read(query).await
+}
+
+async fn browse_mistake(State(api): State<application::BrowseMistake>, Query(query): Query<mistake_notes::BrowseMistake>) -> ViewResult {
+    api.read(query).await
+}
+
+async fn receive_note_import(
+    State(slot): State<Arc<Semaphore>>, request: Request, next: Next,
+) -> Response {
+    receive_pgn_with_limit(slot, request, next, 1024 * 1024, PGN_DEADLINE).await
+}
+
+async fn export_mistake_notes(
+    State(api): State<application::ExportMistakeNotes>,
+    Query(input): Query<repertoire_notes::Scope>,
+) -> ViewResult {
+    api.read(input).await
+}
+
+async fn import_mistake_notes(
+    State(api): State<application::ImportMistakeNotes>,
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
+    Json(input): Json<repertoire_notes::Import>,
+) -> ApiResult {
+    api.apply(input, deadline).await
+}
+
+async fn preview_mistake_notes(
+    State(api): State<application::PreviewMistakeNotes>,
+    Json(input): Json<repertoire_notes::Preview>,
+) -> ViewResult {
+    api.read(input).await
 }

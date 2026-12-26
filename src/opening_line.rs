@@ -662,7 +662,7 @@ pub(crate) fn label_address(db: &Connection, query: RunQuery) -> Result<Option<(
         .optional()?)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct StepQuery {
     pub dataset: String,
     pub run: i64,
@@ -1499,4 +1499,24 @@ pub(crate) fn glyph_move(
             movement,
             played,
         }))
+}
+
+pub(crate) fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Option<([String; 4], String)>> {
+    let Some(run) = load(db, false)? else { return Ok(None) };
+    let state = &run.state;
+    if step.dataset != db::dataset(db)? || step.run != run.id || step.revision != state.revision
+        || state.phase != Phase::Correction || !state.feedback.as_ref().is_some_and(|f| !f.correct) {
+        return Ok(None);
+    }
+    // An accepted correction survives day and route changes. Its receipt
+    // identifies the miss; the note owner checks the current published reply.
+    let action: String = db.query_row(
+        "SELECT action FROM opening_session_receipt WHERE run=?1 AND revision=?2",
+        (run.id, state.revision - 1), |row| row.get(0))?;
+    let Action::Play { movement, .. } = serde_json::from_str(&action)? else { return Ok(None) };
+    let issued = &run.exercise.steps[state.index];
+    let board = chess::position(&issued.fen)?;
+    let movement = chess::uci(chess::parse_move(&board, &movement)?);
+    if issued.answers.contains(&movement) { return Ok(None) }
+    Ok(Some(([run.exercise.repertoire, run.exercise.color, chess::position_id(&board), movement], issued.fen.clone())))
 }

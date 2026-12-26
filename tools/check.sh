@@ -30,6 +30,18 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    if grep -En 'study_disclosure|mistake_notes|repertoire_notes' src/opening_line.rs; then
+      printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
+      exit 1
+    fi
+    check_boundary preview_tests::mistake_save_body_budget
+    check_boundary repertoire_notes::tests::transfer_is_atomic_addressed_replayable_and_respects_disclosure
+    check_boundary db::tests::mistake_notes_preserve_schema_110_cutoff
+    check_boundary db::tests::mistake_notes_reject_incomplete_current_schema
+    check_boundary db::tests::mistake_notes_preserve_schema_109_study
+    check_boundary opening_line::tests::mistake_note_requires_accepted_play
+    check_boundary opening_line::tests::mistake_replay_never_reauthorizes_or_rewrites_after_advancement
+    check_boundary opening_line::tests::mistake_note_is_hidden_for_blind_prompts_and_changed_publication
     check_boundary learning::tests::high_retention_uses_one_day_floor_and_shorter_intervals
     check_boundary learning_store::tests::settings_change_reschedules_both_sources_and_real_next_uses_new_due_basis
     check_boundary learning_store::tests::schema_107_reschedules_existing_memory_without_changing_last_review
@@ -103,6 +115,10 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
+    check_boundary optional_read::tests::cold_setup_is_budgeted_before_opening_patterns
+    check_boundary optional_read::tests::setup_checks_cancellation_on_reused_connections
+    check_boundary optional_read::tests::timed_out_work_keeps_slot_until_worker_exits
+    check_boundary optional_read::tests::dropped_caller_does_not_release_a_running_read
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
     check_boundary stockfish_cache::tests::cold_lookup_and_paused_writes_leave_absent_partition_uncreated
     check_boundary stockfish_cache::tests::seed_ignores_malformed_predecessor_frames
@@ -644,7 +660,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

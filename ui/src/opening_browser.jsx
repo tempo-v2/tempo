@@ -2,6 +2,8 @@ import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
+import { MistakeNote, MistakeSaveJournal } from "./mistake_note.jsx";
+import { RepertoireNotes } from "./repertoire_notes.jsx";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
@@ -157,7 +159,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   }, setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+export function OpeningBrowser({ overlayOpen = false, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -170,10 +172,12 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
       if (!signal.aborted) setContext({ error: error.message });
     }
   }, undefined, { refreshOnReturn: true }), [retry]);
-  return <OpeningBoard dataset={context?.dataset}
+  return <MistakeSaveJournal dataset={context?.dataset}>
+    <OpeningBoard dataset={context?.dataset} overlayOpen={overlayOpen}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
+    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />
+  </MistakeSaveJournal>;
 }
 
 function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
@@ -247,8 +251,10 @@ function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
   </section>;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
+  const [noteKey, setNoteKey] = useState(null);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [parkedTape, setParkedTape] = useState(null);
   const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
   const externalTape = useRef(null);
@@ -525,6 +531,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   const next = !replyWithheld && matched === shown.length ? chosen.next : [];
+  const noteFen = notesOpen && !comparingEdit && !overlayOpen && !document.hidden &&
+    next.length > 0 && selected?.color?.[0] === game.turn() ? game.fen() : null;
   const savedNext = replyWithheld ? undefined : chosen?.next;
   const savedMoves = useMemo(() => {
     if (!savedNext?.length) return "";
@@ -590,7 +598,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis.sourceLine, analysis.savedReply, analysis.disclosureBasis]}
-          active={Boolean(dataset && dataset === activeDataset && !document.hidden)} retainedDraft={primaryPgn} initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
+          active={Boolean(dataset && dataset === activeDataset && !comparingEdit && !overlayOpen && !document.hidden)} retainedDraft={primaryPgn} initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
@@ -630,6 +638,22 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {dataset && selected &&
+          <RepertoireNotes dataset={dataset} selected={selected} active={!overlayOpen && !comparingEdit} />}
+        {next.length > 0 && selected?.color?.[0] === game.turn() && <details open={notesOpen}
+          onToggle={event => setNotesOpen(event.currentTarget.open)}>
+          <summary>Mistake notes</summary>
+          {noteFen && legalMoves.filter(move => !next.includes(move)).map(move => {
+            const browse = { dataset, repertoire: selected.id, color: selected.color, fen: noteFen, movement: move };
+            const key = JSON.stringify(browse);
+            return <details key={key} open={noteKey === key} onToggle={event => {
+              if (event.currentTarget.open) setNoteKey(key);
+              else setNoteKey(old => old === key ? null : old);
+            }}><summary>{workspace.data.legal.get(move).san}</summary>
+              {noteKey === key && <MistakeNote browse={browse} color={selected.color} active />}
+            </details>;
+          })}
+        </details>}
         {chosen && <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id} className="controls">

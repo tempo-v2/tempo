@@ -1,3 +1,4 @@
+import { MistakeSaveJournal } from "./mistake_note.jsx";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 import { pendingCardAction } from "./answer-journal.js";
@@ -1413,14 +1414,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     : opening.phase === "changed" ? "Next card available"
     : opening.phase === "correction" ? "Correction available"
     : opening.repertoire_nudge ? "Repertoire reminder available" : undefined);
-  const withNote = exercise => <><FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"
+  const withNote = exercise => <MistakeSaveJournal dataset={staleDataset ? null : recoveryDataset}
+    reviewAvailable={loaded && card === null && !queuedNext && !pending && !error && !studyCovered && !actionMenuOpen && !returningToStudy}>
+    <FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"
     identity={actionIdentity} covered={studyCovered || !opening && Boolean(staleDataset)} groups={studyActionGroups}
     open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}
     side={opening && desktop ? "right" : undefined}>
     {exercise}
   </FloatingActionMenu>{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
-      address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}</>;
+      address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}
+  </MistakeSaveJournal>;
   const savedCommandRecovery = <>
     {failedMark && <div role="status">Mark is pending.{" "}
       <button disabled={marking || overlayOpen} onClick={() => markCard(failedMark)}>Retry Mark</button>

@@ -439,6 +439,15 @@ mod name_deadline_witness {
     }
 }
 
+pub(crate) fn save_mistake(
+    writer: Writer,
+) -> Command<crate::mistake_notes::SaveMistake, serde_json::Value> {
+    Command {
+        writer,
+        apply: crate::mistake_notes::save_mistake,
+    }
+}
+
 pub(crate) fn card_action(
     writer: Writer,
 ) -> Command<crate::study_card_actions::Command, crate::study_card_actions::Receipt> {
@@ -501,4 +510,24 @@ pub(crate) fn tactic_editor(
         slot: optional_read::Reader::TacticForEdit,
         read: crate::study_card_actions::tactic_editor,
     }
+}
+
+pub(crate) fn mistake(database: PathBuf) -> Query<crate::opening_line::StepQuery, serde_json::Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::mistake_notes::mistake }
+}
+
+pub(crate) fn browse_mistake(database: PathBuf) -> Query<crate::mistake_notes::BrowseMistake, serde_json::Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::mistake_notes::browse_mistake }
+}
+
+pub(crate) fn export_mistake_notes(database: PathBuf) -> Query<crate::repertoire_notes::Scope, Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::repertoire_notes::export }
+}
+
+pub(crate) fn import_mistake_notes(writer: Writer) -> Command<crate::repertoire_notes::Import, Value> {
+    Command { writer, apply: crate::repertoire_notes::import }
+}
+
+pub(crate) fn preview_mistake_notes(database: PathBuf) -> Query<crate::repertoire_notes::Preview, Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::repertoire_notes::preview }
 }

@@ -135,12 +135,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
   window.matchMedia = () => ({ matches: desktop });
   window.HTMLElement.prototype.showModal = function () { this.open = true; this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.open = false; this.removeAttribute("open"); };
+  const noteJournal = new Map();
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
-    openingJournal: null, sessionStorage: { getItem: () => null },
+    openingJournal: null, sessionStorage: {
+      getItem: key => noteJournal.get(key) ?? null,
+      setItem: (key, value) => noteJournal.set(key, value),
+      removeItem: key => noteJournal.delete(key),
+    },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
@@ -246,6 +251,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
+        const noteSaves = [];
+        const delayedConflict = Promise.withResolvers();
+        const conflictCase = miss === "wrong" && title(6) === "Italian opening";
         const probeMenu = !preparingAdvance && !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
@@ -308,6 +316,26 @@ test("mounted Study delivers the same opening commands and effects for every tit
               return Response.json({ target: { version: 57 }, saved_notes: {
                 notes: { explanation: "Saved opening note", annotation: "", shapes: [] },
               } });
+            case "/api/study/mistake": {
+              if (!options.body) {
+                assert.equal(current.opening.phase, "correction");
+                return Response.json(miss === "wrong" ? {movement: "h2h3", fen: current.fen,
+                  revision: 0, note: { text: "", shapes: [] }} : null);
+              }
+              const command = JSON.parse(options.body);
+              noteSaves.push(command);
+              assert.equal(command.step.dataset, dataset);
+              assert.equal(command.step.revision, 7);
+              assert.match(command.request, /^[a-f0-9]{32}$/);
+              if (noteSaves.length === 1) return new Response(null, {status: 413});
+              assert.equal(command.note.text, "\0".repeat(4096));
+              if (noteSaves.length === 2) return Response.json({
+                request: command.request, status: "conflict", revision: 1, note: { text: "Invalid", shapes: [null] },
+              });
+              if (noteSaves.length === 3) return loseDelivery(5000)();
+              if (conflictCase) return delayedConflict.promise;
+              return Response.json({request: command.request, revision: 1});
+            }
             case "/api/study/game-departure": return Response.json(null);
             case "/api/study/next": {
               const next = JSON.parse(options.body);
@@ -505,11 +533,40 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(button("Leave line"), undefined);
             assert.match(document.querySelector("main").textContent, /Correct the move: c3/);
             assert.equal(document.querySelector(".learning-feedback")?.getAttribute("aria-label"), "Incorrect");
+            if (miss === "wrong") {
+              await until(() => button("Add note for h3"), "accepted Play exposes the note editor");
+              await act(async () => click("Add note for h3"));
+              const edit = value => act(async () => {
+                const field = document.querySelector('[aria-label="Mistake note"] textarea');
+                field.value = value;
+                field.dispatchEvent(new window.Event("input", {bubbles: true}));
+              });
+              await edit("é".repeat(2049));
+              assert.ok(button("Save").disabled);
+              await edit("\0".repeat(4096));
+              await act(async () => click("Save"));
+              assert.equal(noteJournal.size, 0, "a rejected oversized request releases the journal");
+              assert.equal(button("Retry mistake note save"), undefined);
+              await act(async () => click("Save"));
+              assert.notEqual(noteSaves[0].request, noteSaves[1].request);
+              await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
+              assert.equal(noteJournal.size, 1);
+              assert.equal(document.querySelector('[aria-label="Mistake note conflict"]'), null);
+              await act(async () => click("Retry mistake note save"));
+              await until(() => button("Retry mistake note save"), "the lost note reply remains retryable");
+              assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
+            }
             await openMenu();
             assert.equal(button("Play shown move"), undefined);
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
             await move("c2c3");
             await until(() => !document.querySelector(".learning-feedback-wrong"), "the displayed correction settles");
+            if (miss === "wrong") {
+              assert.equal(button("Add note for h3"), undefined);
+              await act(async () => click("Retry mistake note save"));
+              assert.deepEqual(noteSaves.slice(1), [noteSaves[1], noteSaves[1], noteSaves[1]]);
+              if (!conflictCase) assert.equal(noteJournal.size, 0);
+            }
           } else {
             if (nudge) {
               await move("d2d4");
@@ -630,7 +687,33 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
           assertNoActiveCount();
           if (baseline) assert.deepEqual(trace, baseline);
-          else baseline = trace;
+          else baseline = structuredClone(trace);
+          if (conflictCase) {
+            await act(async () => delayedConflict.resolve(Response.json({
+              request: noteSaves[1].request, status: "conflict", revision: 3,
+              note: {text: "Saved explanation", shapes: [["c3", "d4"]]},
+            })));
+            assert.equal(noteJournal.size, 1, "the rejected draft survives the exercise");
+            assert.equal(button("Retry mistake note save"), undefined);
+            current = { ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 } };
+            mountKey += 1;
+            await act(async () => render());
+            await until(() => button("Reveal answer"), "the next blind exercise is visible");
+            assert.equal(button("Review note conflict"), undefined);
+            assert.doesNotMatch(document.body.textContent, /Saved explanation/);
+            assert.equal(noteJournal.size, 1);
+            current = null;
+            mountKey += 1;
+            await act(async () => render());
+            await until(() => button("Review note conflict"), "the reloaded Study offers comparison");
+            await act(async () => click("Review note conflict"));
+            const comparison = document.querySelector('[aria-label="Mistake note conflict"]');
+            assert.match(comparison.textContent, /Saved explanation/);
+            assert.match(comparison.textContent, /c3 → d4/);
+            assert.ok(comparison.textContent.includes(noteSaves[1].note.text));
+            await act(async () => click("Dismiss note conflict"));
+            assert.equal(noteJournal.size, 0);
+          }
         } finally {
           if (retained) delete document.hidden;
           focusAdvanceReply?.resolve();
@@ -868,7 +951,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: {
-      contents: 'export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
+      contents: 'export { MistakeSaveJournal } from "./src/mistake_note.jsx"; export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
       resolveDir: uiDir,
     },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
@@ -876,7 +959,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
-  window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 500 });
+  window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400 });
+  t.after(installBoardGeometry(window));
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -904,9 +988,16 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   const deferred = Promise.withResolvers();
   let deferFeedback = false;
   const signals = [];
+  const noteReads = [];
+  let poisonedNote;
   t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname + url.search);
+    if (url.pathname === "/api/study/mistake") {
+      if (poisonedNote) return Response.json(poisonedNote);
+      noteReads.push(signal);
+      return new Promise(resolve => signal.addEventListener("abort", resolve));
+    }
     if (deferFeedback) {
       signals.push(signal);
       await deferred.promise;
@@ -921,9 +1012,9 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   try {
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-    const { OpeningLineBoard, decodeOpeningLine, Notifications, ToastOutlet } = module.exports;
+    const { MistakeSaveJournal, OpeningLineBoard, decodeOpeningLine, Notifications, ToastOutlet } = module.exports;
     const board = props => createElement(Notifications, null,
-      createElement(OpeningLineBoard, props), createElement(ToastOutlet, { surface: "page" }));
+      createElement(MistakeSaveJournal, { dataset }, createElement(OpeningLineBoard, props)), createElement(ToastOutlet, { surface: "page" }));
     for (const settled of [false, true]) {
       const root = createRoot(document.querySelector("main"));
       const view = structuredClone(retained);
@@ -1023,13 +1114,75 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await act(async () => alternateRoot.unmount());
     }
 
+    const invalid = { text: "Bad", shapes: [null] };
+    const valid = { text: "OK", shapes: [] };
+    const address = { dataset, run, revision: 4 };
+    const command = { request: "a".repeat(32), step: address, expected: 0, note: valid };
+    const stored = [
+      { ...command, note: invalid },
+      { command, reply: { request: command.request, revision: 2, status: "conflict", note: invalid } },
+      { ...command, step: { ...address, run: -1 } },
+      { ...command, browse: { dataset } },
+    ];
+    const payload = { fen: before, movement: "d2d4", revision: 1, note: valid };
+    const malformed = [
+      { ...payload, note: invalid }, { ...payload, note: { ...valid, shapes: [["x7", null]] } },
+      { ...payload, movement: "a1a8" }, { ...payload, fen: "broken" }, { ...payload, revision: -1 },
+    ];
+    const originalStorage = globalThis.sessionStorage;
+    try {
+      for (const item of [...stored, ...malformed]) {
+        const poisoned = stored.includes(item);
+        globalThis.sessionStorage = { getItem: () => poisoned ? JSON.stringify(item) : null };
+        poisonedNote = poisoned ? payload : item;
+        const mounted = createRoot(document.querySelector("main"));
+        try {
+          const submissions = [];
+          await act(async () => mounted.render(board({ card, playbackDelayMs: 0, sounds,
+            send: action => submissions.push(action) })));
+          assert.match(document.body.textContent, /Correct the move: e4/);
+          assert.match(document.body.textContent, poisoned ? /recovery is unavailable/ : /Mistake note unavailable/);
+          assert.equal(document.querySelector('[aria-label="Mistake note conflict"]'), null);
+          assert.deepEqual(submissions, []);
+          if (item === malformed[0]) {
+            const boardNode = document.querySelector('[aria-label="Interactive chessboard"]');
+            await act(() => new Promise(resolve => setTimeout(resolve, 1000)));
+            await act(async () => playBoardMove(window, boardNode, "e2e4"));
+            await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+            assert.deepEqual(submissions, [{ kind: "play", movement: "e2e4", repertoire_retry: true }]);
+          }
+        } finally {
+          await act(async () => mounted.unmount());
+        }
+      }
+    } finally {
+      globalThis.sessionStorage = originalStorage;
+      poisonedNote = null;
+    }
+
     const root = createRoot(document.querySelector("main"));
     const handoff = [];
-    const render = (blocked, actionsOpen = true) => act(async () => root.render(board({
-      card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen,
+    const render = (blocked, actionsOpen = true, overlay = false) => act(async () => root.render(board({
+      card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen, overlay,
     })));
     try {
+      document.hidden = true;
+      await render(false, false);
+      assert.equal(noteReads.length, 0, "a hidden correction starts no note read");
+      document.hidden = false;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(noteReads.length, 1);
+      await render(false, false, true);
+      assert.ok(noteReads[0].aborted, "covering Study cancels the pending note read");
+      await render(false, false);
+      assert.equal(noteReads.length, 2);
+      document.hidden = true;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.ok(noteReads[1].aborted);
       await render(false);
+      document.hidden = false;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(noteReads.length, 2, "the actions menu still covers the note");
       assert.equal(document.querySelector(".ui-toast-message"), null, "the modal holds the page toast");
       await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
       assert.equal(document.querySelectorAll(".cg-shapes g path[filter]").length, 2,

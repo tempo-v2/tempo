@@ -89,7 +89,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/opening_browser.jsx"],
-    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom", "chess.js"], write: false,
   });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -103,6 +103,10 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
     { label: "idle board cannot resume another dataset", dataset: "B", moves: [], san: [], selected: false },
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
+    { label: "independent transfer survives a stalled and failed book read", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: ["f1c4"] },
+    { label: "mistake notes mount for an exact selected reply", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: ["f1c4"] },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
     { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
@@ -162,6 +166,13 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
         analysis: repliesWithheld ? { moves: ["e2e4", "e7e5", "f1c4"], ply: 3, sourceLine: { id: "cached-saved-line" } } : null,
         selected: enterAtMatch || namedChoices ? null : savedBook })]]);
+      const transfer = label.startsWith("independent transfer");
+      const scope = { dataset, repertoire: savedBook.id, color: savedBook.color };
+      const pending = { ...scope, request: "a".repeat(32), notes: [{
+        fen: new Chess().fen(), movement: "d2d4", expected: 0, note: { text: "Wait", shapes: [] },
+      }] };
+      if (transfer) values.set("tempo.mistake-import:" + JSON.stringify(scope), JSON.stringify(pending));
+      const heldBook = Promise.withResolvers();
       const reads = [];
       const appearanceReads = [];
       const journal = new Map();
@@ -179,6 +190,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         sessionStorage: {
           getItem: key => { reads.push(key); return values.get(key) ?? null; },
           setItem: (key, value) => { writes.push(key); values.set(key, value); },
+          removeItem: key => values.delete(key),
         },
       };
       const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -186,6 +198,16 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
       }
       const requests = [];
+      const noteReads = [];
+      const alternatives = [];
+      if (label.startsWith("mistake notes")) {
+        const play = Chess.prototype.move;
+        t.mock.method(Chess.prototype, "move", function (move, ...options) {
+          if (this.history().length === 2) alternatives.push(move);
+          return play.call(this, move, ...options);
+        });
+      }
+      let holdNote = true;
       let confirmProfile;
       let finishTrim;
       let trimAccepted = externalTrim === "mount";
@@ -201,9 +223,31 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
+        if (transfer && path === "/api/openings/mistake-notes?" + new URLSearchParams(scope)) {
+          return Response.json({ lines: [{ moves: ["e2e4"] }], notes: [] });
+        }
+        if (transfer && path === "/api/openings/mistake-notes") {
+          assert.deepEqual(JSON.parse(request.body), pending);
+          return Response.json({ request: pending.request, saved: 1 });
+        }
+        if (path.startsWith("/api/openings/mistake?")) {
+          noteReads.push(request.signal);
+          if (holdNote) return new Promise(resolve => request.signal.addEventListener("abort", resolve));
+          const query = Object.fromEntries(new URL(path, "https://tempo.test").searchParams);
+          return Response.json({ ...query, revision: 0, note: { text: "", shapes: [] } });
+        }
+        if (path === "/api/study/mistake") {
+          const command = JSON.parse(request.body);
+          assert.equal(command.browse.movement, "g1f3");
+          assert.equal(command.note.text, "My draft", "the matching note restores the draft after disclosure");
+          assert.match(command.request, /^[a-f0-9]{32}$/);
+          return Response.json({request: command.request, status: "conflict", revision: 1,
+            note: {text: "Another note", shapes: [["f3", null]]}});
+        }
         if (path === "/api/openings/browse") {
           const input = JSON.parse(request.body);
           bookReads.push(input);
+          if (transfer) return heldBook.promise;
           if (bookFailure === "transport") {
             return Response.json({ error: "Book lookup unavailable." }, { status: 502 });
           }
@@ -261,7 +305,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const drafts = [];
       const coverageStarts = [];
       try {
-        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onSparLine: start => sparStarts.push(start), onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start) })));
+        const render = (overlayOpen = false) => root.render(createElement(OpeningBrowser, {
+          sounds: { cancel() {}, play() {} }, overlayOpen, onSparLine: start => sparStarts.push(start),
+          onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start),
+        }));
+        await act(async () => render());
         assert.equal(board()?.getAttribute("aria-disabled"), "false", "board can play before profile confirmation");
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
@@ -302,7 +350,75 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
+        if (transfer) {
+          assert.ok(button("Retry note import"), "recovery remains available while Browse waits");
+          await act(async () => click("Export repertoire PGN"));
+          assert.equal(requests.at(-1), "/api/openings/mistake-notes?" + new URLSearchParams(scope));
+          await act(async () => heldBook.resolve(Response.json({ error: "Book unavailable" }, { status: 502 })));
+          assert.ok(button("Retry book lookup"));
+          assert.ok(button("Export repertoire PGN"));
+          await act(async () => click("Retry note import"));
+          assert.equal(requests.at(-1), "/api/openings/mistake-notes");
+          assert.equal(values.has("tempo.mistake-import:" + JSON.stringify(scope)), false);
+          assert.equal(bookReads.length, 1);
+          return;
+        }
+        if (label.startsWith("mistake notes")) {
+          const summaries = [...document.querySelectorAll("summary")];
+          assert.ok(summaries.some(node => node.textContent === "Mistake notes"));
+          assert.ok(summaries.some(node => node.textContent === "Repertoire PGN and mistake notes"));
+          const outer = summaries.find(node => node.textContent === "Mistake notes").parentNode;
+          assert.deepEqual(alternatives, [], "a closed picker plays no alternative moves");
+          assert.equal(outer.querySelector("details"), null);
+          const toggle = (node, open) => act(async () => {
+            node.open = open;
+            node.dispatchEvent(new window.Event("toggle"));
+          });
+          await toggle(outer, true);
+          assert.deepEqual(alternatives, [], "the open picker reuses legal SAN");
+          const details = [...outer.querySelectorAll("summary")].find(node => node.textContent === "Nf3").parentNode;
+          await toggle(details, true);
+          assert.equal(noteReads.length, 1);
+          await toggle(outer, false);
+          assert.ok(noteReads[0].aborted, "collapsing the picker cancels the selected read");
+          assert.equal(outer.querySelector("details"), null);
+          await act(async () => render(true));
+          await toggle(outer, true);
+          assert.equal(noteReads.length, 1, "the overlay prevents a new note read");
+          assert.equal(outer.querySelector("details"), null);
+          await act(async () => render(false));
+          assert.equal(noteReads.length, 2);
+          await act(async () => render(true));
+          assert.ok(noteReads[1].aborted, "covering the page cancels the current read");
+          holdNote = false;
+          await act(async () => render(false));
+          await act(async () => click("Add note for Nf3"));
+          const draft = () => document.querySelector('[aria-label="Mistake note"] textarea');
+          await act(async () => {
+            draft().value = "My draft";
+            draft().dispatchEvent(new window.Event("input", { bubbles: true }));
+          });
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(draft(), null, "a hidden tab drops the public book");
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          await act(async () => confirmProfile(Response.json({ dataset })));
+          await waitForBook(2);
+          assert.ok(draft(), "the editor returns after disclosure");
+          await act(async () => click("Save"));
+          assert.match(document.body.textContent, /Another note/);
+          assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
+          const recovery = "tempo.mistake-note:" + JSON.stringify(dataset);
+          assert.equal(JSON.parse(values.get(recovery)).command.note.text, "My draft");
+          await act(async () => click("Use saved note"));
+          assert.equal(values.has(recovery), false);
+          assert.ok(button("Edit note"));
+          return;
+        }
         if (repliesWithheld) {
+          assert.ok([...document.querySelectorAll("summary")].some(node => node.textContent === "Repertoire PGN and mistake notes"));
+          assert.ok([...document.querySelectorAll("summary")].every(node => node.textContent !== "Mistake notes"));
           await act(async () => click("Save as Spar line"));
           assert.deepEqual(sparStarts, [{dataset,repertoire:savedBook.id,color:savedBook.color,moves}]);
           assert.equal(persisted.analysis, null, "a previously viewed server example needs a fresh disclosed read");
@@ -722,6 +838,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let resolveReplacement;
   let manualGame;
   let browseHandoff;
+  const comparisonNoteReads = [];
   const sicilianEntry = ["e2e4", "c7c5", "g1f3", "b8c6"];
   const nearbySicilian = { card: "c".repeat(64), version: "opening:1:similar" };
   const acceptedSicilian = [...sicilianEntry, "c2c3"];
@@ -751,6 +868,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
+      case "/api/openings/mistake":
+        comparisonNoteReads.push(request.signal);
+        return new Promise(resolve => request.signal.addEventListener("abort", resolve));
       case "/api/openings/browse": {
         if (acceptedStartMode) {
           const input = JSON.parse(request.body);
@@ -1090,8 +1210,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Similar positions");
     await waitForHandoff(() => button("Nc3 · Distance 2"), "the mounted nearby-position result");
     await click("Nc3 · Distance 2");
+    const picker = [...document.querySelectorAll("summary")].find(node => node.textContent === "Mistake notes").parentNode;
+    const open = node => act(async () => {
+      node.open = true;
+      node.dispatchEvent(new window.Event("toggle"));
+    });
+    await open(picker);
+    await open(picker.querySelector("details"));
+    assert.equal(comparisonNoteReads.length, 1);
     await click("Edit similar reply");
     await waitForHandoff(() => button("Back to comparison") && document.querySelector("textarea"), "the addressed edit is open");
+    assert.ok(picker.closest("[inert]"));
+    assert.ok(comparisonNoteReads[0].aborted, "the editor cancels the covered note read");
+    assert.equal(picker.querySelector("details"), null, "the inert picker builds no alternatives");
+    assert.equal(comparisonNoteReads.length, 1);
+    await click("Back to comparison");
+    await waitForHandoff(() => comparisonNoteReads.length === 2, "returning rechecks the selected mistake");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "nearby position is available again");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    assert.ok(comparisonNoteReads[1].aborted);
     holdContext = true;
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));

@@ -238,8 +238,11 @@ fn italian_targets_in_both_orders_recall_shared_prefix_once_and_stop_at_target()
 
 #[test]
 fn accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal() -> Result<()> {
-    for (withdraw, target_miss) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (change, target_miss) in ["rollover", "withdraw_target", "republish", "withdraw_step", "accept_move"]
+        .into_iter().flat_map(|change| [false, true].map(|target| (change, target)))
+    {
         let mut f = Fixture::new()?;
+        f.now = chrono::Utc::now().timestamp() - 86_400;
         let cards = f.route(&GP)?;
         let prompt = f.start(&cards[3])?;
         let (prompt, index, correction, moves) = if target_miss {
@@ -253,10 +256,23 @@ fn accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal() ->
             accepted.reply["view"]["opening"]["feedback"]["rating"],
             "Again"
         );
-        if withdraw {
-            f.db.execute("UPDATE cards SET active=0 WHERE id=?1", [&cards[3]])?;
-        } else {
-            f.now += 86_400;
+        f.db.execute_batch(include_str!("../mistake_notes.sql"))?;
+        let step_card = &cards[index];
+        match change {
+            "rollover" => f.now += 86_400,
+            "withdraw_target" => {
+                f.db.execute("UPDATE cards SET active=0 WHERE id=?1", [&cards[3]])?;
+            }
+            "republish" => {
+                f.db.execute("UPDATE cards SET epoch=epoch+1 WHERE id=?1", [step_card])?;
+            }
+            "withdraw_step" => {
+                f.db.execute("UPDATE cards SET active=0 WHERE id=?1", [step_card])?;
+            }
+            "accept_move" => {
+                f.db.execute("UPDATE cards SET answers='[\"d2d4\"]' WHERE id=?1", [step_card])?;
+            }
+            _ => unreachable!(),
         }
         let writes = f.db.total_changes();
         let retained =
@@ -264,6 +280,23 @@ fn accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal() ->
         assert_eq!(retained["opening"]["phase"], "correction");
         assert_eq!(f.command(miss)?.reply, accepted.reply);
         assert_eq!(f.db.total_changes(), writes);
+        let step = json!({"dataset":"opening-test","run":retained["opening"]["run"],
+                          "revision":retained["opening"]["revision"]});
+        let pending = json!({"step":step,"request":"c".repeat(32),"expected":0,
+                            "note":{"text":"Wait","shapes":[]}});
+        let read = |db: &mut Connection| mistake(db, serde_json::from_value(step.clone())?);
+        let eligible = !matches!(change, "withdraw_step" | "accept_move")
+            && !(change == "withdraw_target" && target_miss);
+        assert_eq!(read(&mut f.db)?.is_null(), !eligible, "{change} target={target_miss}");
+        let result = save_mistake(&mut f.db, serde_json::from_value(pending)?)?;
+        if eligible {
+            assert_eq!(result["revision"], 1);
+            assert_eq!(read(&mut f.db)?["note"]["text"], "Wait");
+        } else {
+            assert_eq!(result["status"], "unavailable");
+            assert_eq!(f.db.total_changes(), writes);
+        }
+        let writes = f.db.total_changes();
         f.db.flush_prepared_statement_cache();
         f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
             AuthAction::Read { table_name, .. }
@@ -1496,5 +1529,125 @@ async fn authoring_disclosure_reads_only_addressed_opening_facts() -> Result<()>
         None,
         "terminal Study never reads exercise content"
     );
+    Ok(())
+}
+
+use crate::mistake_notes::{mistake, save_mistake};
+
+#[test]
+fn mistake_note_requires_accepted_play() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    f.db.execute_batch(include_str!("../mistake_notes.sql"))?;
+    let cards = f.route(&GP)?;
+    let prompt = f.start(&cards[3])?;
+    let query = |v: &Value| StepQuery { dataset:"opening-test".into(),run:v["opening"]["run"].as_i64().unwrap(),revision:v["opening"]["revision"].as_i64().unwrap() };
+    assert!(mistake(&mut f.db,query(&prompt))?.is_null());
+    let correction = f.play(&prompt,"d2d4")?;
+    let save = || serde_json::from_value(json!({
+        "request":"a".repeat(32),"step":query(&correction),"expected":0,
+        "note":{"text":"Wait","shapes":[["d4",null]]}
+    })).unwrap();
+    save_mistake(&mut f.db,save())?;
+    save_mistake(&mut f.db,save())?;
+    let result = mistake(&mut f.db,query(&correction))?;
+    assert_eq!(result["movement"],"d2d4");
+    assert_eq!(result["note"]["text"],"Wait");
+    assert_eq!(result["revision"],1);
+    f.play(&correction,"e2e4")?;
+    assert!(mistake(&mut f.db,query(&correction))?.is_null());
+    assert_eq!(f.assessments()?,1);
+    Ok(())
+}
+
+#[test]
+fn mistake_replay_never_reauthorizes_or_rewrites_after_advancement() -> Result<()> {
+
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    f.db.execute_batch(include_str!("../mistake_notes.sql"))?;
+    let cards = f.route(&GP)?;
+    let prompt = f.start(&cards[3])?;
+    let correction = f.play(&prompt, "d2d4")?;
+    let input = json!({
+        "request": "a".repeat(32),
+        "step": {"dataset":"opening-test","run":correction["opening"]["run"],
+                 "revision":correction["opening"]["revision"]},
+        "expected":0,"note":{"text":"Wait","shapes":[["d4",null]]}
+    });
+    let save = |db: &mut Connection, command: &Value| {
+        save_mistake(db, serde_json::from_value(command.clone())?)
+    };
+    let before = f.db.total_changes();
+    let receipt = save(&mut f.db, &input)?;
+    assert_eq!(f.db.total_changes() - before, 2);
+    assert_eq!(receipt, json!({"request":input["request"],"revision":1}));
+    let mut edit = input.clone();
+    edit["request"] = json!("b".repeat(32));
+    edit["expected"] = json!(1);
+    edit["note"]["text"] = json!("Later");
+    save(&mut f.db, &edit)?;
+    f.db.flush_prepared_statement_cache();
+    f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read {table_name: "mistake_notes" | "mistake_note_receipts" | "mistake_import_receipts", ..}
+        | AuthAction::Insert {table_name: "mistake_notes" | "mistake_note_receipts" | "mistake_import_receipts"}
+        | AuthAction::Update {table_name: "mistake_notes", ..}
+        | AuthAction::Delete {table_name: "mistake_notes"} => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    f.play(&correction, "e2e4")?;
+    assert_eq!(f.assessments()?, 1);
+    f.db.flush_prepared_statement_cache();
+    f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read {table_name:"metadata" | "mistake_note_receipts", ..}
+        | AuthAction::Select | AuthAction::Transaction { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
+    let before = f.db.total_changes();
+    assert_eq!(save(&mut f.db, &input)?, receipt);
+    edit["request"] = input["request"].clone();
+    assert!(save(&mut f.db, &edit).is_err());
+    assert_eq!(f.db.total_changes(), before);
+    Ok(())
+}
+
+#[test]
+fn mistake_note_is_hidden_for_blind_prompts_and_changed_publication() -> Result<()> {
+    use crate::mistake_notes::browse_mistake;
+    let mut f = Fixture::new()?;
+    f.now = chrono::Utc::now().timestamp();
+    f.db.execute_batch(include_str!("../mistake_notes.sql"))?;
+    let cards = f.route(&GP)?;
+    let prompt = f.start(&cards[3])?;
+    let browse = json!({"dataset":"opening-test","repertoire":"italian","color":"white",
+        "fen":chess::fen(&chess::position("")?), "movement":"d2d4"});
+    let read = |db: &mut Connection| browse_mistake(db, serde_json::from_value(browse.clone())?);
+    let before = f.db.total_changes();
+    assert!(read(&mut f.db)?.is_null());
+    assert_eq!(f.db.total_changes(), before);
+    let correction = f.play(&prompt, "d2d4")?;
+    let step = json!({"dataset":"opening-test","run":correction["opening"]["run"],
+                      "revision":correction["opening"]["revision"]});
+    let command = json!({"step":step,"request":"a".repeat(32),"note":{"text":"Wait","shapes":[]},"expected":0});
+    f.db.execute_batch("CREATE TRIGGER deny_note BEFORE INSERT ON mistake_note_receipts
+                        BEGIN SELECT RAISE(ABORT,'failed receipt'); END;")?;
+    assert!(save_mistake(&mut f.db, serde_json::from_value(command.clone())?).is_err());
+    assert_eq!(read(&mut f.db)?["revision"],0);
+    f.db.execute_batch("DROP TRIGGER deny_note;")?;
+    let receipt = save_mistake(&mut f.db, serde_json::from_value(command.clone())?)?;
+    assert_eq!(read(&mut f.db)?["note"]["text"],"Wait");
+    let mut stale = command.clone();
+    stale["request"] = json!("b".repeat(32));
+    stale["step"] = Value::Null;
+    stale["browse"] = browse.clone();
+    let conflict = save_mistake(&mut f.db, serde_json::from_value(stale.clone())?)?;
+    assert_eq!(conflict["status"],"conflict");
+    assert_eq!(conflict["note"]["text"],"Wait");
+    f.db.execute("UPDATE cards SET answers='[\"d2d4\"]' WHERE id=?1", [&cards[0]])?;
+    assert!(read(&mut f.db)?.is_null());
+    assert!(mistake(&mut f.db, serde_json::from_value(step)?)?.is_null());
+    assert_eq!(save_mistake(&mut f.db, serde_json::from_value(stale)?)?["status"],"unavailable");
+    assert_eq!(save_mistake(&mut f.db, serde_json::from_value(command)?)?,receipt);
+    assert_eq!(f.assessments()?,1);
     Ok(())
 }
