@@ -529,6 +529,7 @@ fn next_with_source(
             study_store::issue(&tx, None)?;
             crate::contrast_queue::lease(&tx, offer)?;
             let view = crate::contrast::issue(&tx, &pair)?;
+            crate::contrast_discovery::bind(&tx, &pair)?;
             study_store::comparison(&tx, view, now)
         })();
         match issued {

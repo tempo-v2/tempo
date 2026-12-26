@@ -107,8 +107,23 @@ impl Choice {
             return Ok(None);
         }
         let members = self.introduced.keys().cloned().collect();
-        // One representative per position across the published generation.
-        // Preserve its binding when a second book introduces the same move.
+        // Issued representatives survive loss of every disposable generation.
+        // Resolve the preference against current eligibility and current versions.
+        if self.introduced.len() > 1 {
+            let answer = self.answers.first().expect("one authored answer");
+            let binding = db
+                .prepare_cached(
+                    "SELECT repertoire FROM contrast_binding WHERE position=?1 AND answer=?2",
+                )?
+                .query_row((position, answer), |row| row.get::<_, String>(0))
+                .optional()?;
+            if let Some(rep) = binding
+                && let Some(board) = self.introduced.remove(&rep)
+            {
+                return Ok(Some(Candidate::new(board, members)?));
+            }
+        }
+        // For unissued positions prefer the prior publication when available.
         let previous: Option<String> = if self.introduced.len() > 1 {
             db.prepare_cached(
                 "SELECT coalesce(
@@ -142,6 +157,20 @@ pub(crate) fn manual(db: &Connection, color: &str, a: &str, b: &str) -> Result<O
                 && ((left.position == a && right.position == b)
                     || (left.position == b && right.position == a))
         }))
+}
+
+/// Pin only the representative of each issued board. This records neither
+/// practice nor eligibility, and runs in the Daily issue savepoint.
+pub(crate) fn bind(db: &Connection, pair: &Pair) -> Result<()> {
+    let mut save = db.prepare_cached(
+        "INSERT INTO contrast_binding(position,answer,repertoire) VALUES(?1,?2,?3)
+         ON CONFLICT(position,answer) DO UPDATE SET repertoire=excluded.repertoire
+         WHERE repertoire<>excluded.repertoire",
+    )?;
+    for board in &pair.boards {
+        save.execute((&board.position, &board.answer, &board.repertoire))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
@@ -962,21 +991,28 @@ mod tests {
         let [earlier, original] = books;
         assert_ne!(earlier, original);
         save(&db, "e7e6", "b1c3")?;
+        // The duplicate e5 response has no unique correction owner. Only
+        // the reverse substitution on e6 should contribute evidence.
         game(&db, "1. e4 e5 2. Nc3")?;
+        game(&db, "1. e4 e6 2. Nf3")?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening' AND repertoire_id<>?1",[&earlier])?;
         super::publish_without_labels(&path).await?;
-        // Two distinct owners agree on the move, so the position can
-        // be compared but the game has no unique correction target.
         let current = || {
             db.query_row(
-                "SELECT id FROM contrast_pair JOIN contrast_head USING(generation) WHERE tier=4",
+                "SELECT id FROM contrast_pair JOIN contrast_head USING(generation) WHERE tier=2",
                 [],
                 |r| r.get::<_, String>(0),
             )
         };
         let id = current()?;
         let pair = load(&db, &id)?.unwrap();
-        for clock in 0..5 {
+        exercise_daily(&path, &pair)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM contrast_binding", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        for clock in 1..5 {
             learning::assess(&db, &id, &pair.evidence, true, &basis(&db)?.day, clock)?;
         }
         db.execute(
@@ -992,7 +1028,39 @@ mod tests {
             )
         };
         assert_eq!(counts()?, (3, 1));
-        while !crate::contrast_queue::project(&db)? {}
+        db.execute("DELETE FROM contrast_head", [])?;
+        // Controlled negative: without the durable preference the old
+        // selector picks the earlier book and loses the graduated identity.
+        db.execute_batch("SAVEPOINT old_selector; DELETE FROM contrast_binding;")?;
+        let [a, b] = &pair.boards;
+        let wrong = manual(&db, "white", &a.position, &b.position)?.unwrap();
+        assert_ne!(wrong.id, id);
+        assert!(learning::read(&db, &wrong.id)?.is_none());
+        db.execute_batch("ROLLBACK TO old_selector; RELEASE old_selector;")?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        let rebuild = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = worker_turn(
+                &rebuild,
+                &writer,
+                &mut History::default(),
+                crate::contrast_queue::project,
+                crate::contrast_queue::prepare,
+                &writer.stopping(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            writer.close();
+            result
+        })
+        .await??;
+        assert_eq!(current()?, id);
+        assert_eq!(counts()?, (3, 1));
+        let recovered = load(&db, &id)?.unwrap();
+        assert!(
+            learning::active(&db, &id, &recovered.evidence)?
+                .unwrap()
+                .graduated()
+        );
         assert_eq!(
             db.query_row(
                 "SELECT kind FROM contrast_slot JOIN contrast_head USING(generation) WHERE id=?1",

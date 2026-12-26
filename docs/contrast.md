@@ -6,10 +6,13 @@ Openings publishes pairs of introduced positions of the same learner colour,
 across repertoires. All current replies at each position must agree. Distinct
 positions and replies, and the existing similarity distance at most eight,
 are required. A canonical move includes origin, destination and promotion.
-Daily Study has one representative per distinct position. The first
-publication takes the first eligible repertoire in Catalog ID order. Later
-generations retain the previous representative while eligible, including
-when another repertoire introduces an identical reply. Pair identity
+Daily Study has one representative per distinct position. Successful Daily
+issue saves the two repertoire choices by position and answer in the same
+savepoint as the attempt. These Openings bindings survive publication loss
+and record no Learning or practice. For duplicate memberships, preparation
+first checks the issued preference, then the previous publication, then
+Catalog ID order. Only eligible memberships can supply a representative
+and all versions and reset revisions come from current content. Pair identity
 includes both representatives, positions, moves, versions, epochs and reset
 revisions. Replacing or resetting a representative changes that binding.
 Resetting another book removes its practice membership and preserves the

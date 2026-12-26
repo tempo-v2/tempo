@@ -1,3 +1,12 @@
+-- Durable representative preference for an issued position and answer.
+-- Only live introduced memberships may supply a version or reset identity.
+CREATE TABLE contrast_binding (
+  position TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  repertoire TEXT NOT NULL,
+  PRIMARY KEY(position,answer)
+) WITHOUT ROWID, STRICT;
+
 -- Rebuildable authored comparisons. Only the head generation is published.
 CREATE TABLE contrast_head (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
