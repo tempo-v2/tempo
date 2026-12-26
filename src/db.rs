@@ -167,8 +167,6 @@ impl Database {
     pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Self::open_for_migration(path, busy_timeout)?;
         Self::require_complete_schema(&db)?;
-        // Resolve the writable schema before the first bounded transaction.
-        db.prepare(DATASET_SQL)?;
         Ok(db)
     }
 
@@ -200,6 +198,10 @@ impl Database {
         ensure!(version != GAME_PAYLOAD_INCOMPLETE,
             "Database migration is incomplete; stop Tempo and resume migrate-games");
         ensure!(version <= SCHEMA, "this Tempo database requires a newer release");
+        // Resolve SQLite's lazy schema once during connection setup. Optional
+        // readers hold their physical slot and deadline here, before attaching
+        // the operation's VM counter and authorizer. No dataset row is read.
+        db.prepare(DATASET_SQL)?;
         Ok(())
     }
 
