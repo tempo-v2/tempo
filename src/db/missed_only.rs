@@ -1,7 +1,7 @@
 //! Stopped schema 112 -> 113 conversion. An interrupted conversion cannot be
 //! served by either release. The primary key cursor and each withdrawal commit
 //! together. No collection scan or ledger lookup runs on ordinary startup.
-use super::{Database, SCHEMA};
+use super::{Database, MISSED_ONLY_SCHEMA};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 use sha2::{Digest, Sha256};
@@ -283,7 +283,7 @@ fn migrate_until(db: &mut Connection, deadline: Instant) -> Result<()> {
     check(deadline)?;
     tx.execute_batch("DROP TABLE puzzle_cleanup_progress")?;
     require_layout(&tx)?;
-    tx.pragma_update(None, "user_version", SCHEMA)?;
+    tx.pragma_update(None, "user_version", MISSED_ONLY_SCHEMA)?;
     check(deadline)?;
     tx.commit()?;
     Ok(())
@@ -321,6 +321,7 @@ mod tests {
         assert_eq!(Database::version(&db)?, CAPTURE_EXPIRY_SCHEMA);
         blocker.execute_batch("ROLLBACK")?;
         migrate(&mut db)?;
+        assert_eq!(Database::version(&db)?, MISSED_ONLY_SCHEMA);
         require_layout(&db)
     }
 
@@ -384,7 +385,7 @@ mod tests {
         );
         db.execute_batch("DROP TRIGGER interrupt_second_batch")?;
         drop(db);
-        Database::migrate_games(&path)?;
+        Database::migrate_empty_or_current(&path)?;
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;
         for table in ["game_puzzle_collection", "game_puzzle_study_occurrences"] {

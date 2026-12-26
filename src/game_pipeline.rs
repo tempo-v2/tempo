@@ -19,13 +19,32 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
-/// Compose the qualification-owned projection repair with the Runner's bounded
-/// assignment page. Neither work owner reads the other's private lifecycle.
-pub(crate) fn advance_tactic_scope(tx:&rusqlite::Transaction<'_>)->Result<()> {
-    if let Some(repair)=crate::game_tactics_cutoff::advance(tx)? {
-        let next=job_store::repair_cutoff_page(tx,&repair.game,repair.after_job,repair.target)?;
-        crate::game_tactics_cutoff::save_runner_repair(tx,&repair,next)?;
+pub(crate) fn advance_tactic_scope(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let before = tx.total_changes();
+    capture_publication::eligibility::repair_qualification(tx)?;
+    ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Qualification exceeded its write budget");
+    Ok(())
+}
+
+pub(crate) fn advance_assignments(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let before = tx.total_changes();
+    if let Some(repair) = crate::game_tactics_cutoff::next_repair(tx)? {
+        let next = job_store::repair_cutoff_page(tx, &repair)?;
+        crate::game_tactics_cutoff::save_runner_repair(tx, &repair, next)?;
     }
+    ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Scope repair exceeded its write budget");
+    Ok(())
+}
+
+pub(crate) fn advance_tactic_reuse(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let before = tx.total_changes();
+    if let Some(repair) = crate::capture_publication::eligibility::next_reuse_repair(tx)? {
+        let next = capture_publication::retirement::repair_collection(
+            tx, &repair.game, repair.after_work, repair.target, repair.retired,
+        )?;
+        crate::capture_publication::eligibility::save_reuse_repair(tx, &repair, next)?;
+    }
+    ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Collection repair exceeded its write budget");
     Ok(())
 }
 
@@ -47,6 +66,18 @@ pub fn archive_upload(db: &mut Connection, game: &Candidate, job: i64, offset: u
     })
 }
 
+pub(crate) fn refresh_eligibility(
+    tx: &rusqlite::Transaction<'_>, game: &str, added: bool,
+) -> Result<(bool, bool)> {
+    let day = games::archived_source_day(tx, game)?;
+    let was_excluded = !added && capture_publication::eligibility::excluded(tx, game)?;
+    let eligible = capture_publication::eligibility::refresh(tx, game, day, added)?;
+    if !added && was_excluded == eligible {
+        crate::game_tactics_cutoff::schedule_repair(tx, game, !eligible)?;
+    }
+    Ok((was_excluded, eligible))
+}
+
 fn archive_game(
     db: &mut Connection,
     game: &Candidate,
@@ -65,7 +96,8 @@ fn archive_game(
         }
     };
     games::record_import(&tx, &game_id, game, source)?;
-    let admissions = job_store::record_archive_result(&tx, job, &game_id, added)?;
+    let scope = refresh_eligibility(&tx, &game_id, added)?;
+    let admissions = job_store::record_archive_result(&tx, job, &game_id, added, scope)?;
     checkpoint(&tx, false)?;
     tx.commit()?;
     admissions.emit();
@@ -170,12 +202,12 @@ pub(super) fn prepare_mate_review_recovery(
     let (before, through) = job_store::mate_recovery_window(db, job)?;
     let after = before.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
     let through = serde_json::from_str(&through)?;
-    let scope_revision=crate::game_tactics_cutoff::revision(db)?;
+    let scope_revision=crate::capture_publication::eligibility::revision(db)?;
     let mut findings = Vec::new();
     let mut last=None;
     for (game, ply, position, distance) in game_mates::retained_misses(db, &after, &through)? {
         last=Some((game.clone(),ply));
-        if crate::game_tactics_cutoff::excluded(db,&game)? { continue; }
+        if crate::capture_publication::eligibility::excluded(db,&game)? { continue; }
         let (mainline, learner) = games::book_game(db, &game)?;
         let finding = scanner::reprove_retained_mate(&mainline, learner, ply, &position, distance, deadline)?;
         findings.push((game, finding));
@@ -186,7 +218,7 @@ pub(super) fn prepare_mate_review_recovery(
 impl MateReviewRecovery {
     pub(super) fn apply(self, tx: &rusqlite::Transaction<'_>, job: i64) -> Result<()> {
         job_store::check_mate_recovery(tx, job, self.before.as_deref())?;
-        ensure!(crate::game_tactics_cutoff::revision(tx)?==self.scope_revision,crate::writer::Unavailable);
+        ensure!(crate::capture_publication::eligibility::revision(tx)?==self.scope_revision,crate::writer::Unavailable);
         let Some(last) = &self.last else {
             return job_store::complete_in(tx, job, "archive", "", None);
         };
@@ -313,8 +345,7 @@ fn apply_detector_window(
         batch.file.is_some() || (batch.finished && batch.findings.is_empty()),
         "only empty work can skip sealing"
     );
-    let excluded = batch.detector != scanner::Detector::Repertoire
-        && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
+    let excluded = crate::game_tactics_cutoff::detector_excluded(tx, &batch.game, batch.detector)?;
     // Chronology can change after sizing an ordinary batch. Retry from the
     // intact seal so the runner selects the paced writer and window.
     ensure!(!excluded || paced, crate::writer::Unavailable);
@@ -1215,6 +1246,19 @@ pub(crate) mod tests {
         assert_eq!(db.query_row("SELECT status,deferred_intake FROM jobs WHERE id=?1",[child],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?,("queued".into(),Some("detector".into())));
         assert_eq!(job_store::pending_tactic_game(&db,child)?.as_deref(),Some(game.as_str()));
         assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND operation='mate_new'",[parent],|r|r.get::<_,u64>(0))?,1);
+        let material: i64 = db.query_row(
+            "SELECT id FROM jobs WHERE parent_id=?1 AND operation='simple_tactics_new'",
+            [parent], |r| r.get(0),
+        )?;
+        // A corrected date reopens mate work only. Running the stale assignment
+        // repair must never reactivate the retired material child.
+        assert!(job_store::pending_tactic_game(&db, material)?.is_none());
+        while crate::game_tactics_cutoff::pending(&db)? {
+            let tx = db.transaction()?;
+            advance_assignments(&tx)?;
+            tx.commit()?;
+        }
+        assert!(job_store::pending_tactic_game(&db, material)?.is_none());
         Ok(())
     }
 
@@ -2094,3 +2138,6 @@ pub(crate) fn tactic_scan_status(db: &mut Connection, query: TacticStatusQuery) 
         qualification_pending: capture_publication::simplest::review_pending(&snapshot)?,
     })
 }
+
+#[cfg(test)]
+mod retained_collection_tests;

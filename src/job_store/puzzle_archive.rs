@@ -698,3 +698,14 @@ mod tests {
         Ok(())
     }
 }
+
+/// A schema-112 archive job might still deliver a seal that needs an ordinary
+/// v1 frame. Do not dispose of that input while its job can still resume.
+pub(crate) fn check_material_upgrade(db: &Connection) -> Result<()> {
+    ensure!(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE operation IN (?1,?2)
+         AND detector_version=1 AND status<>'done')",
+        (LANES[1].0, LIVE_LANES[1].0), |row| row.get::<_, bool>(0),
+    )?, "A retained material collection scan still requires its original score frames");
+    Ok(())
+}

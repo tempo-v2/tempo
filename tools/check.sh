@@ -138,6 +138,13 @@ case "${1:-develop}" in
     check_boundary stockfish_cache::tests::partition_eviction_and_disk_caps_are_independent
     check_boundary db::tests::stockfish_cache_upgrade_preserves_malformed_retained_qualification
     check_boundary db::tests::stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes
+    check_boundary game_pipeline::retained_collection_tests::retained_collection_batch_distinguishes_compact_reusable_and_new_occurrences
+    check_boundary db::tactic_storage::tests::anonymous_stage_interruption_preserves_source_and_fences_future_schema
+    check_boundary db::tactic_storage::tests::archive_fence_survivors_and_nonreusable_addresses
+    check_boundary game_tactics_cutoff::tests::material_retirement_survives_date_correction_and_bounded_repair
+    check_boundary jobs::activity_progress::tests::retired_material_is_skipped_by_archive_replay_and_progress
+    check_boundary capture_publication::simplest::tests::compact_receipts_keep_replay_and_release_only_after_accepted_reuse
+    check_boundary capture_publication::simplest::tests::permanent_material_retirement_fences_late_receipts_and_reintake
     check_boundary game_tactics_cutoff::tests::repair_pages_ignore_unrelated_jobs_and_bound_same_game_assignments
     check_boundary game_tactics_cutoff::tests::repair_qualification_updates_seek_exact_keys_and_reuse_failure_cannot_undo_repair
     check_boundary jobs::activity_progress::tests::ordinary_tactic_progress_keeps_its_terminal_state_during_other_repairs
@@ -147,6 +154,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::retained_mate_recovery_skips_excluded_proofs_and_advances_their_exact_address
     check_boundary game_pipeline::tests::excluded_sealed_mate_archives_observations_without_changing_published_material
     check_boundary jobs::tests::excluded_paced_seals_keep_the_four_observation_apply_budget
+    check_boundary capture_publication::tests::qualification_ignores_runner_progress_and_fences_late_work
     check_boundary capture_publication::tests::cutoff_migration_and_import_preserve_evidence_and_offer_only_eligible_work
     check_boundary capture_publication::tests::stockfish_census_walks_retained_pages_without_gating_qualification
     check_boundary history_tests::analysis_address_is_stable_across_root_order_and_distinguishes_search_inputs -p tempo-stockfish-analysis --lib

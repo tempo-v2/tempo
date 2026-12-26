@@ -184,6 +184,13 @@ pub fn worker(
         if Instant::now() >= next_cutoff_repair {
             next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
             if db.cutoff_repair_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now() + CLAIM_WAIT, crate::game_pipeline::advance_assignments) {
+                    Ok(()) => {},
+                    Err(error) if turn_can_resume(&error) => {},
+                    Err(error) => eprintln!("Could not repair assignment scope: {error:#}"),
+                }
+            }
+            if db.qualification_pending().unwrap_or(false) {
                 match writer.archive_write(Instant::now() + CLAIM_WAIT,crate::game_pipeline::advance_tactic_scope) {
                     Ok(()) => {},
                     Err(error) if turn_can_resume(&error) => {},
@@ -194,7 +201,7 @@ pub fn worker(
         if Instant::now() >= next_cutoff_reuse {
             next_cutoff_reuse=Instant::now()+COLLECTION_INTAKE_INTERVAL;
             if db.cutoff_reuse_pending().unwrap_or(false) {
-                match writer.archive_write(Instant::now()+CLAIM_WAIT,crate::game_tactics_cutoff::advance_reuse) {
+                match writer.archive_write(Instant::now()+CLAIM_WAIT,crate::game_pipeline::advance_tactic_reuse) {
                     Ok(())=>{},
                     Err(error) if turn_can_resume(&error)=>{},
                     Err(error)=>eprintln!("Could not repair retained collection scope: {error:#}"),
@@ -266,7 +273,7 @@ pub fn worker(
                 {
                     progress.offered(activity_progress::Address {
                         id: job.id,
-                        operation: activity_progress::operation(detector),
+                        detector,
                         whole_archive,
                         collection: job_store::collection_op(&job.operation),
                     });
@@ -410,7 +417,7 @@ fn detector_turn(
         None
     };
     if let Some((game, file)) = sealed {
-        let excluded = detector != Detector::Repertoire && db.cutoff_excluded(&game)?;
+        let excluded = detector != Detector::Repertoire && db.cutoff_excluded(&game, detector)?;
         let (findings, after, finished) = read_detector_batch(
             db,
             &file,
@@ -461,7 +468,7 @@ fn detector_turn(
                 // An enriched date may have made previously retired work
                 // eligible after its audit preparation was skipped.
                 if excluded {
-                    ensure!(crate::game_tactics_cutoff::excluded(tx, &batch.game)?, crate::writer::Unavailable);
+                    ensure!(crate::game_tactics_cutoff::detector_excluded(tx, &batch.game, batch.detector)?, crate::writer::Unavailable);
                 }
                 game_pipeline::apply_detector_in(tx, &batch, &audits)
             })?
@@ -479,17 +486,17 @@ fn detector_turn(
     }
     if detector != Detector::Repertoire
         && let Some(game) = db.output_basis(id)?
-        && db.cutoff_excluded(&game)?
+        && db.cutoff_excluded(&game, detector)?
     {
         // Reuse completely written pre-cutoff detector bytes; retire a torn
         // disposable proposal without repeating any discovery search.
-        writer.archive_write(deadline, move |tx| job_store::settle_cutoff_proposal(tx, id, &game))?;
+        writer.archive_write(deadline, move |tx| job_store::settle_cutoff_proposal(tx, id, &game, detector))?;
         staging.request_reclaim();
         return Ok(true);
     }
     let cutoff_revision = if detector != Detector::Repertoire { db.cutoff_revision()? } else { 0 };
     let (game, next_cursor) = match cursor {
-        Some(ArchiveCheckpoint::Ordinal { mut v2 }) => match v2.next(db, detector != Detector::Repertoire)? {
+        Some(ArchiveCheckpoint::Ordinal { mut v2 }) => match v2.next(db, detector)? {
             ArchiveStep::Game(game) => {
                 v2.after_ordinal = game.ordinal;
                 (Some(game.id), Some(ArchiveCheckpoint::Ordinal { v2 }))
@@ -527,8 +534,8 @@ fn detector_turn(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    if detector != Detector::Repertoire && db.cutoff_excluded(&game)? {
-        let skip = move |tx: &rusqlite::Transaction<'_>| job_store::skip_cutoff_game(tx, id, &game, next_cursor.as_deref());
+    if detector != Detector::Repertoire && db.cutoff_excluded(&game, detector)? {
+        let skip = move |tx: &rusqlite::Transaction<'_>| job_store::skip_cutoff_game(tx, id, &game, next_cursor.as_deref(), detector);
         writer.archive_write(deadline, skip)?;
         staging.request_reclaim();
         return Ok(true);
@@ -938,8 +945,8 @@ impl ArchiveCursor {
             .is_none_or(|after| id > after)
     }
 
-    fn next(&self, db: &JobReads, tactics: bool) -> Result<ArchiveStep> {
-        let limit = if tactics || self.legacy_after_id.is_some() {
+    fn next(&self, db: &JobReads, detector: Detector) -> Result<ArchiveStep> {
+        let limit = if detector != Detector::Repertoire || self.legacy_after_id.is_some() {
             ARCHIVE_RESUME_PAGE
         } else {
             1
@@ -947,7 +954,7 @@ impl ArchiveCursor {
         let page = db.archive_page(self.after_ordinal, self.through, limit)?;
         let last = page.last().map(|game| game.ordinal);
         for game in page {
-            if self.includes_id(&game.id) && (!tactics || !db.cutoff_excluded(&game.id)?) {
+            if self.includes_id(&game.id) && !db.cutoff_excluded(&game.id, detector)? {
                 return Ok(ArchiveStep::Game(game));
             }
         }
@@ -1407,7 +1414,7 @@ mod tests {
         assert_eq!(claimed.id, job);
         let read=JobReads::open(&path)?;
         let deadline=Instant::now()+Duration::from_secs(5);
-        let excluded = read.cutoff_excluded(&game)?;
+        let excluded = read.cutoff_excluded(&game, Detector::Simple)?;
         assert!(!excluded);
         let (findings, after, finished) = read_detector_batch(
             &read, "old-batch", 0, detector_batch_limit(Detector::Simple, false, excluded), deadline,
@@ -1430,7 +1437,7 @@ mod tests {
             assert_eq!(upload.id, parent);
             job_store::complete(db, parent, "pgn", "Learner", None)
         })?;
-        assert!(read.cutoff_excluded(&game)?);
+        assert!(read.cutoff_excluded(&game, Detector::Simple)?);
         let stale = writer.background_until(deadline, move |db| {
             game_pipeline::apply_prepared_detector(db, &batch, &audits)
         });

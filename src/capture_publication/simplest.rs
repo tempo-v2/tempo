@@ -18,6 +18,29 @@ use std::time::Instant;
 const DEPTH: u8 = crate::tactic_worker_protocol::FORK_COMPARISON_DEPTH;
 const FRESH_TURNS: u8 = 8;
 
+// The worker reads the occurrence identity and ordered legal moves from their
+// own columns. Only motif candidates belong to this JSON value.
+fn encode_candidates(_db: &Connection, finding: &SimpleFinding) -> Result<String> {
+    #[cfg(test)]
+    if db::Database::version(_db)? < db::TACTIC_STORAGE_SCHEMA {
+        return Ok(serde_json::to_string(finding)?);
+    }
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        captures: &'a [String],
+        forks: &'a [forks::ForkRoot],
+        lines: &'a [line_tactics::Root],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exchange: Option<&'a crate::scanner::ExchangeCandidates>,
+    }
+    Ok(serde_json::to_string(&Payload {
+        captures: &finding.captures,
+        forks: &finding.forks,
+        lines: &finding.lines,
+        exchange: finding.exchange.as_ref(),
+    })?)
+}
+
 pub(crate) fn record(
     tx: &Transaction<'_>,
     revision: i64,
@@ -26,12 +49,15 @@ pub(crate) fn record(
     archive: bool,
 ) -> Result<usize> {
     ensure!((1..COLLECTION_SLOT).contains(&revision), "Invalid simple detector revision");
+    if crate::capture_publication::eligibility::material_excluded(tx, game)? {
+        return Ok(0);
+    }
     Ok(tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(game_id,ply,revision) DO NOTHING",
         params![game, finding.ply, revision, finding.position, finding.played, finding.fen,
-            serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?, archive],
+            encode_candidates(tx, finding)?, serde_json::to_string(&finding.legal)?, archive],
     )?)
 }
 
@@ -53,6 +79,9 @@ pub(crate) fn record_collection(
     archive: bool,
     accepted_mate: bool,
 ) -> Result<CollectionIntake> {
+    if crate::capture_publication::eligibility::material_excluded(tx, game)? {
+        return Ok(CollectionIntake { changed: 0, searches: 0 });
+    }
     // A predecessor fresh-review turn may already have offered this
     // occurrence before the frozen archive lane reached it.
     let adopted = tx.execute(
@@ -74,19 +103,27 @@ pub(crate) fn record_collection(
     if already_recorded {
         return Ok(CollectionIntake { changed: 0, searches: 0 });
     }
-    let shared: Option<i64> = tx.query_row(
-        "SELECT id FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3
-         AND engine IS NOT NULL AND json_array_length(scores)=json_array_length(legal)",
-        params![game, finding.ply, detector_revision], |row| row.get(0),
+    let source: Option<(i64, bool, bool)> = tx.query_row(
+        "SELECT id, outcome IS NOT NULL,
+                outcome IS NOT 'retired' AND engine IS NOT NULL AND json_array_length(scores)=json_array_length(legal)
+         FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3",
+        params![game, finding.ply, detector_revision], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    if let Some(id) = shared {
-        return Ok(CollectionIntake { changed: reuse_shared_frame(tx, id, archive)?, searches: 0 });
+    if let Some((id, settled, reusable)) = source {
+        if reusable {
+            return Ok(CollectionIntake { changed: reuse_shared_frame(tx, id, archive)?, searches: 0 });
+        }
+        // A compact verdict has already settled this detector occurrence.
+        // Releasing its frame must not admit a second full search.
+        if settled {
+            return Ok(CollectionIntake { changed: 0, searches: 0 });
+        }
     }
     let changed = tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive,review_saved,collection_detector_revision)
          VALUES (?1,?2,?8,?3,?4,?5,?6,?7,?10,1,?9) ON CONFLICT(game_id,ply,revision) DO NOTHING",
         params![game, finding.ply, finding.position, finding.played, finding.fen,
-            serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?, COLLECTION_SLOT, detector_revision, archive],
+            encode_candidates(tx, finding)?, serde_json::to_string(&finding.legal)?, COLLECTION_SLOT, detector_revision, archive],
     )?;
     Ok(CollectionIntake { changed, searches: changed as u64 * finding.legal.len() as u64 })
 }
@@ -96,11 +133,11 @@ pub(crate) fn record_collection(
 /// A stale head is unavailable, never evidence of a qualification backlog.
 fn pending_head(db: &Connection, sql: &str) -> Result<Option<bool>> {
     let game: Option<String> = db
-        .query_row(&crate::game_tactics_cutoff::query(db, sql)?, [], |r| {
+        .query_row(&crate::capture_publication::eligibility::query(db, sql)?, [], |r| {
             r.get(0)
         })
         .optional()?;
-    game.map(|game| crate::game_tactics_cutoff::excluded(db, &game).map(|excluded| !excluded))
+    game.map(|game| crate::capture_publication::eligibility::material_excluded(db, &game).map(|excluded| !excluded))
         .transpose()
 }
 
@@ -115,11 +152,11 @@ enum PendingScope {
 /// only addressed dirty eligible games and bounded unfinished-row pages. More
 /// unexplored addresses mean the exact optional status is unavailable.
 fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
-    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    use crate::capture_publication::eligibility::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
     let games = cutoff::dirty_eligible(db, false)?;
     let mut incomplete = games.len() > PAGE;
     for (game, _) in games.iter().take(PAGE) {
-        if cutoff::excluded(db, game)? {
+        if cutoff::material_excluded(db, game)? {
             continue;
         }
         let mut query = db.prepare_cached(
@@ -153,7 +190,7 @@ fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
 }
 
 fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
-    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    use crate::capture_publication::eligibility::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
     let games = cutoff::dirty_eligible(db, true)?;
     if games.is_empty() {
         return Ok(false);
@@ -164,7 +201,7 @@ fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
     }
     let mut incomplete = games.len() > PAGE;
     for (game, after_work) in games.iter().take(PAGE) {
-        if cutoff::excluded(db, game)? {
+        if cutoff::material_excluded(db, game)? {
             continue;
         }
         let mut query=db.prepare_cached("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
@@ -202,7 +239,7 @@ pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
     if simple == Some(true) {
         return Ok(true);
     }
-    let work:Option<i64>=db.query_row(&crate::game_tactics_cutoff::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0)).optional()?;
+    let work:Option<i64>=db.query_row(&crate::capture_publication::eligibility::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0)).optional()?;
     let mut stale = simple == Some(false);
     if let Some(work) = work {
         let game: String = db.query_row(
@@ -210,7 +247,7 @@ pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
             [work],
             |r| r.get(0),
         )?;
-        if !crate::game_tactics_cutoff::excluded(db, &game)? {
+        if !crate::capture_publication::eligibility::material_excluded(db, &game)? {
             return Ok(true);
         }
         stale = true;
@@ -236,26 +273,27 @@ pub(crate) fn advance_collection_reuse(
     };
     for &archive in origins {
         let mut query = tx.prepare(
-            &crate::game_tactics_cutoff::query(tx, "SELECT work FROM game_puzzle_reuse_pending
+            &crate::capture_publication::eligibility::query(tx, "SELECT work FROM game_puzzle_reuse_pending
              WHERE cutoff_excluded=0 AND archive=?1 AND retry_at<=?2 ORDER BY retry_at,work LIMIT 2")?,
         )?;
         let work = query.query_map(params![archive, now], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in work {
             let game: String = tx.query_row("SELECT game_id FROM simple_game_tactic_work WHERE id=?1",[id],|r|r.get(0))?;
-            if crate::game_tactics_cutoff::excluded(tx,&game)? { continue; }
+            if crate::capture_publication::eligibility::material_excluded(tx,&game)? { continue; }
             if reuse_shared_frame(tx, id, archive)? == 0 {
                 let inserted = tx.execute(
                     "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
                         archive,review_saved,collection_detector_revision)
                      SELECT game_id,ply,?3,position_id,played,fen,candidates,legal,?2,1,revision
-                     FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL
+                     FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL AND outcome IS NOT 'retired'
                      ON CONFLICT(game_id,ply,revision) DO NOTHING",
                     params![id, archive, COLLECTION_SLOT],
                 )?;
                 admissions.findings += inserted as u64;
             }
             tx.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1", [id])?;
+            release_reuse_payload(tx, id)?;
         }
     }
     Ok(admissions)
@@ -266,7 +304,8 @@ fn reuse_shared_frame(tx: &Transaction<'_>, id: i64, archive: bool) -> Result<us
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
              archive,review_saved,scores,engine,cursor,collection_detector_revision)
          SELECT game_id,ply,?3,position_id,played,fen,candidates,legal,?2,1,scores,engine,json_array_length(legal),revision
-         FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL AND engine IS NOT NULL
+         FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL
+             AND outcome IS NOT 'retired' AND engine IS NOT NULL
              AND json_array_length(scores)=json_array_length(legal)
          ON CONFLICT(game_id,ply,revision) DO NOTHING",
         params![id, archive, COLLECTION_SLOT],
@@ -446,7 +485,7 @@ pub(super) fn search_backlog(
                 backlog.status_partial = true;
                 break 'lanes;
             }
-            let mut query = db.prepare_cached(&crate::game_tactics_cutoff::query(db, &format!(
+            let mut query = db.prepare_cached(&crate::capture_publication::eligibility::query(db, &format!(
                 "SELECT legal,cursor,exchange_progress,
                         retry_at,collection_detector_revision IS NOT NULL
                  FROM simple_game_tactic_work INDEXED BY {index}
@@ -571,15 +610,15 @@ fn next_id(
                 let archive_unavailable = reviewed && archive && exclude_collection_archive;
                 let head: Option<(i64,String)> = if archive_unavailable {
                     db.query_row(
-                        &crate::game_tactics_cutoff::query(db, "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
+                        &crate::capture_publication::eligibility::query(db, "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
                          WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
                          ORDER BY retry_at,id LIMIT 1")?,
                         [now], |row| Ok((row.get(0)?,row.get(1)?)),
                     ).optional()?
                 } else {
-                    db.query_row(&crate::game_tactics_cutoff::query(db, sql)?, params![archive, now], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
+                    db.query_row(&crate::capture_publication::eligibility::query(db, sql)?, params![archive, now], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
                 };
-                if let Some((id,game))=head && !crate::game_tactics_cutoff::excluded(db,&game)? {
+                if let Some((id,game))=head && !crate::capture_publication::eligibility::material_excluded(db,&game)? {
                     return Ok(Some(id));
                 }
             }
@@ -602,6 +641,9 @@ fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
         return Err(StaleWork.into());
     }
     let found = occurrence(db, id)?.ok_or(StaleWork)?;
+    // Retirement closes the next (unaccepted) turn. Earlier turns and the
+    // restart that closed each older generation still have their receipts.
+    ensure!(found.outcome.as_deref() != Some("retired") || work.kind != found.work.kind, StaleWork);
     let accepted_cursor =
         if generation == found.generation {
             Some(found.cursor + found.exchange_step)
@@ -628,7 +670,7 @@ fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
 pub(crate) fn retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> Result<()> {
     let (found, id, _) = addressed(tx, work)?;
     if found.outcome.is_none() && work.kind == found.work.kind {
-        ensure!(!crate::game_tactics_cutoff::excluded(tx, &work.game)?, StaleWork);
+        ensure!(!crate::capture_publication::eligibility::material_excluded(tx, &work.game)?, StaleWork);
         // Busy turns yield without counting against the engine failure backoff.
         let failed = !matches!(error, Failure::Busy | Failure::Cancelled);
         let postponed = tx.execute(
@@ -816,7 +858,7 @@ pub(crate) fn prepare(
     if let Some(outcome) = found.outcome {
         return Ok(Prepared::Replay(outcome));
     }
-    ensure!(!crate::game_tactics_cutoff::excluded(db, &work.game)?, StaleWork);
+    ensure!(!crate::capture_publication::eligibility::material_excluded(db, &work.game)?, StaleWork);
     let cursor = found.cursor;
     let shared = found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection;
     let progress = if shared && cursor >= found.legal.len() {
@@ -1139,6 +1181,63 @@ pub(crate) fn prepare(
     })))
 }
 
+// The replay address includes cursor + exchange_step and generation. Retain
+// both counters, earlier generation boundaries and the original token inputs.
+const COMPACT_RECEIPT: &str = "UPDATE simple_game_tactic_work SET
+    outcome=coalesce(?2,outcome), candidates='{}', legal='[]', scores='[]',
+    engine=NULL, followups=NULL, exchange_progress=NULL, exchange_variations=NULL
+    WHERE id=?1 AND ((?2 IS NOT NULL AND outcome IS NULL) OR (?2 IS NULL AND outcome IS NOT NULL))";
+
+/// After an accepted reuse request is fulfilled or retired, only a finished
+/// source can release its frame. An in-progress source still needs its inputs.
+pub(crate) fn release_reuse_payload(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    #[cfg(test)]
+    if db::Database::version(tx)? < db::TACTIC_STORAGE_SCHEMA {
+        return Ok(());
+    }
+    tx.execute(COMPACT_RECEIPT, params![id, Option::<&str>::None])?;
+    Ok(())
+}
+
+fn settle_receipt(tx: &Transaction<'_>, id: i64, found: &Occurrence, outcome: &str) -> Result<()> {
+    // Only predecessor ordinary work shared a frame with a separate, durable
+    // collection request. Current work must never wait for optional collection.
+    #[cfg(test)]
+    if db::Database::version(tx)? < db::TACTIC_STORAGE_SCHEMA {
+        tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", (id, outcome))?;
+        return Ok(());
+    }
+    if found.collection || found.revision != 1 {
+        ensure!(tx.execute(COMPACT_RECEIPT, (id, outcome))? == 1, StaleWork);
+        return Ok(());
+    }
+
+    ensure!(tx.execute(
+        "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1 AND outcome IS NULL",
+        (id, outcome),
+    )? == 1, StaleWork);
+    // A failed reuse check must leave the frame intact without undoing the
+    // accepted verdict. No new collection requests can be created for v1.
+    tx.execute_batch("SAVEPOINT release_material_frame")?;
+    let release = || -> Result<()> {
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_puzzle_reuse_pending WHERE work=?1)",
+            [id], |row| row.get(0),
+        )?;
+        if !pending {
+            release_reuse_payload(tx, id)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = release() {
+        tx.execute_batch("ROLLBACK TO release_material_frame; RELEASE release_material_frame")?;
+        eprintln!("Retained predecessor tactic frame after unavailable reuse check: {error:#}");
+    } else {
+        tx.execute_batch("RELEASE release_material_frame")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn apply(
     tx: &Transaction<'_>,
     work: &Work,
@@ -1154,7 +1253,7 @@ pub(crate) fn apply(
     if let Some(outcome) = &found.outcome {
         return Ok((outcome.clone(), admissions));
     }
-    ensure!(!crate::game_tactics_cutoff::excluded(tx, &work.game)?, StaleWork);
+    ensure!(!crate::capture_publication::eligibility::material_excluded(tx, &work.game)?, StaleWork);
     let outcome = match prepared {
         Prepared::Score { engine, scores, variations } => {
             tx.execute(
@@ -1221,7 +1320,7 @@ pub(crate) fn apply(
                     params![id, now, serde_json::to_string(&progress)?],
                 )?;
             } else {
-                tx.execute("UPDATE simple_game_tactic_work SET outcome='kept' WHERE id=?1", params![id])?;
+                settle_receipt(tx, id, &found, "kept")?;
             }
             "kept"
         }
@@ -1248,10 +1347,7 @@ pub(crate) fn apply(
                 }
                 "kept"
             };
-            tx.execute(
-                "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1",
-                params![id, outcome],
-            )?;
+            settle_receipt(tx, id, &found, outcome)?;
             outcome
         }
         Prepared::ExchangeCheckpoint { saved, queues_probe } => {
@@ -1265,12 +1361,12 @@ pub(crate) fn apply(
         }
         Prepared::Shared(lesson, mate) => {
             let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?;
-            tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
+            settle_receipt(tx, id, &found, outcome)?;
             outcome
         }
         Prepared::Collection(lesson) => {
             let outcome = finish_retained_collection(tx, &found, lesson.as_ref(), permit)?;
-            tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
+            settle_receipt(tx, id, &found, outcome)?;
             outcome
         }
         Prepared::Replay(_) | Prepared::NeedPosition(_) => return Err(StaleWork.into()),
@@ -1638,6 +1734,136 @@ mod tests {
             .collect::<Vec<_>>();
         lines.sort_by_key(|line| std::cmp::Reverse(line.score.order(side)));
         lines
+    }
+
+    #[test]
+    fn compact_receipts_keep_replay_and_release_only_after_accepted_reuse() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("receipts.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+            played: "e1e2".into(), legal: chess::legal(&board), captures: vec!["a1a5".into()],
+            forks: vec![], lines: vec![],
+        };
+        let frame = serde_json::to_string(&scores(&board, &[("a1a5", 400)]))?;
+        let compact = |db: &Connection, id| -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT candidates='{}' AND legal='[]' AND scores='[]' AND engine IS NULL
+                 AND followups IS NULL AND exchange_progress IS NULL AND exchange_variations IS NULL
+                 AND outcome='kept' FROM simple_game_tactic_work WHERE id=?1",
+                [id], |row| row.get(0),
+            )?)
+        };
+        let tx = db.transaction()?;
+        for (game, revision) in [("current", 2), ("reserved", 1), ("unavailable", 1)] {
+            games::test_puzzle_game(&tx, game, Some("2026.12.26"))?;
+            assert_eq!(record(&tx, revision, game, &finding, false)?, 1);
+            let id = tx.last_insert_rowid();
+            let original = occurrence(&tx, id)?.context("new search")?;
+            assert_eq!(serde_json::from_str::<Value>(&original.candidates)?,
+                json!({"captures":["a1a5"],"forks":[],"lines":[]}));
+            assert_eq!(original.legal, finding.legal);
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture',review_saved=1,
+                 exchange_progress='{}',exchange_variations='[]',followups='[]',generation=1 WHERE id=?1",
+                params![id, finding.legal.len(), frame],
+            )?;
+            tx.execute("INSERT INTO simple_tactic_previous_generation VALUES(?1,0,1)", [id])?;
+            if game == "reserved" {
+                tx.execute("INSERT INTO game_puzzle_reuse_pending(work,archive) VALUES(?1,0)", [id])?;
+            }
+            let work = occurrence(&tx, id)?.context("scored search")?.work;
+            let verdict = if revision == 2 { Prepared::Shared(None, false) } else { Prepared::Finish(None) };
+            tx.flush_prepared_statement_cache();
+            if game != "reserved" {
+                tx.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read { table_name: "game_puzzle_reuse_pending", .. } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+            }
+            assert_eq!(apply(&tx, &work, &verdict, PublicationPermit::Granted, 0)?, "kept");
+            tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            assert_eq!(compact(&tx, id)?, game == "current");
+            if game == "reserved" {
+                advance_collection_reuse(&tx, 0, CollectionAdmission::RecentOnly)?;
+                assert!(compact(&tx, id)?);
+                let shared: String = tx.query_row(
+                    "SELECT scores FROM simple_game_tactic_work WHERE game_id=?1 AND collection_detector_revision=1",
+                    [game], |r| r.get(0),
+                )?;
+                assert_eq!(shared, frame);
+            }
+            let before = tx.total_changes();
+            for accepted in [&work, &original.work] {
+                assert!(matches!(prepare(&tx, accepted, &Evidence::Terminal, &[],
+                    Instant::now() + Duration::from_secs(2))?, Prepared::Replay(_)));
+                assert_eq!(apply(&tx, accepted, &verdict, PublicationPermit::Probe, 0)?, "kept");
+            }
+            assert_eq!(tx.total_changes(), before);
+            let mut stale = original.work;
+            stale.kind = FindingKind::Simple { id, cursor: 2, generation: 0 };
+            assert!(matches!(addressed(&tx, &stale), Err(e) if e.is::<StaleWork>()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn permanent_material_retirement_fences_late_receipts_and_reintake() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("retirement.sqlite3"))?;
+        let tx = db.transaction()?;
+        let game = "corrected-date";
+        games::test_puzzle_game(&tx, game, Some("2026.12.26"))?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+            played: "e1e2".into(), legal: chess::legal(&board), captures: vec!["a1a5".into()],
+            forks: vec![], lines: vec![],
+        };
+        record(&tx, 2, game, &finding, false)?;
+        let id = tx.last_insert_rowid();
+        let prior: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
+        apply(&tx, &prior, &Prepared::Restart, PublicationPermit::Probe, 0)?;
+        let accepted = occurrence(&tx, id)?.context("restarted search")?.work;
+        let score = Prepared::Score {
+            scores: serde_json::to_string(&scores(&board, &[])[..1])?,
+            engine: "fixture".into(),
+            variations: None,
+        };
+        apply(&tx, &accepted, &score, PublicationPermit::Probe, 1)?;
+        let work = occurrence(&tx, id)?.context("next root")?.work;
+        tx.execute("INSERT INTO retired_material_game(game_id) VALUES(?1)", [game])?;
+        let before = tx.total_changes();
+        assert!(offer(&tx, 2, CollectionAdmission::RecentOnly)?["work"].is_null());
+        assert_eq!(record(&tx, 3, game, &finding, false)?, 0);
+        assert_eq!(record_collection(&tx, 1, game, &finding, false, false)?.changed, 0);
+        assert!(matches!(retry(&tx, &work, Failure::Busy, 0), Err(e) if e.is::<StaleWork>()));
+        assert!(matches!(apply(&tx, &work, &Prepared::Shared(None, false), PublicationPermit::Granted, 0),
+            Err(e) if e.is::<StaleWork>()));
+        assert_eq!(tx.total_changes(), before);
+        assert_eq!(tx.execute(COMPACT_RECEIPT, (id, "retired"))?, 1);
+        let before = tx.total_changes();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for receipt in [&prior, &accepted] {
+            assert!(matches!(prepare(&tx, receipt, &Evidence::Terminal, &[], deadline)?,
+                Prepared::Replay(value) if value == "kept"));
+            assert_eq!(apply(&tx, receipt, &score, PublicationPermit::Probe, 2)?, "kept");
+            retry(&tx, receipt, Failure::Busy, 2)?;
+        }
+        assert!(matches!(prepare(&tx, &work, &Evidence::Terminal, &[], deadline),
+            Err(e) if e.is::<StaleWork>()));
+        assert!(matches!(retry(&tx, &work, Failure::Busy, 2), Err(e) if e.is::<StaleWork>()));
+        assert!(matches!(apply(&tx, &work, &score, PublicationPermit::Probe, 2),
+            Err(e) if e.is::<StaleWork>()));
+        assert_eq!(reuse_shared_frame(&tx, id, true)?, 0);
+        assert_eq!(tx.total_changes(), before);
+        Ok(())
     }
 
     #[test]

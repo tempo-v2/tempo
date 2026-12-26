@@ -51,7 +51,11 @@ const TACTIC_CORRECTION_SCHEMA: i32 = 109;
 pub(crate) const GAME_TACTICS_CUTOFF_SCHEMA: i32 = 110;
 const MISTAKE_NOTES_SCHEMA: i32 = 111;
 const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
-pub(crate) const SCHEMA: i32 = 113;
+const MISSED_ONLY_SCHEMA: i32 = 113;
+pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
+pub(crate) const SCHEMA: i32 = TACTIC_STORAGE_SCHEMA;
+mod tactic_storage;
+mod cutoff_schema;
 const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
@@ -267,6 +271,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
+            if version == SCHEMA { tactic_storage::check_layout(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -353,7 +358,7 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
-        if Self::version(db)? == SCHEMA {
+        if Self::version(db)? >= MISSED_ONLY_SCHEMA {
             db.execute_batch(
                 "DROP INDEX game_mate_first_miss;
                  DROP INDEX game_puzzle_single_mate;
@@ -450,7 +455,7 @@ impl Database {
              DROP TABLE IF EXISTS main.mistake_note_receipts;
              DROP TABLE IF EXISTS main.mistake_import_receipts;",
         )?;
-        crate::game_tactics_cutoff::remove_fixture(db)
+        cutoff_schema::remove_fixture(db)
     }
 
     /// Rewind Queue preferences on a disposable fixture before emulating an
@@ -1021,14 +1026,17 @@ impl Database {
             db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
         }
         if version >= TACTIC_CORRECTION_SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
-        if version >= GAME_TACTICS_CUTOFF_SCHEMA { crate::game_tactics_cutoff::install(&db)?; }
+        if version >= GAME_TACTICS_CUTOFF_SCHEMA { cutoff_schema::install(&db)?; }
         if version >= MISTAKE_NOTES_SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
-        if version >= SCHEMA { db.execute_batch(missed_only::LAYOUT)?; }
+        if version >= MISSED_ONLY_SCHEMA { db.execute_batch(missed_only::LAYOUT)?; }
         #[cfg(test)]
         if (RETENTION_SCHEMA..CAPTURE_EXPIRY_SCHEMA).contains(&version) {
             // Historical fixtures must reproduce the former waiting-only trigger.
             db.execute_batch("DROP TRIGGER capture_recall_unhold")?;
             db.execute_batch(&CAPTURE_RECALL_UNHOLD.replace("capture_recall_outstanding", "capture_recall_waiting"))?;
+        }
+        if version >= TACTIC_STORAGE_SCHEMA {
+            db.execute_batch(tactic_storage::INSTALL)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -1115,20 +1123,21 @@ impl Database {
         Ok(())
     }
 
-    pub fn migrate_games(path: &Path) -> Result<()> {
+    fn migrate_prior(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         if version < CAPTURE_EXPIRY_SCHEMA {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
-        if version != SCHEMA {
+        if version == SCHEMA { tactic_storage::check_layout(&db)?; }
+        if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
             missed_only::migrate(&mut db)?;
         }
         missed_only::require_layout(&db)?;
@@ -1158,7 +1167,7 @@ impl Database {
         }
         if matches!(previous, TACTIC_CORRECTION_SCHEMA | GAME_TACTICS_CUTOFF_SCHEMA) {
             if previous == TACTIC_CORRECTION_SCHEMA {
-                crate::game_tactics_cutoff::install(&tx)?;
+                cutoff_schema::install(&tx)?;
             }
             Self::require_cutoff_layout(&tx)?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
@@ -1170,7 +1179,7 @@ impl Database {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -1187,7 +1196,7 @@ impl Database {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -1204,7 +1213,7 @@ impl Database {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -1222,7 +1231,7 @@ impl Database {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -1241,7 +1250,7 @@ impl Database {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -1270,7 +1279,7 @@ impl Database {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -1323,7 +1332,7 @@ impl Database {
         tx.execute_batch(include_str!("tactic_correction.sql"))?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
-            crate::game_tactics_cutoff::install(&tx)?;
+            cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
         tx.commit()?;
         Ok(())
@@ -2346,10 +2355,10 @@ mod tests {
         let game = crate::games::archive_game(crate::chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         crate::game_pipeline::archive_upload(&mut db, &game, job, 50)?;
         let id: String = db.query_row("SELECT game_id FROM job_games WHERE job_id=?1", [job], |r| r.get(0))?;
-        assert!(crate::game_tactics_cutoff::excluded(&db, &id)?);
+        assert!(crate::capture_publication::eligibility::excluded(&db, &id)?);
         db.execute("UPDATE game_tactic_cutoff_revision SET revision=17", [])?;
-        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id,after_job,target_excluded)
-                    VALUES(?1,?2,1)", (&id,job))?;
+        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id,after_job,target_excluded,core_done,after_work)
+                    VALUES(?1,?2,1,1,17)", (&id,job))?;
         assert!(db.prepare("SELECT * FROM mistake_notes").is_err());
         drop(db);
         Database::migrate_games(&path)?;
@@ -2357,8 +2366,10 @@ mod tests {
         let db = Database::init(&path)?;
         assert_eq!(Database::version(&db)?, SCHEMA);
         assert_eq!(dataset(&db)?, identity);
-        assert!(crate::game_tactics_cutoff::excluded(&db, &id)?);
+        assert!(crate::capture_publication::eligibility::excluded(&db, &id)?);
         assert_eq!(db.query_row("SELECT revision FROM game_tactic_cutoff_revision", [], |r| r.get::<_,i64>(0))?, 17);
+        assert!(db.query_row("SELECT target_excluded AND core_done AND NOT reuse_done AND after_work=17
+            FROM qualification_repair WHERE game_id=?1", [&id], |r| r.get::<_,bool>(0))?);
         assert_eq!(db.query_row("SELECT after_job,target_excluded FROM game_tactic_cutoff_repair WHERE game_id=?1",
             [&id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?, (job,true));
         assert_eq!(db.query_row("SELECT count(*) FROM mistake_notes", [], |r| r.get::<_,i64>(0))?, 0);
@@ -2524,16 +2535,14 @@ mod tests {
         for version in [OPENING_ROUTE_MISS_SCHEMA, STOCKFISH_CACHE_SCHEMA] {
             let path = directory.path().join(format!("predecessor-{version}.sqlite3"));
             let db = Database::create(&path, version)?;
-            db.execute(
-                "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-                 VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
-                 VALUES('retained',0,1,0,'retained','e2e4','retained','{}','[broken','{broken')",
-                [],
-            )?;
+            for (game, day) in [("retained", Some("2026.09.01")), ("excluded", None)] {
+                crate::games::test_puzzle_game(&db, game, day)?;
+                db.execute(
+                    "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
+                     VALUES(?1,0,1,0,?1,'e2e4',?1,'{}','[broken','{broken')",
+                    [game],
+                )?;
+            }
             if version == STOCKFISH_CACHE_SCHEMA {
                 db.execute(
                     "INSERT INTO stockfish_cache(digest,frame) VALUES(?1,'{}')",
@@ -2546,7 +2555,12 @@ mod tests {
             Database::migrate_games(&path)?;
             let db = Database::init(&path)?;
             assert_eq!(Database::version(&db)?, SCHEMA);
-            assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work", [], |row| row.get::<_, String>(0))?, "[broken");
+            assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work WHERE game_id='retained'", [], |row| row.get::<_, String>(0))?, "[broken");
+            assert!(db.query_row("SELECT exchange_progress='{broken' AND outcome IS NULL AND cutoff_excluded=0
+                 FROM simple_game_tactic_work WHERE game_id='retained'", [], |r| r.get::<_, bool>(0))?);
+            assert!(crate::capture_publication::eligibility::material_retired(&db, "excluded")?);
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id='excluded')",
+                [], |r| r.get::<_, bool>(0))?);
             assert!(!Database::has_legacy_stockfish_cache(&db)?);
         }
         let fresh = Database::init(&directory.path().join("fresh.sqlite3"))?;
