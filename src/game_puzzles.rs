@@ -132,6 +132,68 @@ pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Re
     )?)
 }
 
+pub(crate) fn material_source(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0)",
+        params![game, ply], |row| row.get(0),
+    )?)
+}
+
+/// The surviving training occurrence can predate the Games finding ledger.
+pub(crate) fn mate_source(db: &Connection, game: &str) -> Result<Option<usize>> {
+    Ok(db.query_row(
+        "SELECT ply FROM game_puzzle_collection WHERE game=?1 AND mate=1 ORDER BY ply LIMIT 1",
+        [game], |row| row.get(0),
+    ).optional()?)
+}
+
+/// Remove one training source. Keep the exact card and version for replay
+/// and for a later qualifying miss at the same position.
+pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<Option<String>> {
+    let removed: Option<(String, String)> = tx.query_row(
+        "DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 RETURNING puzzle,version",
+        params![game, ply], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((puzzle, version)) = removed else { return Ok(None) };
+    exclude_unlisted(tx, &puzzle, &version)
+}
+
+/// Reconcile an addressed publication, including pre-collection cards.
+/// Return only the retired card identity for transaction composition.
+pub(crate) fn exclude_unlisted(
+    tx: &Transaction<'_>, puzzle: &str, version: &str,
+) -> Result<Option<String>> {
+    // Capture an exact alias binding before the refresh fences the last source.
+    let alias_card: Option<String> = tx.query_row(
+        "SELECT s.card FROM game_puzzle_study s JOIN lichess_cards l ON l.card=s.card
+         WHERE s.alias_puzzle=?1 AND s.alias_version=?2 AND s.publication_current=1
+           AND (l.puzzle,l.version)=(s.bound_puzzle,s.bound_version)",
+        (puzzle, version), |row| row.get(0),
+    ).optional()?;
+    let current = refresh_study_publication(tx, puzzle, version)?;
+    drop_unlisted_study_candidate(tx, puzzle)?;
+    let surviving = exact_study_publication(tx, puzzle, version)?;
+    if let Some(publication) = &surviving {
+        tx.execute(
+            "UPDATE game_puzzle_study_intake SET played_day=?2 WHERE puzzle=?1",
+            (puzzle, &publication.day),
+        )?;
+    }
+    // The current binding has already applied the newest date across
+    // canonical and equivalent alias occurrences. Never narrow it to one key.
+    if current { return Ok(None) }
+    let canonical = full_line_store::game_study_card(tx, puzzle)?
+        .filter(|(_, bound)| bound == version).map(|(card, _)| card);
+    if let Some(card) = canonical.or(alias_card) {
+        if let Some(publication) = surviving {
+            crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
+        } else if crate::catalog::set_game_training_active(tx, &card, false)? {
+            return Ok(Some(card));
+        }
+    }
+    Ok(None)
+}
+
 /// Withdraw a material collection entry without affecting a published mate
 /// or the version already issued to an active practice attempt.
 pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
@@ -272,8 +334,13 @@ pub(crate) fn publish(
         },
     )?
     .with_branches(branches)?;
+    if !missed(&exercise, played) { return Ok(()) }
     full_line_store::publish(tx, &exercise)?;
     link_exercise(tx, game, ply, played_day, theme.label(), Some(theme), played, &exercise, mate)
+}
+
+pub(crate) fn missed(exercise: &PublishedExercise, played: &str) -> bool {
+    !exercise.branches().iter().any(|branch| branch.moves.first().is_some_and(|root| root == played))
 }
 
 pub(crate) fn link_exercise(
@@ -287,9 +354,7 @@ pub(crate) fn link_exercise(
     exercise: &PublishedExercise,
     mate: bool,
 ) -> Result<()> {
-    let found = exercise.branches()
-        .iter()
-        .any(|branch| branch.moves.first().is_some_and(|root| root == played));
+    ensure!(missed(exercise, played), "A found tactic cannot enter the training collection");
     let route = exercise.route();
     let piece = Piece::of_move(&route.fen, &route.moves[0])?;
     let verified = if let Some(theme) = theme {
@@ -311,18 +376,18 @@ pub(crate) fn link_exercise(
         params![game, ply, mate], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
     let changed = tx.execute(
-        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece,verified_motif)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,first_piece,verified_motif)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(game,ply) DO UPDATE SET puzzle=excluded.puzzle, version=excluded.version,
-             played_day=excluded.played_day,found=excluded.found,motif=excluded.motif,mate=excluded.mate,
+             played_day=excluded.played_day,motif=excluded.motif,mate=excluded.mate,
              first_piece=excluded.first_piece,verified_motif=excluded.verified_motif
          WHERE (NOT game_puzzle_collection.mate OR excluded.mate)
            AND (game_puzzle_collection.puzzle,game_puzzle_collection.version,game_puzzle_collection.played_day,
-                game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate,
+                game_puzzle_collection.motif,game_puzzle_collection.mate,
                 game_puzzle_collection.first_piece,game_puzzle_collection.verified_motif)
-               IS NOT (excluded.puzzle,excluded.version,excluded.played_day,excluded.found,excluded.motif,
+               IS NOT (excluded.puzzle,excluded.version,excluded.played_day,excluded.motif,
                        excluded.mate,excluded.first_piece,excluded.verified_motif)",
-        params![game, ply, exercise.key(), exercise.version(), date, found, motif, mate, piece.name(), verified],
+        params![game, ply, exercise.key(), exercise.version(), date, motif, mate, piece.name(), verified],
     )?;
     if changed != 0 {
         let address_changed = previous.as_ref().is_none_or(|(puzzle, version, _)| {
@@ -332,6 +397,9 @@ pub(crate) fn link_exercise(
             && let Some((card, version)) = full_line_store::game_study_card(tx, exercise.key())?
             && version == exercise.version()
         {
+            if crate::catalog::set_game_training_active(tx, &card, true)? {
+                crate::catalog::publish_game_puzzle_day(tx, &card, played_day)?;
+            }
             adopt_canonical_study_address(tx, &card, exercise.key(), &version)?;
         }
         if let Some((puzzle, version, _)) = &previous
@@ -365,7 +433,7 @@ pub(crate) fn publish_mate(
     day: Option<chrono::NaiveDate>,
     finding: &crate::scanner::MateFinding,
 ) -> Result<()> {
-    if finding.covered && !finding.proof.accepts(&finding.played) {
+    if finding.proof.accepts(&finding.played) || finding.covered {
         return Ok(());
     }
     let proof = &finding.proof;
@@ -396,18 +464,10 @@ pub(crate) fn publish_mate(
     )
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Filter {
-    Found,
-    Missed,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Browse {
     dataset: String,
-    filter: Option<Filter>,
     motif: Option<String>,
     piece: Option<Piece>,
     from: Option<String>,
@@ -420,7 +480,6 @@ struct Entry {
     puzzle: String,
     revision: String,
     played_day: String,
-    found: bool,
     motif: String,
     first_piece: String,
     game: String,
@@ -438,11 +497,16 @@ pub(crate) struct Page {
 pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     let tx = db.transaction()?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
+    let scope = blake3::hash(&serde_json::to_vec(&(
+        "missed-v1", &input.dataset, &input.motif, input.piece.map(|piece| piece.name()), &input.from, &input.through,
+    ))?).to_hex().to_string();
     let after = input
         .after
         .map(|value| {
             ensure!(value.len() <= 512, "Invalid puzzle cursor");
-            let (day, game, ply): (String, String, usize) = serde_json::from_str(&value)?;
+            let (key, day, game, ply): (String, String, String, usize) =
+                serde_json::from_str(&value).map_err(|_| Conflict::PuzzleCursor)?;
+            ensure!(key == scope, Conflict::PuzzleCursor);
             ensure!(
                 day.len() <= 10 && game.len() <= 256 && ply <= 1023,
                 "Invalid puzzle cursor"
@@ -497,7 +561,6 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     for (enabled, part, predicate) in [
         (input.motif.is_some(), "_motif", " AND verified_motif=?5"),
         (input.piece.is_some(), "_piece", " AND first_piece=?6"),
-        (input.filter.is_some(), "_found", " AND found=?7"),
     ] {
         if enabled {
             suffix.push_str(part);
@@ -507,12 +570,11 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     if suffix.is_empty() {
         suffix.push_str("_day");
     }
-    let found = input.filter.map(|filter| matches!(filter, Filter::Found));
     let mut query = tx.prepare(&format!(
-        "SELECT puzzle,version,played_day,found,verified_motif,game,ply,first_piece
+        "SELECT puzzle,version,played_day,verified_motif,game,ply,first_piece
          FROM game_puzzle_collection INDEXED BY game_puzzle_collection{suffix}
          WHERE {upper_bound} AND played_day>=?4{predicates}
-         ORDER BY played_day DESC,game DESC,ply DESC LIMIT ?8"
+         ORDER BY played_day DESC,game DESC,ply DESC LIMIT ?7"
     ))?;
     let mut rows = query
         .query_map(
@@ -523,7 +585,6 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
                 from,
                 input.motif,
                 input.piece.map(Piece::name),
-                found,
                 PAGE_SIZE + 1
             ],
             |row| {
@@ -531,11 +592,10 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
                     puzzle: row.get(0)?,
                     revision: row.get(1)?,
                     played_day: row.get(2)?,
-                    found: row.get(3)?,
-                    motif: row.get(4)?,
-                    game: row.get(5)?,
-                    ply: row.get(6)?,
-                    first_piece: row.get(7)?,
+                    motif: row.get(3)?,
+                    game: row.get(4)?,
+                    ply: row.get(5)?,
+                    first_piece: row.get(6)?,
                 })
             },
         )?
@@ -559,7 +619,7 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     let next = if more {
         let last = &rows[PAGE_SIZE - 1];
         Some(serde_json::to_string(&(
-            &last.played_day,
+            scope, &last.played_day,
             &last.game,
             last.ply,
         ))?)
@@ -1018,7 +1078,7 @@ mod tests {
         );
         // These synthetic addresses have no archived game. Load their migrated
         // filter values into the browse fixture after verifying the audit copy.
-        noise.execute("INSERT INTO game_puzzle_collection SELECT * FROM archived_game_puzzle_membership", [])?;
+        noise.execute("INSERT INTO game_puzzle_collection SELECT game,ply,puzzle,version,played_day,motif,mate,first_piece,verified_motif FROM archived_game_puzzle_membership", [])?;
         noise.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
              INSERT INTO lichess_versions(puzzle,version,fen,moves)
@@ -1028,11 +1088,11 @@ mod tests {
             [],
         )?;
         noise.execute(
-            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece,verified_motif)
-             SELECT puzzle,0,puzzle,version,'2024-01-01',1,'old',0,'queen','Mate in 1'
+            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,first_piece,verified_motif)
+             SELECT puzzle,0,puzzle,version,'2024-01-01','old',0,'queen','Mate in 1'
              FROM lichess_versions WHERE puzzle GLOB 'date-noise-*'
              UNION ALL
-             SELECT puzzle,0,puzzle,version,'2022-01-01',1,'old',0,'king','Mate in 1'
+             SELECT puzzle,0,puzzle,version,'2022-01-01','old',0,'king','Mate in 1'
              FROM lichess_versions WHERE puzzle GLOB 'piece-noise-*'",
             [],
         )?;
@@ -1067,11 +1127,13 @@ mod tests {
             dataset: dataset.clone(),
             motif: Some("Mate in 1".into()),
             piece: Some(Piece::Queen),
-            filter: Some(Filter::Found),
             through: Some("2022-01-01".into()),
             after,
             ..Browse::default()
         };
+        let obsolete = serde_json::to_string(&("2025-01-01", "other-game", 0))?;
+        assert!(matches!(browse(&mut guarded, filtered(Some(obsolete))).err()
+            .and_then(|err| err.downcast::<Conflict>().ok()), Some(Conflict::PuzzleCursor)));
         let page = browse(&mut guarded, filtered(None)).context("Read the first bounded page")?;
         assert_eq!(page.motifs, ["Hanging piece", "Mate in 1"]);
         assert_eq!(page.rows.len(), 25);
@@ -1079,11 +1141,13 @@ mod tests {
         assert!(
             page.rows
                 .iter()
-                .all(|row| row.first_piece == "queen" && row.found)
+                .all(|row| row.first_piece == "queen")
         );
         let after = page.next.clone().expect("a second matching page");
         steps.store(0, Ordering::Relaxed);
-        let newer_cursor = serde_json::to_string(&("2025-01-01", "other-game", 0))?;
+        let mut cursor: serde_json::Value = serde_json::from_str(&after)?;
+        cursor[1] = "2025-01-01".into();
+        let newer_cursor = serde_json::to_string(&cursor)?;
         assert_eq!(
             serde_json::to_value(
                 browse(&mut guarded, filtered(Some(newer_cursor)))
@@ -1126,7 +1190,6 @@ mod tests {
         let mut url = reqwest::Url::parse("http://127.0.0.1/api/tactics/game-puzzles")?;
         url.query_pairs_mut()
             .append_pair("dataset", &dataset)
-            .append_pair("filter", "found")
             .append_pair("motif", "Mate in 1")
             .append_pair("piece", "queen")
             .append_pair("through", "2022-01-01")
@@ -1179,7 +1242,7 @@ mod tests {
                 ply: 7,
                 position: chess::position_id(&board),
                 fen: MATE_FEN.into(),
-                played: accepted.clone(),
+                played: "g6h6".into(),
                 covered: false,
                 proof,
             },
@@ -1311,11 +1374,10 @@ mod tests {
             &mut guarded,
             Browse {
                 dataset: dataset.clone(),
-                filter: Some(Filter::Found),
                 ..Browse::default()
             },
         )?)?;
-        assert_eq!(page["rows"][0]["game"], "older-game");
+        assert_eq!(page["rows"][0]["game"], "two-move-game");
         assert!(page["rows"][0].get("route").is_none());
         assert!(page["rows"][0].get("solution").is_none());
         assert!(
@@ -1364,13 +1426,13 @@ mod tests {
         };
         assert_eq!(
             send(
-                format!("/api/tactics/game-puzzles?dataset={dataset}&filter=found"),
+                format!("/api/tactics/game-puzzles?dataset={dataset}"),
                 None
             )
             .await?,
             page
         );
-        let row = &page["rows"][0];
+        let row = &page["rows"][1];
         let start = json!({"dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
             "practice":true,"request":"01234567-0123-4567-89ab-0123456789ab"});
         let first = send(
@@ -1389,7 +1451,7 @@ mod tests {
         };
         assert_eq!(count(&db, "learning")?, 0, "Start is blind and ungraded");
         assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
-        let two_page = send(format!("/api/tactics/game-puzzles?dataset={dataset}&filter=missed"), None).await?;
+        let two_page = send(format!("/api/tactics/game-puzzles?dataset={dataset}"), None).await?;
         let two = &two_page["rows"][0];
         let two_start = send("/api/tactics/game-puzzles/start".into(), Some(json!({
             "dataset":dataset,"puzzle":two["puzzle"],"revision":two["revision"],
@@ -1518,7 +1580,7 @@ mod tests {
         let proof = chess::mates::prove(&board, Instant::now() + Duration::from_secs(2))?.unwrap();
         publish_mate(tx, game, Some(day.parse()?), &crate::scanner::MateFinding {
             ply: 7, position: chess::position_id(&board), fen: MATE_FEN.into(),
-            played: proof.routes[0][0].clone(), covered: false, proof,
+            played: "g6h6".into(), covered: false, proof,
         })
     }
 
@@ -1630,7 +1692,7 @@ mod tests {
         let label = PuzzleTheme::MateInOne.label();
         let proof = chess::mates::prove(&chess::position(MATE_FEN)?, Instant::now() + Duration::from_secs(2))?.unwrap();
         assert!(proof.routes.len() > 1);
-        let movement = &proof.routes[0][0];
+        let movement = "g6h6";
         let exercise = |version: &str, count| PublishedExercise::from_source(
             "exercise", "retained-date", version.to_owned(), Route { fen: MATE_FEN.into(), moves: proof.routes[0].clone() },
         )?.with_branches(proof.routes.iter().take(count).map(|moves| Branch {
@@ -1651,7 +1713,7 @@ mod tests {
         crate::catalog::extend_game_puzzle_recency(&tx, &card, Some(recent))?;
         tx.execute(
             "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece,verified_motif)
-             VALUES(?1,7,?2,?3,?4,1,?5,1,'queen',?5)",
+             VALUES(?1,7,?2,?3,?4,0,?5,1,'queen',?5)",
             (game, old.key(), old.version(), recent.to_string(), label),
         )?;
         tx.execute("INSERT INTO learning VALUES(?1,2.0,3.0,?2,?3)", (&card, now - 172800, now - 86400))?;
@@ -1795,11 +1857,11 @@ mod tests {
         })?)?;
         full_line_store::bind_existing_card(&tx, &exercise, &card)?;
         for (game, day) in [("earlier", oldest), ("later", newest)] {
-            link_exercise(&tx, game, 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &exercise, false)?;
+            link_exercise(&tx, game, 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &exercise, false)?;
         }
         assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
         assert_eq!(study_binding(&tx, exercise.key())?.unwrap().card, card);
-        publish(&tx, "unbound", 7, None, PuzzleTheme::Unclassified, movement, MATE_FEN,
+        publish(&tx, "unbound", 7, None, PuzzleTheme::Unclassified, "g6h6", MATE_FEN,
             exercise.branches().to_vec(), false)?;
         tx.commit()?;
 
@@ -1912,10 +1974,10 @@ mod tests {
             source: Some(("earlier", 7, movement)),
         })?)?;
         full_line_store::bind_existing_card(&tx, &old, &card)?;
-        link_exercise(&tx, "earlier", 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &old, false)?;
+        link_exercise(&tx, "earlier", 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &old, false)?;
         assert_eq!(enroll_issued(&tx, old.key(), old.version())?.as_deref(), Some(card.as_str()));
         crate::catalog::revise_game_fork(&tx, &card, &current, "Shared game lesson")?;
-        link_exercise(&tx, "later", 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &current, false)?;
+        link_exercise(&tx, "later", 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &current, false)?;
         tx.commit()?;
 
         let settle = |db: &mut Connection, id, version: &str| -> Result<FullLineOutcome> {
@@ -1977,7 +2039,7 @@ mod tests {
         })?)?;
         full_line_store::bind_existing_card(&tx, &canonical, &card)?;
         full_line_store::publish(&tx, &alias)?;
-        link_exercise(&tx, "earlier", 7, Some(newer), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        link_exercise(&tx, "earlier", 7, Some(newer), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &alias, false)?;
         tx.commit()?;
         let finish = |db: &mut Connection, id, exercise: &PublishedExercise, played| -> Result<_> {
             let play = start(db, Start {
@@ -2000,7 +2062,7 @@ mod tests {
         let obligation = pending(&db)?;
         let learned = crate::db::learning_snapshot(&db, &card)?;
         let tx = db.transaction()?;
-        link_exercise(&tx, "later", 7, Some(older), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &canonical, false)?;
+        link_exercise(&tx, "later", 7, Some(older), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &canonical, false)?;
         assert_eq!(played_day(&tx)?, today, "An older canonical occurrence cannot replace the live newer alias date");
         assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
         tx.commit()?;
@@ -2016,20 +2078,41 @@ mod tests {
         assert!(study_binding(&db, alias.key())?.is_none());
         let obligation = pending(&db)?;
         let tx = db.transaction()?;
-        link_exercise(&tx, "earlier", 7, Some(oldest), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        link_exercise(&tx, "earlier", 7, Some(oldest), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &alias, false)?;
         tx.commit()?;
         assert_eq!(played_day(&db)?, older.to_string());
         assert_eq!(pending(&db)?, obligation);
 
         let tx = db.transaction()?;
-        withdraw_material(&tx, "later", 7)?;
+        // The canonical card was sourced from earlier. This occurrence
+        // therefore has no active tactic at the local game/ply.
+        assert!(!crate::catalog::active_game_material(&tx, "later", 7)?);
+        crate::game_tactic_publication::exclude_material(&tx, "later", 7)?;
+        assert!(!has_occurrence(&tx, "later", 7)?);
+        assert!(crate::catalog::study_available(&tx, &card)?);
         tx.commit()?;
         assert_eq!(played_day(&db)?, oldest.to_string());
         assert_eq!(pending(&db)?, obligation);
         assert!(matches!(finish(&mut db, 6, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
         assert!(matches!(finish(&mut db, 7, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
         let tx = db.transaction()?;
-        withdraw_material(&tx, "earlier", 7)?;
+        // The Catalog operation reports withdrawal to composition. It
+        // cannot itself dispatch Queue commands. Existing projection triggers
+        // still fence obsolete immediate work in the same transaction.
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        tx.flush_prepared_statement_cache();
+        tx.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Delete { table_name: "queue_pending" | "queue_issued" }
+                if ctx.accessor.is_none() => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert_eq!(exclude_training(&tx, "earlier", 7)?.as_deref(), Some(card.as_str()));
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        tx.rollback()?;
+        assert!(crate::catalog::study_available(&db, &card)?);
+        let tx = db.transaction()?;
+        crate::game_tactic_publication::exclude_material(&tx, "earlier", 7)?;
+        assert!(!crate::catalog::study_available(&tx, &card)?);
         tx.commit()?;
         assert!(!study_binding(&db, canonical.key())?.unwrap().current);
         assert_eq!(db.query_row("SELECT count(*) FROM queue_pending WHERE card_id=?1", [&card], |r| r.get::<_, i64>(0))?, 0);
@@ -2069,9 +2152,9 @@ mod tests {
         })?)?;
         full_line_store::bind_existing_card(&tx, &canonical, &original_card)?;
         full_line_store::publish(&tx, &alias)?;
-        link_exercise(&tx, "earlier", 7, Some(recent), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        link_exercise(&tx, "earlier", 7, Some(recent), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &alias, false)?;
         assert!(prepare_study(&tx, &first, &day)?);
-        link_exercise(&tx, "later", 7, Some(recent), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &canonical, false)?;
+        link_exercise(&tx, "later", 7, Some(recent), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &canonical, false)?;
         assert!(prepare_study(&tx, &first, &day)?);
         assert!(!prepare_study(&tx, &first, &day)?);
         tx.commit()?;
@@ -2347,7 +2430,7 @@ mod tests {
         let publish_collection = |db: &mut Connection| -> Result<()> {
             let tx = db.transaction()?;
             publish(
-                &tx, "legacy", 7, Some(played_day), PuzzleTheme::MateInOne, "f7e8", MATE_FEN,
+                &tx, "legacy", 7, Some(played_day), PuzzleTheme::MateInOne, "g6h6", MATE_FEN,
                 vec![branch.clone()], false,
             )?;
             let (puzzle, version): (String, String) = tx.query_row(
@@ -2440,7 +2523,7 @@ mod tests {
                 source: Some(("legacy", 7, first)),
             })?)?;
             full_line_store::bind_existing_card(&tx, &legacy, &card)?;
-            publish(&tx, "legacy", 7, Some(played_day), PuzzleTheme::MateInOne, first, MATE_FEN, vec![branch(0)], false)?;
+            publish(&tx, "legacy", 7, Some(played_day), PuzzleTheme::MateInOne, "g6h6", MATE_FEN, vec![branch(0)], false)?;
             let (puzzle, version): (String, String) = tx.query_row(
                 "SELECT puzzle,version FROM game_puzzle_collection WHERE (game,ply)=('legacy',7)",
                 [], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2555,8 +2638,8 @@ mod tests {
         db.execute_batch(
             "WITH RECURSIVE sample(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sample WHERE n<10000)
              INSERT INTO lichess_versions(puzzle,version,fen,moves) SELECT printf('g%05d',n),'v','x','[]' FROM sample;
-             INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
-             SELECT puzzle,0,puzzle,version,'2026-12-13',0,'fixture',0 FROM lichess_versions;
+             INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate)
+             SELECT puzzle,0,puzzle,version,'2026-12-13','fixture',0 FROM lichess_versions;
              UPDATE game_puzzle_study_seed SET played_day='2026-12-13',game='g10000',ply=0;",
         )?;
         let steps = Arc::new(AtomicUsize::new(0));
@@ -2582,7 +2665,7 @@ mod tests {
         let first = Branch { moves: proof.routes[0].clone(), endings: Vec::new(), checkmate_finish: true };
         let alternate = Branch { moves: proof.routes[1].clone(), endings: Vec::new(), checkmate_finish: true };
         let tx = db.transaction()?;
-        publish(&tx, "versioned", 7, Some(day.parse()?), PuzzleTheme::MateInOne, &first.moves[0], MATE_FEN,
+        publish(&tx, "versioned", 7, Some(day.parse()?), PuzzleTheme::MateInOne, "g6h6", MATE_FEN,
             vec![first.clone()], false)?;
         let (puzzle, version): (String, String) = tx.query_row(
             "SELECT puzzle,version FROM game_puzzle_collection", [], |row| Ok((row.get(0)?,row.get(1)?)),
@@ -2604,7 +2687,7 @@ mod tests {
         let old_play = full_line_store::for_review(&db, study.attempt)?.unwrap();
         let tx = db.transaction()?;
         assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, crate::queue_store::GamePuzzleMiss::for_play(124)?, 2)?);
-        publish(&tx, "versioned", 7, Some(day.parse()?), PuzzleTheme::MateInOne, &first.moves[0], MATE_FEN,
+        publish(&tx, "versioned", 7, Some(day.parse()?), PuzzleTheme::MateInOne, "g6h6", MATE_FEN,
             vec![first.clone(),alternate], false)?;
         assert!(!crate::catalog::study_available(&tx, &card)?);
         assert!(enroll_issued(&tx, &puzzle, &version)?.is_none());

@@ -556,24 +556,21 @@ fn exchange_candidates(
 }
 
 fn scan_mates(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
-    let mut covered = false;
     for decision in decisions {
         ensure!(Instant::now() < deadline, "Games turn timed out.");
         match chess::mates::prove(&decision.board, deadline)? {
             Some(proof) => {
-                let missed = !proof.accepts(&decision.uci);
                 emit(Observation::Mate(MateFinding {
                     ply: decision.ply,
                     position: decision.position.clone(),
                     fen: chess::fen(&decision.board),
                     played: decision.uci.clone(),
                     proof,
-                    covered,
+                    // Preserve the sealed observation format. Games chooses by ply at intake.
+                    covered: false,
                 }))?;
-                covered |= missed;
             }
             None => {
-                covered = false;
                 emit(Observation::NoShortMate {
                     ply: decision.ply,
                     capture: None,

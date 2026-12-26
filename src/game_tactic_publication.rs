@@ -2,6 +2,27 @@
 use crate::{catalog, chess, games::missed_tactics::{self, Verdict}};
 use anyhow::{Result, ensure};
 
+/// Drop an automatic training address and its optional practice link. Preserve
+/// the actual move, missed continuation, scores and Games review evidence.
+pub(crate) fn exclude_training(tx: &rusqlite::Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    if let Some(card) = crate::game_puzzles::exclude_training(tx, game, ply)? {
+        crate::queue_store::cancel(tx, &card)?;
+    }
+    missed_tactics::detach_exercise(tx, game, ply)
+}
+
+/// A corrected material verdict can retire its own training membership. This operation
+/// never withdraws a Games review or a mate at the same address.
+pub(crate) fn exclude_material(tx: &rusqlite::Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    if crate::game_puzzles::material_source(tx, game, ply)? {
+        exclude_training(tx, game, ply)?;
+    } else if catalog::active_game_material(tx, game, ply)? {
+        // A pre-collection card can exist without a corresponding occurrence.
+        catalog::withdraw_game_material_at(tx, game, ply)?;
+    }
+    Ok(())
+}
+
 /// The published exercise is the answer authority on every game tactic surface.
 pub(crate) struct QualifiedGameTactic<'a> {
     pub game: &'a str,
@@ -21,7 +42,7 @@ pub(crate) struct QualifiedGameTactic<'a> {
 pub(crate) fn publish_qualified_game_tactic(
     tx: &rusqlite::Transaction<'_>,
     tactic: QualifiedGameTactic<'_>,
-) -> Result<()> {
+) -> Result<bool> {
     let QualifiedGameTactic {
         game,
         ply,
@@ -42,6 +63,12 @@ pub(crate) fn publish_qualified_game_tactic(
         .map(|branch| branch.moves[0].clone())
         .collect();
     ensure!(!answers.is_empty(), "A game tactic requires accepted moves");
+    if !crate::game_puzzles::missed(exercise, played) {
+        exclude_material(tx, game, ply)?;
+        return Ok(false);
+    }
+    // Games already selected the first missed mate before constructing this
+    // qualified input. Only the original-move test is shared with material.
     let card = existing_study_card
         .map(str::to_owned)
         .unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
@@ -50,25 +77,18 @@ pub(crate) fn publish_qualified_game_tactic(
     }
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, label, Some(theme), played, exercise, mate)?;
-    let found = answers.iter().any(|answer| answer == played);
     if mate {
-        if found {
-            missed_tactics::withdraw(tx, game, ply, i64::MAX)?;
-        } else {
-            missed_tactics::publish(tx, missed_tactics::Finding {
-                game, ply, played, motif: label, continuation: demonstration,
-            }, Verdict::Mate)?;
-        }
-        if !found {
-            missed_tactics::attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
-        }
-    } else if let Verdict::Material { revision, .. } = verdict && !found {
+        missed_tactics::publish(tx, missed_tactics::Finding {
+            game, ply, played, motif: label, continuation: demonstration,
+        }, Verdict::Mate)?;
+        missed_tactics::attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
+    } else if let Verdict::Material { revision, .. } = verdict {
         missed_tactics::link_material_exercise(
             tx, game, ply, revision, &answers, exercise,
             material_gain.map(|gain| (demonstration, gain)),
         )?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn publish_saved_material(
@@ -79,7 +99,12 @@ pub(crate) fn publish_saved_material(
     motif: &str,
     theme: Option<chess::PuzzleTheme>,
     exercise: &crate::full_line::PublishedExercise,
-) -> Result<()> {
+) -> Result<bool> {
+    if !crate::game_puzzles::missed(exercise, played) {
+        exclude_material(tx, game, ply)?;
+        missed_tactics::project_retained_material(tx, game, ply, played, motif, exercise)?;
+        return Ok(false);
+    }
     let answers: Vec<_> = exercise
         .branches()
         .iter()
@@ -92,7 +117,8 @@ pub(crate) fn publish_saved_material(
     crate::game_puzzles::link_exercise(tx, game, ply, day, motif, theme, played, exercise, false)?;
     missed_tactics::project_retained_material(
         tx, game, ply, played, motif, exercise,
-    )
+    )?;
+    Ok(true)
 }
 
 /// Retiring a shared material lesson changes both practice surfaces and review.

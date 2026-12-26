@@ -34,7 +34,6 @@ function finishStartDelivery(kind, intent, departedFailure) {
   publishStartDelivery(kind, -1, departedFailure);
 }
 
-const filters = [["all", "All"], ["found", "Found"], ["missed", "Missed"]];
 const pieces = {
   pawn: "Pawn", knight: "Knight", bishop: "Bishop", rook: "Rook", queen: "Queen", king: "King",
 };
@@ -55,7 +54,7 @@ function decodePage(value, dataset) {
       !(value.next === null || typeof value.next === "string") || value.rows.some(row =>
         typeof row.puzzle !== "string" || typeof row.revision !== "string" ||
         typeof row.game !== "string" || !Number.isSafeInteger(row.ply) || row.ply < 0 ||
-        typeof row.found !== "boolean" || typeof row.motif !== "string" ||
+        typeof row.motif !== "string" ||
         !Object.hasOwn(pieces, row.first_piece) || typeof row.played_day !== "string")) {
     throw new Error("Could not read the game puzzle list.");
   }
@@ -193,7 +192,6 @@ function themeOf(entry) {
 }
 
 function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt, onJumpSettled }) {
-  const [filter, setFilter] = useState("all");
   const [theme, setTheme] = useState("");
   const [piece, setPiece] = useState("");
   const [from, setFrom] = useState("");
@@ -229,7 +227,6 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const [nextEntry, setNextEntry] = useState(false);
   const invalidRange = from && through && from > through;
   const params = new URLSearchParams({ dataset });
-  if (filter !== "all") params.set("filter", filter);
   if (theme) params.set("motif", theme);
   if (piece) params.set("piece", piece);
   if (from) params.set("from", from);
@@ -299,7 +296,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       } catch (error) {
         if (signal.aborted) return;
         if (error.code === "stale_dataset") onDatasetChanged();
-        else setSnapshot(prior => prior?.identity === viewIdentity && prior?.page
+        else if (error.code === "stale_puzzle_cursor" && pages.length > 1) {
+          // The old page has no reliable successor. Refresh without starting a different puzzle.
+          setSnapshot(null);
+          resetPage();
+        } else setSnapshot(prior => prior?.identity === viewIdentity && prior?.page
           ? { ...prior, error: error.message } : { identity: viewIdentity, error: error.message });
       }
     }, pages.length === 1 ? 5000 : undefined);
@@ -549,7 +550,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       </>}
       continuation={<>
         <GameStudyFeedback result={view.result} />
-        <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
+        <p>{entry.motif}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {(following || nextPage) && <button disabled={startSlots >= 2 || startState?.pending} onClick={() => {
           if (following) void start(following);
@@ -564,14 +565,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   return <section aria-label="Game puzzle collection">
     <h2>Practice from your games</h2>
-    <p>Found and missed refer to your original move. Solve a puzzle to advance its Study schedule. Miss or reveal it to queue a review.</p>
-    <div className="controls" role="group" aria-label="Filter game puzzles">
-      <strong>In game</strong>
-      {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => {
-        if (filter === value) return;
-        setFilter(value);
-        resetPage();
-      }} className={filter === value ? "primary" : ""}>{label}</button>)}
+    <p>Practise tactics you missed in your games. Only the first missed mate from each game is included.</p>
+    <div className="controls game-puzzle-filters" role="group" aria-label="Game puzzle metadata">
       <button onClick={() => {
         if (!blind && (theme || piece)) {
           setTheme("");
@@ -580,8 +575,6 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         }
         setBlind(!blind);
       }}>{blind ? "Show themes and pieces" : "Hide themes and pieces"}</button>
-    </div>
-    <div className="controls game-puzzle-filters" role="group" aria-label="Game puzzle metadata">
       {!blind && <>
         <label>Theme <select value={theme} onChange={event => { setTheme(event.target.value); resetPage(); }}>
           <option value="">All themes</option>
@@ -598,8 +591,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       <label>Through <input type="date" value={through} onChange={event => {
         setThrough(event.target.value); resetPage();
       }} /></label>
-      {(filter !== "all" || theme || piece || from || through) && <button onClick={() => {
-        setFilter("all");
+      {(theme || piece || from || through) && <button onClick={() => {
         setTheme("");
         setPiece("");
         setFrom("");
@@ -630,7 +622,6 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         {rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
           <button className="puzzle-row" disabled={startSlots >= 2 || startState?.pending} onClick={() => start(entry)}>
             <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
-            <span className={entry.found ? "found" : "missed"}>{entry.found ? "Found" : "Missed"}</span>
             <span>Move {Math.floor(entry.ply / 2) + 1}</span>
             <span>{entry.played_day || "Undated game"}</span>
             <strong>Practice →</strong>

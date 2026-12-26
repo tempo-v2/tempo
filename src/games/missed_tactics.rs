@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 
 const PAGE_SIZE: usize = 25;
 
+/// Test a verified miss against prior misses, independent of arrival order.
+pub(crate) fn eligible_mate(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM game_mate_findings
+         WHERE game_id=?1 AND ply<?2 AND outcome!='played')",
+        params![game, ply], |row| row.get(0),
+    )?)
+}
+
 pub(crate) struct Finding<'a> {
     pub game: &'a str,
     pub ply: usize,
@@ -146,13 +155,25 @@ struct Exercise {
     revision: String,
 }
 
+/// A withdrawn training occurrence leaves its analysis and gain intact.
+pub(crate) fn detach_exercise(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    tx.execute(
+        "UPDATE game_review_exercise SET puzzle=NULL,version=NULL
+         WHERE game=?1 AND ply=?2 AND puzzle IS NOT NULL",
+        params![game, ply],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn attach_exercise(
     tx: &Transaction<'_>, game: &str, ply: usize, key: &str, version: &str, gain: Option<i16>,
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO game_review_exercise VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(game,ply) DO UPDATE SET puzzle=excluded.puzzle,version=excluded.version,
-             material_gain=excluded.material_gain",
+             material_gain=excluded.material_gain
+         WHERE (game_review_exercise.puzzle,game_review_exercise.version,game_review_exercise.material_gain)
+             IS NOT (excluded.puzzle,excluded.version,excluded.material_gain)",
         params![game, ply, key, version, gain],
     )?;
     Ok(())
