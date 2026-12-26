@@ -31,8 +31,19 @@ test("mounted downloads remain independent of import recovery", async t => {
     return "blob:download";
   });
   const requests = [];
+  const delayed = Promise.withResolvers();
+  let exportSignal;
+  let holdExport = false;
   t.mock.method(globalThis, "fetch", async (path, init) => {
     requests.push(path);
+    if (holdExport && !init.body) {
+      exportSignal = init.signal;
+      return delayed.promise;
+    }
+    if (path === "/api/openings/mistake-notes") {
+      assert.equal(init.body, pending);
+      return Response.json({ request: JSON.parse(pending).request, saved: 1 });
+    }
     if (init.body) assert.deepEqual(JSON.parse(init.body), { ...scope, notes: [{ fen }] });
     return Response.json(snapshot);
   });
@@ -63,6 +74,22 @@ test("mounted downloads remain independent of import recovery", async t => {
     assert.equal(downloads.length, 2);
     for (const blob of downloads.splice(0)) assert.deepEqual(readMistakes(await blob.text()), [note]);
     assert.equal(Boolean(button("Retry note import")), stored === pending);
+    if (stored === pending) {
+      let journal = pending;
+      globalThis.sessionStorage.getItem = () => journal;
+      globalThis.sessionStorage.setItem = (_, value) => { journal = value; };
+      globalThis.sessionStorage.removeItem = () => { journal = null; };
+      holdExport = true;
+      await act(() => exportButton.click());
+      const retry = button("Retry note import");
+      assert.equal(retry.closest("fieldset")?.hasAttribute("disabled") ?? false, false);
+      await act(() => retry.click());
+      assert.equal(journal, null, "the import settles without waiting for the download");
+      assert.ok(exportSignal.aborted);
+      await act(() => delayed.resolve(Response.json(snapshot)));
+      assert.equal(downloads.length, 0, "the obsolete export never downloads");
+      assert.match(document.body.textContent, /Imported 1 notes/);
+    }
     await act(() => root.render(null));
   }
 });

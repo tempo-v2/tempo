@@ -113,7 +113,7 @@ function Transfer({ journal, scope, active }) {
   }
 
   async function save() {
-    if (busy || saving || pending === undefined) return;
+    if (saving || pending === undefined) return;
     const command = pending ?? {
       ...scope,
       request: crypto.randomUUID().replaceAll("-", ""),
@@ -136,6 +136,8 @@ function Transfer({ journal, scope, active }) {
       setStatus("Could not keep this import for retry.");
       return;
     }
+    request.current?.abort();
+    setReplacement(null);
     setPending(command);
     setSaving(true);
     try {
@@ -143,6 +145,8 @@ function Transfer({ journal, scope, active }) {
       if (receipt?.request !== command.request || receipt.saved !== command.notes.length) {
         throw new Error("Import confirmation missing.");
       }
+      request.current?.abort();
+      setReplacement(null);
       if (storage.getItem(journal) === payload) storage.removeItem(journal);
       setPending(null);
       setPreview([]);
@@ -164,9 +168,9 @@ function Transfer({ journal, scope, active }) {
   const conflicts = preview.filter(row => live(row.previous));
   return <details onToggle={event => { if (!event.currentTarget.open) request.current?.abort(); }}>
     <summary>Repertoire PGN and mistake notes</summary>
+    {pending === undefined && <p>Import recovery is unavailable. Check browser storage.</p>}
+    {pending && <button type="button" disabled={saving} onClick={save}>Retry note import</button>}
     <fieldset disabled={busy}>
-      {pending === undefined && <p>Import recovery is unavailable. Check browser storage.</p>}
-      {pending && <button type="button" disabled={saving} onClick={save}>Retry note import</button>}
       <button type="button" onClick={() => prepare()}>Export repertoire PGN</button>
       <label>Download annotated PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
         const file = event.target.files?.[0];

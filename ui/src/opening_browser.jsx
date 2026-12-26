@@ -638,8 +638,8 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
-        {dataset && selected && current && !current.error &&
-          <RepertoireNotes dataset={dataset} selected={selected} active={!overlayOpen} />}
+        {dataset && selected &&
+          <RepertoireNotes dataset={dataset} selected={selected} active={!overlayOpen && !comparingEdit} />}
         {next.length > 0 && selected?.color?.[0] === game.turn() && <details open={notesOpen}
           onToggle={event => setNotesOpen(event.currentTarget.open)}>
           <summary>Mistake notes</summary>

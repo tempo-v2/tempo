@@ -103,6 +103,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
     { label: "idle board cannot resume another dataset", dataset: "B", moves: [], san: [], selected: false },
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
+    { label: "independent transfer survives a stalled and failed book read", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: ["f1c4"] },
     { label: "mistake notes mount for an exact selected reply", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: ["f1c4"] },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
@@ -164,6 +166,13 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
         analysis: repliesWithheld ? { moves: ["e2e4", "e7e5", "f1c4"], ply: 3, sourceLine: { id: "cached-saved-line" } } : null,
         selected: enterAtMatch || namedChoices ? null : savedBook })]]);
+      const transfer = label.startsWith("independent transfer");
+      const scope = { dataset, repertoire: savedBook.id, color: savedBook.color };
+      const pending = { ...scope, request: "a".repeat(32), notes: [{
+        fen: new Chess().fen(), movement: "d2d4", expected: 0, note: { text: "Wait", shapes: [] },
+      }] };
+      if (transfer) values.set("tempo.mistake-import:" + JSON.stringify(scope), JSON.stringify(pending));
+      const heldBook = Promise.withResolvers();
       const reads = [];
       const appearanceReads = [];
       const journal = new Map();
@@ -214,6 +223,13 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
+        if (transfer && path === "/api/openings/mistake-notes?" + new URLSearchParams(scope)) {
+          return Response.json({ lines: [{ moves: ["e2e4"] }], notes: [] });
+        }
+        if (transfer && path === "/api/openings/mistake-notes") {
+          assert.deepEqual(JSON.parse(request.body), pending);
+          return Response.json({ request: pending.request, saved: 1 });
+        }
         if (path.startsWith("/api/openings/mistake?")) {
           noteReads.push(request.signal);
           if (holdNote) return new Promise(resolve => request.signal.addEventListener("abort", resolve));
@@ -231,6 +247,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         if (path === "/api/openings/browse") {
           const input = JSON.parse(request.body);
           bookReads.push(input);
+          if (transfer) return heldBook.promise;
           if (bookFailure === "transport") {
             return Response.json({ error: "Book lookup unavailable." }, { status: 502 });
           }
@@ -333,6 +350,19 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
+        if (transfer) {
+          assert.ok(button("Retry note import"), "recovery remains available while Browse waits");
+          await act(async () => click("Export repertoire PGN"));
+          assert.equal(requests.at(-1), "/api/openings/mistake-notes?" + new URLSearchParams(scope));
+          await act(async () => heldBook.resolve(Response.json({ error: "Book unavailable" }, { status: 502 })));
+          assert.ok(button("Retry book lookup"));
+          assert.ok(button("Export repertoire PGN"));
+          await act(async () => click("Retry note import"));
+          assert.equal(requests.at(-1), "/api/openings/mistake-notes");
+          assert.equal(values.has("tempo.mistake-import:" + JSON.stringify(scope)), false);
+          assert.equal(bookReads.length, 1);
+          return;
+        }
         if (label.startsWith("mistake notes")) {
           const summaries = [...document.querySelectorAll("summary")];
           assert.ok(summaries.some(node => node.textContent === "Mistake notes"));
