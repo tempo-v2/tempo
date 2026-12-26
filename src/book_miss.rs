@@ -1115,6 +1115,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn linked_reentry_queues_the_witnessed_base_correction_once() -> Result<()> {
+        check_linked_correction(false)?;
+        check_linked_correction(true)
+    }
+
+    fn check_linked_correction(twice: bool) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("reentry.sqlite3");
         let mut db = db::Database::init(&path)?;
@@ -1135,18 +1140,29 @@ mod tests {
             route: crate::chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3")?.main,
             start_at: 2, replaces: true,
         })?;
+        let (shared, played) = if twice {
+            let final_line = "1. Nf3 Nf6 2. d4 e6 3. h3 d5 4. g3 Be7 5. Bg2 O-O 6. O-O";
+            save(final_line, Some(&base))?;
+            crate::opening_variants::insert_line(&db, "reti", &crate::opening_variants::Line {
+                route: crate::chess::parse_gap_pgn("1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. h3 Be7 5. Bg2")?.main,
+                start_at: 6, replaces: true,
+            })?;
+            (final_line, "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. h3 Be7 5. Bg2 O-O 6. h4")
+        } else {
+            (shared, "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3")
+        };
         while !crate::queue_store::seed_batch(&mut db)? {}
-        let played = "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3";
         archive_pgn(&db, now, played)?;
         recover_forward(&path)?;
         archive_pgn(&db, now, played)?;
         recover_forward(&path)?;
         assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 1);
+        let expected = crate::chess::parse_gap_pgn(shared)?.main;
         let prefix: String = db.query_row(
             "SELECT p.game_prefix FROM opening_priority p JOIN active_opening_routes o ON o.id=p.game_line
-             JOIN cards c ON c.id=p.target WHERE c.answers=json_array('f1g2')", [], |r| r.get(0))?;
+             JOIN cards c ON c.id=p.target WHERE c.answers=json_array(?1)", [expected.moves.last().unwrap()], |r| r.get(0))?;
         let saved: crate::opening_catalog::MissRoute = serde_json::from_str(&prefix)?;
-        assert_eq!(saved.moves, crate::chess::parse_gap_pgn(shared)?.main.moves);
+        assert_eq!(saved.moves, expected.moves);
         crate::daily_store::prepare_test_day(&mut db, now)?;
         let view = next_opening(&mut db, now)?;
         assert_eq!(view["opening"]["guide"], "g1f3");
