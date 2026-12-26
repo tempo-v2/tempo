@@ -3377,6 +3377,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mature_held_capture_recovers_on_expiry_and_upgrade() -> Result<()> {
+        for retained in [false, true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("mature-held.sqlite3");
+            let mut db = if retained {
+                drop(Database::predecessor(&path, 111)?);
+                Database::open(&path)?
+            } else {
+                Database::init(&path)?
+            };
+            let now = Utc::now().timestamp();
+            let day = day_at(now)?;
+            tactic(&db, "recall", Some(now + 86_400 * 30))?;
+            db.execute("UPDATE cards SET tactic_captured=1 WHERE id='recall'", [])?;
+            while !queue_store::seed_batch(&mut db)? {}
+            crate::capture_recall::restart(&db, "recall", 0)?;
+            queue_store::hold_card(&db, "recall", "tactic", Some(&day))?;
+            // A predecessor hold may have cancelled a one-shot reservation.
+            db.execute("DELETE FROM queue_pending WHERE card_id='recall'", [])?;
+            assert!(crate::capture_recall::waiting(&db, "recall")?);
+            for other in ["one", "two", "three"] {
+                crate::opening_retry::completed(&db, other)?;
+            }
+            assert!(!crate::capture_recall::waiting(&db, "recall")?);
+            let prior = db::learning_snapshot(&db, "recall")?;
+            drop(db);
+            if retained {
+                Database::migrate_games(&path)?;
+            }
+            let mut db = Database::init(&path)?;
+            prepare_test_day(&mut db, now)?;
+            assert!(db.query_row(
+                "SELECT reserved=0 AND tactic_hold_until=?1 AND due_at>?2
+                 FROM prepared_queue WHERE card_id='recall'", (&day,now), |r| r.get::<_,bool>(0))?);
+            let dataset = db::dataset(&db)?;
+            let writer = Writer::start(db, None)?;
+            let guard = WorkerSqlGuard::default();
+            assert!(guarded_worker_turn(&path, &writer, now, Lane::Day, &mut None, &guard).await?);
+            assert_worker_guard(&guard);
+            let read = Database::read(&path)?;
+            assert_eq!(db::learning_snapshot(&read, "recall")?, prior);
+            assert!(read.query_row(
+                "SELECT EXISTS(SELECT 1 FROM capture_recall_candidates WHERE card_id='recall'
+                 AND started_at_completion=0)", [], |r| r.get::<_,bool>(0))?,
+                "expiry lost a mature outstanding confirmation (retained={retained})");
+            let issued = writer.submit_before(false, Instant::now() + Duration::from_secs(2), None, move |db| {
+                let review = review::next_requested(db, (
+                    Next { after: None, dataset: Some(dataset) }, Some(queue_store::TacticSource::Captured),
+                ))?.context("future review must still receive its owed confirmation")?;
+                crate::study_store::test_attempt_card(db, review.attempt)
+            })?.wait().await?;
+            assert_eq!(issued, "recall");
+            assert_eq!(db::learning_snapshot(&read, "recall")?, prior);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn day_worker_expires_only_one_due_tactic_hold_batch() -> Result<()> {
         for recreate_unhold in [false, true] {
             exercise_hold_expiry(recreate_unhold).await?;
@@ -3930,13 +3988,6 @@ mod tests {
                 | AuthAction::Update { table_name: "prepared_queue", column_name: "tactic_hold_until" }
                 | AuthAction::Update { table_name: "daily_clock", column_name: "personal_tactics" }) {
                 return true;
-            }
-            if event.accessor == Some("capture_recall_waiting") {
-                return matches!(event.action,
-                    AuthAction::Select
-                    | AuthAction::Function { function_name: "count" }
-                    | AuthAction::Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }
-                    | AuthAction::Read { table_name: "study_recent_completion", column_name: "card" | "completed" });
             }
             if event.accessor == Some("queue_pending_reserve") {
                 return matches!(event.action,
