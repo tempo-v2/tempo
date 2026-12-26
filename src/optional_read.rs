@@ -664,24 +664,6 @@ impl Drop for CancelRead {
     }
 }
 
-#[cfg(test)]
-async fn run<T: Send + 'static>(
-    slot: &'static Semaphore,
-    timeout: Duration,
-    work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let permit = slot.try_acquire().map_err(|_| Unavailable)?;
-    run_before(
-        &tokio::runtime::Handle::current(),
-        Instant::now() + timeout,
-        move |deadline, cancelled| {
-            let _permit = permit;
-            work(deadline, cancelled)
-        },
-    )
-    .await
-}
-
 async fn run_before<T: Send + 'static>(
     runtime: &tokio::runtime::Handle,
     deadline: Instant,
@@ -846,30 +828,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_work_keeps_slot_until_worker_exits() {
-        static TEST_SLOT: Semaphore = Semaphore::const_new(1);
+    async fn timed_out_work_keeps_slot_until_worker_exits() -> Result<()> {
+        check_cancelled_delivery(false).await
+    }
+
+    #[tokio::test]
+    async fn dropped_caller_does_not_release_a_running_read() -> Result<()> {
+        check_cancelled_delivery(true).await
+    }
+
+    async fn check_cancelled_delivery(drop_caller: bool) -> Result<()> {
+        use crate::db::interactive::{queries, study};
+        use futures_util::FutureExt;
+
+        let _admission = study::CURRENT_STUDY_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("delivery.sqlite3");
+        let dataset = crate::db::dataset(&Database::init(&path)?)?;
+        let reader = Reader::OpeningLabel;
         let (started, running) = oneshot::channel();
         let (release, held) = oneshot::channel();
-        let task = tokio::spawn(run(&TEST_SLOT, DEADLINE, move |_, _| {
-            started.send(()).unwrap();
-            held.blocking_recv().unwrap();
-            Ok(())
-        }));
-        running.await.unwrap();
-        assert!(task.await.unwrap().unwrap_err().is::<Unavailable>());
-        assert!(
-            run(&TEST_SLOT, DEADLINE, |_, _| Ok(()))
-                .await
-                .unwrap_err()
-                .is::<Unavailable>()
+        let (observed, cancelled_by_caller) = oneshot::channel();
+        // Block the physical projection after the real reader opens and queries SQLite.
+        let call = tokio::spawn(project_before(
+            reader,
+            path.clone(),
+            reader.deadline(),
+            VM_BUDGET,
+            |db, _| crate::db::dataset(db),
+            move |value, _, cancelled| {
+                let _ = started.send(value);
+                held.blocking_recv()?;
+                let _ = observed.send(cancelled.load(Ordering::Relaxed));
+                Ok(())
+            },
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), running).await??,
+            dataset
         );
+        if drop_caller {
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), call)
+                    .await??
+                    .unwrap_err()
+                    .is::<Unavailable>()
+            );
+        }
+
+        assert!(reader.slot().try_acquire().is_err());
+        assert!(OPTIONAL_READS.running.try_acquire_many(2).is_err());
+        let label = study::opening_label(path.clone());
+        let request = || {
+            label.execute(crate::opening_line::RunQuery {
+                dataset: dataset.clone(),
+                run: 1,
+            })
+        };
+        let refused = request()
+            .now_or_never()
+            .expect("optional reads cannot queue");
+        assert!(refused.unwrap_err().is::<Unavailable>());
+        assert_eq!(
+            queries::application_context(path).read().await?.dataset,
+            dataset
+        );
+
         release.send(()).unwrap();
-        let available = tokio::time::timeout(Duration::from_secs(1), TEST_SLOT.acquire())
-            .await
-            .unwrap()
-            .unwrap();
-        drop(available);
-        run(&TEST_SLOT, DEADLINE, |_, _| Ok(())).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), cancelled_by_caller).await??);
+        drop(tokio::time::timeout(Duration::from_secs(1), reader.slot().acquire()).await??);
+        assert_eq!(request().await?, b"null");
+        Ok(())
     }
 
     #[test]
@@ -883,33 +915,5 @@ mod tests {
         assert!(body.write_all(b"extra").is_err());
         assert_eq!(body.bytes.len(), MAX_JSON);
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn dropped_caller_does_not_release_a_running_read() {
-        let slot = Reader::GamesArchive.slot();
-        let (started, running) = oneshot::channel();
-        let (release, held) = oneshot::channel();
-        let call = tokio::spawn(run(slot, DEADLINE, move |_, cancelled| {
-            started.send(()).unwrap();
-            held.blocking_recv().unwrap();
-            assert!(cancelled.load(Ordering::Relaxed));
-            Ok(())
-        }));
-        running.await.unwrap();
-        call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
-        assert!(slot.try_acquire().is_err());
-        // The integration test exercises real Study admission. Use a test
-        // lane here so the parallel runner cannot contend with that route.
-        static OTHER_TEST_LANE: Semaphore = Semaphore::const_new(1);
-        run(&OTHER_TEST_LANE, DEADLINE, |_, _| Ok(()))
-            .await
-            .unwrap();
-        release.send(()).unwrap();
-        let _available = tokio::time::timeout(Duration::from_secs(1), slot.acquire())
-            .await
-            .unwrap()
-            .unwrap();
     }
 }
