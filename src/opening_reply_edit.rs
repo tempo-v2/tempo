@@ -40,7 +40,8 @@ pub struct ReplyEditPlan {
     pub destination: Option<ReplacementReply>,
     pub impact: Vec<RemovedContinuation>,
     pub(crate) affected_positions: BTreeSet<String>,
-    pub live_lines: Vec<String>,
+    // Retained membership and expected standard-start edges including the terminal position.
+    pub live_lines: Vec<(String, usize)>,
     pub(crate) rewritten: Vec<(String, catalog::OpeningPlan)>,
     pub live_cards: Vec<String>,
     pub retired_cards: Vec<String>,
@@ -498,6 +499,7 @@ fn prepare_publication(
     let mut impact = Vec::new();
     let mut affected_positions = BTreeSet::new();
     let mut live_lines = Vec::new();
+    let standard_start = chess::fen(&chess::position("")?);
     let mut rewritten = BTreeMap::new();
     let mut removed_support = BTreeSet::new();
     let mut surviving_routes = Vec::new();
@@ -570,7 +572,8 @@ fn prepare_publication(
                 rewritten.entry(id).or_insert(plan);
             }
         } else {
-            live_lines.push(line.id);
+            let edge_count = if line.route.fen == standard_start { line.route.moves.len() + 1 } else { 0 };
+            live_lines.push((line.id, edge_count));
         }
         for (card, ply) in replies {
             surviving_support
@@ -588,7 +591,7 @@ fn prepare_publication(
         ensure!(!surviving_support.contains_key(old_card), Rejected::Stale);
     } else {
         // Keep the label of a prefix which is already a saved route.
-        for id in &live_lines {
+        for (id, _) in &live_lines {
             rewritten.remove(id);
         }
     }
@@ -880,7 +883,7 @@ mod tests {
         assert_eq!(db.total_changes(), before);
         assert_eq!(edit.old_reply.as_ref().unwrap().0, old_card);
         assert_eq!(edit.destination.as_ref().unwrap().name, "First route");
-        assert_eq!(edit.live_lines, [independent_id]);
+        assert_eq!(edit.live_lines, [(independent_id, 10)]);
         assert_eq!(edit.retired_cards.len(), 2);
         assert!(edit.retired_cards.contains(&old_card));
         assert!(edit.retired_cards.contains(&discarded_suffix));

@@ -21,12 +21,13 @@ reply facts. The book query accepts the active dataset, up to 1,024 canonical
 moves, and a repertoire address or a repertoire page cursor. It checks one
 indexed page of up to 50 repertoire choices. Matching rows use an indexed
 prefix range. For a selected repertoire, the position projection checks the
-current head's immutable edge references by legal move, including terminal
-positions. For each legal move, seek to the next supporting line, then
-seek current membership from that key. Advance the smaller key to the
-larger until they agree or either range ends. Both seeks share the read
-budget. Neither historical references nor current unrelated lines need
-a linear scan. Exact prefix membership remains separate for Spar. Starting at
+current publication's indexed moves, including terminal positions. Both
+the position and move indexes begin with repertoire, color and generation.
+Seek directly within the current generation and check line membership to
+exclude any partial gap preparation. An archive removes that line's edges.
+A replacement stages retained and rewritten edges in groups of four before
+the head switch. Reclaim up to 126 old references per cleanup transaction.
+Exact prefix membership remains separate for Spar. Starting at
 the first exact disagreement, test the entered edges up to the first
 unsaved move, then check the last edge independently for deletion.
 Suppress protected positions before sending arrows, alternatives or edit
@@ -52,6 +53,7 @@ probabilities after the anchor in sequence. A missing cache entry contributes
 zero and ties keep stable route order. Neither Games data nor model execution
 is required. The browser keeps one read outstanding for at most 30 seconds
 across pages and rotates the last 128 selected routes per mode and scope.
+Hiding the page cancels outstanding selection reads and preserves any already journaled start.
 Only the resolved line enters existing exact Recall or focused Study.
 Selection and rotation supply no practice evidence. Focus retains its
 original request, day and revision across uncertain delivery.

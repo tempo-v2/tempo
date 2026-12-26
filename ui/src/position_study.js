@@ -11,8 +11,10 @@ export async function selectStudyRoute(selection, mode, previous, signal) {
     let best = null;
     let after;
     do {
+      if (document.hidden) throw new DOMException("Position selection hidden", "AbortError");
       const page = await disposableAttempt("drill/position",
         { dataset, repertoire, color, revision, moves, mode, exclude, after }, deadline, 5000);
+      deadline.throwIfAborted();
       if (page?.kind === "withheld") throw new Error("Finish the active opening exercise before choosing a line.");
       if (page?.kind !== "page") throw new Error("Reopen the repertoire to refresh its saved moves.");
       const candidate = page.best;

@@ -30,6 +30,11 @@ test("mounted Opening study settles the original start before starting a differe
     ...["Italian", "Renamed", undefined].flatMap(name => ["review", "learn"].map(position => ({
       label: "position " + position + " resolves across pages with title " + String(name), position, name,
     }))),
+    ...["review", "learn"].flatMap(position => [1, 2].map(hideRank => ({
+      label: "hiding cancels position " + position + " at page " + hideRank, position, hideRank,
+    }))),
+    { label: "hidden position study retains its already delivered Focus command",
+      position: "learn", lostPosition: true, hideCommitted: true, accepted: true },
     { label: "lost position start recovers without resolving another line", position:"learn", lostPosition:true },
     { label: "protected position never starts a session", position:"review", protectedPosition:true },
     { label: "empty position never starts a focus", position:"learn", emptyPosition:true },
@@ -126,6 +131,7 @@ test("mounted Opening study settles the original start before starting a differe
       const additionDeliveries = [];
       const drills = [];
       const ranked = [];
+      let rankingSignal;
       const playbackReads = [];
       let playbackDelay = 100;
       let playbackUnavailable = false;
@@ -199,6 +205,10 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/drill/position": {
             const input = JSON.parse(options.body);
             ranked.push(input);
+            if (ranked.length === scenario.hideRank) {
+              rankingSignal = options.signal;
+              await recovery.promise; // Deliberately deliver despite cancellation.
+            }
             if (scenario.protectedPosition) return Response.json({kind:"withheld"});
             if (scenario.emptyPosition) return Response.json({kind:"page",best:null,after:null});
             return Response.json({kind:"page", best: input.after
@@ -245,6 +255,7 @@ test("mounted Opening study settles the original start before starting a differe
               oldDeliveries += 1;
               if (oldDeliveries === 1) {
                 if (scenario.accepted) accept(intent);
+                if (scenario.hideCommitted) await recovery.promise;
                 throw new TypeError("Start reply lost");
               }
               if (scenario.uncertain && oldDeliveries === 2) return Response.json({ active: true, request: "unrelated" });
@@ -428,7 +439,35 @@ test("mounted Opening study settles the original start before starting a differe
           await click(scenario.position === "review" ? "Review" : "Learn new moves");
           const expected = { dataset:"original",repertoire:"italian",color:"white",mode:scenario.position,
             revision:34,moves:["e2e4"],exclude:[] };
-          if (scenario.protectedPosition || scenario.emptyPosition) {
+          if (scenario.hideRank || scenario.hideCommitted) {
+            const pending = session.get(journalKey);
+            const pages = [expected, {...expected, after: "page2"}].slice(0, scenario.hideRank ?? 2);
+            assert.deepEqual(ranked, pages);
+            assert.equal(Boolean(pending), Boolean(scenario.hideCommitted));
+            Object.defineProperty(document, "hidden", {value:true, configurable:true});
+            const visibility = () => act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+            await visibility();
+            await act(async () => recovery.resolve());
+            assert.deepEqual(ranked, pages, "a hidden page never requests another page");
+            assert.deepEqual(drills, [], "a hidden ranking never starts Recall");
+            assert.deepEqual(trace.filter(item => item.action), pending ? [JSON.parse(pending)] : [],
+              "no new Focus starts after hiding");
+            assert.equal(session.get(journalKey), pending, "an uncertain command stays recoverable");
+            if (scenario.hideRank) assert.equal(rankingSignal.aborted, true);
+            delete document.hidden;
+            await visibility();
+            assert.ok(button("Learn new moves") && button("Review"), "showing restores the chooser");
+            assert.deepEqual(ranked, pages);
+            if (pending) {
+              await click("Learn new moves");
+              await until(() => button("End focused study"), "resume accepted intent");
+              assert.deepEqual(trace.filter(item => item.action), [JSON.parse(pending), JSON.parse(pending)]);
+              assert.deepEqual(ranked, pages, "replay never ranks a new line");
+              assert.deepEqual(scopeEffects, [{line:"first", dataset, day}]);
+            } else {
+              assert.deepEqual(scopeEffects, []);
+            }
+          } else if (scenario.protectedPosition || scenario.emptyPosition) {
             assert.deepEqual(ranked,[expected]);
             assert.match(document.querySelector("[role=alert]").textContent,
               scenario.protectedPosition ? /Finish the active/ : /No new moves/);

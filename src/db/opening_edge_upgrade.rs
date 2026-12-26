@@ -1,7 +1,7 @@
 use crate::{
     chess,
     db::{self, Database},
-    opening_edges::{INSTALL, prepare, write},
+    opening_edges::{INSTALL, prepare, write_generation},
 };
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -18,7 +18,7 @@ pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
     tx.execute_batch(INSTALL)?;
     let deadline = Instant::now() + Duration::from_secs(900);
     {
-        let mut scan=tx.prepare("SELECT repertoire,color,line,drill_path FROM opening_catalog_line WHERE drill_root=?1 AND drill_path IS NOT NULL")?;
+        let mut scan=tx.prepare("SELECT repertoire,color,line,drill_path,generation FROM opening_catalog_line WHERE drill_root=?1 AND drill_path IS NOT NULL")?;
         let fen = chess::fen(&chess::position("")?);
         let mut rows = scan.query([&fen])?;
         while let Some(row) = rows.next()? {
@@ -34,10 +34,11 @@ pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
                 },
                 &|| Instant::now() >= deadline,
             )?;
-            write(
+            write_generation(
                 &tx,
                 row.get_ref(0)?.as_str()?,
                 row.get_ref(1)?.as_str()?,
+                row.get(4)?,
                 row.get_ref(2)?.as_str()?,
                 &edges,
                 0,
@@ -83,7 +84,7 @@ mod tests {
             support(&conn, &line, "white", &start, Some("e2e4"), 1)?,
             vec![(line.clone(), 0)]
         );
-        assert_eq!(count(&conn, &line)?, 2);
+        assert_eq!(count(&conn, &line, "white", &line)?, 2);
         Ok(())
     }
 }

@@ -610,14 +610,14 @@ mod tests {
         assert_eq!(lookup(&path_a, &[], true)?["books"][0]["next"], json!(["f8g7"]));
         // Unpublished support must not consume the visible query's SQL budget.
         writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<125000)
-          INSERT INTO opening_line_edge SELECT repertoire,color,position,movement,'!'||i,ply
+          INSERT INTO opening_line_edge SELECT repertoire,color,position,movement,'!'||printf('%07d',i)||'a',ply,generation+1
           FROM opening_line_edge,n WHERE line=?1 AND ply=5", [&book])?;
         // Grow the other side too, with active unrelated canonical routes.
         writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
           INSERT INTO openings(id,repertoire_id,name,color,route,start_at,archived)
-          SELECT '#'||i,?1,'Other','white','{}',0,1 FROM n", [&book])?;
+          SELECT '!'||printf('%07d',i)||'b',?1,'Other','white','{}',0,1 FROM n", [&book])?;
         writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
-          INSERT INTO opening_catalog_line SELECT repertoire,color,generation,'#'||i,drill_root,json_array('e2e4')
+          INSERT INTO opening_catalog_line SELECT repertoire,color,generation,'!'||printf('%07d',i)||'b',drill_root,json_array('e2e4')
           FROM opening_catalog_line,n WHERE line=?1", [&book])?;
         assert_eq!(lookup(&path_a, &[], true)?["books"][0]["next"], json!(["f8g7"]));
         let sibling = save(&[&path_b[..], &["d7d5"]].concat(), Some(&book))?;

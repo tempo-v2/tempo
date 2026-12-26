@@ -1,10 +1,13 @@
--- Like opening_reply_line, these are immutable references. Partial staging,
--- archival and reactivation never constitute publication. Only references
--- joined to the requested head generation are visible.
+-- Generation is part of both lookup keys. A prepared gap can precede its
+-- membership row, so the reader always verifies membership as well.
 CREATE TABLE opening_line_edge (
   repertoire TEXT NOT NULL, color TEXT NOT NULL, position TEXT NOT NULL,
   movement TEXT NOT NULL, line TEXT NOT NULL, ply INTEGER NOT NULL,
-  PRIMARY KEY(line,ply)
+  generation INTEGER NOT NULL,
+  PRIMARY KEY(line,generation,ply)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX opening_edge_at ON opening_line_edge(repertoire,color,position,line,ply);
-CREATE INDEX opening_edge_move ON opening_line_edge(repertoire,color,position,movement,line,ply);
+CREATE INDEX opening_edge_at ON opening_line_edge(repertoire,color,generation,position,line,ply);
+CREATE INDEX opening_edge_move ON opening_line_edge(repertoire,color,generation,position,movement,line,ply);
+CREATE TRIGGER opening_edge_archive AFTER DELETE ON opening_catalog_line BEGIN
+    DELETE FROM opening_line_edge WHERE line=old.line AND generation=old.generation;
+END;

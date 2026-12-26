@@ -129,13 +129,17 @@ function App({ privateAccess }) {
   const previousRoutes = useRef({});
   async function startOpeningIntroductions(mode = "learn") {
     const selection = openingStudySelection.current;
-    if (!selection || openingStudyDelivery.current) return;
+    if (!selection || openingStudyDelivery.current || document.hidden) return;
     const { dataset, repertoire, color } = selection;
     let line = selection.line;
     let ranked;
     const journal = "tempo.opening-focus:" + dataset;
     const delivery = new AbortController();
-    const stillSelected = () => !delivery.signal.aborted && openingStudySelection.current === selection;
+    // Visibility owns disposable selection and its handoff. A journaled
+    // Focus command settles independently through settleOpeningStart.
+    const cancelIfHidden = () => { if (document.hidden) delivery.abort(); };
+    const stillSelected = () => !delivery.signal.aborted && !document.hidden &&
+      openingStudySelection.current === selection;
     function showOutcome({ receipt, rejection }) {
       if (!stillSelected()) return;
       if (rejection) throw rejection;
@@ -149,6 +153,7 @@ function App({ privateAccess }) {
     }
 
     openingStudyDelivery.current = delivery;
+    document.addEventListener("visibilitychange", cancelIfHidden);
     setOpeningStudyMode("starting");
     setOpeningStudyError(null);
     try {
@@ -199,6 +204,7 @@ function App({ privateAccess }) {
     } catch (problem) {
       if (stillSelected()) setOpeningStudyError(problem.message);
     } finally {
+      document.removeEventListener("visibilitychange", cancelIfHidden);
       openingStudyDelivery.current = null;
       setOpeningStudyMode(current => current === "starting" ? null : current);
     }

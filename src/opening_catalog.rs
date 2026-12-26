@@ -308,6 +308,14 @@ pub(crate) fn prune(
     if head(db, repertoire, color)? == generation {
         return Ok(true);
     }
+    // Reclaim derived references before deleting memberships. The archive
+    // trigger must never turn a bounded prune into a full line deletion.
+    let edges = db.execute(
+        "DELETE FROM opening_line_edge WHERE (line,generation,ply) IN (
+            SELECT line,generation,ply FROM opening_line_edge INDEXED BY opening_edge_at
+            WHERE (repertoire,color,generation)=(?1,?2,?3) LIMIT 126
+        )",(repertoire,color,generation))?;
+    if edges != 0 {return Ok(false);}
     let removed_replies = db.execute(
         "DELETE FROM opening_catalog_reply WHERE (repertoire,color,generation,card) IN (
              SELECT repertoire,color,generation,card FROM opening_catalog_reply

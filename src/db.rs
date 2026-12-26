@@ -1047,7 +1047,7 @@ impl Database {
         db.execute_batch("COMMIT;")?;
         #[cfg(test)]
         if version < OPENING_EDGE_SCHEMA {
-            db.execute_batch(&crate::opening_edges::INSTALL.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+            db.execute_batch(&crate::opening_edges::INSTALL.split("CREATE TRIGGER").next().unwrap().replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         }
         // Current test consumers can seed real historical files without adding
         // new persisted schema to those predecessors.

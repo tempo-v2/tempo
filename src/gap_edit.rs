@@ -712,7 +712,7 @@ fn replacement_edges(
     for plan in replacement.rewritten.iter_mut().chain(&mut edit.plans) {
         ensure!(!stopped(), writer::Unavailable);
         let (line, _) = catalog::opening_destination(db, plan, Some(&edit.repertoire))?;
-        let mut offset = crate::opening_edges::count(db, &line)?;
+        let mut offset = crate::opening_edges::count(db, &edit.repertoire, &plan.color, &line)?;
         let edges = std::mem::take(&mut plan.edges);
         ensure!(offset <= edges.len(), "Invalid position index checkpoint");
         for chunk in edges[offset..].chunks(catalog::ONLINE_WRITE_LIMIT) {
@@ -1324,7 +1324,7 @@ fn batch_turn(
         )?;
     }
     let (line, _) = catalog::opening_destination(&tx, plan, Some(&edit.repertoire))?;
-    let indexed = crate::opening_edges::count(&tx, &line)?;
+    let indexed = crate::opening_edges::count(&tx, &edit.repertoire, &plan.color, &line)?;
     if indexed < plan.edges.len() {
         // Reserve one write for gap_batch on the first admission, even if
         // all this turn can do is prepare invisible position references.

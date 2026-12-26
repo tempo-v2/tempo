@@ -431,6 +431,7 @@ enum Stage {
     RewrittenLine(usize),
     LineReply(usize, usize),
     PositionEdge(usize, usize),
+    RetainedEdges(usize, usize),
     ActiveReply(usize),
     RetiredReply(usize),
 }
@@ -450,6 +451,11 @@ fn staging(plan: &ReplyEditPlan) -> Vec<Stage> {
     // Append only: predecessor cursors count all earlier steps.
     for (line, (_, route)) in plan.rewritten.iter().enumerate() {
         work.extend((0..route.edges.len()).step_by(EDGES_PER_STEP).map(|ply| Stage::PositionEdge(line, ply)));
+    }
+    // Keep the old plan prefix unchanged so migration can resume a partially
+    // staged publication at its original cursor.
+    for (line, (_, count)) in plan.live_lines.iter().enumerate() {
+        work.extend((0..*count).step_by(EDGES_PER_STEP).map(|ply| Stage::RetainedEdges(line, ply)));
     }
     work
 }
@@ -673,7 +679,7 @@ fn stage(
             );
         }
         Stage::RetainedLine(index) => {
-            opening_catalog::stage_line(db, rep, color, generation, &plan.live_lines[index])?
+            opening_catalog::stage_line(db, rep, color, generation, &plan.live_lines[index].0)?
         }
         Stage::RewrittenLine(index) => {
             let (id, route) = &plan.rewritten[index];
@@ -685,7 +691,11 @@ fn stage(
         Stage::PositionEdge(line, ply) => {
             let (id, route) = &plan.rewritten[line];
             let end = route.edges.len().min(ply + EDGES_PER_STEP);
-            crate::opening_edges::write(db, rep, color, id, &route.edges[ply..end], ply)?;
+            crate::opening_edges::write_generation(db, rep, color, generation, id, &route.edges[ply..end], ply)?;
+        }
+        Stage::RetainedEdges(line, ply) => {
+            let (id, count) = &plan.live_lines[line];
+            crate::opening_edges::copy(db, id, plan.head, generation, ply, EDGES_PER_STEP.min(*count - ply))?;
         }
         Stage::LineReply(line, card) => {
             let (id, route) = &plan.rewritten[line];
@@ -867,6 +877,19 @@ mod tests {
         let position = chess::position_id(&chess::board_at(
             &chess::Route { fen: String::new(), moves: moves(prefix) }, 5)?);
         assert!(crate::opening_edges::support(&read, &repertoire, "white", &position, Some("f8g7"), 1)?.is_empty());
+        // Both rewritten prefixes end at the former fork. The retained route
+        // bypasses it and remains searchable to its end.
+        let retained = chess::Route {
+            fen: String::new(), moves: moves("g1f3 g7g6 g2g3 f8g7 f1g2 g8f6 e1g1 e8g8 d2d3"),
+        };
+        let fork = crate::opening_edges::support(&read, &repertoire, "white", &position, None, 4)?;
+        assert_eq!(fork.len(), 2);
+        for ply in 0..=retained.moves.len() {
+            let key = chess::position_id(&chess::board_at(&retained, ply)?);
+            let movement = retained.moves.get(ply).map(String::as_str);
+            let support = crate::opening_edges::support(&read, &repertoire, "white", &key, movement, 4)?;
+            assert!(support.contains(&(surviving.clone(), ply)), "missing retained edge at {ply}");
+        }
         assert!(read.query_row("SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
             [&surviving], |r| r.get::<_, bool>(0))?);
         assert_eq!(read.query_row("SELECT count(*) FROM active_cards WHERE answers=json_array('e1g1')",

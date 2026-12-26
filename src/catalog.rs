@@ -1697,7 +1697,7 @@ pub(crate) fn prepare_opening_write<'a>(
         usize::from(finish_line) * OPENING_LINE_WRITES + 3 * usize::from(new_choice);
     if let Some(limit) = budget {
         if finish_line {
-            base_writes += plan.edges.len().saturating_sub(crate::opening_edges::count(db, &id)?);
+            base_writes += plan.edges.len().saturating_sub(crate::opening_edges::count(db, &repertoire, &plan.color, &id)?);
         }
         ensure!(base_writes <= limit, OverBudget);
         let mut probe = db.prepare_cached(

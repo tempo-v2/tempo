@@ -412,7 +412,7 @@ mod tests {
                     column_name: "id" | "available",
                 } => true,
                 // Only immutable Catalog references keyed by route identity.
-                Read { table_name: "opening_line_edge", column_name: "line" | "ply" } => true,
+                Read { table_name: "opening_line_edge", column_name: "line" | "generation" | "ply" } => true,
                 Insert { table_name: "opening_line_edge" } => true,
                 Read { table_name, .. } => CATALOG_TABLES.contains(&table_name),
                 Insert {
@@ -574,6 +574,9 @@ mod tests {
                 Read { table_name: "study_order_state", column_name: "singleton" | "revision" | "basis" | "captured_revision" }
                     | Update { table_name: "study_order_state", column_name: "revision" }
             ),
+            Some("opening_edge_archive") => matches!(context.action,
+                Read { table_name: "opening_line_edge" | "opening_catalog_line", column_name: "line" | "generation" }
+                | Delete {table_name:"opening_line_edge"}),
             Some(trigger) => {
                 let tables: &[&str] = match trigger {
                     "opening_catalog_card_insert"

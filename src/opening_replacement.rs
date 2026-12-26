@@ -486,6 +486,7 @@ fn plan_changes(
     )?;
     let mut impact = Vec::new();
     let mut archived = Vec::new();
+    let mut archived_edges=0;
     let mut rewritten = Vec::new();
     let mut removed = BTreeSet::new();
     let mut supported = BTreeSet::new();
@@ -508,6 +509,7 @@ fn plan_changes(
                 .into_iter()
                 .map(|card| (card.position, card.version)),
         );
+        archived_edges+=previous.edges.len();
         archived.push(line.id.clone());
         let mut input = line.input;
         let before_route = chess::Route {
@@ -575,7 +577,7 @@ fn plan_changes(
         );
         retired.insert(id);
     }
-    let writes = 1
+    let writes = 1 + archived_edges
         + catalog::OPENING_LINE_WRITES * (archived.len() + rewritten.len() + incoming.len())
         + rewritten
             .iter()
