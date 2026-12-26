@@ -1482,6 +1482,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_pace_retires_prepared_comparison() -> Result<()> {
+        use crate::{contrast_queue, daily_store, opening_retry, queue_store, review, study::Next};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pace.sqlite");
+        let mut db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        super::publish_without_labels(&path).await?;
+        let now = chrono::Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        while !contrast_queue::project(&db)? {}
+        for i in 0..10 {
+            opening_retry::completed(&db, &format!("other-{i}"))?;
+        }
+        contrast_queue::prepare(&db, now)?;
+        assert!(contrast_queue::prepared(&db, now)?.is_some());
+        db.execute_batch(
+            "CREATE TEMP TABLE saved AS SELECT * FROM contrast_offer;
+             DELETE FROM contrast_pace;",
+        )?;
+        let tx = db.transaction()?;
+        contrast_queue::prepare(&tx, now)?;
+        tx.commit()?;
+        assert!(contrast_queue::prepared(&db, now)?.is_none());
+        // Reintroduce the stale offer to test each lease fence independently.
+        db.execute_batch("INSERT INTO contrast_offer SELECT * FROM saved;")?;
+        let tx = db.transaction()?;
+        tx.execute("UPDATE contrast_pace SET introduced=0", [])?;
+        let offer = contrast_queue::prepared(&tx, now)?.unwrap();
+        assert!(contrast_queue::lease(&tx, offer).is_err());
+        tx.rollback()?;
+        for i in 10..20 {
+            opening_retry::completed(&db, &format!("other-{i}"))?;
+        }
+        let next = Next {
+            after: None,
+            dataset: None,
+        };
+        let view = serde_json::to_value(review::next_at(&mut db, next, now)?)?;
+        assert_ne!(view["activity_mode"], "contrast");
+        assert!(crate::contrast::current(&db)?.is_none());
+        assert_eq!(
+            db.query_row("SELECT introduced FROM contrast_pace", [], |r| r
+                .get::<_, i64>(0))?,
+            5
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn worker_recovers_missing_head_without_learning_changes() -> Result<()> {
         use crate::{contrast_learning, contrast_queue};
         let dir = tempfile::tempdir()?;

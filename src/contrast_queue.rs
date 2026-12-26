@@ -93,7 +93,7 @@ pub(crate) struct Offer {
     day: String,
 }
 
-// Only the background preparer evaluates spacing, evidence and quotas.
+// Only the background preparer ranks candidates. Lease rechecks pace atomically.
 pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
     if incomplete(db)?.is_some() {
         return Ok(());
@@ -102,10 +102,13 @@ pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
     let today = daily_store::day_at(now)?;
     // Conservative recovery cannot introduce a sixth new pair after losing
     // the daily counter. Due reviews remain eligible.
-    db.execute(
+    if db.execute(
         "INSERT OR IGNORE INTO contrast_pace VALUES(1,?1,?2,5)",
         (clock, &today),
-    )?;
+    )? == 1
+    {
+        db.execute("DELETE FROM contrast_offer WHERE singleton=1", [])?;
+    }
     if let Some(id) = db
         .query_row("SELECT id FROM contrast_dirty LIMIT 1", [], |r| {
             r.get::<_, String>(0)
@@ -201,7 +204,8 @@ pub(crate) fn lease(db: &Connection, offer: Offer) -> Result<()> {
         db.execute(
             "UPDATE contrast_pace SET last_offer=?1,day=?2,
         introduced=CASE WHEN day=?2 THEN introduced ELSE 0 END+?3
-        WHERE singleton=1",
+        WHERE singleton=1 AND ?1-last_offer>=10
+          AND (?3=0 OR day<>?2 OR introduced<5)",
             (clock, offer.day, offer.new)
         )? == 1
     );
