@@ -289,6 +289,11 @@ pub(super) fn revalidate(
         }
         Ok(())
     })?;
+    // The final opponent edge can decline the last contributor. Earlier
+    // decisions keep their own marks so a transposition can still take over.
+    if let Some(previous) = probes.last_mut() {
+        previous.marked.clone_from(&marked);
+    }
     probes.push(DecisionProbe {
         position: position.into(),
         played: None,
@@ -667,6 +672,8 @@ impl Archive {
         let mut active: Contributors = (0..side.target_count).collect();
         let mut route = Vec::new();
         let mut proof = Vec::new();
+        let mut previous = Contributors::new();
+        let mut declined = false;
         for movement in game.moves().take(20) {
             let fen = chess::fen(&board);
             let position = chess::position_id(&board);
@@ -685,6 +692,8 @@ impl Archive {
                 }) {
                     if rule.is_some_and(|rule| !rule.held.is_disjoint(&active)) {
                         count.totals.unresolved += 1;
+                    } else if declined {
+                        count.totals.outside += 1;
                     } else {
                         count.totals.open += 1;
                         self.evidence
@@ -703,6 +712,15 @@ impl Archive {
             }
             if let Some(marked) = marked {
                 active.retain(|target| !marked.targets.contains(target));
+            }
+            // A surviving transposed reply still wins over a declined gap.
+            if board.turn() == learner {
+                previous = rule
+                    .and_then(|rule| rule.authored.get(&movement))
+                    .map(|owners| owners.intersection(&active).copied().collect())
+                    .unwrap_or_default();
+            } else {
+                declined = marked.is_some_and(|mark| mark.cuts(&previous));
             }
             proof.push(position);
             board.play_unchecked(chess::parse_move(&board, &movement)?);
@@ -1017,6 +1035,42 @@ mod tests {
             chess::position_id(&chess::board_at(&d4, 1)?)
         );
         assert!(side.targets.iter().any(|target| target.id == slav));
+        Ok(())
+    }
+
+    #[test]
+    fn london_gap_tracks_the_repertoires_that_played_nf6() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::Database::init(&dir.path().join("london.sqlite"))?;
+        let kid = save(&db, "Indian", "1. d4 Nf6 2. c4 g6", "black", 1, None)?;
+        let slav = save(&db, "Slav", "1. d4 d5", "black", 1, None)?;
+        let lead = chess::parse_gap_pgn("1. d4 Nf6")?.main;
+        let game =
+            crate::game_ir::Mainline::validate(&chess::parse_gap_pgn("1. d4 Nf6 2. Bf4 d5")?.main)?;
+        let observe = || -> Result<_> {
+            let mut archive = Archive::default();
+            archive.observe(&black(&db)?, &game)?;
+            let t = &archive.totals["black"].totals;
+            Ok((t.open, t.outside, t.ended, archive.evidence.gaps.len()))
+        };
+        let mark = |target: &str| -> Result<()> {
+            db.execute(
+                "INSERT INTO coverage_exclusion VALUES('black',?1,'c1f4',?2,?3,1,1)",
+                (
+                    chess::position_id(&chess::board_at(&lead, 2)?),
+                    target,
+                    serde_json::to_string(&lead)?,
+                ),
+            )?;
+            Ok(())
+        };
+        mark(&slav)?;
+        assert_eq!(observe()?, (1, 0, 0, 1));
+        db.execute("DELETE FROM coverage_exclusion WHERE target=?1", [&slav])?;
+        mark(&kid)?;
+        assert_eq!(observe()?, (0, 1, 0, 0));
+        save(&db, "New Indian", "1. d4 Nf6 2. Bf4 d5", "black", 1, None)?;
+        assert_eq!(observe()?, (0, 0, 1, 0));
         Ok(())
     }
 

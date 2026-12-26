@@ -22,7 +22,7 @@ use super::{
 };
 
 const MAIA_PRIOR_GAMES: f64 = 20.0;
-const ARCHIVE_INPUT_VERSION: &str = "combined-standard-horizon-v2";
+const ARCHIVE_INPUT_VERSION: &str = "combined-standard-horizon-v3";
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -104,6 +104,8 @@ struct RankedGap {
     pub provisional: bool,
     #[serde(default)]
     combined: bool,
+    #[serde(default)]
+    archive_input: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     route: Option<Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +130,7 @@ impl RankedGap {
             reached_anchor: evidence.games,
             proof: evidence.proof,
             combined: true,
+            archive_input: ARCHIVE_INPUT_VERSION.into(),
             route: Some(evidence.route),
             destination: evidence.destination,
             destinations: Some(evidence.destinations),
@@ -445,7 +448,7 @@ fn selected_owner(
     let variant = base.as_ref().map(|_| repertoire.to_owned());
     let base = base.unwrap_or_else(|| repertoire.to_owned());
     check_destination(db, &base, &row.color)?;
-    if captured != AuthoringBasis::capture(db)? {
+    if row.archive_input != ARCHIVE_INPUT_VERSION || captured != AuthoringBasis::capture(db)? {
         combined::revalidate(
             db,
             &row.color,
@@ -634,7 +637,7 @@ pub(crate) async fn inspect(
             let route = gap.route.ok_or(catalog::Stale)?;
             let captured = gap.authority.ok_or(catalog::Stale)?;
             ensure!(gap.combined, catalog::Stale);
-            if captured != AuthoringBasis::capture(&tx)? {
+            if gap.archive_input != ARCHIVE_INPUT_VERSION || captured != AuthoringBasis::capture(&tx)? {
                 if let Err(error) = combined::revalidate(
                     &tx, &gap.color, &route, &gap.position, &gap.variant_witnesses, stopped,
                 ) {
@@ -796,6 +799,39 @@ mod tests {
             [serde_json::to_string(&row)?],
         )?;
         assert!(selected(&db, "snapshot", 0, &second, &|| false).is_ok());
+        let before_c5 = chess::parse_gap_pgn("1. e4")?.main;
+        db.execute(
+            "INSERT INTO coverage_exclusion VALUES('white',?1,'c7c5',?2,?3,1,1)",
+            (
+                chess::position_id(&chess::board_at(&before_c5, 1)?),
+                &first,
+                serde_json::to_string(&before_c5)?,
+            ),
+        )?;
+        let mut legacy = serde_json::to_value(&row)?;
+        legacy["authority"] = serde_json::to_value(AuthoringBasis::capture(&db)?)?;
+        legacy.as_object_mut().unwrap().remove("archive_input");
+        db.execute(
+            "UPDATE priority_gap_row SET payload=?1 WHERE generation='snapshot'",
+            [legacy.to_string()],
+        )?;
+        assert!(
+            selected(&db, "snapshot", 0, &second, &|| false)
+                .is_err_and(|e| e.is::<catalog::Stale>())
+        );
+        db.execute(
+            "UPDATE priority_gap_row SET payload=?1 WHERE generation='snapshot'",
+            [serde_json::to_string(&row)?],
+        )?;
+        db.execute(
+            "UPDATE coverage_exclusion_revision SET revision=revision+1",
+            [],
+        )?;
+        assert!(
+            selected(&db, "snapshot", 0, &second, &|| false)
+                .is_err_and(|e| e.is::<catalog::Stale>())
+        );
+        db.execute("DELETE FROM coverage_exclusion WHERE target=?1", [&first])?;
         let unrelated = catalog::OpeningInput {
             name: "Other color".into(),
             color: "black".into(),
