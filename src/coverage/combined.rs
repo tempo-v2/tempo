@@ -1346,6 +1346,50 @@ mod tests {
         archive.observe(&side, &game, today(), &book, &|| false)?;
         assert_eq!(archive.totals["white"].deviated, 1);
         assert!(archive.evidence.gaps.is_empty());
+
+        // The same reentry can reach another linked reply, saved via the
+        // base move order. Neither the replacement nor its tail is a miss.
+        opening_variants::insert_line(
+            &db,
+            "rejoin",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bh3")?.main,
+                start_at: 6,
+                replaces: true,
+            },
+        )?;
+        opening_variants::insert_line(
+            &db,
+            "rejoin",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bh3 c5 5. O-O")?.main,
+                start_at: 8,
+                replaces: false,
+            },
+        )?;
+        let verifier = daily.current(&db, crate::opening_book::game_revision(&db)?, &|| false)?;
+        let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        let side = capture(&db, &|| false)?.remove(0);
+        for (pgn, expected_ply) in [
+            ("1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3 b6", 7),
+            ("1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3 c5 5. O-O b6", 9),
+        ] {
+            let route = chess::parse_gap_pgn(pgn)?.main;
+            let game = crate::game_ir::Mainline::validate(&route)?;
+            assert!(matches!(
+                verifier.evaluate(&game, Color::White, &|| false)?,
+                crate::opening_book::Decision::NoMiss { .. }
+            ));
+            assert!(matches!(
+                book.coverage_departure(&Chess::default(), Color::White, game.moves().take(20)),
+                Some(crate::opening_book::CoverageDeparture::Opponent { ply, .. }) if ply == expected_ply
+            ));
+            let mut observed = Archive::default();
+            observed.observe(&side, &game, today(), &book, &|| false)?;
+            let gap = observed.evidence.gaps.values().next().unwrap();
+            assert_eq!(gap.weighted, 1.);
+            assert_eq!(gap.route.as_ref().unwrap().moves, route.moves);
+        }
         Ok(())
     }
 

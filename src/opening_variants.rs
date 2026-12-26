@@ -659,6 +659,7 @@ pub(crate) fn visit_book_routes(
             Err(error) => return Err(error),
         };
         let mut rejoins = BTreeMap::<String, Vec<chess::Route>>::new();
+        let mut replacements = BTreeMap::<String, BTreeSet<Vec<String>>>::new();
         for mut line in local {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             budget.plies(line.start_at + 2 * line.route.moves.len())?;
@@ -681,21 +682,42 @@ pub(crate) fn visit_book_routes(
                 Ok(Scope::Variant(_)) => {}
                 _ => continue,
             }
+            // Index the verified local segment following its actual anchor.
+            // Separate continuation saves may extend the same replacement.
+            budget.plies(end)?;
+            let mut anchor = None;
+            walk(&line.route, |board, movement, ply| {
+                if ply > line.start_at {
+                    return Ok(false);
+                }
+                let key = chess::position_id(board);
+                if anchors.get(&key).is_some_and(|reply| reply.movement == movement) {
+                    anchor = Some((key, ply));
+                }
+                Ok(true)
+            })?;
+            if let Some((key, ply)) = anchor {
+                replacements.entry(key).or_default().insert(line.route.moves[ply..].to_vec());
+            }
             visit(id, color, line.route, None)?;
         }
         if rejoins.is_empty() {
             continue;
         }
         // Only a witnessed local endpoint can enter a published base route.
-        // Follow every retained suffix, stopping before a replaced base edge.
+        // Follow retained suffixes to the next replacement. Emit that exact
+        // variant's local continuations once, without recursively expanding paths.
+        let mut extended = BTreeSet::new();
         let complete = catalog::visit_named_authored_routes(db, base, color, stopped, |line, route, start_at| {
             budget.plies(route.moves.len())?;
             let mut joins = Vec::new();
+            let mut next = None;
             let mut end = route.moves.len();
             walk(&route, |board, movement, ply| {
                 ensure!(!stopped(), crate::optional_read::Unavailable);
                 let key = chess::position_id(board);
                 if anchors.contains_key(&key) || book.quarantined.contains(&key) {
+                    next = replacements.get(&key);
                     end = ply;
                     return Ok(false);
                 }
@@ -710,6 +732,17 @@ pub(crate) fn visit_book_routes(
                     budget.plies(game_ply + end - base_ply)?;
                     let mut path = prefix.clone();
                     path.moves.extend_from_slice(&route.moves[base_ply..end]);
+                    if let Some(tails) = next
+                        && extended.insert((path.fen.clone(), path.moves.clone()))
+                    {
+                        for tail in tails {
+                            ensure!(!stopped(), crate::optional_read::Unavailable);
+                            budget.plies(path.moves.len() + tail.len())?;
+                            let mut local = path.clone();
+                            local.moves.extend_from_slice(tail);
+                            visit(id, color, local, None)?;
+                        }
+                    }
                     visit(base, color, path, Some(Inherited {
                         line, route: &route, base_ply, game_ply, start_at,
                     }))?;
