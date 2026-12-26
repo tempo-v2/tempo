@@ -832,7 +832,7 @@ pub async fn replace(
                         && opening_replacement::revision(&tx, &repertoire)? == line_revision, Stale);
                     let before = tx.total_changes();
                     ensure!(crate::opening_edges::count(&tx,&repertoire,&batch.color,&batch.line)? >= batch.offset,Stale);
-                    crate::opening_edges::reserve(&tx,&repertoire,&batch.color,&batch.line)?;
+                    ensure!(crate::opening_edges::reserve(&tx,&repertoire,&batch.color,&batch.line)?, writer::Unavailable);
                     crate::opening_edges::write(&tx, &repertoire, &batch.color, &batch.line, &batch.edges, batch.offset)?;
                     catalog::check_opening_write_budget(&tx, before)?;
                     tx.commit()?;
@@ -864,10 +864,14 @@ fn commit_replacement(
         coverage::revision(&tx, &edit.repertoire)? == edit.revision,
         Stale
     );
+    ensure!(
+        opening_replacement::revision(&tx, &edit.repertoire)? == replacement.line_revision,
+        Stale
+    );
     let before = tx.total_changes();
-    let color=&edit.plans.first().ok_or(Stale)?.color;
+    let color = &edit.plans.first().ok_or(Stale)?.color;
     for id in &replacement.archived {
-        crate::opening_edges::reserve(&tx,&edit.repertoire,color,id)?;
+        ensure!(crate::opening_edges::reserve(&tx,&edit.repertoire,color,id)?, writer::Unavailable);
     }
     // An expired staging reservation can be reclaimed between turns. Never
     // publish a missing suffix or rebuild it inside the atomic commit.
@@ -1345,7 +1349,7 @@ fn batch_turn(
         let capacity = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used + usize::from(!indexing_prefix));
         let end = plan.edges.len().min(indexed + capacity.saturating_sub(1));
         if end > indexed {
-            crate::opening_edges::reserve(&tx, &edit.repertoire, &plan.color, &line)?;
+            ensure!(crate::opening_edges::reserve(&tx, &edit.repertoire, &plan.color, &line)?, writer::Unavailable);
         }
         crate::opening_edges::write(&tx, &edit.repertoire, &plan.color, &line, &plan.edges[indexed..end], indexed)?;
     }
@@ -2196,8 +2200,14 @@ mod tests {
 
         let mut edition = build(&c, draft.clone())?;
         assert!(stage(&mut edition, &choices)[0].valid);
-        let replacement =
-            opening_replacement::plan(&c, &repertoire, "white", &choices, &edition.plans)?;
+        let inline = opening_replacement::plan(&c, &repertoire, "white", &choices, &edition.plans)?;
+        assert!(!opening_authoring::replacement_fits(&c, &inline, catalog::ONLINE_WRITE_LIMIT)?);
+        let replacement = plan_replacement(
+            &c,
+            &Preview { draft: draft.clone(), replacements: choices.clone() },
+            &edition,
+            &|| false,
+        )?;
         assert_eq!(replacement.impact.len(), 2);
         assert!(opening_authoring::replacement_fits(
             &c,

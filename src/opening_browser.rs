@@ -627,13 +627,13 @@ mod tests {
             [&book], |row|Ok((row.get(0)?,row.get(1)?)))?;
         for i in 0..64 {
             let line=format!("!{i:07}c");
-            crate::opening_edges::reserve(&writer,&book,"white",&line)?;
+            assert!(crate::opening_edges::reserve(&writer, &book, "white", &line)?);
             for start in [0, 120, 240] {
                 crate::opening_edges::write(&writer,&book,"white",&line,
                     &vec![(at.clone(),movement.clone());120],start)?;
             }
         }
-        assert!(crate::opening_edges::reserve(&writer,&book,"white","overflow").is_err());
+        assert!(!crate::opening_edges::reserve(&writer, &book, "white", "overflow")?);
         assert_eq!(lookup(&path_a,&[],true)?["books"][0]["next"], json!(["f8g7"]));
         writer.execute("UPDATE opening_edge_pending SET expires=0",[])?;
         for _ in 0..192 {

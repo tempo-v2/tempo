@@ -108,7 +108,7 @@ pub(crate) fn count(db: &Connection, repertoire: &str, color: &str, line: &str) 
 // Serialize reservation, checkpoint and publication on the owning writer.
 // At most 64 unpublished lines can precede a published move. Even a route
 // repeating the same position is skipped in one seek.
-pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str, line: &str) -> Result<()> {
+pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str, line: &str) -> Result<bool> {
     let generation = current(db, repertoire, color)?;
     let changed = db.execute(
         "INSERT INTO opening_edge_pending
@@ -118,8 +118,7 @@ pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str, line: &str
         ON CONFLICT(repertoire,color,generation,line) DO UPDATE SET expires=excluded.expires",
         (repertoire, color, generation, line),
     )?;
-    ensure!(changed == 1, crate::writer::Unavailable);
-    Ok(())
+    Ok(changed == 1)
 }
 
 pub(crate) fn expired(db: &Connection) -> Result<bool> {
