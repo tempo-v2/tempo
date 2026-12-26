@@ -335,6 +335,26 @@ pub(crate) fn accept_material_mate(
     Ok(())
 }
 
+/// Claim one verified miss in the same transaction that links its exercise.
+/// A retained occurrence may predate the Games finding ledger. Consult both
+/// before retiring a later source, so the unique collection index never races.
+pub(crate) fn claim_mate_source(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
+    let previous = crate::game_puzzles::mate_source(tx, game)?;
+    if previous.is_some_and(|old| old < ply)
+        || !crate::games::missed_tactics::eligible_mate(tx, game, ply)?
+    {
+        return Ok(false);
+    }
+    if let Some(later) = previous.filter(|old| *old > ply) {
+        crate::game_tactic_publication::exclude_training(tx, game, later)?;
+        tx.execute(
+            "UPDATE game_mate_findings SET outcome='covered',card=NULL WHERE game_id=?1 AND ply=?2",
+            params![game, later],
+        )?;
+    }
+    Ok(true)
+}
+
 /// Accepted game observations are immutable. The earliest missed ply wins even
 /// if an older sealed batch arrives after a later observation for the game.
 pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
@@ -356,9 +376,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
     let played = proof.accepts(&finding.played);
     let theme = if proof.distance == 1 { chess::PuzzleTheme::MateInOne } else { chess::PuzzleTheme::MateInTwo };
     let label = theme.label();
-    let previous = crate::game_puzzles::mate_source(tx, game)?;
-    let eligible = !played && previous.is_none_or(|ply| ply >= finding.ply)
-        && crate::games::missed_tactics::eligible_mate(tx, game, finding.ply)?;
+    let eligible = !played && claim_mate_source(tx, game, finding.ply)?;
     let (outcome, card) = if !eligible {
         crate::games::missed_tactics::withdraw_material_review(tx, game, finding.ply)?;
         crate::game_tactic_publication::exclude_material(tx, game, finding.ply)?;
@@ -371,13 +389,6 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         (if played { "played" } else { "covered" }, None)
     } else {
         let day = crate::games::archived_source_day(tx, game)?;
-        if let Some(later) = previous.filter(|ply| *ply > finding.ply) {
-            crate::game_tactic_publication::exclude_training(tx, game, later)?;
-            tx.execute(
-                "UPDATE game_mate_findings SET outcome='covered',card=NULL WHERE game_id=?1 AND ply=?2",
-                params![game, later],
-            )?;
-        }
         let existing: Option<String> = tx.query_row(
             "SELECT card FROM game_mate_cards WHERE position_id=?1", [&finding.position], |row| row.get(0),
         ).optional()?;
@@ -423,14 +434,13 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
 }
 
 pub(crate) fn record_reconciled_mate(
-    tx: &Transaction<'_>, game: &str, ply: usize, played: &str, card: &str,
-    exercise: &PublishedExercise,
+    tx: &Transaction<'_>, game: &str, ply: usize, missed: bool, eligible: bool,
+    card: &str, exercise: &PublishedExercise,
 ) -> Result<()> {
     let position = chess::position_id(&chess::position(&exercise.route().fen)?);
-    let missed = crate::game_puzzles::missed(exercise, played);
     let (outcome, card) = if !missed {
         ("played", None)
-    } else if !crate::games::missed_tactics::eligible_mate(tx, game, ply)? {
+    } else if !eligible {
         ("covered", None)
     } else {
         ("published", Some(card))
