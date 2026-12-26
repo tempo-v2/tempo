@@ -35,6 +35,8 @@ test("mounted Opening study settles the original start before starting a differe
     }))),
     { label: "hidden position study retains its already delivered Focus command",
       position: "learn", lostPosition: true, hideCommitted: true, accepted: true },
+    ...[false, true].map(lateReveal => ({ label: "position Review reauthorizes after hiding " +
+      (lateReveal ? "a pending reveal" : "a visible answer"), position: "review", conceal: true, lateReveal })),
     { label: "each position Review starts at move one while a lost launch retries its own session",
       position: "review", relaunch: true },
     { label: "leaving a pending position Review releases only the late session",
@@ -129,6 +131,8 @@ test("mounted Opening study settles the original start before starting a differe
       let additionReceipt = null;
       let activeStudy = scenario.foreignFocus;
       const recovery = Promise.withResolvers();
+      const resumes = [];
+      let withheld = true;
       let replayHeld = false;
       const trace = [];
       const scopeReads = [];
@@ -314,11 +318,24 @@ test("mounted Opening study settles the original start before starting a differe
             if (focus) focus = { ...focus, remaining_slots: 1 };
             return Response.json({ status: "added", added: 1 });
           }
+          case "/api/drill/reveal":
+          case "/api/drill/resume": {
+            const intent = JSON.parse(options.body);
+            if (url.pathname.endsWith("resume")) {
+              resumes.push(intent);
+              if (withheld) return Response.json({ code: "opening_answer_withheld",
+                error: "Finish the blind exercise." }, { status: 409 });
+            } else if (scenario.lateReveal) await recovery.promise;
+            return Response.json({session_id: intent.session_id, incarnation:"issued", revision:1,
+              status:"playing", color:"white", fen:route.fen, legal_moves:["e2e4"], revealed_uci:"e2e4"});
+          }
           case "/api/drill/start": {
             const intent = JSON.parse(options.body);
             drills.push(intent);
             if (intent.dataset !== dataset) return stale();
             recallDeliveries += 1;
+            if (scenario.conceal) return Response.json({session_id:intent.session_id, incarnation:"issued",
+              revision:0, status:"playing", color:"white", fen:route.fen, legal_moves:["e2e4"]});
             if (scenario.relaunch) {
               if (recallDeliveries === 1) throw new TypeError("Lost Review start");
               if (scenario.lateStart && recallDeliveries === 2) await recovery.promise;
@@ -460,7 +477,29 @@ test("mounted Opening study settles the original start before starting a differe
           await click(scenario.position === "review" ? "Review" : "Learn new moves");
           const expected = { dataset:"original",repertoire:"italian",color:"white",mode:scenario.position,
             revision:34,moves:["e2e4"],exclude:[] };
-          if (scenario.relaunch) {
+          if (scenario.conceal) {
+            const visibleAnswer = () => document.body.textContent.includes("Correct the move");
+            const visibility = hidden => act(async () => {
+              Object.defineProperty(document, "hidden", {value:hidden, configurable:true});
+              document.dispatchEvent(new window.Event("visibilitychange"));
+            });
+            await click("Show move");
+            if (!scenario.lateReveal) assert.ok(visibleAnswer());
+            await visibility(true);
+            assert.equal(visibleAnswer(), false);
+            assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'));
+            await visibility(false);
+            await act(async () => recovery.resolve());
+            const address = {session_id:drills[0].session_id, incarnation:"issued"};
+            assert.deepEqual(resumes, [address]);
+            assert.equal(visibleAnswer(), false);
+            assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'));
+            withheld = false;
+            await click("Retry");
+            assert.deepEqual(resumes, [address, address]);
+            assert.ok(visibleAnswer());
+            assert.equal(drills.length, 1);
+          } else if (scenario.relaunch) {
             await click("Retry");
             assert.deepEqual(drills[0], drills[1], "a lost launch keeps its original identity");
             assert.deepEqual(drillStops, []);

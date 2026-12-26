@@ -62,7 +62,11 @@ that launch reuse the session, independent of any saved Library session.
 Leaving the page releases the exact disposable session when its revision
 is known. Unconfirmed stops expire under the normal Drill idle limit.
 Recall checks authorization again at start, on moves, Reveal, resume and
-replay. A final opponent move is playback only. A line may end on a
+replay. On visibility loss the Drill client clears the board and feedback.
+A late delivery can supply a cursor but cannot display the move. On return
+the client resumes that session and incarnation after pending work settles.
+A withheld answer clears the presentation until a successful retry.
+A final opponent move is playback only. A line may end on a
 protected board without exposing any response from that position.
 Use introduced replies for Review and existing focused introduction
 eligibility for Learn. Prefer the entered order, then compare opponent Maia

@@ -102,6 +102,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterRejected, rejectFilter] = useState(null);
   const active = useRef(null);
   const latest = useRef(null);
+  const visibilityEpoch = useRef(0);
   const mounted = useRef(true);
   const [sessionId, setSessionId] = useState(() => {
     if (launch) return launch;
@@ -119,14 +120,16 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     } catch {}
   }, [storageKey, sessionId]);
   const send = useCallback(async (operation, body) => {
-    if (active.current) return;
+    if (active.current || document.hidden) return;
+    const epoch = visibilityEpoch.current;
+    const mayPresent = () => mounted.current && !document.hidden && epoch === visibilityEpoch.current;
     const issued = latest.current;
     const signal = AbortSignal.timeout(2000);
     const request = () => api("drill/" + operation, body, signal, { requireJson: true });
     const delivery = request().catch(async error => {
       if (error.status !== 503 || error.code !== "view_unavailable" || !mounted.current) throw error;
       await new Promise(resolve => setTimeout(resolve, 300));
-      if (!mounted.current || document.hidden || signal.aborted) throw error;
+      if (!mayPresent() || signal.aborted) throw error;
       return request();
     });
     active.current = delivery;
@@ -136,13 +139,14 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     try {
       const result = await delivery;
       latest.current = result;
-      if (mounted.current) {
+      if (mayPresent()) {
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
         show({ view: result, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
-      if (mounted.current) {
+      if (mayPresent()) {
+        if (e.code === "opening_answer_withheld") show(null);
         if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
         else fail({ message: e.message, operation, body, code: e.code });
       }
@@ -215,9 +219,23 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     show(null);
     let pendingStop;
     try { if (storageKey) pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+    // A blind exercise can begin in another tab. Forget the presentation
+    // immediately, but let an issued command settle before resuming its cursor.
+    const visibility = async () => {
+      const epoch = ++visibilityEpoch.current;
+      show(null);
+      if (document.hidden || stopInFlight.current || pendingStop) return;
+      await active.current?.catch(() => {});
+      if (!mounted.current || epoch !== visibilityEpoch.current || document.hidden || stopInFlight.current) return;
+      if (latest.current) void send("resume", { session_id: sessionId, incarnation: latest.current.incarnation });
+      else void start();
+    };
+    document.addEventListener("visibilitychange", visibility);
     if (pendingStop) void finishStop(pendingStop);
     else start();
     return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      visibilityEpoch.current++;
       mounted.current = false;
       if (!launch) return;
       // Main navigation can bypass the Stop button. Release the abandoned
@@ -264,7 +282,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
   let board;
-  if (motion.boardProps) {
+  if (view && motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
       shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
