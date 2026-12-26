@@ -95,14 +95,13 @@ function visit(pgn, onNote) {
       if (fen) board = new Chess(fen[1]);
     } else if (token === "(") {
       if (!parent || stack.length >= 128) invalid();
+      stack.push({ board, parent, current });
       current = undefined;
-      stack.push({ board, parent });
       board = new Chess(parent);
       parent = undefined;
     } else if (token === ")") {
       if (!stack.length || !parent) invalid();
-      current = undefined;
-      ({ board, parent } = stack.pop());
+      ({ board, parent, current } = stack.pop());
     } else if (/^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) {
       current = undefined;
       if (stack.length) invalid();
@@ -169,6 +168,8 @@ export function annotateMistakes(pgn, notes) {
     }
   }
   if (pending.size) throw new Error("A note has no matching repertoire position.");
+  // A parent comment can follow edits inside its variation.
+  edits.sort((a, b) => a.start - b.start);
   let output = "";
   let cursor = 0;
   for (const { start, end, value } of edits) {

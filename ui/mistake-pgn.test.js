@@ -29,6 +29,25 @@ test("ordinary annotations and nested alternatives survive conditional note tran
   assert.deepEqual(readMistakes(pgn), []);
 });
 
+test("replace comments after variations without disturbing the intervening source", () => {
+  const note = row(start, "d2d4", "new");
+  const simple = "1. e4 (1. c4) {[%tempo_mistake d2d4] old} e5 *";
+  assert.equal(annotateMistakes(simple, [note]), simple.replace("old", "new"));
+
+  const board = new Chess();
+  board.move("c4");
+  const child = row(board.fen(), "e7e5", "new child");
+  const source = "[Event \"Café\"]\r\n\r\n1. e4! {α} (1. c4 d5 (1... Nf6) " +
+    "{β [%tempo_mistake e7e5] old child} 2. Nc3) {γ} " +
+    "{[%tempo_mistake d2d4] old} 1... e5 *\r\n";
+  const expected = source.replace("{α}", "{α [%tempo_mistake d2d4] new}")
+    .replace("old child", "new child").replace("{[%tempo_mistake d2d4] old}", "");
+  const output = annotateMistakes(source, [note, child]);
+  assert.equal(output, expected);
+  assert.deepEqual(readMistakes(output), [note, child]);
+  assert.equal(annotateMistakes(output, [note, child]), output);
+});
+
 test("an independent PGN reader sees both notes, prose, and the original SAN", () => {
   for (const san of ["e4!", "e4 $1", "e4!? $1 $2"]) {
     const original = "1. " + san + " {A normal comment} 1...e5 2.Nf3 *";
@@ -111,7 +130,7 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   const root = createRoot(document.querySelector("main"));
   t.after(() => act(() => root.unmount()));
   const posts = [];
-  const snapshot = { notes: [{ ...row(start, "a2a3", "Old"), revision: 3 }] };
+  const snapshot = { notes: [{ fen: start, movement: "a2a3", note: { shapes: [], text: "Old" }, revision: 3 }] };
   const previews = [];
   let resolveFirst;
   t.mock.method(globalThis, "fetch", async (path, init) => {
@@ -147,10 +166,17 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   assert.equal(previews[0].notes.length, 3);
   assert.ok(previews[0].notes.every(address => Object.keys(address).join() === "fen"));
   assert.equal(storage.size, 0);
+  Object.defineProperty(input, "files", { configurable: true, value: [downloaded] });
+  await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
+  assert.match(document.body.textContent, /All imported notes already match/);
+  Object.defineProperty(annotate, "files", { value: [downloaded] });
+  await act(async () => annotate.dispatchEvent(new window.Event("change", { bubbles: true })));
+  assert.equal(await downloaded.text(), annotated);
+  assert.doesNotMatch(document.body.textContent, /Replace notes and download/);
   Object.defineProperty(input, "files", { value: [new Blob(["1.e4 {[%tempo_mistake a2a3] New} *"])] });
   await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
   assert.match(document.body.textContent, /Saved OldImport New/);
-  assert.deepEqual(previews[1], { dataset: "test", repertoire: "book", color: "white",
+  assert.deepEqual(previews[3], { dataset: "test", repertoire: "book", color: "white",
     notes: [{ fen: start, movement: "a2a3" }] });
   assert.equal(posts.length, 0);
   const click = label => act(async () => {

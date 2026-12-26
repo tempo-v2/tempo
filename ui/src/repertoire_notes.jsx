@@ -5,6 +5,11 @@ import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn
 const endpoint = "openings/mistake-notes";
 const live = note => Boolean(note?.text || note?.shapes.length);
 
+function sameNote(a, b) {
+  return a?.text === b.text && a.shapes.length === b.shapes.length &&
+    a.shapes.every(([from, to], index) => from === b.shapes[index][0] && to === b.shapes[index][1]);
+}
+
 export function RepertoireNotes({ dataset, selected, active = true }) {
   if (!dataset || !selected) return null;
   const scope = { dataset, repertoire: selected.id, color: selected.color };
@@ -67,7 +72,7 @@ function Transfer({ journal, scope, active }) {
         for (const row of snapshot.notes) {
           const key = mistakeKey(row);
           const previous = merged.get(key)?.note;
-          if (previous && JSON.stringify(previous) !== JSON.stringify(row.note)) {
+          if (previous && !sameNote(previous, row.note)) {
             conflicts.push({ ...row, previous });
           }
           merged.set(key, row);
@@ -85,7 +90,7 @@ function Transfer({ journal, scope, active }) {
       const changes = [];
       for (const row of incoming) {
         const prior = saved.get(mistakeKey(row));
-        if (JSON.stringify(prior?.note) === JSON.stringify(row.note)) continue;
+        if (sameNote(prior?.note, row.note)) continue;
         changes.push({ ...row, expected: prior?.revision ?? 0, previous: prior?.note });
       }
       setPreview(changes);
