@@ -39,6 +39,32 @@ class CoverageTest(unittest.TestCase):
         root["excluded"]["e2e4"]["targets"].append(1)
         self.assertEqual(combined_forecast(data, predict)["totals"]["outside"], 1.)
 
+    def test_london_exclusion_tracks_nf6_contributors(self):
+        board = chess.Board()
+        rules = {}
+        for move in ("d2d4", "g8f6", "c1f4"):
+            rules[key(board)] = dict(authored={}, held=[], excluded={})
+            if move == "g8f6":
+                owners = [0]
+                rules[key(board)]["authored"][move] = owners
+            if move == "c1f4":
+                targets = [1]
+                rules[key(board)]["excluded"][move] = dict(all=False, targets=targets)
+            board.push_uci(move)
+        data = dict(color="black", through=2, target_count=3, rules=rules)
+        def predict(position):
+            wanted = "d2d4" if not position.move_stack else "c1f4"
+            return {m.uci(): float(m.uci() == wanted) for m in position.legal_moves}
+        self.assertEqual(combined_forecast(data, predict)["totals"]["open"], 1.)
+        targets.append(0)
+        report = combined_forecast(data, predict)
+        self.assertEqual(report["totals"]["outside"], 1.)
+        self.assertEqual(report["gaps"], [])
+        owners.append(2)
+        self.assertEqual(combined_forecast(data, predict)["totals"]["open"], 1.)
+        rules[key(board)] = dict(authored={"d7d5": [2]}, held=[], excluded={})
+        self.assertEqual(combined_forecast(data, predict)["totals"]["covered"], 1.)
+
     def test_missing_learner_mark_accounts_for_only_the_exact_edge(self):
         start = chess.Board()
         rule = dict(authored={}, held=[], excluded={"a2a3": dict(all=True, targets=[])})

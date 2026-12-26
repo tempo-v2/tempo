@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{PRIORITY_HORIZON, STARTING_FEN, exclusion};
 use crate::{catalog, chess, games, opening_variants, optional_read};
 
+pub(super) const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TARGETS: usize = 128;
 const MAX_FACTS: usize = 100_000;
 const MAX_GAMES: u64 = 32_768;
@@ -289,6 +290,11 @@ pub(super) fn revalidate(
         }
         Ok(())
     })?;
+    // The final opponent edge can decline the last contributor. Earlier
+    // decisions keep their own marks so a transposition can still take over.
+    if let Some(previous) = probes.last_mut() {
+        previous.marked.clone_from(&marked);
+    }
     probes.push(DecisionProbe {
         position: position.into(),
         played: None,
@@ -356,6 +362,7 @@ pub(super) fn revalidate(
         }
     }
 
+    let mut current_bases = BTreeMap::new();
     for probe in probes
         .iter_mut()
         .filter(|probe| probe.played.is_some() && !probe.covered)
@@ -370,10 +377,16 @@ pub(super) fn revalidate(
                 base == &witness.base
                     && variants.iter().any(|variant| variant.id == witness.variant)
             });
-            if still_live
-                && opening_variants::basis(db, &witness.base, color, &witness.variant)?
-                    == witness.basis
-            {
+            if !still_live {
+                continue;
+            }
+            let current = match current_bases.entry((&witness.base, &witness.variant)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    opening_variants::basis(db, &witness.base, color, &witness.variant)?,
+                ),
+            };
+            if *current == witness.basis {
                 probe.covered = true;
                 break;
             }
@@ -419,10 +432,11 @@ impl Side {
                     .and_then(|rule| rule.authored.get(&movement))
                     .map(|owners| owners.intersection(&active).copied().collect())
                     .unwrap_or_default();
-                if let Some((target, basis)) = last
+                // Any one contributor may later be excluded independently.
+                for (target, basis) in last
                     .iter()
                     .filter_map(|owner| self.targets.get(*owner))
-                    .find_map(|target| target.basis.as_ref().map(|basis| (target, basis)))
+                    .filter_map(|target| target.basis.as_ref().map(|basis| (target, basis)))
                 {
                     witnesses.push(VariantWitness {
                         position: chess::position_id(board),
@@ -667,6 +681,8 @@ impl Archive {
         let mut active: Contributors = (0..side.target_count).collect();
         let mut route = Vec::new();
         let mut proof = Vec::new();
+        let mut previous = Contributors::new();
+        let mut declined = false;
         for movement in game.moves().take(20) {
             let fen = chess::fen(&board);
             let position = chess::position_id(&board);
@@ -685,6 +701,8 @@ impl Archive {
                 }) {
                     if rule.is_some_and(|rule| !rule.held.is_disjoint(&active)) {
                         count.totals.unresolved += 1;
+                    } else if declined {
+                        count.totals.outside += 1;
                     } else {
                         count.totals.open += 1;
                         self.evidence
@@ -703,6 +721,15 @@ impl Archive {
             }
             if let Some(marked) = marked {
                 active.retain(|target| !marked.targets.contains(target));
+            }
+            // A surviving transposed reply still wins over a declined gap.
+            if board.turn() == learner {
+                previous = rule
+                    .and_then(|rule| rule.authored.get(&movement))
+                    .map(|owners| owners.intersection(&active).copied().collect())
+                    .unwrap_or_default();
+            } else {
+                declined = marked.is_some_and(|mark| mark.cuts(&previous));
             }
             proof.push(position);
             board.play_unchecked(chess::parse_move(&board, &movement)?);
@@ -823,6 +850,7 @@ pub(super) fn projection(
 
     let mut rows = Vec::new();
     let mut summary = Vec::new();
+    let mut witness_bytes_left = MAX_OUTPUT_BYTES;
     for side in sides {
         let maia = model
             .as_mut()
@@ -841,6 +869,13 @@ pub(super) fn projection(
             ensure!(!stopped(), optional_read::Unavailable);
             let route = gap.route.expect("a contributing gap has a route");
             let (destinations, destination, variant_witnesses) = side.destinations(&route)?;
+            // Bound retained evidence during construction, before staging checks
+            // the complete encoded rows against the same limit.
+            if !variant_witnesses.is_empty() {
+                witness_bytes_left = witness_bytes_left
+                    .checked_sub(serde_json::to_vec(&variant_witnesses)?.len())
+                    .ok_or(optional_read::Unavailable)?;
+            }
             rows.push(GapEvidence {
                 position,
                 color: side.color.clone(),
@@ -1017,6 +1052,42 @@ mod tests {
             chess::position_id(&chess::board_at(&d4, 1)?)
         );
         assert!(side.targets.iter().any(|target| target.id == slav));
+        Ok(())
+    }
+
+    #[test]
+    fn london_gap_tracks_the_repertoires_that_played_nf6() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::Database::init(&dir.path().join("london.sqlite"))?;
+        let kid = save(&db, "Indian", "1. d4 Nf6 2. c4 g6", "black", 1, None)?;
+        let slav = save(&db, "Slav", "1. d4 d5", "black", 1, None)?;
+        let lead = chess::parse_gap_pgn("1. d4 Nf6")?.main;
+        let game =
+            crate::game_ir::Mainline::validate(&chess::parse_gap_pgn("1. d4 Nf6 2. Bf4 d5")?.main)?;
+        let observe = || -> Result<_> {
+            let mut archive = Archive::default();
+            archive.observe(&black(&db)?, &game)?;
+            let t = &archive.totals["black"].totals;
+            Ok((t.open, t.outside, t.ended, archive.evidence.gaps.len()))
+        };
+        let mark = |target: &str| -> Result<()> {
+            db.execute(
+                "INSERT INTO coverage_exclusion VALUES('black',?1,'c1f4',?2,?3,1,1)",
+                (
+                    chess::position_id(&chess::board_at(&lead, 2)?),
+                    target,
+                    serde_json::to_string(&lead)?,
+                ),
+            )?;
+            Ok(())
+        };
+        mark(&slav)?;
+        assert_eq!(observe()?, (1, 0, 0, 1));
+        db.execute("DELETE FROM coverage_exclusion WHERE target=?1", [&slav])?;
+        mark(&kid)?;
+        assert_eq!(observe()?, (0, 1, 0, 0));
+        save(&db, "New Indian", "1. d4 Nf6 2. Bf4 d5", "black", 1, None)?;
+        assert_eq!(observe()?, (0, 0, 1, 0));
         Ok(())
     }
 

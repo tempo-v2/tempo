@@ -129,10 +129,10 @@ def combined_forecast(data, predict, limit=3000):
         excluded = {move: (mark["all"], frozenset(mark["targets"])) for move, mark in rule["excluded"].items()}
         rules[position] = (authored, frozenset(rule["held"]), excluded)
     empty = frozenset()
-    frontier = PathFrontier(chess.Board(), frozenset(range(data["target_count"])), limit)
+    frontier = PathFrontier(chess.Board(), (frozenset(range(data["target_count"])), empty, False), limit)
     totals = dict(covered=0., open=0., outside=0., ended=0., unresolved=0.)
     gaps = []
-    for mass, line, board, active in frontier:
+    for mass, line, board, (active, previous, declined) in frontier:
         authored, held, excluded = rules.get(model.key(board), ({}, empty, {}))
         if board.is_game_over():
             totals["ended"] += mass
@@ -144,6 +144,10 @@ def combined_forecast(data, predict, limit=3000):
                 if active & owners and (all_marked or active <= marked or active & (owners - marked)):
                     replies.append(move)
             if not replies:
+                # Only suppress a missing reply. A transposed reply still counts.
+                if declined and not held & active:
+                    totals["outside"] += mass
+                    continue
                 cut = [move for move, (all_marked, marked) in excluded.items()
                        if all_marked or active and active <= marked]
                 outside_mass = 0.
@@ -175,7 +179,12 @@ def combined_forecast(data, predict, limit=3000):
             elif board.turn == learner and board.fullmove_number == horizon:
                 totals["covered"] += weight
             else:
-                frontier.push(weight, (*line, move), active - marked)
+                live = active - marked
+                if board.turn == learner:
+                    state = (live, live & authored[move], False)
+                else:
+                    state = (live, empty, bool(previous) and previous <= marked)
+                frontier.push(weight, (*line, move), state)
     totals["unresolved"] += frontier.unresolved()
     return dict(totals=totals, gaps=gaps)
 
