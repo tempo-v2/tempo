@@ -154,6 +154,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::retained_mate_recovery_skips_excluded_proofs_and_advances_their_exact_address
     check_boundary game_pipeline::tests::excluded_sealed_mate_archives_observations_without_changing_published_material
     check_boundary jobs::tests::excluded_paced_seals_keep_the_four_observation_apply_budget
+    check_boundary capture_publication::tests::qualification_ignores_runner_progress_and_fences_late_work
     check_boundary capture_publication::tests::cutoff_migration_and_import_preserve_evidence_and_offer_only_eligible_work
     check_boundary capture_publication::tests::stockfish_census_walks_retained_pages_without_gating_qualification
     check_boundary history_tests::analysis_address_is_stable_across_root_order_and_distinguishes_search_inputs -p tempo-stockfish-analysis --lib

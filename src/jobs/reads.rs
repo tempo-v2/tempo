@@ -82,10 +82,11 @@ impl JobReads {
     }
 
     pub fn cutoff_repair_pending(&self)->Result<bool> {crate::game_tactics_cutoff::pending(&self.0)}
-    pub fn cutoff_reuse_pending(&self)->Result<bool> {crate::game_tactics_cutoff::reuse_pending(&self.0)}
+    pub fn qualification_pending(&self)->Result<bool> {crate::capture_publication::eligibility::pending(&self.0)}
+    pub fn cutoff_reuse_pending(&self)->Result<bool> {crate::capture_publication::eligibility::reuse_pending(&self.0)}
 
     pub fn cutoff_revision(&self) -> Result<i64> {
-        crate::game_tactics_cutoff::revision(&self.0)
+        crate::capture_publication::eligibility::revision(&self.0)
     }
 
     pub fn cutoff_excluded(&self, game: &str, detector: Detector) -> Result<bool> {

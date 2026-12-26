@@ -184,6 +184,13 @@ pub fn worker(
         if Instant::now() >= next_cutoff_repair {
             next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
             if db.cutoff_repair_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now() + CLAIM_WAIT, crate::game_pipeline::advance_assignments) {
+                    Ok(()) => {},
+                    Err(error) if turn_can_resume(&error) => {},
+                    Err(error) => eprintln!("Could not repair assignment scope: {error:#}"),
+                }
+            }
+            if db.qualification_pending().unwrap_or(false) {
                 match writer.archive_write(Instant::now() + CLAIM_WAIT,crate::game_pipeline::advance_tactic_scope) {
                     Ok(()) => {},
                     Err(error) if turn_can_resume(&error) => {},

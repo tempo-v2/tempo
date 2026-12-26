@@ -28,6 +28,7 @@ mod answer_recheck;
 mod line_qualification;
 pub(crate) mod exchange;
 pub(crate) mod simplest;
+pub(crate) mod eligibility;
 pub(crate) mod retirement;
 pub(crate) use line_qualification::record as record_line;
 
@@ -264,11 +265,11 @@ impl SearchCensus {
     pub(crate) fn advance(&mut self, db: &Connection, page: usize, deadline: Instant) -> Result<()> {
         ensure!(Instant::now() < deadline, Unavailable);
         let snapshot = db.unchecked_transaction()?;
-        let scope_revision = crate::game_tactics_cutoff::revision(&snapshot)?;
+        let scope_revision = crate::capture_publication::eligibility::revision(&snapshot)?;
         if self.scope_revision != Some(scope_revision) {
             *self = Self { scope_revision: Some(scope_revision), ..Self::default() };
         }
-        if crate::game_tactics_cutoff::pending(&snapshot)? {
+        if crate::capture_publication::eligibility::pending(&snapshot)? {
             *self = Self::default();
             return Err(Unavailable.into());
         }
@@ -286,7 +287,7 @@ impl SearchCensus {
             }
         };
         let mut query = snapshot.prepare_cached(
-            &crate::game_tactics_cutoff::query(&snapshot, "SELECT id,outcome IS NULL,
+            &crate::capture_publication::eligibility::query(&snapshot, "SELECT id,outcome IS NULL,
                     CASE WHEN outcome IS NULL THEN legal END,cursor,
                     CASE WHEN outcome IS NULL THEN exchange_progress END
              FROM simple_game_tactic_work INDEXED BY simple_tactic_census WHERE cutoff_excluded=0 AND outcome IS NULL AND id>?1 AND id<=?2 ORDER BY id LIMIT ?3")?,
@@ -354,7 +355,7 @@ pub(crate) fn observe_search_backlog(
     deadline: Instant,
 ) -> Result<()> {
     let snapshot = db.unchecked_transaction()?;
-    if crate::game_tactics_cutoff::pending(&snapshot)? {
+    if crate::capture_publication::eligibility::pending(&snapshot)? {
         tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(tempo_activity_wire::EngineBacklog {
             more: true, status_partial: true, ..Default::default()
         }));
@@ -368,7 +369,7 @@ pub(crate) fn observe_search_backlog(
         |row| row.get(0),
     )?;
     let (forks, lines): (u64, u64) = snapshot.query_row(
-        &crate::game_tactics_cutoff::query(&snapshot, "SELECT
+        &crate::capture_publication::eligibility::query(&snapshot, "SELECT
             (SELECT count(*) FROM (SELECT 1 FROM fork_payoff_recheck
                 WHERE cutoff_excluded=0 AND outcome IS NULL AND awaiting_mate=0 LIMIT 513)),
             (SELECT count(*) FROM (SELECT 1 FROM line_tactic_findings
@@ -380,7 +381,7 @@ pub(crate) fn observe_search_backlog(
     let mut backlog = simplest::search_backlog(&snapshot, now, collection, deadline)?;
     backlog.retained = retained + forks.min(512) + lines.min(512);
     backlog.retained_more = forks > 512 || lines > 512;
-    let backlog = if census.scope_revision == Some(crate::game_tactics_cutoff::revision(&snapshot)?) {
+    let backlog = if census.scope_revision == Some(crate::capture_publication::eligibility::revision(&snapshot)?) {
         census.finish_observation(version, backlog)
     } else { backlog };
     tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(backlog));
@@ -398,12 +399,12 @@ pub(crate) fn worker_shared_offer(
 fn next_candidate(db: &Connection, now: i64) -> Result<Option<Candidate>> {
     let head = |table: &str, readiness: &str| -> Result<Option<(i64, String, usize)>> {
         let head: Option<(i64,String,usize)> = db.query_row(
-            &crate::game_tactics_cutoff::query(db, &format!("SELECT retry_at,game_id,ply FROM {table} WHERE cutoff_excluded=0 AND outcome IS NULL AND retry_at<=?1 {readiness}
+            &crate::capture_publication::eligibility::query(db, &format!("SELECT retry_at,game_id,ply FROM {table} WHERE cutoff_excluded=0 AND outcome IS NULL AND retry_at<=?1 {readiness}
                       ORDER BY retry_at,game_id,ply LIMIT 1"))?,
             [now],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?;
-        if let Some((_,game,_)) = &head && crate::game_tactics_cutoff::excluded(db, game)? {
+        if let Some((_,game,_)) = &head && crate::capture_publication::eligibility::excluded(db, game)? {
             return Ok(None);
         }
         Ok(head)
@@ -469,8 +470,8 @@ fn addressed(db: &Connection, work: &Work) -> Result<Candidate> {
     );
     if candidate.result.is_none() {
         let excluded = match work.kind {
-            FindingKind::Line(_) => crate::game_tactics_cutoff::material_excluded(db, &work.game)?,
-            _ => crate::game_tactics_cutoff::excluded(db, &work.game)?,
+            FindingKind::Line(_) => crate::capture_publication::eligibility::material_excluded(db, &work.game)?,
+            _ => crate::capture_publication::eligibility::excluded(db, &work.game)?,
         };
         ensure!(!excluded, StaleWork);
     }
@@ -2176,7 +2177,7 @@ pub(crate) fn publish_capture_feedback(
 }
 
 pub fn status(db: &Connection) -> Result<Value> {
-    ensure!(!crate::game_tactics_cutoff::pending(db)?, Unavailable);
+    ensure!(!crate::capture_publication::eligibility::pending(db)?, Unavailable);
     let mut status = db.query_row(
         "SELECT kept,narrowed,capture_status.published,removed,rejected_unpublished,capture_status.unresolved,retrying,
            f.found,f.published,f.unresolved
@@ -2263,8 +2264,67 @@ mod tests {
     };
 
     #[test]
+    fn qualification_ignores_runner_progress_and_fences_late_work() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let folder = tempfile::tempdir()?;
+        let mut db = Database::init(&folder.path().join("independent"))?;
+        games::test_puzzle_game(&db, "eligible", Some("2026.09.01"))?;
+        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id,target_excluded,after_job)
+                    VALUES ('eligible',1,153)", [])?;
+        let deny_runner = |db: &Connection| {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {table_name, ..} | AuthAction::Update {table_name, ..}
+                | AuthAction::Delete {table_name} | AuthAction::Insert {table_name}
+                    if matches!(table_name,"job_games"|"jobs"|"game_tactic_cutoff_repair") =>
+                        Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        };
+        deny_runner(&db);
+        let finding = crate::scanner::SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&chess::position(FEN)?),
+            fen: FEN.into(), played: "e1e2".into(), legal: vec![A.into(), B.into()],
+            captures: vec![A.into()], forks: vec![], lines: vec![],
+        };
+        let tx = db.transaction()?;
+        simplest::record(&tx, 1, "eligible", &finding, false)?;
+        tx.commit()?;
+        let admission = CollectionAdmission::RecentAndArchive;
+        let offer = |db: &Connection| worker_shared_offer(db, 0, admission);
+        // Negative control: route the real eligibility read through Runner's marker.
+        db.execute_batch("CREATE TEMP VIEW retired_material_game AS
+                          SELECT game_id FROM main.game_tactic_cutoff_repair")?;
+        assert!(offer(&db).unwrap_err().to_string().contains("game_tactic_cutoff_repair"));
+        db.execute_batch("DROP VIEW temp.retired_material_game")?;
+        deny_runner(&db);
+        let turn = offer(&db)?;
+        let work: Work = serde_json::from_value(turn["work"].clone())?;
+        assert_eq!(work.game, "eligible");
+        status(&db)?;
+        assert_eq!(simplest::search_backlog(&db, 0, admission, test_deadline())?.searches, 2);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.execute("DELETE FROM game_tactic_cutoff_repair", [])?;
+        assert_eq!(turn, offer(&db)?);
+        let tx = db.transaction()?;
+        tx.execute("UPDATE games SET played_on='2026.08.31' WHERE id='eligible'", [])?;
+        crate::game_pipeline::refresh_eligibility(&tx, "eligible", false)?;
+        tx.commit()?;
+        deny_runner(&db);
+        // No projection has advanced. Membership alone must fence outstanding work.
+        assert!(offer(&db)?["work"].is_null());
+        assert!(simplest::prepare(&db, &work, &Evidence::Terminal, &[], test_deadline())
+            .err().context("Expected late turn to be stale")?.is::<StaleWork>());
+        let tx = db.transaction()?;
+        assert!(simplest::retry(&tx, &work, Failure::Busy, 0).unwrap_err().is::<StaleWork>());
+        eligibility::repair_qualification(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
     fn cutoff_migration_and_import_preserve_evidence_and_offer_only_eligible_work() -> Result<()> {
-        use crate::game_tactics_cutoff as cutoff;
+        use crate::capture_publication::eligibility as cutoff;
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("cutoff.sqlite3");
         let mut db = Database::predecessor(&path, 109)?;

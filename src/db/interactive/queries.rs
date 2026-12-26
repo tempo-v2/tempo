@@ -558,7 +558,7 @@ mod tests {
         // An unrelated game date repair has no authority to invent retained
         // collection controls or imply material qualification.
         crate::games::test_puzzle_game(&setup,"unrelated-chronology",Some("2026.09.01"))?;
-        setup.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES ('unrelated-chronology')",[])?;
+        setup.execute("INSERT INTO qualification_repair(game_id,target_excluded) VALUES ('unrelated-chronology',0)",[])?;
         let previous=status().await?.1;
         assert_eq!(previous["phase"], "previous");
         assert_eq!(previous["retained_controls"],false);

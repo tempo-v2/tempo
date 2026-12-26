@@ -49,7 +49,7 @@ pub(crate) fn record(
     archive: bool,
 ) -> Result<usize> {
     ensure!((1..COLLECTION_SLOT).contains(&revision), "Invalid simple detector revision");
-    if crate::game_tactics_cutoff::material_excluded(tx, game)? {
+    if crate::capture_publication::eligibility::material_excluded(tx, game)? {
         return Ok(0);
     }
     Ok(tx.execute(
@@ -79,7 +79,7 @@ pub(crate) fn record_collection(
     archive: bool,
     accepted_mate: bool,
 ) -> Result<CollectionIntake> {
-    if crate::game_tactics_cutoff::material_excluded(tx, game)? {
+    if crate::capture_publication::eligibility::material_excluded(tx, game)? {
         return Ok(CollectionIntake { changed: 0, searches: 0 });
     }
     // A predecessor fresh-review turn may already have offered this
@@ -133,11 +133,11 @@ pub(crate) fn record_collection(
 /// A stale head is unavailable, never evidence of a qualification backlog.
 fn pending_head(db: &Connection, sql: &str) -> Result<Option<bool>> {
     let game: Option<String> = db
-        .query_row(&crate::game_tactics_cutoff::query(db, sql)?, [], |r| {
+        .query_row(&crate::capture_publication::eligibility::query(db, sql)?, [], |r| {
             r.get(0)
         })
         .optional()?;
-    game.map(|game| crate::game_tactics_cutoff::material_excluded(db, &game).map(|excluded| !excluded))
+    game.map(|game| crate::capture_publication::eligibility::material_excluded(db, &game).map(|excluded| !excluded))
         .transpose()
 }
 
@@ -152,7 +152,7 @@ enum PendingScope {
 /// only addressed dirty eligible games and bounded unfinished-row pages. More
 /// unexplored addresses mean the exact optional status is unavailable.
 fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
-    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    use crate::capture_publication::eligibility::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
     let games = cutoff::dirty_eligible(db, false)?;
     let mut incomplete = games.len() > PAGE;
     for (game, _) in games.iter().take(PAGE) {
@@ -190,7 +190,7 @@ fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
 }
 
 fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
-    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    use crate::capture_publication::eligibility::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
     let games = cutoff::dirty_eligible(db, true)?;
     if games.is_empty() {
         return Ok(false);
@@ -239,7 +239,7 @@ pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
     if simple == Some(true) {
         return Ok(true);
     }
-    let work:Option<i64>=db.query_row(&crate::game_tactics_cutoff::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0)).optional()?;
+    let work:Option<i64>=db.query_row(&crate::capture_publication::eligibility::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0)).optional()?;
     let mut stale = simple == Some(false);
     if let Some(work) = work {
         let game: String = db.query_row(
@@ -247,7 +247,7 @@ pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
             [work],
             |r| r.get(0),
         )?;
-        if !crate::game_tactics_cutoff::material_excluded(db, &game)? {
+        if !crate::capture_publication::eligibility::material_excluded(db, &game)? {
             return Ok(true);
         }
         stale = true;
@@ -273,14 +273,14 @@ pub(crate) fn advance_collection_reuse(
     };
     for &archive in origins {
         let mut query = tx.prepare(
-            &crate::game_tactics_cutoff::query(tx, "SELECT work FROM game_puzzle_reuse_pending
+            &crate::capture_publication::eligibility::query(tx, "SELECT work FROM game_puzzle_reuse_pending
              WHERE cutoff_excluded=0 AND archive=?1 AND retry_at<=?2 ORDER BY retry_at,work LIMIT 2")?,
         )?;
         let work = query.query_map(params![archive, now], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in work {
             let game: String = tx.query_row("SELECT game_id FROM simple_game_tactic_work WHERE id=?1",[id],|r|r.get(0))?;
-            if crate::game_tactics_cutoff::material_excluded(tx,&game)? { continue; }
+            if crate::capture_publication::eligibility::material_excluded(tx,&game)? { continue; }
             if reuse_shared_frame(tx, id, archive)? == 0 {
                 let inserted = tx.execute(
                     "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
@@ -485,7 +485,7 @@ pub(super) fn search_backlog(
                 backlog.status_partial = true;
                 break 'lanes;
             }
-            let mut query = db.prepare_cached(&crate::game_tactics_cutoff::query(db, &format!(
+            let mut query = db.prepare_cached(&crate::capture_publication::eligibility::query(db, &format!(
                 "SELECT legal,cursor,exchange_progress,
                         retry_at,collection_detector_revision IS NOT NULL
                  FROM simple_game_tactic_work INDEXED BY {index}
@@ -610,15 +610,15 @@ fn next_id(
                 let archive_unavailable = reviewed && archive && exclude_collection_archive;
                 let head: Option<(i64,String)> = if archive_unavailable {
                     db.query_row(
-                        &crate::game_tactics_cutoff::query(db, "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
+                        &crate::capture_publication::eligibility::query(db, "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
                          WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
                          ORDER BY retry_at,id LIMIT 1")?,
                         [now], |row| Ok((row.get(0)?,row.get(1)?)),
                     ).optional()?
                 } else {
-                    db.query_row(&crate::game_tactics_cutoff::query(db, sql)?, params![archive, now], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
+                    db.query_row(&crate::capture_publication::eligibility::query(db, sql)?, params![archive, now], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
                 };
-                if let Some((id,game))=head && !crate::game_tactics_cutoff::material_excluded(db,&game)? {
+                if let Some((id,game))=head && !crate::capture_publication::eligibility::material_excluded(db,&game)? {
                     return Ok(Some(id));
                 }
             }
@@ -670,7 +670,7 @@ fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
 pub(crate) fn retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> Result<()> {
     let (found, id, _) = addressed(tx, work)?;
     if found.outcome.is_none() && work.kind == found.work.kind {
-        ensure!(!crate::game_tactics_cutoff::material_excluded(tx, &work.game)?, StaleWork);
+        ensure!(!crate::capture_publication::eligibility::material_excluded(tx, &work.game)?, StaleWork);
         // Busy turns yield without counting against the engine failure backoff.
         let failed = !matches!(error, Failure::Busy | Failure::Cancelled);
         let postponed = tx.execute(
@@ -858,7 +858,7 @@ pub(crate) fn prepare(
     if let Some(outcome) = found.outcome {
         return Ok(Prepared::Replay(outcome));
     }
-    ensure!(!crate::game_tactics_cutoff::material_excluded(db, &work.game)?, StaleWork);
+    ensure!(!crate::capture_publication::eligibility::material_excluded(db, &work.game)?, StaleWork);
     let cursor = found.cursor;
     let shared = found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection;
     let progress = if shared && cursor >= found.legal.len() {
@@ -1253,7 +1253,7 @@ pub(crate) fn apply(
     if let Some(outcome) = &found.outcome {
         return Ok((outcome.clone(), admissions));
     }
-    ensure!(!crate::game_tactics_cutoff::material_excluded(tx, &work.game)?, StaleWork);
+    ensure!(!crate::capture_publication::eligibility::material_excluded(tx, &work.game)?, StaleWork);
     let outcome = match prepared {
         Prepared::Score { engine, scores, variations } => {
             tx.execute(

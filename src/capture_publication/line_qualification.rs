@@ -16,7 +16,7 @@ pub(crate) fn record(
     game: &str,
     finding: &LineFinding,
 ) -> Result<usize> {
-    if crate::game_tactics_cutoff::material_excluded(tx, game)? {
+    if crate::capture_publication::eligibility::material_excluded(tx, game)? {
         return Ok(0);
     }
     Ok(tx.execute(
@@ -45,7 +45,7 @@ pub(super) fn head(db: &Connection, now: i64) -> Result<Option<ReadyFinding>> {
     }
     let head: Option<((i64,String,usize),FindingKind)> = db
         .query_row(
-            &crate::game_tactics_cutoff::query(db, "SELECT retry_at,game_id,ply,id FROM line_tactic_findings
+            &crate::capture_publication::eligibility::query(db, "SELECT retry_at,game_id,ply,id FROM line_tactic_findings
          WHERE cutoff_excluded=0 AND outcome IS NULL AND retry_at<=?1 ORDER BY retry_at,game_id,ply,id LIMIT 1")?,
             [now],
             |row| {
@@ -56,7 +56,7 @@ pub(super) fn head(db: &Connection, now: i64) -> Result<Option<ReadyFinding>> {
             },
         )
         .optional()?;
-    if let Some(((_,game,_),_)) = &head && crate::game_tactics_cutoff::material_excluded(db, game)? {
+    if let Some(((_,game,_),_)) = &head && crate::capture_publication::eligibility::material_excluded(db, game)? {
         return Ok(None);
     }
     Ok(head)

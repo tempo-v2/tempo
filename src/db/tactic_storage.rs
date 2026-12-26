@@ -15,6 +15,18 @@ use std::{
 };
 
 pub(super) const INSTALL: &str = "
+CREATE TABLE qualification_repair(
+    game_id TEXT PRIMARY KEY REFERENCES games(id) ON DELETE CASCADE,
+    target_excluded INTEGER NOT NULL CHECK(target_excluded IN (0,1)),
+    core_done INTEGER NOT NULL DEFAULT 0 CHECK(core_done IN (0,1)),
+    reuse_done INTEGER NOT NULL DEFAULT 0 CHECK(reuse_done IN (0,1)),
+    after_work INTEGER NOT NULL DEFAULT 0
+) STRICT, WITHOUT ROWID;
+INSERT INTO qualification_repair SELECT game_id,target_excluded,core_done,reuse_done,after_work FROM game_tactic_cutoff_repair;
+CREATE INDEX qualification_core_pending ON qualification_repair(game_id) WHERE core_done=0;
+CREATE INDEX qualification_reuse_pending ON qualification_repair(game_id) WHERE reuse_done=0;
+CREATE INDEX qualification_core_eligible ON qualification_repair(game_id) WHERE core_done=0 AND target_excluded=0;
+CREATE INDEX qualification_reuse_eligible ON qualification_repair(game_id) WHERE reuse_done=0 AND target_excluded=0;
 CREATE TABLE retired_material_game(game_id TEXT PRIMARY KEY REFERENCES games(id)) WITHOUT ROWID;
 INSERT INTO retired_material_game SELECT game_id FROM game_tactic_cutoff_exclusions;
 CREATE INDEX line_retire_pending ON line_tactic_findings(game_id) WHERE outcome IS NULL;";
@@ -27,6 +39,7 @@ pub(super) fn check_layout(db: &Connection) -> Result<()> {
       AND EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='line_retire_pending' AND type='index')",[],|r|r.get::<_,bool>(0))?,
       "Missing material retirement layout");
     db.prepare("SELECT game_id FROM main.retired_material_game")?;
+    db.prepare("SELECT game_id,target_excluded,core_done,reuse_done,after_work FROM main.qualification_repair")?;
     Ok(())
 }
 

@@ -341,9 +341,12 @@ pub(crate) fn has_scan_receipt(db:&Connection,job:i64,game:&str)->Result<bool> {
 }
 
 pub(crate) fn pending_tactic_game(db: &Connection, job: i64) -> Result<Option<String>> {
-    Ok(db.query_row(&crate::game_tactics_cutoff::query(db,
-        "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1")?,
-        [job], |row|row.get(0)).optional()?)
+    let sql = "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1";
+    #[cfg(test)]
+    let sql = if crate::db::Database::version(db)? < crate::db::GAME_TACTICS_CUTOFF_SCHEMA {
+        "SELECT game_id FROM job_games WHERE job_id=?1 AND scanned=0 ORDER BY game_id LIMIT 1"
+    } else { sql };
+    Ok(db.query_row(sql, [job], |row| row.get(0)).optional()?)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1238,10 +1241,9 @@ pub(crate) fn record_archive_result(
     job: i64,
     game_id: &str,
     added: bool,
+    (was_excluded, tactic_eligible): (bool, bool),
 ) -> Result<QueueAdmissions> {
     let mut admissions = QueueAdmissions::default();
-    let was_excluded = !added && crate::game_tactics_cutoff::excluded(tx, game_id)?;
-    let tactic_eligible = crate::game_tactics_cutoff::refresh(tx, game_id, added)?;
     let first_import = tx.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
         params![job, game_id],
@@ -1436,7 +1438,7 @@ pub(crate) fn skip_cutoff_game(tx: &Transaction<'_>, job: i64, game: &str, curso
 }
 
 pub(crate) fn skip_cutoff_page(tx: &Transaction<'_>, job: i64, cursor: &str, revision: i64) -> Result<()> {
-    ensure!(crate::game_tactics_cutoff::revision(tx)? == revision, crate::writer::Unavailable);
+    ensure!(crate::capture_publication::eligibility::revision(tx)? == revision, crate::writer::Unavailable);
     game_payload_store::release_empty_output(tx, job, false)?;
     tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
     yield_turn(tx, job, Some(cursor), 0)

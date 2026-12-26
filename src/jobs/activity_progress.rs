@@ -237,7 +237,7 @@ impl Scan {
         };
         if !self.address.whole_archive {
             let tactics = self.address.detector != Detector::Repertoire;
-            if tactics && self.ordinary.scope_revision != crate::game_tactics_cutoff::revision(db)? {
+            if tactics && self.ordinary.scope_revision != crate::capture_publication::eligibility::revision(db)? {
                 self.last_terminal=None;
                 self.last_report=None;
             }
@@ -259,7 +259,7 @@ impl Scan {
         // Report the remaining legacy scope if a retained ID cursor was converted.
         let legacy = v2.legacy_after_id.as_deref();
         let tactics = self.address.detector != Detector::Repertoire;
-        let revision = if tactics { crate::game_tactics_cutoff::revision(db)? } else { 0 };
+        let revision = if tactics { crate::capture_publication::eligibility::revision(db)? } else { 0 };
         if !self
             .scope
             .as_ref()
@@ -352,7 +352,7 @@ impl OrdinaryCount {
         detector: Detector,
     ) -> anyhow::Result<Option<(u64, Option<u64>, ProgressState)>> {
         if detector != Detector::Repertoire {
-            let revision = crate::game_tactics_cutoff::revision(db)?;
+            let revision = crate::capture_publication::eligibility::revision(db)?;
             if self.scope_revision != revision {
                 *self = Self { scope_revision: revision, ..Self::default() };
             }
@@ -456,7 +456,7 @@ mod tests {
         assert_eq!(scan.last_report,Some((1,Some(1),ProgressState::Done)));
         let tx=db.transaction()?;
         tx.execute("UPDATE games SET played_on='2026.09.01' WHERE id='skipped'",[])?;
-        assert!(crate::game_tactics_cutoff::refresh(&tx,"skipped",false)?);
+        assert!(crate::game_pipeline::refresh_eligibility(&tx,"skipped",false)?.1);
         tx.commit()?;
         scan.observe(&db)?;scan.observe(&db)?;
         assert_eq!(scan.last_report,Some((1,Some(2),ProgressState::Done)));
@@ -510,7 +510,7 @@ mod tests {
             AuthAction::Read{table_name,..} if table_name.starts_with("game_tactic_cutoff_") => Authorization::Deny,
             _=>Authorization::Allow,
         }));
-        assert!(crate::game_tactics_cutoff::revision(&db).is_err());
+        assert!(crate::capture_publication::eligibility::revision(&db).is_err());
         let tx=db.transaction()?;
         crate::job_store::complete_scan_game(&tx,1,"older",false)?;
         crate::job_store::complete_in(&tx,1,"archive","",None)?;
