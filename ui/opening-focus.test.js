@@ -221,7 +221,7 @@ test("mounted Opening study settles the original start before starting a differe
               rankingSignal = options.signal;
               await recovery.promise; // Deliberately deliver despite cancellation.
             }
-            if (scenario.relaunch && input.exclude.includes("second")) return Response.json({kind:"page",best:null,after:null});
+            if (scenario.relaunch && input.previous?.line === "second") return Response.json({kind:"page",best:null,after:null});
             if (scenario.protectedPosition) return Response.json({kind:"withheld"});
             if (scenario.emptyPosition) return Response.json({kind:"page",best:null,after:null});
             return Response.json({kind:"page", best: input.after
@@ -476,7 +476,7 @@ test("mounted Opening study settles the original start before starting a differe
           assert.deepEqual(ranked, [], "the mode must be chosen first");
           await click(scenario.position === "review" ? "Review" : "Learn new moves");
           const expected = { dataset:"original",repertoire:"italian",color:"white",mode:scenario.position,
-            revision:34,moves:["e2e4"],exclude:[] };
+            revision:34,moves:["e2e4"],previous:null };
           if (scenario.conceal) {
             const visibleAnswer = () => document.body.textContent.includes("Correct the move");
             const visibility = hidden => act(async () => {
@@ -526,7 +526,7 @@ test("mounted Opening study settles the original start before starting a differe
               await until(() => button("Study this line"), "second scope");
               await click("Study this line");
               await click("Review");
-              assert.deepEqual(ranked.at(-1).exclude, []);
+              assert.deepEqual(ranked.at(-1).previous, null);
               await click("Openings");
               await until(() => button("1. e4"), "seek earlier position");
               await click("1. e4");
@@ -534,7 +534,7 @@ test("mounted Opening study settles the original start before starting a differe
               await click("Study this line");
               const before = ranked.length;
               await click("Review");
-              assert.deepEqual(ranked[before].exclude, ["second"]);
+              assert.deepEqual(ranked[before].previous, { line:"second", exact:true, score:"08000" });
             }
             assert.deepEqual(scopeEffects, []);
           } else if (scenario.hideRank || scenario.hideCommitted) {
@@ -896,5 +896,32 @@ test("mounted Opening study settles the original start before starting a differe
         }
       }
     });
+  }
+});
+
+test("position rotation wraps after every eligible route, including tied scores", async t => {
+  const { selectStudyRoute } = await import("./src/position_study.js");
+  const prior = globalThis.document;
+  globalThis.document = { hidden: false };
+  t.after(() => { if (prior === undefined) delete globalThis.document; else globalThis.document = prior; });
+  let lines;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    assert.equal(path, "/api/drill/position");
+    const { previous } = JSON.parse(request.body);
+    const index = previous ? lines.findIndex(choice => choice.line === previous.line) + 1 : 0;
+    if (previous) assert.deepEqual(previous, lines[index - 1]);
+    return Response.json({kind:"page", best:lines[index] ?? null, after:null});
+  });
+  for (const tied of [true, false]) {
+    lines = Array.from({length:130}, (_, index) => ({
+      line: String(index).padStart(3, "0"), exact:true, score:tied ? "" : String(9999 - index),
+    }));
+    const recent = new Map();
+    const signal = new AbortController().signal;
+    for (const expected of [...lines, lines[0]]) {
+      const result = await selectStudyRoute({moves:[]}, "review", recent, signal);
+      assert.equal(result.line, expected.line);
+      recent.set(result.key, result.choice);
+    }
   }
 });

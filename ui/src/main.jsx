@@ -127,10 +127,10 @@ function App({ privateAccess }) {
   }
 
   const previousRoutes = useRef(new Map());
-  function rememberRoute({ key, lines }) {
+  function rememberRoute({ key, choice }) {
     const recent = previousRoutes.current;
     recent.delete(key);
-    recent.set(key, lines);
+    recent.set(key, choice);
     if (recent.size > 32) recent.delete(recent.keys().next().value);
   }
   async function startOpeningIntroductions(mode = "learn") {

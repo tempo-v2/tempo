@@ -76,15 +76,24 @@ struct Request {
     revision: i64,
     mode: Mode,
     after: Option<String>,
-    #[serde(default)]
-    exclude: Vec<String>,
+    previous: Option<Choice>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Choice {
     line: String,
     exact: bool,
     score: String,
+}
+
+impl Choice {
+    // A constant-size bookmark advances past ties as well as lower scores.
+    // It never supplies eligibility or authorizes a saved path.
+    fn precedes(&self, other: &Self) -> bool {
+        use std::cmp::Reverse;
+        (self.exact, &self.score, Reverse(&self.line)) > (other.exact, &other.score, Reverse(&other.line))
+    }
 }
 
 #[derive(Serialize)]
@@ -106,6 +115,7 @@ struct Candidate {
 }
 
 struct Page {
+    previous: Option<Choice>,
     candidates: Vec<Candidate>,
     after: Option<String>,
 }
@@ -126,7 +136,7 @@ fn capture(
         moves,
         revision,
         after,
-        exclude,
+        previous,
         ..
     } = request;
     ensure!(
@@ -136,9 +146,11 @@ fn capture(
             && repertoire.len() <= 128
             && matches!(color.as_str(), "white" | "black")
             && moves.len() <= chess::MAX_PLIES
-            && exclude.len() <= 128
             && after.as_ref().is_none_or(|cursor| cursor.len() <= 1024)
-            && exclude.iter().all(|id| !id.is_empty() && id.len() <= 128),
+            && previous.as_ref().is_none_or(|choice| {
+                !choice.line.is_empty() && choice.line.len() <= 128
+                    && choice.score.len() <= 2560 && choice.score.bytes().all(|b| b.is_ascii_digit())
+            }),
         "Invalid position study request"
     );
     if crate::db::dataset(db)? != *dataset
@@ -174,7 +186,7 @@ fn capture(
             Mode::Learn => "learn",
             Mode::Review => "review",
         },
-        &serde_json::to_string(exclude)?,
+        &serde_json::to_string(previous)?,
         &disclosure,
     ]);
     let start = if let Some(cursor) = after {
@@ -202,6 +214,7 @@ fn capture(
         check()?;
         if index == PAGE {
             return Ok(Ok(Page {
+                previous: previous.clone(),
                 candidates,
                 after: Some(checkpoint(&basis, cursor.ok_or(Unavailable)?)?),
             }));
@@ -210,6 +223,7 @@ fn capture(
             drill_routes::exact_path(db, repertoire, color, &line)?.ok_or(Unavailable)?;
         if path.len() > remaining {
             return Ok(Ok(Page {
+                previous: previous.clone(),
                 candidates,
                 after: Some(checkpoint(&basis, cursor.ok_or(Unavailable)?)?),
             }));
@@ -222,9 +236,6 @@ fn capture(
             Unavailable
         );
         cursor = Some(line.clone());
-        if exclude.contains(&line) {
-            continue;
-        }
         let path = route.moves;
         let exact = path.starts_with(moves);
         let anchor = if exact { moves.len() } else { ply };
@@ -245,6 +256,7 @@ fn capture(
         }
     }
     Ok(Ok(Page {
+        previous: previous.clone(),
         candidates,
         after: support
             .resume_after
@@ -299,11 +311,12 @@ fn rank(
             board.play_unchecked(movement);
         }
         score.truncate(score.trim_end_matches('0').len());
-        if best
-            .as_ref()
-            .is_none_or(|old| (exact, &score) > (old.exact, &old.score))
-        {
-            best = Some(Choice { line, exact, score });
+        let choice = Choice { line, exact, score };
+        if page.previous.as_ref().is_some_and(|last| !last.precedes(&choice)) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|old| choice.precedes(old)) {
+            best = Some(choice);
         }
     }
     Ok(Reply::Page {
@@ -402,7 +415,7 @@ mod tests {
                 moves: route.moves.clone(),
                 mode: Mode::Review,
                 after: None,
-                exclude: vec![],
+                previous: None,
             };
             let Ok(page) = capture(&db, &request, &[], &|| false)? else {
                 anyhow::bail!("Expected leaf page")
@@ -502,7 +515,7 @@ mod tests {
             moves: vec!["e2e4".into()],
             mode: Mode::Learn,
             after: None,
-            exclude: vec![],
+            previous: None,
         };
         let withheld = &[protected];
         for page_number in 0..180 {
@@ -591,7 +604,7 @@ mod tests {
             moves: prefix.moves.clone(),
             mode: Mode::Learn,
             after: None,
-            exclude: vec![],
+            previous: None,
         };
         let hidden = [0, PAGE - 1, PAGE, 19];
         let mut withheld: Vec<_> = hidden.iter().map(|&i| lines[i].1.clone()).collect();
@@ -649,6 +662,32 @@ mod tests {
     }
 
     #[test]
+    fn review_bookmark_reaches_every_tied_route_before_wrap() -> Result<()> {
+        let mut previous = None;
+        for expected in 0..=130 {
+            let mut best: Option<Choice> = None;
+            for start in (0..130).step_by(PAGE) {
+                let candidates = (start..(start + PAGE).min(130)).map(|index| Candidate {
+                    line: format!("{index:03}"), exact: true, anchor: 0,
+                    path: vec!["e2e4".into(), "e7e5".into()],
+                }).collect();
+                let page = Page { candidates, previous: previous.clone(), after: None };
+                let Reply::Page { best: choice, .. } = rank(page, "white", |_, _| None, &|| false)?
+                else { anyhow::bail!("Expected ranked page") };
+                if let Some(choice) = choice
+                    && best.as_ref().is_none_or(|old| choice.precedes(old))
+                {
+                    best = Some(choice);
+                }
+            }
+            assert_eq!(best.as_ref().map(|item| item.line.clone()),
+                (expected < 130).then(|| format!("{expected:03}")));
+            previous = best;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn published_position_selects_only_eligible_routes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("routes.sqlite3");
@@ -678,7 +717,7 @@ mod tests {
             mode: Mode::Learn,
             moves: vec!["e2e4".into()],
             after: None,
-            exclude: vec![],
+            previous: None,
         };
         let db = Database::read(&path)?;
         // Prepare JSON's virtual table before sealing the disposable read connection.
@@ -759,7 +798,7 @@ mod tests {
             .map(String::from)
             .to_vec();
         assert_eq!(select(&request, "e7e5")?, Some(a.clone()));
-        request.exclude.push(a);
+        request.previous = Some(Choice { line: a, exact: true, score: String::new() });
         assert_eq!(select(&request, "e7e5")?, Some(b));
         request.mode = Mode::Learn;
         assert_eq!(select(&request, "")?, None);

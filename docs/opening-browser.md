@@ -55,7 +55,7 @@ Reject a protected prefix. A page checks up to 256 supporting identities and
 8,192 protection probes. The server keeps the last seek key private even
 when every scanned line is protected. The browser receives an opaque
 continuation token bound to dataset, book, color, revision, selected moves,
-mode, exclusions and disclosure. Up to 128 checkpoints live in memory for
+mode, rotation bookmark and disclosure. Up to 128 checkpoints live in memory for
 30 seconds. Expiry, eviction or restart requires a fresh selection.
 Each explicit position Review creates a fresh Recall session. Retries of
 that launch reuse the session, independent of any saved Library session.
@@ -80,8 +80,10 @@ Learn uses existing focused introduction eligibility. Prefer the entered order, 
 probabilities after the anchor in sequence. A missing cache entry contributes
 zero and ties keep stable route order. Neither Games data nor model execution
 is required. The browser keeps one read outstanding for at most 30 seconds
-across pages and rotates the last 128 selected routes for each of the
-32 most recently used mode and position combinations in this tab.
+across pages. It stores the last selected exactness, score and line for
+each of the 32 most recently used mode and position combinations in this
+tab. Resume strictly after that rank, wrapping once only when exhausted.
+The bookmark cannot authorize a move or establish eligibility.
 Hiding the page cancels outstanding selection reads and preserves any already journaled start.
 Only the resolved line enters existing exact Recall or focused Study.
 Selection and rotation supply no practice evidence. Focus retains its
