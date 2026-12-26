@@ -16,6 +16,9 @@ pub(crate) fn record(
     game: &str,
     finding: &LineFinding,
 ) -> Result<usize> {
+    if crate::game_tactics_cutoff::material_excluded(tx, game)? {
+        return Ok(0);
+    }
     Ok(tx.execute(
         "INSERT INTO line_tactic_findings
            (game_id,ply,detector,detector_version,position_id,played_move,fen,roots)
@@ -53,7 +56,7 @@ pub(super) fn head(db: &Connection, now: i64) -> Result<Option<ReadyFinding>> {
             },
         )
         .optional()?;
-    if let Some(((_,game,_),_)) = &head && crate::game_tactics_cutoff::excluded(db, game)? {
+    if let Some(((_,game,_),_)) = &head && crate::game_tactics_cutoff::material_excluded(db, game)? {
         return Ok(None);
     }
     Ok(head)
@@ -156,16 +159,15 @@ pub(super) fn settle(
     tx: &Transaction<'_>,
     id: i64,
     outcome: &str,
-    evidence: &str,
     verified_move: Option<&str>,
     learner_mate: bool,
 ) -> Result<()> {
     ensure!(
         tx.execute(
             "UPDATE line_tactic_findings
-             SET outcome=?2,evidence=?3,last_error=NULL,verified_move=?4,learner_mate=?5
+             SET outcome=?2,evidence=NULL,last_error=NULL,verified_move=?3,learner_mate=?4
              WHERE id=?1 AND outcome IS NULL",
-            params![id, outcome, evidence, verified_move, learner_mate],
+            params![id, outcome, verified_move, learner_mate],
         )? == 1,
         "Tactic finding was already settled"
     );
@@ -220,7 +222,7 @@ mod tests {
         assert_eq!(record(&tx, "discovery", 1, &game, &first)?, 1);
         let first_id = tx.last_insert_rowid();
         let first_work = candidate(&tx, first_id)?.unwrap().work;
-        settle(&tx, first_id, "kept", "{}", None, false)?;
+        settle(&tx, first_id, "kept", None, false)?;
         assert_eq!(record(&tx, "discovery", 2, &game, &second)?, 1);
         let second_id = tx.last_insert_rowid();
         let second_work = candidate(&tx, second_id)?.unwrap().work;

@@ -16,7 +16,7 @@ INSERT INTO game_tactic_feedback SELECT * FROM game_tactic_feedback_previous;
 DROP TABLE game_tactic_feedback_previous;
 
 CREATE TABLE simple_game_tactic_work (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
     ply INTEGER NOT NULL CHECK(ply BETWEEN 0 AND 1023),
     revision INTEGER NOT NULL CHECK(revision > 0),

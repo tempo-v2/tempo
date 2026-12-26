@@ -2844,10 +2844,15 @@ async fn main() -> Result<()> {
             let _lock = lock_database(path)?;
             stockfish_cache::seed(path, Path::new(backup))
         }
+        [command, db, backup] if command == "migrate-tactic-storage" => {
+            let path = Path::new(db);
+            let _lock = lock_database(path)?;
+            Database::migrate_tactic_storage(path, Path::new(backup))
+        }
         [command, db] if command == "migrate-games" => {
             let path = Path::new(db);
             let _lock = lock_database(path)?;
-            Database::migrate_games(path)
+            Database::migrate_empty_or_current(path)
         }
         [command, db, artifact] if command == "import-lichess-packs" => {
             let path = Path::new(db);
@@ -2920,7 +2925,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-game-material DB | tempo audit-authored-puzzles DB [AFTER]"
+            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo migrate-tactic-storage DB VERIFIED_BACKUP | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-game-material DB | tempo audit-authored-puzzles DB [AFTER]"
         ),
     }
 }

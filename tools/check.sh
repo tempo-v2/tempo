@@ -138,6 +138,11 @@ case "${1:-develop}" in
     check_boundary stockfish_cache::tests::partition_eviction_and_disk_caps_are_independent
     check_boundary db::tests::stockfish_cache_upgrade_preserves_malformed_retained_qualification
     check_boundary db::tests::stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes
+    check_boundary db::tactic_storage::tests::archive_fence_survivors_and_nonreusable_addresses
+    check_boundary game_tactics_cutoff::tests::material_retirement_survives_date_correction_and_bounded_repair
+    check_boundary jobs::activity_progress::tests::retired_material_is_skipped_by_archive_replay_and_progress
+    check_boundary capture_publication::simplest::tests::compact_receipts_keep_replay_and_release_only_after_accepted_reuse
+    check_boundary capture_publication::simplest::tests::permanent_material_retirement_fences_late_receipts_and_reintake
     check_boundary game_tactics_cutoff::tests::repair_pages_ignore_unrelated_jobs_and_bound_same_game_assignments
     check_boundary game_tactics_cutoff::tests::repair_qualification_updates_seek_exact_keys_and_reuse_failure_cannot_undo_repair
     check_boundary jobs::activity_progress::tests::ordinary_tactic_progress_keeps_its_terminal_state_during_other_repairs

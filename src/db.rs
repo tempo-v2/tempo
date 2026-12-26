@@ -49,7 +49,10 @@ const RETENTION_SCHEMA: i32 = 108;
 const TACTIC_CORRECTION_SCHEMA: i32 = 109;
 pub(crate) const GAME_TACTICS_CUTOFF_SCHEMA: i32 = 110;
 const MISTAKE_NOTES_SCHEMA: i32 = 111;
-pub(crate) const SCHEMA: i32 = 112;
+const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
+pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 113;
+pub(crate) const SCHEMA: i32 = TACTIC_STORAGE_SCHEMA;
+mod tactic_storage;
 const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
@@ -265,6 +268,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
+            if version == SCHEMA { tactic_storage::check_layout(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             ensure!(
@@ -1009,10 +1013,13 @@ impl Database {
         if version >= GAME_TACTICS_CUTOFF_SCHEMA { crate::game_tactics_cutoff::install(&db)?; }
         if version >= MISTAKE_NOTES_SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
         #[cfg(test)]
-        if (RETENTION_SCHEMA..SCHEMA).contains(&version) {
+        if (RETENTION_SCHEMA..CAPTURE_EXPIRY_SCHEMA).contains(&version) {
             // Historical fixtures must reproduce the former waiting-only trigger.
             db.execute_batch("DROP TRIGGER capture_recall_unhold")?;
             db.execute_batch(&CAPTURE_RECALL_UNHOLD.replace("capture_recall_outstanding", "capture_recall_waiting"))?;
+        }
+        if version >= TACTIC_STORAGE_SCHEMA {
+            db.execute_batch(tactic_storage::INSTALL)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -1099,10 +1106,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn migrate_games(path: &Path) -> Result<()> {
+    fn migrate_prior(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
-        if version == SCHEMA {
+        if version >= CAPTURE_EXPIRY_SCHEMA {
+            if version == SCHEMA { tactic_storage::check_layout(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
@@ -1114,7 +1122,7 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
-        if (RETENTION_SCHEMA..SCHEMA).contains(&previous) {
+        if (RETENTION_SCHEMA..CAPTURE_EXPIRY_SCHEMA).contains(&previous) {
             // A held confirmation can mature while waiting for release. Restore
             // its reservation by outstanding identity only at actual unhold.
             // Do not re-enrol already abandoned, unheld offers on upgrade.
@@ -1125,7 +1133,7 @@ impl Database {
         }
         if previous == MISTAKE_NOTES_SCHEMA {
             Self::require_mistake_layout(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1135,7 +1143,7 @@ impl Database {
             }
             Self::require_cutoff_layout(&tx)?;
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1144,7 +1152,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1161,7 +1169,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1178,7 +1186,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1196,7 +1204,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1215,7 +1223,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1244,7 +1252,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
         }
@@ -1297,7 +1305,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             crate::game_tactics_cutoff::install(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)
     }

@@ -1,5 +1,5 @@
 CREATE TABLE line_tactic_findings (
-    id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     game_id TEXT NOT NULL REFERENCES games(id),
     ply INTEGER NOT NULL CHECK(ply BETWEEN 0 AND 1023),
     detector TEXT NOT NULL CHECK(length(detector) BETWEEN 1 AND 48),

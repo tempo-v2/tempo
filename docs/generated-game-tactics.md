@@ -94,6 +94,36 @@ capture, fork, pin, skewer and discovery jobs settle the evidence they accepted.
 When the shared verdict already owns the occurrence, a predecessor receipt
 cannot overwrite its effects. Migration queues no new archive scan.
 
+### Material storage and retirement
+
+Schema 113 permanently retires shared material and the older pin, skewer and
+discovery scans for games outside the automatic discovery window (before
+September 1, 2026 or without a known date). The retirement stays with the
+game across date corrections, imports, archive commands and detector revisions.
+A date correction can still admit an independent mate scan. Published puzzles,
+feedback, game findings and accepted practice remain available. A retired
+search counts neither as a completed search nor as a negative result.
+
+The Runner applies the archived date and the permanent game identity at
+admission, offer and settlement. A chronology change schedules bounded
+disposal of unfinished work, with at most 24 line findings or 24 shared work
+addresses and 24 older generations per repair turn. Tactics checks the same
+scope on delayed deliveries. Completed receipts retain addresses and outcomes
+for replay. The legacy line token includes the exact encoded candidate roots,
+so they remain available alongside the mate flag. Raw line scores expire on
+settlement. Shared searches retain one ordered legal list and one copy of each
+candidate field, releasing search frames once verdict and pending collection
+reuse are settled. A failed optional reuse check conservatively retains the
+frame without changing the accepted result.
+
+The stopped installer verifies a compressed full predecessor archive before
+compaction. The migration builds a private SQLite image, copies hidden rowids,
+retains both work ID high watermarks, checks structural and foreign key
+integrity and installs the image transactionally under the database lock.
+A failed build restarts from the predecessor. Installation verifies the
+surviving records and repeated migration. Runtime operations have no archive
+dependency.
+
 A failed unsealed turn releases its production lease after physical reclaim.
 A failed complete seal parks its original bytes and offset. The 256 MiB active
 Games staging pool and the separate 192 MiB parking pool remain bounded.

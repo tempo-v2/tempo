@@ -467,7 +467,11 @@ fn addressed(db: &Connection, work: &Work) -> Result<Candidate> {
         StaleWork
     );
     if candidate.result.is_none() {
-        ensure!(!crate::game_tactics_cutoff::excluded(db, &work.game)?, StaleWork);
+        let excluded = match work.kind {
+            FindingKind::Line(_) => crate::game_tactics_cutoff::material_excluded(db, &work.game)?,
+            _ => crate::game_tactics_cutoff::excluded(db, &work.game)?,
+        };
+        ensure!(!excluded, StaleWork);
     }
     Ok(candidate)
 }
@@ -1221,7 +1225,7 @@ pub(crate) fn publish(
             admissions.findings += settle_capture_material_audit(tx, &work.game, work.ply, None, audit_safety, permit)?;
         }
     } else if let FindingKind::Line(id) = work.kind {
-        line_qualification::settle(tx, id, outcome, &encoded, verified_move, learner_mate)?;
+        line_qualification::settle(tx, id, outcome, verified_move, learner_mate)?;
     } else {
         tx.execute(
             "UPDATE fork_findings SET outcome=?3,evidence=?4,last_error=NULL,verified_move=?5,
@@ -1255,7 +1259,7 @@ pub(crate) fn publish(
 fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence) -> Result<()> {
     let work = &candidate.work;
     if let FindingKind::Line(id) = work.kind {
-        return line_qualification::settle(tx, id, "kept", &serde_json::to_string(evidence)?, None, false);
+        return line_qualification::settle(tx, id, "kept", None, false);
     }
     if candidate.capture_answer_recheck || candidate.recheck {
         let pending = if candidate.capture_answer_recheck {
@@ -2299,26 +2303,14 @@ mod tests {
         assert!(cutoff::excluded(&db, &old)?);
         assert!(!cutoff::excluded(&db, &inclusive)?);
         assert!(!cutoff::excluded(&db, &later)?);
-        assert_eq!(db.query_row("SELECT scores,cursor,outcome,cutoff_excluded FROM simple_game_tactic_work WHERE game_id=?1",
-            [&old], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,bool>(3)?)))?,
-            (saved_scores.into(),1,None,true));
-        assert_eq!(offer(&db)?["work"]["game"], inclusive);
+        assert_eq!(db.query_row("SELECT count(*) FROM simple_game_tactic_work WHERE game_id=?1",
+            [&old], |r| r.get::<_, i64>(0))?, 0);
         let deadline = test_deadline();
-        assert!(matches!(simplest::prepare(&db, &old_work, &Evidence::Terminal, &[], deadline)?, simplest::Prepared::Replay(_)));
-        assert!(simplest::prepare(&db, &unfinished, &Evidence::Terminal, &[], deadline).err().context("Excluded offer must be stale")?.is::<StaleWork>());
-        let backlog = simplest::search_backlog(&db, 0, CollectionAdmission::RecentAndArchive, deadline)?;
-        assert_eq!(backlog.searches, 4);
-        // Controlled negative: restoring the original scheduler membership exposes
-        // the exact earlier game through the real worker offer and census.
-        let tx = db.transaction()?;
-        tx.execute("UPDATE simple_game_tactic_work SET cutoff_excluded=0 WHERE game_id=?1", [&old])?;
-        tx.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES (?1)", [&old])?;
-        // A stale continuation head cannot suppress the eligible untouched lane.
-        assert_eq!(offer(&tx)?["work"]["game"], inclusive);
-        tx.execute("DELETE FROM game_tactic_cutoff_exclusions WHERE game_id=?1", [&old])?;
-        assert_eq!(offer(&tx)?["work"]["game"], old);
-        assert_eq!(simplest::search_backlog(&tx, 0, CollectionAdmission::RecentAndArchive, deadline)?.searches, 5);
-        tx.rollback()?;
+        for stale in [&old_work, &unfinished] {
+            assert!(simplest::prepare(&db, stale, &Evidence::Terminal, &[], deadline)
+                .err().context("Retired offer must be stale")?.is::<StaleWork>());
+        }
+        assert_eq!(simplest::search_backlog(&db, 0, CollectionAdmission::RecentAndArchive, deadline)?.searches, 4);
         assert_eq!(offer(&db)?["work"]["game"], inclusive);
         let (_, older_job) = upload(&mut db, "Imported old", "2026.08.31")?;
         let (_, new_job) = upload(&mut db, "Imported new", "2026.09.01")?;
@@ -2327,7 +2319,7 @@ mod tests {
         assert_eq!((tactics(older_job)?,tactics(new_job)?,tactics(unknown_job)?),(0,2,0));
         assert!(cutoff::excluded(&db, &unknown)?);
         // The canonical archive can enrich a previously unknown date through
-        // a duplicate import. Its newly admitted tactics are still addressable.
+        // a duplicate import. Only mate scanning may resume.
         let (enriched, enriched_job) = upload(&mut db, "Unknown date", "2026.09.02")?;
         assert_eq!(enriched, unknown);
         assert!(!cutoff::excluded(&db, &enriched)?);
@@ -2335,7 +2327,8 @@ mod tests {
         assert!(status(&db).err().context("Dirty aggregate must be unavailable")?.is::<Unavailable>());
         assert_eq!(offer(&db)?["work"]["game"],inclusive);
         while cutoff::pending(&db)? { let tx = db.transaction()?; crate::game_pipeline::advance_tactic_scope(&tx)?; tx.commit()?; }
-        assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND tactic_detector IS NOT NULL",[enriched_job], |r| r.get::<_,u64>(0))?,2);
+        assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND tactic_detector IS NOT NULL",[enriched_job], |r| r.get::<_,u64>(0))?,1);
+        assert!(cutoff::material_excluded(&db, &enriched)?);
         assert!(status(&db).is_ok());
         Ok(())
     }
