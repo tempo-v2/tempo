@@ -71,6 +71,17 @@ fn check_contrast_layout(db: &Connection) -> Result<()> {
     db.prepare(
         "SELECT generation,id,kind,rank,due FROM main.contrast_slot INDEXED BY contrast_ready",
     )?;
+    db.prepare("SELECT generation,rank FROM main.contrast_slot INDEXED BY contrast_slot_rank")?;
+    db.prepare("SELECT rank FROM main.contrast_slot INDEXED BY contrast_slot_gap WHERE gap_before=1")?;
+    ensure!(
+        db.query_row(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger'
+             AND tbl_name='contrast_slot' AND name IN ('contrast_slot_missing','contrast_slot_restored')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? == 2,
+        "Incomplete comparison projection layout"
+    );
     db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
     db.prepare("SELECT generation,repertoire,rank,id,other FROM main.contrast_cross")?;
     db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
