@@ -345,55 +345,33 @@ struct CrossPractice {
     other_label: Option<String>,
 }
 
-fn cross_partner<'a>(
-    pair: &'a crate::contrast_content::Pair,
-    selection: &Selection,
-) -> Option<&'a str> {
-    let [a, b] = &pair.boards;
-    if pair.color != selection.color || a.repertoire == b.repertoire {
-        None
-    } else if a.repertoire == selection.repertoire {
-        Some(&b.repertoire)
-    } else if b.repertoire == selection.repertoire {
-        Some(&a.repertoire)
-    } else {
-        None
-    }
-}
-
-// Each side of the published, canonically ordered pair can contain this
-// repertoire. Merge two bounded rank ranges before hydrating any content.
+// Membership is published separately from pair identity. Both a primary
+// occurrence and any equivalent, introduced occurrences can offer the pair.
 fn cross_practice(
     db: &Connection,
     selection: &Selection,
     withheld: &[String],
     stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<CrossPractice>> {
-    let mut rows = Vec::new();
-    for (side, index) in [(0, "contrast_left"), (1, "contrast_right")] {
-        let mut statement = db.prepare(&format!(
-            "SELECT rank,id FROM contrast_pair INDEXED BY {index}
-             WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)
-               AND json_extract(content,'$.boards[{side}].repertoire')=?1
-               AND json_extract(content,'$.boards[0].repertoire') <> json_extract(content,'$.boards[1].repertoire')
-             ORDER BY rank LIMIT 24"
-        ))?;
-        for row in statement.query_map([&selection.repertoire], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })? {
-            rows.push(row?);
-        }
-    }
-    rows.sort_unstable();
+    let mut query = db.prepare(
+        "SELECT id,other FROM contrast_cross
+         WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)
+           AND repertoire=?1 ORDER BY rank LIMIT 24",
+    )?;
+    let mut rows = query.query([&selection.repertoire])?;
     let mut offers = Vec::new();
-    for (_, id) in rows.into_iter().take(24) {
+    while let Some(row) = rows.next()? {
         ensure!(!stopped(), optional_read::Unavailable);
+        let id: String = row.get(0)?;
+        let other: String = row.get(1)?;
         let Some(pair) = crate::contrast_discovery::load(db, &id)? else {
             continue;
         };
-        let Some(other) = cross_partner(&pair, selection) else {
+        if pair.color != selection.color
+            || !crate::contrast_discovery::cross_available(db, &pair, &selection.repertoire, &other)?
+        {
             continue;
-        };
+        }
         if pair
             .boards
             .iter()
@@ -406,7 +384,7 @@ fn cross_practice(
                 contrast_id: id,
                 selection: selection.clone(),
             },
-            other_label: catalog::repertoire_label(db, other, &selection.color)
+            other_label: catalog::repertoire_label(db, &other, &selection.color)
                 .ok()
                 .flatten(),
         });
@@ -421,8 +399,18 @@ pub(crate) fn practice(db: &Connection, input: &Value) -> Result<crate::contrast
         address.selection.validate(db)?;
         let pair =
             crate::contrast_discovery::load(db, &address.contrast_id)?.ok_or(Rejected::Stale)?;
+        let other = db.query_row(
+            "SELECT other FROM contrast_cross
+             WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)
+               AND repertoire=?1 AND id=?2",
+            (&address.selection.repertoire, &address.contrast_id),
+            |row| row.get::<_, String>(0),
+        ).optional()?.ok_or(Rejected::Stale)?;
         ensure!(
-            cross_partner(&pair, &address.selection).is_some(),
+            pair.color == address.selection.color
+                && crate::contrast_discovery::cross_available(
+                    db, &pair, &address.selection.repertoire, &other,
+                )?,
             Rejected::Stale
         );
         let withheld = crate::study_disclosure::withheld_opening_positions(db)?;

@@ -536,11 +536,12 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     Ok(())
 }
 
-#[test]
-fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Result<()> {
+#[tokio::test]
+async fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Result<()> {
     for cross in [true, false] {
         let folder = tempfile::tempdir()?;
-        let mut db = Database::init(&folder.path().join("compare.sqlite"))?;
+        let path = folder.path().join("compare.sqlite");
+        let mut db = Database::init(&path)?;
         let first = opening(&db, "First", "1. e4 e5 2. Nf3 *", None)?;
         let second = opening(
             &db,
@@ -552,41 +553,37 @@ fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Re
             "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
             [],
         )?;
-        let position = |line| -> Result<String> {
-            Ok(chess::position_id(&chess::board_at(
-                &chess::parse_gap_pgn(line)?.main,
-                2,
-            )?))
+        crate::contrast_discovery::publish_without_labels(&path).await?;
+        let published = |db: &Connection| -> Result<String> {
+            let (count, id) = db.query_row(
+                "SELECT count(*), min(id) FROM contrast_pair
+                 WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)",
+                [], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            assert_eq!(count, 1);
+            Ok(id)
         };
-        let pair = crate::contrast_discovery::manual(
-            &db,
-            "white",
-            &position("1. e4 e5 *")?,
-            &position("1. e4 e6 *")?,
-        )?
-        .context("introduced pair")?;
-        let [a, b] = &pair.boards;
-        db.execute(
-            "UPDATE contrast_head SET generation=1,authored=?1,introduced=?2",
-            (
-                crate::opening_book::revision(&db)?,
-                crate::opening_learning_store::introduction_frontier(&db)?,
-            ),
-        )?;
-        db.execute(
-            "INSERT INTO contrast_pair(generation,id,rank,tier,color,a,b,content,evidence)
-             VALUES(1,?1,1,4,'white',?2,?3,?4,'')",
-            (
-                &pair.id,
-                &a.position,
-                &b.position,
-                serde_json::to_string(&pair)?,
-            ),
-        )?;
+        let id = published(&db)?;
+        let duplicate = if cross {
+            let duplicate = opening(&db, "Duplicate", "1. e4 e5 2. Nf3 *", None)?;
+            assert_ne!(duplicate, first);
+            db.execute(
+                "INSERT INTO learning SELECT id,1,1,1,2 FROM cards
+                 WHERE kind='opening' AND repertoire_id=?1",
+                [&duplicate],
+            )?;
+            crate::contrast_discovery::publish_without_labels(&path).await?;
+            assert_eq!(published(&db)?, id);
+            duplicate
+        } else {
+            first.clone()
+        };
+        let pair = crate::contrast_discovery::load(&db, &id)?.context("introduced pair")?;
+        let [a, _] = &pair.boards;
         let mut addresses = Vec::new();
-        for repertoire in [&first, &second]
+        for repertoire in [&first, &second, &duplicate]
             .into_iter()
-            .take(if cross { 2 } else { 1 })
+            .take(if cross { 3 } else { 1 })
         {
             let input = request(&db, repertoire.clone())?;
             let selection = input.selection.clone();
@@ -620,6 +617,16 @@ fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Re
             };
             assert_eq!(practice(&db, &address)?.id, pair.id);
             addresses.push(address);
+        }
+        if cross {
+            // The pair is still published. Removing just this address must
+            // revoke its Start without affecting a different repertoire.
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM contrast_cross WHERE repertoire=?1", [&duplicate])?;
+            assert!(matches!(practice(&tx, &addresses[2]).unwrap_err().downcast_ref(),
+                Some(Rejected::Stale)));
+            assert_eq!(practice(&tx, &addresses[0])?.id, id);
+            tx.rollback()?;
         }
         let route = chess::Route {
             fen: a.fen.clone(),
