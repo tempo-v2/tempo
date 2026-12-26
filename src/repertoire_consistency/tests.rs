@@ -187,7 +187,7 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let second = request(&db, repertoire.clone())?;
     let withheld=crate::study_disclosure::withheld_opening_positions(&db)?;
     let mut read = Database::read(&path)?;
-    read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+    let authored = |context: AuthContext<'_>| match context.action {
         AuthAction::Read {
             table_name: "metadata",
             column_name: "dataset",
@@ -220,7 +220,8 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         | AuthAction::Transaction { .. }
         | AuthAction::Function { .. } => Authorization::Allow,
         _ => Authorization::Deny,
-    }));
+    };
+    read.authorizer(Some(authored));
     let wanted = |pair: &&Pair| {
         pair.replies
             .iter()
@@ -258,17 +259,26 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         serde_json::to_value(&after)?
     );
     assert_eq!(read.total_changes(), 0);
-    // Verify the same authored result through the complete report when
-    // neither prepared practice nor an optional enrichment can load.
-    let mut full=Database::read(&path)?;
-    full.authorizer(Some(|context:AuthContext<'_>| match context.action {
-        AuthAction::Read {table_name:"contrast_pair"|"contrast_head"|"learning"|"games"|"opening_session_receipt",..}
-            | AuthAction::Update {..}|AuthAction::Delete {..}|AuthAction::Insert {..}=>Authorization::Deny,
-        _=>Authorization::Allow,
+    // Count even a denied read whose error was swallowed by optional work.
+    let mut full = Database::read(&path)?;
+    let forbidden = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = forbidden.clone();
+    full.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+        AuthAction::Read { table_name: "study", column_name: "comparison" | "active" | "singleton" }
+        | AuthAction::Read { table_name: "opening_session_current", column_name: "" } => Authorization::Allow,
+        _ => match authored(context) {
+            Authorization::Allow => Authorization::Allow,
+            _ => {
+                eprintln!("unauthorized scan access: {:?}", context.action);
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Authorization::Deny
+            }
+        },
     }));
-    let report=scan_repertoire(&mut full, request(&db,repertoire)?, &|| false)?;
-    assert_eq!(serde_json::to_value(report)?,serde_json::to_value(&after)?);
-    assert_eq!(full.total_changes(),0);
+    let report = scan_repertoire(&mut full, request(&db, repertoire)?, &|| false)?;
+    assert_eq!(forbidden.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(serde_json::to_value(report)?, serde_json::to_value(&after)?);
+    assert_eq!(full.total_changes(), 0);
     Ok(())
 }
 
@@ -579,18 +589,33 @@ fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Re
             .take(if cross { 2 } else { 1 })
         {
             let input = request(&db, repertoire.clone())?;
+            let selection = input.selection.clone();
             let scan = scan_repertoire(&mut db, input, &|| false)?;
-            let offers = scan.cross_pairs.context("practice projection")?;
+            if !cross {
+                let address = &scan.pairs[0].address;
+                let reject = |db: &mut Connection, addresses| practice_offers(db, OffersRequest {
+                    selection: selection.clone(), addresses,
+                }, &|| false).err().context("expected rejection");
+                assert!(matches!(reject(&mut db, vec![address.clone();25])?.downcast_ref(), Some(Rejected::Invalid)));
+                let mut wrong = address.clone();
+                wrong.basis.selection.repertoire.push('x');
+                assert!(matches!(reject(&mut db, vec![wrong])?.downcast_ref(), Some(Rejected::Invalid)));
+                let mut stale = address.clone();
+                stale.basis.replies += 1;
+                assert!(matches!(reject(&mut db, vec![stale])?.downcast_ref(), Some(Rejected::Stale)));
+            }
+            let result = practice_offers(&mut db, OffersRequest {
+                selection,
+                addresses: scan.pairs.iter().map(|pair| pair.address.clone()).collect(),
+            }, &|| false)?;
+            let offers = result.cross_pairs;
             let address = if cross {
                 assert_eq!(offers.len(), 1);
                 serde_json::to_value(&offers[0].address)?
             } else {
                 assert!(offers.is_empty());
-                let offer = scan
-                    .pairs
-                    .iter()
-                    .find(|p| p.practice_available)
-                    .context("same repertoire")?;
+                let index = *result.available.first().context("same repertoire")?;
+                let offer = &scan.pairs[index];
                 serde_json::to_value(&offer.address)?
             };
             assert_eq!(practice(&db, &address)?.id, pair.id);
@@ -615,6 +640,15 @@ fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Re
         crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
         tx.commit()?;
         for address in addresses {
+            if !cross {
+                let address: Address = serde_json::from_value(address.clone())?;
+                let stale = OffersRequest {
+                    selection: address.basis.selection.clone(),
+                    addresses: vec![address],
+                };
+                let hidden = practice_offers(&mut db, stale, &|| false).err().context("withheld offer")?;
+                assert!(matches!(hidden.downcast_ref(), Some(Rejected::Withheld)));
+            }
             let error = practice(&db, &address).unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<Rejected>(),
@@ -622,9 +656,13 @@ fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Re
             ));
         }
         let input = request(&db, first)?;
+        let selection = input.selection.clone();
         let scan = scan_repertoire(&mut db, input, &|| false)?;
-        assert!(scan.cross_pairs.context("filtered offers")?.is_empty());
-        assert!(!scan.pairs.iter().any(|p| p.practice_available));
+        let filtered = practice_offers(&mut db, OffersRequest {
+            selection, addresses: scan.pairs.into_iter().map(|pair| pair.address).collect(),
+        }, &|| false)?;
+        assert!(filtered.cross_pairs.is_empty());
+        assert!(filtered.available.is_empty());
     }
     Ok(())
 }

@@ -200,6 +200,13 @@ pub(super) async fn repertoire_review_scan(
     app.call(request).await
 }
 
+pub(super) async fn repertoire_review_offers(
+    State(app): State<application::RepertoireReviewOffers>,
+    Json(request): Json<repertoire_consistency::OffersRequest>,
+) -> ViewResult {
+    app.call(request).await
+}
+
 pub(super) async fn repertoire_review_routes(
     State(app): State<application::RepertoireReviewRoutes>,
     Json(address): Json<repertoire_consistency::Address>,

@@ -113,7 +113,6 @@ fn valid_address(address: &Address) -> Result<()> {
 
 #[derive(Serialize)]
 struct Pair {
-    practice_available: bool,
     address: Address,
     distance: u32,
     replies: [Reply; 2],
@@ -145,7 +144,6 @@ struct Scan {
     positions: usize,
     matches: usize,
     pairs: Vec<Pair>,
-    cross_pairs: Option<Vec<CrossPractice>>,
     next: Option<ScanPage>,
 }
 
@@ -169,19 +167,7 @@ fn scan_repertoire(
     stopped: &dyn Fn() -> bool,
 ) -> Result<Scan> {
     let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
-    let selection = request.selection.clone();
-    let mut report = scan_authored(db, request, &withheld, stopped)?;
-    // Optional practice addresses never determine membership or ordering
-    // in the authored report. No history or pair discovery runs here.
-    let tx = db.transaction()?;
-    for pair in &mut report.pairs {
-        ensure!(!stopped(), optional_read::Unavailable);
-        pair.practice_available =
-            published_pair(&tx, &pair.address).is_ok_and(|value| value.is_some());
-    }
-    report.cross_pairs = cross_practice(&tx, &selection, &withheld, stopped).ok();
-    tx.commit()?;
-    // A new blind activity fences both projections before delivery.
+    let report = scan_authored(db, request, &withheld, stopped)?;
     ensure!(
         crate::opening_disclosure::basis(&withheld)
             == crate::opening_disclosure::basis(
@@ -190,6 +176,65 @@ fn scan_repertoire(
         Rejected::Withheld
     );
     Ok(report)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OffersRequest {
+    selection: Selection,
+    addresses: Vec<Address>,
+}
+
+#[derive(Serialize)]
+struct Offers {
+    available: Vec<usize>,
+    cross_pairs: Vec<CrossPractice>,
+}
+
+pub async fn offers(database: PathBuf, request: OffersRequest) -> ViewResult {
+    let bytes = optional_read::project_before(
+        optional_read::Reader::RepertoireReviewOffers,
+        database,
+        Instant::now() + READ_TIME,
+        READ_STEPS,
+        move |db, stopped| practice_offers(db, request, stopped),
+        optional_read::encode,
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+// The authoring report has no dependency on this separately admitted read.
+// Every address is checked against the selected book and the same snapshot.
+fn practice_offers(
+    db: &mut Connection,
+    request: OffersRequest,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Offers> {
+    ensure!(request.addresses.len() <= 24, Rejected::Invalid);
+    let tx = db.transaction()?;
+    request.selection.validate(&tx)?;
+    let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+    let mut available = Vec::new();
+    for (index, address) in request.addresses.iter().enumerate() {
+        ensure!(!stopped(), optional_read::Unavailable);
+        ensure!(address.basis.selection == request.selection, Rejected::Invalid);
+        load_disclosed_pair(&tx, address, &withheld)?;
+        if published_pair(&tx, address)?.is_some() {
+            available.push(index);
+        }
+    }
+    let cross_pairs = cross_practice(&tx, &request.selection, &withheld, stopped)?;
+    tx.commit()?;
+    ensure!(
+        crate::opening_disclosure::basis(&withheld)
+            == crate::opening_disclosure::basis(
+                &crate::study_disclosure::withheld_opening_positions(db)?
+            ),
+        Rejected::Withheld
+    );
+    Ok(Offers { available, cross_pairs })
 }
 
 fn scan_authored(
@@ -228,7 +273,6 @@ fn scan_authored(
             positions: replies.map(|reply| reply.position.clone()),
         };
         pairs.push(Pair {
-            practice_available: false,
             address,
             distance: pair.distance,
             replies: [
@@ -238,7 +282,6 @@ fn scan_authored(
         });
     }
     Ok(Scan {
-        cross_pairs: None,
         positions: result.positions,
         matches: result.matches,
         pairs,
@@ -398,9 +441,17 @@ pub(crate) fn practice(db: &Connection, input: &Value) -> Result<crate::contrast
 }
 
 fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredReplyPosition; 2]> {
+    load_disclosed_pair(db, address, &crate::study_disclosure::withheld_opening_positions(db)?)
+}
+
+fn load_disclosed_pair(
+    db: &Connection,
+    address: &Address,
+    withheld: &[String],
+) -> Result<[catalog::AuthoredReplyPosition; 2]> {
     valid_address(address)?;
     address.basis.check(db)?;
-    check_positions(&address.positions, &crate::study_disclosure::withheld_opening_positions(db)?)?;
+    check_positions(&address.positions, withheld)?;
     let selection = &address.basis.selection;
     let load = |position: &str| {
         catalog::authored_reply_position(db, &selection.repertoire, &selection.color, position)?

@@ -2643,6 +2643,10 @@ fn browser_routes(app: &App) -> Router<App> {
             post(http_analysis::repertoire_review_scan).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/api/openings/consistency/offers",
+            post(http_analysis::repertoire_review_offers).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
             "/api/openings/consistency/routes",
             post(http_analysis::repertoire_review_routes).layer(DefaultBodyLimit::max(2048)),
         )

@@ -2334,6 +2334,7 @@ impl OpeningPositionReply {
 }
 
 owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
+owned_operation!(RepertoireReviewOffers { database: PathBuf }, crate::repertoire_consistency::offers, (request: crate::repertoire_consistency::OffersRequest) -> ViewResult);
 owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (address: crate::repertoire_consistency::Address) -> ViewResult);
 owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (address: crate::repertoire_consistency::Address) -> ViewResult);
 owned_operation!(RepertoireReplyComparison { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, compare_published_replies, (input: crate::repertoire_consistency::CompareTargets) -> ViewResult);
