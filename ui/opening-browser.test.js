@@ -328,7 +328,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Add note for Nf3"));
           await act(async () => click("Save"));
           assert.match(document.body.textContent, /Another note/);
-          assert.ok(document.querySelector("fieldset").hasAttribute("disabled"));
+          assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
           await act(async () => click("Use saved note"));
           assert.ok(button("Edit note"));
           return;

@@ -531,7 +531,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               await act(async () => click("Save"));
               await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
               assert.equal(noteJournal.size, 1);
-              assert.ok(document.querySelector("fieldset").hasAttribute("disabled"));
+              assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
             }
             await openMenu();
             assert.equal(button("Play shown move"), undefined);
@@ -902,7 +902,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: {
-      contents: 'export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
+      contents: 'export { MistakeSaveJournal } from "./src/mistake_note.jsx"; export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
       resolveDir: uiDir,
     },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
@@ -955,9 +955,9 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   try {
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-    const { OpeningLineBoard, decodeOpeningLine, Notifications, ToastOutlet } = module.exports;
+    const { MistakeSaveJournal, OpeningLineBoard, decodeOpeningLine, Notifications, ToastOutlet } = module.exports;
     const board = props => createElement(Notifications, null,
-      createElement(OpeningLineBoard, props), createElement(ToastOutlet, { surface: "page" }));
+      createElement(MistakeSaveJournal, { dataset }, createElement(OpeningLineBoard, props)), createElement(ToastOutlet, { surface: "page" }));
     for (const settled of [false, true]) {
       const root = createRoot(document.querySelector("main"));
       const view = structuredClone(retained);
