@@ -82,6 +82,7 @@ case "${1:-develop}" in
     check_boundary tactic_import::tests::confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts
     check_boundary tactic_import::tests::confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss
     check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair
+    check_boundary http_analysis::tests::browsing_reserves_before_receiving_and_times_out_slow_bodies
     check_boundary http_analysis::tests::progressive_engine_receive_failures_use_one_ndjson_frame
     check_boundary opening_engine::tests::progressive_companion_reply_payload_limit
     check_boundary opening_engine::tests::unpolled_progressive_body_releases_admission_at_deadline
@@ -504,6 +505,7 @@ case "${1:-develop}" in
     check_boundary opening_edit::tests::trimmed_migrated_conflicts_retire_exact_replies_and_keep_their_holds
     check_boundary opening_edit::tests::edit_migrated_line_preserves_shared_replies_and_replays_once
     check_boundary opening_edit::tests::denied_combined_edit_never_spends_more_than_its_physical_row_budget
+    check_boundary opening_edit::tests::long_lead_in_edit_and_predecessor_trim_bound_physical_writes
     check_boundary opening_disclosure_tests::library_page_and_additive_save_withhold_active_opening_reply
     check_boundary opening_disclosure_tests::library_paging_rejects_an_old_basis_before_a_safe_later_cursor
     check_boundary opening_disclosure_tests::direct_route_edit_withholds_guesses_and_replays_accepted_receipts
@@ -650,6 +652,17 @@ case "${1:-develop}" in
     check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
+    check_boundary opening_browser::tests::position_projection_unites_transpositions_without_payloads
+    check_boundary db::opening_edge_upgrade::tests::upgrade_indexes_existing_publications
+    check_boundary drill::tests::blind_positions_fence_live_and_replayed_recall
+    check_boundary drill::tests::position_ingress_does_not_block_recall
+    check_boundary drill::position::tests::exact_review_plays_terminal_opponent_moves_for_both_colors
+    check_boundary drill::position::tests::protected_candidates_do_not_gate_other_position_choices
+    check_boundary drill::position::tests::protected_scan_resumes_without_exposing_private_lines
+    check_boundary drill::position::tests::review_bookmark_reaches_every_tied_route_before_wrap
+    check_boundary drill::position::tests::published_position_selects_only_eligible_routes
+    check_boundary opening_reply_job::tests::branch_deletion_trims_transpositions_and_preserves_shared_replies
+    check_boundary opening_reply_job::tests::branch_preview_is_fenced_by_disclosure_and_publication
     check_boundary drill::tests::resume_missing_session_does_not_allocate_a_replacement
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
     check_boundary daily_store::add_new::tests::focused_slots_use_the_pause_at_receipt_commit

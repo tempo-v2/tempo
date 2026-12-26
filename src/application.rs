@@ -298,6 +298,27 @@ impl OpeningForEdit {
     }
 }
 
+pub(super) struct PreviewOpeningBranch(PathBuf);
+
+impl FromRef<App> for PreviewOpeningBranch {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl PreviewOpeningBranch {
+    pub(super) async fn read(
+        self, admission: crate::optional_read::Admission, input: crate::opening_reply_edit::BranchQuery,
+    ) -> ViewResult {
+        admission.project(
+            self.0,
+            crate::optional_read::VM_BUDGET,
+            move |db, stopped| opening_reply_job::preview_branch(db, input, stopped),
+            crate::optional_read::encode,
+        ).await.map(json_view).map_err(ApiError)
+    }
+}
+
 pub(super) struct PreviewOpeningRemoval(PathBuf);
 
 impl FromRef<App> for PreviewOpeningRemoval {
@@ -456,6 +477,7 @@ pub(super) enum OpeningEditInput {
 pub(super) enum OpeningEdit {
     EditRoute(crate::opening_edit::Edit),
     TrimRoute(crate::opening_edit::Edit),
+    TrimBranch(crate::opening_reply_edit::TrimBranch),
     ReplaceReply(crate::opening_reply_edit::ReplaceReply),
     RemoveReply(crate::opening_reply_edit::RemoveReply),
 }
@@ -490,6 +512,9 @@ impl EditOpeningOperation {
                     }
                 };
                 Ok(Json(receipt).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::TrimBranch(input)) => {
+                self.publish_reply(opening_reply_job::ReplyCommand::Branch(input)).await
             }
             OpeningEditInput::Current(OpeningEdit::ReplaceReply(input)) => {
                 self.publish_reply(opening_reply_job::ReplyCommand::Replace(input))
@@ -1430,10 +1455,14 @@ impl FromRef<App> for OpeningBrowser {
 }
 
 impl OpeningBrowser {
-    pub(super) async fn book(&self, input: crate::opening_browser::Input) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningBrowser,
+    pub(super) async fn book(
+        &self,
+        admission: crate::optional_read::Admission,
+        input: crate::opening_browser::Input,
+    ) -> ViewResult {
+        admission.project(
             self.0.clone(),
+            crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
                 if !input.matches_dataset(&tx)? {
@@ -1442,16 +1471,21 @@ impl OpeningBrowser {
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::read(&tx, input, &withheld, stopped)
             },
+            crate::optional_read::encode,
         )
         .await
         .map(json_view)
         .map_err(ApiError)
     }
 
-    pub(super) async fn anchor(&self, input: crate::opening_browser::AnchorInput) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningBrowserAnchor,
+    pub(super) async fn anchor(
+        &self,
+        admission: crate::optional_read::Admission,
+        input: crate::opening_browser::AnchorInput,
+    ) -> ViewResult {
+        admission.project(
             self.0.clone(),
+            crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
                 if !input.matches_dataset(&tx)? {
@@ -1460,6 +1494,7 @@ impl OpeningBrowser {
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::anchor(&tx, input, &withheld, stopped)
             },
+            crate::optional_read::encode,
         )
         .await
         .map(json_view)
@@ -1468,11 +1503,12 @@ impl OpeningBrowser {
 
     pub(super) async fn conflict(
         &self,
+        admission: crate::optional_read::Admission,
         input: crate::opening_browser::ConflictInput,
     ) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningBrowserConflict,
+        admission.project(
             self.0.clone(),
+            crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
                 if !input.matches_dataset(&tx)? {
@@ -1481,6 +1517,7 @@ impl OpeningBrowser {
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::conflict(&tx, input, &withheld, stopped)
             },
+            crate::optional_read::encode,
         )
         .await
         .map(json_view)

@@ -1,6 +1,12 @@
 import { Chess } from "chess.js";
 import { position, play } from "./board.jsx";
 
+class AnchorMismatch extends Error {}
+
+// Chess limits the parsed fragment. The same limit applies after reattaching
+// the displayed route, including every alternative in the import.
+export const MAX_PLIES = 1024;
+
 // Chess parses every branch on the existing bounded PGN preview operation.
 export function analysisPgnRoutes(parsed, anchor) {
   const identity = fen => new Chess(fen || undefined).fen().split(" ").slice(0, 4).join(" ");
@@ -9,9 +15,27 @@ export function analysisPgnRoutes(parsed, anchor) {
   const anchored = routes.map(({ fen, moves }) => {
     if (identity(fen) === identity(anchor.fen) && anchor.moves.every((move, index) => moves[index] === move) && moves.length > anchor.moves.length) return moves;
     if (identity(fen) === root) return [...anchor.moves, ...moves];
-    throw new Error("Every PGN branch must continue the original analysis position.");
+    throw new AnchorMismatch("Every PGN branch must continue the original analysis position.");
   });
+  if (anchored.some(line => line.length > MAX_PLIES)) {
+    throw new Error(`Each line, including the moves already played, must be at most ${MAX_PLIES} half-moves.`);
+  }
   return [...new Map(anchored.map(line => [line.join(" "), line])).values()];
+}
+
+// An untagged fragment can be legal from both the initial and displayed
+// position. Prefer a matching full line, then try the displayed board once.
+export async function importAnalysisPgn({ parse, text, anchor, allowContinuation, stillCurrent }) {
+  try {
+    return analysisPgnRoutes(await parse(text), anchor);
+  } catch (failure) {
+    const retryable = failure instanceof AnchorMismatch || [400, 422].includes(failure.status);
+    if (!allowContinuation || !retryable || !stillCurrent() || !anchor.moves.length ||
+        /\[\w+\s+"/.test(text)) throw failure;
+    const fen = position(anchor).fen();
+    const fragment = await parse(`[SetUp "1"]\n[FEN "${fen}"]\n\n${text}`);
+    return analysisPgnRoutes(fragment, anchor);
+  }
 }
 
 // Keep every distinct leaf when an explored route is extended or another

@@ -2,7 +2,7 @@
 //! rowids (including opening receipt watermarks), then install by SQLite backup.
 //! A failed stage never advances the source. SQLite rolls back an interrupted
 //! backup on the registered inode. The managed installer owns archive readback.
-use super::{Database, MISSED_ONLY_SCHEMA, SCHEMA, missed_only};
+use super::{Database, MISSED_ONLY_SCHEMA, SCHEMA, TACTIC_STORAGE_SCHEMA, missed_only};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection,
@@ -53,7 +53,7 @@ impl Database {
             version <= SCHEMA || version == missed_only::INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version != SCHEMA {
+        if version < TACTIC_STORAGE_SCHEMA || version == missed_only::INCOMPLETE {
             for table in [SIMPLE, LINE] {
                 if db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
@@ -74,6 +74,10 @@ impl Database {
 
     pub fn migrate_tactic_storage(path: &Path, backup: &Path) -> Result<()> {
         let db = Self::open(path)?;
+        if Self::version(&db)? == TACTIC_STORAGE_SCHEMA {
+            drop(db);
+            return Self::migrate_games(path);
+        }
         if Self::version(&db)? == SCHEMA {
             missed_only::require_layout(&db)?;
             return check_layout(&db);
@@ -97,6 +101,9 @@ impl Database {
     pub(crate) fn migrate_games(path: &Path) -> Result<()> {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
+        if Self::version(&db)? == TACTIC_STORAGE_SCHEMA {
+            return super::opening_edge_upgrade::upgrade(&mut db);
+        }
         if Self::version(&db)? == SCHEMA {
             return Ok(());
         }
@@ -156,7 +163,8 @@ impl Database {
                 == 0,
             "Busy after publication"
         );
-        check_layout(&db)
+        check_layout(&db)?;
+        super::opening_edge_upgrade::upgrade(&mut db)
     }
 }
 
@@ -264,7 +272,7 @@ fn build(db: &mut Connection, path: &Path) -> Result<()> {
         }
     }
     db.execute_batch(INSTALL)?;
-    db.pragma_update(None, "user_version", SCHEMA)?;
+    db.pragma_update(None, "user_version", TACTIC_STORAGE_SCHEMA)?;
     db.execute_batch("DETACH DATABASE prior;")?;
     Ok(())
 }

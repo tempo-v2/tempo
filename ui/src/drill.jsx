@@ -69,6 +69,44 @@ function cursor(view) {
   return { session_id: view.session_id, incarnation: view.incarnation, revision: view.revision };
 }
 
+// Dispose without requesting permission to redisplay an exercise. If an
+// accepted reply was lost, only its cursor is needed for an exact retry.
+async function stopSession(sessionId, saved, storageKey) {
+  async function existingAddress(incarnation) {
+    try {
+      const current = await api("drill/stop-cursor", { session_id: sessionId, incarnation },
+        AbortSignal.timeout(2000), { requireJson: true });
+      if (current?.session_id !== sessionId || typeof current.incarnation !== "string" ||
+          (incarnation && current.incarnation !== incarnation) || !Number.isSafeInteger(current.revision) ||
+          current.revision < 0) throw new Error("Drill stop address was not confirmed.");
+      return cursor(current);
+    } catch (error) {
+      if (error.code === "drill_session_expired") return null;
+      throw error;
+    }
+  }
+  let address = saved ?? await existingAddress();
+  async function terminate(target) {
+    if (!target) return { stopped: true };
+    try { if (storageKey) sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
+    try {
+      return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
+    } catch (error) {
+      if (error.code === "drill_session_expired") return { stopped: true };
+      throw error;
+    }
+  }
+  let receipt;
+  try {
+    receipt = await terminate(address);
+  } catch (error) {
+    if (error.code !== "drill_revision_conflict") throw error;
+    address = await existingAddress(address.incarnation);
+    receipt = await terminate(address);
+  }
+  if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
+}
+
 function drillPlayback(view, operation, body, issued) {
   const playback = view?.playback;
   if (!playback || view.session_id !== body.session_id || typeof playback.before !== "string" ||
@@ -86,8 +124,11 @@ function drillPlayback(view, operation, body, issued) {
 function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
-  const storageKey = JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
-  const startSelection = useRef(null);
+  // Position Review is launch-scoped. Library and general Drill retain
+  // their independent resumable sessions, including pending Stop requests.
+  const launch = opening?.reviewLaunch;
+  const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  const startSelection = useRef(launch ? [] : null);
   if (startSelection.current === null) {
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
     catch { startSelection.current = []; }
@@ -99,28 +140,35 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterRejected, rejectFilter] = useState(null);
   const active = useRef(null);
   const latest = useRef(null);
+  const visibilityEpoch = useRef(0);
   const mounted = useRef(true);
   const [sessionId, setSessionId] = useState(() => {
+    if (launch) return launch;
     try { return sessionStorage.getItem(storageKey) || crypto.randomUUID().replaceAll("-", ""); }
     catch { return crypto.randomUUID().replaceAll("-", ""); }
   });
   const [stopFailure, setStopFailure] = useState(null);
   const [stopping, setStopping] = useState(false);
+  const stopInFlight = useRef(false);
+  const stoppedSession = useRef(null);
   useEffect(() => {
+    if (!storageKey) return;
     try {
       sessionStorage.setItem(storageKey, sessionId);
       sessionStorage.setItem(storageKey + "/scope", JSON.stringify(startSelection.current));
     } catch {}
   }, [storageKey, sessionId]);
   const send = useCallback(async (operation, body) => {
-    if (active.current) return;
+    if (active.current || document.hidden) return;
+    const epoch = visibilityEpoch.current;
+    const mayPresent = () => mounted.current && !document.hidden && epoch === visibilityEpoch.current;
     const issued = latest.current;
     const signal = AbortSignal.timeout(2000);
     const request = () => api("drill/" + operation, body, signal, { requireJson: true });
     const delivery = request().catch(async error => {
       if (error.status !== 503 || error.code !== "view_unavailable" || !mounted.current) throw error;
       await new Promise(resolve => setTimeout(resolve, 300));
-      if (!mounted.current || document.hidden || signal.aborted) throw error;
+      if (!mayPresent() || signal.aborted) throw error;
       return request();
     });
     active.current = delivery;
@@ -130,13 +178,14 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     try {
       const result = await delivery;
       latest.current = result;
-      if (mounted.current) {
+      if (mayPresent()) {
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
         show({ view: result, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
-      if (mounted.current) {
+      if (mayPresent()) {
+        if (e.code === "opening_answer_withheld") show(null);
         if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
         else fail({ message: e.message, operation, body, code: e.code });
       }
@@ -152,66 +201,61 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   }, [color, opening, sessionId]);
   const start = useCallback(() => send("start", startBody()), [send, startBody]);
   const finishStop = useCallback(async saved => {
+    stopInFlight.current = true;
     setStopping(true);
     setStopFailure(null);
     try {
-      async function existingAddress(incarnation) {
-        try {
-          const current = await api("drill/resume", { session_id: sessionId, incarnation },
-            AbortSignal.timeout(2000), { requireJson: true });
-          if (current?.session_id !== sessionId || typeof current.incarnation !== "string" ||
-              (incarnation && current.incarnation !== incarnation) || !Number.isSafeInteger(current.revision) ||
-              current.revision < 0) throw new Error("Drill resume was not confirmed.");
-          return cursor(current);
-        } catch (error) {
-          if (error.code === "drill_session_expired") return null;
-          throw error;
-        }
-      }
-      let address = saved ?? await existingAddress();
-      async function terminate(target) {
-        if (!target) return { stopped: true };
-        try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
-        try {
-          return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
-        } catch (error) {
-          if (error.code === "drill_session_expired") return { stopped: true };
-          throw error;
-        }
-      }
-      let receipt;
-      try {
-        receipt = await terminate(address);
-      } catch (error) {
-        if (error.code !== "drill_revision_conflict") throw error;
-        address = await existingAddress(address.incarnation);
-        receipt = await terminate(address);
-      }
-      if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
-      try {
+      await stopSession(sessionId, saved, storageKey);
+      if (storageKey) try {
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");
         sessionStorage.removeItem(storageKey + "/stop");
       } catch {}
+      stoppedSession.current = sessionId;
+      if (launch) latest.current = null;
       if (mounted.current) stop();
     } catch (error) {
       if (mounted.current) setStopFailure(error.message);
     } finally {
+      stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop]);
+  }, [sessionId, storageKey, stop, launch]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
     show(null);
     let pendingStop;
-    try { pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+    try { if (storageKey) pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+    // A blind exercise can begin in another tab. Forget the presentation
+    // immediately, but let an issued command settle before resuming its cursor.
+    const visibility = async () => {
+      const epoch = ++visibilityEpoch.current;
+      show(null);
+      if (document.hidden || stopInFlight.current || pendingStop) return;
+      await active.current?.catch(() => {});
+      if (!mounted.current || epoch !== visibilityEpoch.current || document.hidden || stopInFlight.current) return;
+      if (latest.current) void send("resume", { session_id: sessionId, incarnation: latest.current.incarnation });
+      else void start();
+    };
+    document.addEventListener("visibilitychange", visibility);
     if (pendingStop) void finishStop(pendingStop);
     else start();
     return () => {
+      document.removeEventListener("visibilitychange", visibility);
+      visibilityEpoch.current++;
       mounted.current = false;
+      if (!launch || stoppedSession.current === sessionId) return;
+      // Main navigation can bypass the Stop button. Release the abandoned
+      // session after any in-flight delivery, using only its exact cursor.
+      Promise.resolve(active.current).catch(() => {}).then(() => {
+        const last = latest.current;
+        if (!mounted.current && !stopInFlight.current && (last?.session_id === sessionId || !last)) {
+          return stopSession(sessionId, last && cursor(last), null);
+        }
+      }).catch(() => {}); // Unconfirmed disposable sessions expire server-side.
     };
-  }, [start, sessionId]);
+  }, [start, sessionId, launch]);
   const command = useCallback((op, extra) => send(op, {
     ...cursor(view), ...extra,
   }), [view, send]);
@@ -246,7 +290,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
   let board;
-  if (motion.boardProps) {
+  if (view && motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
     board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
       shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
@@ -292,7 +336,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       {stopFailure && <p role="alert">{stopFailure}</p>}
       <button disabled={busy || stopping} onClick={() => {
         let address;
-        try { address = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+        try { if (storageKey) address = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
         void finishStop(address ?? (latest.current ? cursor(latest.current) : null));
       }}>{stopping ? "Stopping…" : stopFailure ? "Retry stop" : opening ? "Back to study options" : "Stop"}</button>
     </div>

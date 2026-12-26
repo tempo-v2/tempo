@@ -10,6 +10,7 @@ import { commandAttempt, readView } from "./api.js";
 import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
+import { selectStudyRoute, studyRouteKey } from "./position_study.js";
 import { OpeningBrowser } from "./opening_browser.jsx";
 import { isContinuationDraft, readContinuation } from "./opening_continuation.js";
 import { Openings, Tactics } from "./library.jsx";
@@ -54,6 +55,11 @@ function savedContinuation(dataset) {
 const sameOpeningScope = (left, right) => left.dataset === right.dataset && left.repertoire === right.repertoire &&
   left.color === right.color && (left.line ?? null) === (right.line ?? null);
 
+function clearOpeningStart(journal) {
+  sessionStorage.removeItem(journal);
+  sessionStorage.removeItem(journal + ":position");
+}
+
 async function settleOpeningStart(journal, saved, intent) {
   let receipt;
   try {
@@ -61,13 +67,13 @@ async function settleOpeningStart(journal, saved, intent) {
   } catch (error) {
     // A dataset change cannot resolve what happened in the original dataset.
     if (error.code === "stale_dataset" || ![400, 409, 422].includes(error.status)) throw error;
-    if (sessionStorage.getItem(journal) === saved) sessionStorage.removeItem(journal);
+    if (sessionStorage.getItem(journal) === saved) clearOpeningStart(journal);
     return { rejection: error };
   }
   if (receipt?.request !== intent.request || typeof receipt.active !== "boolean") {
     throw new Error("Could not confirm focused study.");
   }
-  if (sessionStorage.getItem(journal) === saved) sessionStorage.removeItem(journal);
+  if (sessionStorage.getItem(journal) === saved) clearOpeningStart(journal);
   return { receipt };
 }
 
@@ -125,13 +131,26 @@ function App({ privateAccess }) {
     setPage("Opening study");
   }
 
-  async function startOpeningIntroductions() {
+  const previousRoutes = useRef(new Map());
+  function rememberRoute({ key, choice }) {
+    const recent = previousRoutes.current;
+    recent.delete(key);
+    recent.set(key, choice);
+    if (recent.size > 32) recent.delete(recent.keys().next().value);
+  }
+  async function startOpeningIntroductions(mode = "learn") {
     const selection = openingStudySelection.current;
-    if (!selection || openingStudyDelivery.current) return;
-    const { dataset, repertoire, color, line } = selection;
+    if (!selection || openingStudyDelivery.current || document.hidden) return;
+    const { dataset, repertoire, color } = selection;
+    let line = selection.line;
+    let ranked;
     const journal = "tempo.opening-focus:" + dataset;
     const delivery = new AbortController();
-    const stillSelected = () => !delivery.signal.aborted && openingStudySelection.current === selection;
+    // Visibility owns disposable selection and its handoff. A journaled
+    // Focus command settles independently through settleOpeningStart.
+    const cancelIfHidden = () => { if (document.hidden) delivery.abort(); };
+    const stillSelected = () => !delivery.signal.aborted && !document.hidden &&
+      openingStudySelection.current === selection;
     function showOutcome({ receipt, rejection }) {
       if (!stillSelected()) return;
       if (rejection) throw rejection;
@@ -139,28 +158,56 @@ function App({ privateAccess }) {
         setOpeningStudyError("The selected Study scope changed. Choose Learn new moves again.");
         return;
       }
-      setOpeningStudy(current => ({ ...current, focusRequest: receipt.request }));
+      setOpeningStudy(current => ({ ...current, line, focusRequest: receipt.request }));
       setPage("Study");
     }
 
     openingStudyDelivery.current = delivery;
+    document.addEventListener("visibilitychange", cancelIfHidden);
     setOpeningStudyMode("starting");
     setOpeningStudyError(null);
     try {
+      if (mode === "review") {
+        if (selection.moves) {
+          ranked = await selectStudyRoute(selection, mode, previousRoutes.current, delivery.signal);
+          if (!stillSelected()) return;
+          rememberRoute(ranked);
+          // A fresh Review owns one session even if ranking returns the
+          // same route. Retries within this launch reuse the same identity.
+          setOpeningStudy({ ...selection, line: ranked.line,
+            reviewLaunch: crypto.randomUUID().replaceAll("-", "") });
+        }
+        setOpeningStudyMode("recall");
+        return;
+      }
       const saved = sessionStorage.getItem(journal);
       if (saved !== null) {
         const previous = JSON.parse(saved);
         if (previous?.action !== "start" || previous.dataset !== dataset) {
           throw new Error("Could not recover the saved Study request.");
         }
+        // A bookmark is presentation state, outside the immutable Focus command.
+        const bookmark = readParkedContinuation(journal + ":position");
+        const recovered = bookmark?.request === previous.request &&
+          bookmark.choice?.line === previous.line && typeof bookmark.key === "string" &&
+          typeof bookmark.choice?.exact === "boolean" && typeof bookmark.choice.score === "string" &&
+          /^\d{0,2560}$/.test(bookmark.choice.score);
+        const addressed = recovered && selection.moves && bookmark.key === studyRouteKey(selection, mode);
         const outcome = await settleOpeningStart(journal, saved, previous);
-        if (sameOpeningScope(previous, selection)) {
+        if (recovered && outcome.receipt?.active) rememberRoute(bookmark);
+        if (addressed || (!selection.moves && sameOpeningScope(previous, selection))) {
+          line = previous.line;
           showOutcome(outcome);
           return;
         }
         if (!stillSelected()) return;
       }
 
+      if (selection.moves) {
+        ranked = await selectStudyRoute(selection, mode, previousRoutes.current, delivery.signal);
+        if (!stillSelected()) return;
+        line = ranked.line;
+      }
       const context = await readView("context", delivery.signal);
       if (!stillSelected()) return;
       if (context?.dataset !== dataset) throw new Error("The Study dataset changed. Choose the opening again.");
@@ -169,11 +216,16 @@ function App({ privateAccess }) {
       const intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
         dataset, repertoire, color, line, expected: basis.revision, day: basis.day };
       const envelope = JSON.stringify(intent);
+      if (ranked) sessionStorage.setItem(journal + ":position",
+        JSON.stringify({ request: intent.request, key: ranked.key, choice: ranked.choice }));
       sessionStorage.setItem(journal, envelope);
-      showOutcome(await settleOpeningStart(journal, envelope, intent));
+      const outcome = await settleOpeningStart(journal, envelope, intent);
+      if (ranked && outcome.receipt?.active) rememberRoute(ranked);
+      showOutcome(outcome);
     } catch (problem) {
       if (stillSelected()) setOpeningStudyError(problem.message);
     } finally {
+      document.removeEventListener("visibilitychange", cancelIfHidden);
       openingStudyDelivery.current = null;
       setOpeningStudyMode(current => current === "starting" ? null : current);
     }
@@ -350,18 +402,18 @@ function App({ privateAccess }) {
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
         : <section>
           <h1>{openingStudy.name}</h1>
-          <p>{openingStudy.line ? "Saved line" : "Entire repertoire"}</p>
+          <p>{openingStudy.moves ? "From move one through this position · Maia order" : openingStudy.line ? "Saved line" : "Entire repertoire"}</p>
           <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Openings</button>
           {openingStudyError && <p role="alert">{openingStudyError}</p>}
           <div className="controls">
-            {!openingStudy.line && <button disabled={openingStudyMode === "starting"} onClick={() => {
+            {!openingStudy.moves && !openingStudy.line && <button disabled={openingStudyMode === "starting"} onClick={() => {
               setOpeningStudyBook({ id: openingStudy.repertoire, color: openingStudy.color,
                 example_line: openingStudy.name, dataset: openingStudy.dataset });
               setOpeningTab("Library");
               setPage("Openings");
             }}>Choose a saved line</button>}
-            <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("recall")}>Recall learned moves</button>
-            <button className="primary" disabled={openingStudyMode === "starting"} onClick={startOpeningIntroductions}>
+            <button disabled={openingStudyMode === "starting"} onClick={() => startOpeningIntroductions("review")}>{openingStudy.moves ? "Review" : "Recall learned moves"}</button>
+            <button className="primary" disabled={openingStudyMode === "starting"} onClick={() => startOpeningIntroductions()}>
               {openingStudyMode === "starting" ? "Preparing study…" : "Learn new moves"}
             </button>
           </div>

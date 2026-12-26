@@ -35,12 +35,13 @@ pub struct ReplyEditPlan {
     pub revision: i64,
     pub reply_revision: i64,
     pub head: i64,
-    pub old_card: String,
-    pub old_version: String,
+    pub old_reply: Option<(String, String)>,
+    pub shared_suffix_cards: usize,
     pub destination: Option<ReplacementReply>,
     pub impact: Vec<RemovedContinuation>,
     pub(crate) affected_positions: BTreeSet<String>,
-    pub live_lines: Vec<String>,
+    // Retained membership and expected standard-start edges including the terminal position.
+    pub live_lines: Vec<(String, usize)>,
     pub(crate) rewritten: Vec<(String, catalog::OpeningPlan)>,
     pub live_cards: Vec<String>,
     pub retired_cards: Vec<String>,
@@ -94,7 +95,7 @@ pub(crate) fn preview_removal(
         ensure!(!stopped(), crate::optional_read::Unavailable);
         Ok(())
     })?;
-    ensure!(plan.old_version == input.version, Rejected::Stale);
+    ensure!(plan.old_reply.as_ref().is_some_and(|(_, version)| *version == input.version), Rejected::Stale);
     Ok(RemovalPreview {
         basis: removal_basis(&plan),
         removed_cards: plan.retired_cards.len(),
@@ -103,10 +104,11 @@ pub(crate) fn preview_removal(
 }
 
 fn removal_basis(plan: &ReplyEditPlan) -> String {
+    let (card, version) = plan.old_reply.as_ref().expect("single reply removal");
     chess::id(&[
         "remove-opening-basis-v1",
-        &plan.old_card,
-        &plan.old_version,
+        card,
+        version,
         &plan.revision.to_string(),
         &plan.reply_revision.to_string(),
         &plan.head.to_string(),
@@ -164,6 +166,102 @@ impl RemoveReply {
         let plan = prepare_change(db, selected.repertoire, selected.color, selected.reply, None, check)?;
         ensure!(removal_basis(&plan) == self.preview, Rejected::Stale);
         Ok(plan)
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BranchQuery {
+    pub dataset: String,
+    pub repertoire: String,
+    pub color: String,
+    pub revision: i64,
+    pub moves: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TrimBranch {
+    #[serde(flatten)]
+    pub branch: BranchQuery,
+    pub request: String,
+    pub preview: String,
+}
+
+impl BranchQuery {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=64).contains(&self.dataset.len())
+                && (1..=128).contains(&self.repertoire.len())
+                && matches!(self.color.as_str(), "white" | "black")
+                && self.revision >= 0
+                && (1..=chess::MAX_PLIES).contains(&self.moves.len())
+                && self.moves.iter().all(|m| matches!(m.len(), 4 | 5) && m.is_ascii()),
+            Rejected::Invalid("Select a saved move to delete.".into())
+        );
+        Ok(())
+    }
+
+    pub(crate) fn basis(&self, plan: &ReplyEditPlan) -> Result<String> {
+        Ok(chess::id(&[
+            "trim-opening-branch-v1",
+            &serde_json::to_string(self)?,
+            &plan.head.to_string(),
+            &plan.reply_revision.to_string(),
+        ]))
+    }
+
+    pub(crate) fn prepare(
+        &self, tx: &Connection, withheld: &[String], check: &dyn Fn() -> Result<()>,
+    ) -> Result<ReplyEditPlan> {
+        self.validate()?;
+        ensure!(db::dataset(tx)? == self.dataset, Rejected::OtherDataset);
+        ensure!(opening_replacement::revision(tx, &self.repertoire)? == self.revision,
+            Rejected::Stale);
+        let mut board = chess::position("")?;
+        let mut shown = BTreeSet::new();
+        let (last, prefix) = self.moves.split_last().ok_or(Rejected::Stale)?;
+        for movement in prefix {
+            check()?;
+            let position = chess::position_id(&board);
+            ensure!(!withheld.contains(&position), crate::study_disclosure::OpeningAnswerWithheld);
+            shown.insert(position);
+            let played = chess::parse_move(&board, movement).map_err(|_| Rejected::Stale)?;
+            ensure!(chess::uci(played) == *movement, Rejected::Stale);
+            board.play_unchecked(played);
+        }
+        let position = chess::position_id(&board);
+        ensure!(!withheld.contains(&position), crate::study_disclosure::OpeningAnswerWithheld);
+        ensure!(!crate::opening_edges::support(
+            tx, &self.repertoire, &self.color, &position, Some(last), 1
+        )?.is_empty(), Rejected::Stale);
+        let mut plan = prepare_publication(
+            tx, self.repertoire.clone(), self.color.clone(),
+            Reply { position, movement: last.clone() }, None, None, check,
+        )?;
+        plan.affected_positions.extend(shown);
+        Ok(plan)
+    }
+}
+
+impl TrimBranch {
+    pub(crate) fn command_id(&self) -> Result<String> {
+        self.branch.validate()?;
+        ensure!(valid_request(&self.request) && is_token(&self.preview),
+            Rejected::Invalid("Preview this branch before deleting it.".into()));
+        Ok(chess::id(&["trim-opening-command-v1", &serde_json::to_string(self)?]))
+    }
+}
+
+impl ReplyEditPlan {
+    pub(crate) fn branch_counts(&self, kind: &str, revision: i64) -> serde_json::Value {
+        serde_json::json!({
+            "kind": kind, "revision": revision,
+            "lines": self.impact.len(),
+            "removed": self.retired_cards.len(),
+            "shared": self.shared_suffix_cards,
+            "archived": self.impact.iter().filter(|line| line.keep.is_none()).count(),
+        })
     }
 }
 
@@ -248,7 +346,7 @@ impl ReplaceReply {
 
     pub(crate) fn preview_basis(&self, plan: &ReplyEditPlan) -> String {
         chess::id(&["opening-reply-preview-v1", &self.dataset, &self.line_id,
-            &self.request, &self.ply.to_string(), &self.movement, &plan.old_version,
+            &self.request, &self.ply.to_string(), &self.movement, &plan.old_reply.as_ref().expect("single reply replacement").1,
             &plan.revision.to_string(), &plan.head.to_string(), &plan.reply_revision.to_string()])
     }
 
@@ -376,16 +474,32 @@ fn prepare_change(
     replacement: Option<(&str, Reply)>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ReplyEditPlan> {
+    let old_reply = current_reply_version(tx, &repertoire, &old)?;
+    prepare_publication(tx, repertoire, color, old, Some(old_reply), replacement, check)
+}
+
+// A browser branch is an edge on either side of the board. In particular,
+// deleting an opponent move must not retire the learner's preceding reply.
+fn prepare_publication(
+    tx: &Connection,
+    repertoire: String,
+    color: String,
+    old: Reply,
+    old_reply: Option<(String, String)>,
+    replacement: Option<(&str, Reply)>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<ReplyEditPlan> {
     let revision = opening_replacement::revision(tx, &repertoire)?;
     let reply_revision = opening_catalog::reply_revision(tx, &repertoire)?;
     let head = opening_catalog::head(tx, &repertoire, &color)?;
-    let (old_card, old_version) = current_reply_version(tx, &repertoire, &old)?;
+    let mut suffix = BTreeSet::new();
     let new_card = replacement
         .as_ref()
         .map(|(_, reply)| reply.card(&repertoire));
     let mut impact = Vec::new();
     let mut affected_positions = BTreeSet::new();
     let mut live_lines = Vec::new();
+    let standard_start = chess::fen(&chess::position("")?);
     let mut rewritten = BTreeMap::new();
     let mut removed_support = BTreeSet::new();
     let mut surviving_routes = Vec::new();
@@ -398,11 +512,12 @@ fn prepare_change(
         chess::visit_route(&line.route, |ply, board, movement| {
             check()?;
             let position = chess::position_id(board);
-            if chess::color_name(board.turn()) == color {
-                let movement = chess::uci(movement);
-                if cut.is_none() && old.occurs(&position, &movement) {
-                    cut = Some(ply);
-                }
+            let learner = chess::color_name(board.turn()) == color;
+            let movement = chess::uci(movement);
+            if (learner || old_reply.is_none()) && cut.is_none() && old.occurs(&position, &movement) {
+                cut = Some(ply);
+            }
+            if learner {
                 if ply >= line.start_at {
                     replies.push((Reply { position: position.clone(), movement }.card(&repertoire), ply));
                 }
@@ -413,6 +528,7 @@ fn prepare_change(
         if let Some(ply) = cut {
             affected_positions.extend(route_positions);
             removed_support.extend(replies.iter().map(|(card, _)| card.clone()));
+            suffix.extend(replies.iter().filter(|(_, at)| *at >= ply).map(|(card, _)| card.clone()));
             replies.retain(|(_, reply_ply)| *reply_ply < ply);
             let selected = replacement.as_ref().is_some_and(|(id, _)| *id == line.id);
             let archived = match replacement {
@@ -456,7 +572,8 @@ fn prepare_change(
                 rewritten.entry(id).or_insert(plan);
             }
         } else {
-            live_lines.push(line.id);
+            let edge_count = if line.route.fen == standard_start { line.route.moves.len() + 1 } else { 0 };
+            live_lines.push((line.id, edge_count));
         }
         for (card, ply) in replies {
             surviving_support
@@ -469,7 +586,15 @@ fn prepare_change(
         replacement.is_some() == selected_line.is_some(),
         Rejected::Stale
     );
-    ensure!(!surviving_support.contains_key(&old_card), Rejected::Stale);
+    ensure!(!impact.is_empty(), Rejected::Stale);
+    if let Some((old_card, _)) = &old_reply {
+        ensure!(!surviving_support.contains_key(old_card), Rejected::Stale);
+    } else {
+        // Keep the label of a prefix which is already a saved route.
+        for (id, _) in &live_lines {
+            rewritten.remove(id);
+        }
+    }
 
     let mut retired_cards = Vec::new();
     let mut live_cards = Vec::new();
@@ -531,7 +656,9 @@ fn prepare_change(
             Ok(())
         },
     )?;
-    ensure!(retired_cards.contains(&old_card), Rejected::Stale);
+    if let Some((old_card, _)) = &old_reply {
+        ensure!(retired_cards.contains(old_card), Rejected::Stale);
+    }
     if let Some(new_card) = new_card {
         let &(route, ply) = surviving_support
             .get(&new_card)
@@ -547,8 +674,8 @@ fn prepare_change(
         revision,
         reply_revision,
         head,
-        old_card,
-        old_version,
+        old_reply,
+        shared_suffix_cards: suffix.iter().filter(|id| surviving_support.contains_key(*id)).count(),
         destination: selected_line,
         impact,
         affected_positions,
@@ -754,9 +881,9 @@ mod tests {
         };
         let edit = command.prepare(&db, &|| Ok(()))?;
         assert_eq!(db.total_changes(), before);
-        assert_eq!(edit.old_card, old_card);
+        assert_eq!(edit.old_reply.as_ref().unwrap().0, old_card);
         assert_eq!(edit.destination.as_ref().unwrap().name, "First route");
-        assert_eq!(edit.live_lines, [independent_id]);
+        assert_eq!(edit.live_lines, [(independent_id, 10)]);
         assert_eq!(edit.retired_cards.len(), 2);
         assert!(edit.retired_cards.contains(&old_card));
         assert!(edit.retired_cards.contains(&discarded_suffix));

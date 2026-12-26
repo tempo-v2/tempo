@@ -314,7 +314,7 @@ test("Stop settles an expired session without allocating a replacement", async (
   await withDrill({
     reply: async (path, body) => {
       if (path === "/api/drill/stop") return Response.json({code:"drill_revision_conflict",error:"Session advanced"},{status:409});
-      if (path === "/api/drill/resume") return Response.json({code:"drill_session_expired",error:"Session expired"},{status:409});
+      if (path === "/api/drill/stop-cursor") return Response.json({code:"drill_session_expired",error:"Session expired"},{status:409});
       assert.equal(path,"/api/drill/start");
       return Response.json({session_id:body.session_id,incarnation:"issued",revision:0,color:"white",
         status:"empty",fen:"",legal_moves:[]});
@@ -323,6 +323,48 @@ test("Stop settles an expired session without allocating a replacement", async (
     await click(button("White"));
     await click(button("Stop"));
     assert.ok(button("White"));
-    assert.deepEqual(calls.map(call => call.path), ["/api/drill/start","/api/drill/stop","/api/drill/resume"]);
+    assert.deepEqual(calls.map(call => call.path), ["/api/drill/start","/api/drill/stop","/api/drill/stop-cursor"]);
   });
 });
+
+for (const lost of ["start", "move"]) {
+  test(`Stop recovers only the cursor after a lost ${lost} and unavailable presentation`, async () => {
+    let stopped = false;
+    await withDrill({
+      boardGlobals: {
+        getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 1),
+        cancelAnimationFrame: clearTimeout,
+        ResizeObserver: class { observe() {} disconnect() {} },
+      },
+      reply: async (path, body) => {
+        if (path === "/api/drill/" + lost) throw new TypeError("Lost reply");
+        if (path === "/api/drill/start") return Response.json({session_id:body.session_id, incarnation:"issued",
+          revision:0, status:"playing", color:"white", fen:"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", legal_moves:["e2e4"]});
+        if (path === "/api/drill/stop-cursor") return Response.json({session_id:body.session_id,
+          incarnation:"issued", revision:1});
+        if (path === "/api/drill/stop") {
+          if (body.revision === 0) return Response.json({code:"drill_revision_conflict", error:"Advanced"}, {status:409});
+          stopped = true;
+          return Response.json({stopped:true});
+        }
+        return Response.json({code:"opening_answer_withheld", error:"Protected"}, {status:409});
+      },
+    }, async ({calls,click,button,document}) => {
+      await click(button("White"));
+      if (lost === "move") {
+        await act(() => new Promise(resolve => setTimeout(resolve, 30)));
+        await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "e2e4"));
+        await act(() => new Promise(resolve => setTimeout(resolve, 30)));
+        assert.ok(calls.some(call => call.path === "/api/drill/move"));
+      }
+      await click(button("Stop"));
+      assert.ok(stopped);
+      assert.ok(button("White"));
+      assert.ok(!calls.some(call => call.path === "/api/drill/resume"));
+      const session_id = calls[0].body.session_id;
+      assert.deepEqual(calls.at(-2).body, {session_id, ...(lost === "move" && {incarnation:"issued"})});
+      assert.deepEqual(calls.at(-1).body, {session_id, incarnation:"issued", revision:1});
+    });
+  });
+}
