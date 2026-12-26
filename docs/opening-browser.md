@@ -24,8 +24,8 @@ prefix range. For a selected repertoire, the position projection checks the
 current publication's indexed moves, including terminal positions. Both
 the position and move indexes begin with repertoire, color and generation.
 Seek directly within the current generation and check line membership to
-exclude any partial gap preparation. An ordinary archive removes that line's edges.
-Gap saves reserve at most 64 temporary line IDs per repertoire, color and
+exclude any partial gap preparation. An unreserved archive removes that line's edges.
+Gap saves, route edits and retained trims share at most 64 temporary line IDs per repertoire, color and
 generation before staging edges or deferring a large archive. Reject excess
 work before accepting a new command. Seek past all plies of a nonmember in
 one step. After 120 seconds the existing publication worker checks membership
@@ -51,8 +51,12 @@ the selected dataset, repertoire, color, moves, catalog revision and mode.
 A separate disposable permit covers ingestion and ranking. Each page
 examines at most 16 public routes and 1,024 plies under the 250 ms and
 two-million-step limits. Fence pagination on publication and disclosure.
-Reject a protected prefix and skip protected siblings before returning
-a cursor. Recall checks authorization again at start, on moves, Reveal,
+Reject a protected prefix. A page checks up to 256 supporting identities and
+8,192 protection probes. The server keeps the last seek key private even
+when every scanned line is protected. The browser receives an opaque
+continuation token bound to dataset, book, color, revision, selected moves,
+mode, exclusions and disclosure. Up to 128 checkpoints live in memory for
+30 seconds. Expiry, eviction or restart requires a fresh selection. Recall checks authorization again at start, on moves, Reveal,
 resume and replay. A final opponent move is playback only.
 Use introduced replies for Review and existing focused introduction
 eligibility for Learn. Prefer the entered order, then compare opponent Maia

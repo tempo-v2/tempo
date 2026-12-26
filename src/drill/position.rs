@@ -13,9 +13,51 @@ use axum::{extract::State, response::Response};
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const PAGE: usize = 16;
+
+// Seek keys can be hidden line identities. Keep them in process, never
+// embed them in a client cursor. Lost deliveries may retry a live token.
+// A restart, expiry or eviction simply invalidates this disposable search.
+struct Checkpoint {
+    token: String,
+    basis: String,
+    line: String,
+    expires: Instant,
+}
+
+static CHECKPOINTS: Mutex<VecDeque<Checkpoint>> = Mutex::new(VecDeque::new());
+
+fn checkpoint(basis: &str, line: String) -> Result<String> {
+    ensure!(line.len() <= 128 && !line.is_empty(), Unavailable);
+    let token = format!("{:032x}", rand::random::<u128>());
+    let mut entries = CHECKPOINTS.try_lock().map_err(|_| Unavailable)?;
+    let now = Instant::now();
+    while entries.len() >= 128 || entries.front().is_some_and(|entry| entry.expires <= now) {
+        entries.pop_front();
+    }
+    entries.push_back(Checkpoint {
+        token: token.clone(),
+        basis: basis.to_owned(),
+        line,
+        expires: now + Duration::from_secs(30),
+    });
+    Ok(token)
+}
+
+fn resume(token: &str, basis: &str) -> Result<Option<String>> {
+    let entries = CHECKPOINTS.try_lock().map_err(|_| Unavailable)?;
+    let now = Instant::now();
+    Ok(entries
+        .iter()
+        .find(|entry| entry.token == token && entry.basis == basis && entry.expires > now)
+        .map(|entry| entry.line.clone()))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,8 +111,8 @@ struct Page {
 }
 
 // A protected address is withheld. Unrelated protected siblings are removed
-// before LIMIT, hydration, eligibility checks and ranking. Page boundaries
-// therefore depend only on public lines and their bounded payload sizes.
+// before hydration, eligibility checks and ranking. The scan can yield
+// earlier than a full page without disclosing its internal seek key.
 fn capture(
     db: &Connection,
     request: &Request,
@@ -128,20 +170,22 @@ fn capture(
         color,
         &revision.to_string(),
         &serde_json::to_string(moves)?,
+        match request.mode {
+            Mode::Learn => "learn",
+            Mode::Review => "review",
+        },
+        &serde_json::to_string(exclude)?,
         &disclosure,
     ]);
     let start = if let Some(cursor) = after {
-        let Ok((saved_basis, line)) = serde_json::from_str::<(String, String)>(cursor) else {
+        let Some(line) = resume(cursor, &basis)? else {
             return Ok(Err(Reply::Changed));
         };
-        if saved_basis != basis || line.is_empty() || line.len() > 128 {
-            return Ok(Err(Reply::Changed));
-        }
         line
     } else {
         String::new()
     };
-    let rows = opening_edges::visible_support_after(
+    let support = opening_edges::visible_support_after(
         db,
         repertoire,
         color,
@@ -149,16 +193,17 @@ fn capture(
         &start,
         PAGE + 1,
         withheld,
+        stopped,
     )?;
     let mut candidates = Vec::new();
     let mut cursor = None;
     let mut remaining = chess::MAX_PLIES;
-    for (index, (line, ply)) in rows.into_iter().enumerate() {
+    for (index, (line, ply)) in support.lines.into_iter().enumerate() {
         check()?;
         if index == PAGE {
             return Ok(Ok(Page {
                 candidates,
-                after: cursor,
+                after: Some(checkpoint(&basis, cursor.ok_or(Unavailable)?)?),
             }));
         }
         let (fen, path) =
@@ -166,7 +211,7 @@ fn capture(
         if path.len() > remaining {
             return Ok(Ok(Page {
                 candidates,
-                after: cursor,
+                after: Some(checkpoint(&basis, cursor.ok_or(Unavailable)?)?),
             }));
         }
         remaining -= path.len();
@@ -176,7 +221,7 @@ fn capture(
             !chess::route_crosses_positions(&route, withheld, &check)?,
             Unavailable
         );
-        cursor = Some(serde_json::to_string(&(&basis, &line))?);
+        cursor = Some(line.clone());
         if exclude.contains(&line) {
             continue;
         }
@@ -201,7 +246,10 @@ fn capture(
     }
     Ok(Ok(Page {
         candidates,
-        after: None,
+        after: support
+            .resume_after
+            .map(|line| checkpoint(&basis, line))
+            .transpose()?,
     }))
 }
 
@@ -406,6 +454,114 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn protected_scan_resumes_without_exposing_private_lines() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let db = Database::init(&temp.path().join("private-scan.sqlite3"))?;
+        let save = |reply: &str| {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: "White".into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: chess::Route {
+                        fen: String::new(),
+                        moves: ["e2e4", reply, "g1f3"].map(String::from).to_vec(),
+                    },
+                },
+                Some("white"),
+            )
+        };
+        let public = save("e7e5")?;
+        let private = save("c7c5")?;
+        let protected: String = db.query_row(
+            "SELECT position FROM opening_line_edge WHERE line=?1 AND ply=2",
+            [&private],
+            |r| r.get(0),
+        )?;
+        // Clone only the membership and indexed evidence. The poisoned payload
+        // makes any attempted hydration of protected lines fail the test.
+        db.execute_batch(
+            "CREATE TEMP TABLE private_lines(id TEXT PRIMARY KEY);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<45000)
+            INSERT INTO private_lines SELECT '!hidden-'||printf('%06d',i) FROM n;
+            INSERT INTO openings(id,repertoire_id,name,color,route,start_at,archived)
+            SELECT id,'white','Hidden','white','{}',0,1 FROM private_lines;",
+        )?;
+        db.execute(
+            "INSERT INTO opening_catalog_line
+            SELECT repertoire,color,generation,id,drill_root,'invalid'
+            FROM opening_catalog_line CROSS JOIN private_lines WHERE line=?1",
+            [&private],
+        )?;
+        db.execute(
+            "INSERT INTO opening_line_edge
+            SELECT repertoire,color,position,movement,id,ply,generation
+            FROM opening_line_edge CROSS JOIN private_lines WHERE line=?1 AND ply IN (1,2)",
+            [&private],
+        )?;
+        let mut request = Request {
+            dataset: crate::db::dataset(&db)?,
+            repertoire: "white".into(),
+            color: "white".into(),
+            revision: catalog::game_review_revision(&db, "white", "white")?,
+            moves: vec!["e2e4".into()],
+            mode: Mode::Learn,
+            after: None,
+            exclude: vec![],
+        };
+        let withheld = &[protected];
+        for page_number in 0..180 {
+            let steps = AtomicUsize::new(0);
+            db.progress_handler(
+                1000,
+                Some(move || {
+                    steps.fetch_add(1000, Ordering::Relaxed) + 1000
+                        >= optional_read::VM_BUDGET as usize
+                }),
+            );
+            let Ok(page) = capture(&db, &request, withheld, &|| false)? else {
+                anyhow::bail!("lost public candidate")
+            };
+            let reply = rank(page, "white", |_, _| None, &|| false)?;
+            let wire = serde_json::to_value(&reply)?;
+            assert!(!wire.to_string().contains("hidden") && !wire.to_string().contains(&private));
+            let Reply::Page { best, after } = reply else {
+                anyhow::bail!("expected a bounded page")
+            };
+            if let Some(choice) = best {
+                assert_eq!(choice.line, public);
+                assert!(page_number >= 45000 / 256);
+                assert!(after.is_none());
+                return Ok(());
+            }
+            let token = after.expect("bounded search must resume");
+            assert_eq!(token.len(), 32);
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(
+                wire,
+                serde_json::json!({"kind":"page", "after": token, "best":null})
+            );
+            request.after = Some(token);
+            if page_number == 0 {
+                assert!(matches!(
+                    capture(&db, &request, &[], &|| false)?,
+                    Err(Reply::Changed)
+                ));
+                request.mode = Mode::Review;
+                assert!(matches!(
+                    capture(&db, &request, withheld, &|| false)?,
+                    Err(Reply::Changed)
+                ));
+                request.mode = Mode::Learn;
+                assert!(capture(&db, &request, withheld, &|| true).is_err());
+            }
+        }
+        anyhow::bail!("public route unreachable")
     }
 
     #[test]

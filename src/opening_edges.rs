@@ -160,6 +160,12 @@ pub(crate) fn reclaim(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct SupportPage {
+    pub lines: Vec<(String, usize)>,
+    // Server-only seek key. May address a protected or unpublished line.
+    pub resume_after: Option<String>,
+}
+
 fn published(
     db: &Connection,
     repertoire: &str,
@@ -169,7 +175,9 @@ fn published(
     after: &str,
     limit: usize,
     withheld: &[String],
-) -> Result<Vec<(String, usize)>> {
+    mut remaining: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<SupportPage> {
     use rusqlite::OptionalExtension;
     let generation = current(db, repertoire, color)?;
     let mut edge = db.prepare_cached(if movement.is_some() {
@@ -193,6 +201,14 @@ fn published(
     let mut found = Vec::new();
     let mut lower = after.to_owned();
     while found.len() < limit {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        if remaining == 0 {
+            return Ok(SupportPage {
+                lines: found,
+                resume_after: Some(lower),
+            });
+        }
+        remaining -= 1;
         let args = rusqlite::params![repertoire, color, generation, position, lower, movement];
         let Some((id, ply, active)) = edge
             .query_row(&args[..bindings], |r| {
@@ -208,6 +224,7 @@ fn published(
         }
         let mut hidden = false;
         for blocked in withheld {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
             if protected.query_row((repertoire, color, generation, blocked, &id), |r| {
                 r.get::<_, bool>(0)
             })? {
@@ -219,7 +236,10 @@ fn published(
             found.push((id, ply));
         }
     }
-    Ok(found)
+    Ok(SupportPage {
+        lines: found,
+        resume_after: None,
+    })
 }
 
 pub(crate) fn visible_support_after(
@@ -230,9 +250,13 @@ pub(crate) fn visible_support_after(
     after: &str,
     limit: usize,
     withheld: &[String],
-) -> Result<Vec<(String, usize)>> {
+    stopped: &dyn Fn() -> bool,
+) -> Result<SupportPage> {
+    // Bound both distinct supporting identities and disclosure probes.
+    // A long blind exercise can protect multiple independent decisions.
+    let budget = (8192 / withheld.len().max(1)).clamp(1, 256);
     published(
-        db, repertoire, color, position, None, after, limit, withheld,
+        db, repertoire, color, position, None, after, limit, withheld, budget, stopped,
     )
 }
 
@@ -244,5 +268,23 @@ pub(crate) fn support(
     movement: Option<&str>,
     limit: usize,
 ) -> Result<Vec<(String, usize)>> {
-    published(db, repertoire, color, position, movement, "", limit, &[])
+    // Existing non-filtering consumers can encounter at most 64 unpublished
+    // reservations plus one final seek proving that no more support exists.
+    let page = published(
+        db,
+        repertoire,
+        color,
+        position,
+        movement,
+        "",
+        limit,
+        &[],
+        limit.saturating_add(65),
+        &|| false,
+    )?;
+    ensure!(
+        page.resume_after.is_none(),
+        crate::optional_read::Unavailable
+    );
+    Ok(page.lines)
 }
