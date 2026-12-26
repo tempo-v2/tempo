@@ -1114,6 +1114,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn linked_reentry_queues_the_witnessed_base_correction_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("reentry.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        study_fixture(&mut db, now, 0)?;
+        let save = |pgn: &str, target: Option<&str>| {
+            crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+                name: "Reti".into(), color: "white".into(), start_at: 0,
+                route: crate::chess::parse_gap_pgn(pgn)?.main,
+            }, target)
+        };
+        let base = save("1. Nf3 d5 2. g3", None)?;
+        let shared = "1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bg2";
+        save(shared, Some(&base))?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name)
+            VALUES('reti',?1,'white','Transpose')", [&base])?;
+        crate::opening_variants::insert_line(&db, "reti", &crate::opening_variants::Line {
+            route: crate::chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3")?.main,
+            start_at: 2, replaces: true,
+        })?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        let played = "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3";
+        archive_pgn(&db, now, played)?;
+        recover_forward(&path)?;
+        archive_pgn(&db, now, played)?;
+        recover_forward(&path)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 1);
+        let prefix: String = db.query_row(
+            "SELECT p.game_prefix FROM opening_priority p JOIN active_opening_routes o ON o.id=p.game_line
+             JOIN cards c ON c.id=p.target WHERE c.answers=json_array('f1g2')", [], |r| r.get(0))?;
+        let saved: crate::opening_catalog::MissRoute = serde_json::from_str(&prefix)?;
+        assert_eq!(saved.moves, crate::chess::parse_gap_pgn(shared)?.main.moves);
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let view = next_opening(&mut db, now)?;
+        assert_eq!(view["opening"]["guide"], "g1f3");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn linked_reply_invalidates_pending_game_miss_before_acceptance() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("variant.sqlite3");

@@ -253,6 +253,7 @@ case "${1:-develop}" in
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
+    check_boundary book_miss::tests::linked_reentry_queues_the_witnessed_base_correction_once
     check_boundary book_miss::tests::linked_reply_invalidates_pending_game_miss_before_acceptance
     check_boundary book_miss::tests::game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
