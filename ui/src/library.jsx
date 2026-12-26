@@ -1414,7 +1414,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {canShowDestination && !browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
 
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
-            {!browserDataset && !holdDraft && !draftComparing && <details><summary>Start from PGN or FEN</summary>
+            {!browserDataset && !holdDraft && !draftComparing && <details className="opening-import">
+              <summary>Paste or upload PGN, or paste FEN</summary>
               <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
               <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
               <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
