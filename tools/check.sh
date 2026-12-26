@@ -51,6 +51,7 @@ case "${1:-develop}" in
     check_boundary contrast_discovery::tests::redundant_membership_preserves_graduated_comparison
     check_boundary contrast_learning::tests::missing_comparison_head_keeps_startup_and_next_available
     check_boundary contrast_discovery::tests::worker_recovers_missing_head_without_learning_changes
+    check_boundary contrast_discovery::tests::manual_publication_survives_rejected_queue_projection
     check_boundary contrast_discovery::tests::expired_substitution_blocks_only_new_comparisons
     check_boundary contrast_discovery::tests::contrast_aggregate_reply_budget_stops_before_overflow_decode
     check_boundary contrast_discovery::tests::frequent_misses_require_mutual_legality_and_exact_versions
