@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView } from "./api.js";
 import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn } from "./mistake_pgn.js";
+import { mistakeSan, validNote, validRevision } from "./mistake_values.js";
 
 const endpoint = "openings/mistake-notes";
 const live = note => Boolean(note?.text || note?.shapes.length);
@@ -21,10 +22,13 @@ function pendingImport(storage, journal, scope) {
   try {
     const stored = storage.getItem(journal);
     if (stored === null) return null;
+    if (stored.length > 1024 * 1024) return undefined;
     const command = JSON.parse(stored);
     if (command?.dataset === scope.dataset && command.repertoire === scope.repertoire &&
-        command.color === scope.color && /^[a-f0-9]{32}$/.test(command.request) &&
-        Array.isArray(command.notes) && command.notes.length > 0) return command;
+        command.color === scope.color && typeof command.request === "string" && /^[a-f0-9]{32}$/.test(command.request) &&
+        Array.isArray(command.notes) && command.notes.length > 0 && command.notes.length <= 128 &&
+        command.notes.every(row => validNote(row?.note) && live(row.note) && validRevision(row.expected) &&
+          mistakeSan(row, scope.color))) return command;
   } catch {
     // A damaged journal blocks new imports until recovery is available.
   }
@@ -75,6 +79,10 @@ function Transfer({ journal, scope, active }) {
       const notes = annotate ? pgnPositions(source) : incoming.map(({ fen, movement }) => ({ fen, movement }));
       if (!notes.length) throw new Error("No moves found.");
       const snapshot = await disposableAttempt(endpoint + "/preview", { ...scope, notes }, controller.signal, AUTHORING_ATTEMPT_MS);
+      if (!Array.isArray(snapshot?.notes) || !snapshot.notes.every(row =>
+        validNote(row?.note) && validRevision(row.revision) && mistakeSan(row, scope.color))) {
+        throw new Error("Mistake note preview unavailable.");
+      }
       if (annotate) {
         const merged = new Map(incoming.map(row => [mistakeKey(row), row]));
         const conflicts = [];

@@ -1,6 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
-import { Chess } from "chess.js";
-import { play } from "./board.jsx";
+import { mistakeSan, validNote, validRevision } from "./mistake_values.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { commandAttempt, readView, visibleRead } from "./api.js";
 
@@ -8,18 +7,32 @@ const Journal = createContext(null);
 const bytes = text => new TextEncoder().encode(text).length;
 const tooLarge = command => bytes(command.note.text) > 4096 || bytes(JSON.stringify(command)) > 32 * 1024;
 
+function validAddress(command, dataset) {
+  const { step, browse } = command;
+  if (step && !browse) return step.dataset === dataset &&
+    Number.isSafeInteger(step.run) && step.run > 0 && validRevision(step.revision);
+  return !step && browse?.dataset === dataset && typeof browse.repertoire === "string" &&
+    browse.repertoire.length > 0 && browse.repertoire.length <= 128 &&
+    ["white", "black"].includes(browse.color) && Boolean(mistakeSan(browse, browse.color));
+}
+
+function validConflict(reply, command) {
+  return reply?.status === "conflict" && reply.request === command.request &&
+    validRevision(reply.revision) && validNote(reply.note);
+}
+
 function pendingSave(key, dataset) {
-  const stored = JSON.parse(sessionStorage.getItem(key));
-  if (stored === null) return null;
+  const raw = sessionStorage.getItem(key);
+  if (raw === null) return null;
+  if (raw.length > 64 * 1024) throw new Error("Invalid stored mistake request");
+  const stored = JSON.parse(raw);
   const command = stored.command ?? stored;
-  if ((command.step ?? command.browse)?.dataset !== dataset ||
-      !/^[a-f0-9]{32}$/.test(command.request) || !Number.isSafeInteger(command.expected) ||
-      command.expected < 0 || typeof command.note?.text !== "string" || !Array.isArray(command.note.shapes)) {
+  if (!validAddress(command, dataset) || typeof command.request !== "string" ||
+      !/^[a-f0-9]{32}$/.test(command.request) || !validRevision(command.expected) ||
+      !validNote(command.note) || tooLarge(command) ||
+      (stored.command && !validConflict(stored.reply, command))) {
     throw new Error("Invalid stored mistake request");
   }
-  if (stored.command && (stored.reply?.status !== "conflict" || stored.reply.request !== command.request ||
-      !Number.isSafeInteger(stored.reply.revision) || typeof stored.reply.note?.text !== "string" ||
-      !Array.isArray(stored.reply.note.shapes))) throw new Error("Invalid stored mistake comparison");
   return stored;
 }
 
@@ -84,8 +97,7 @@ export function MistakeSaveJournal({ dataset, children, reviewAvailable = false 
         if (failure.status === 413) return { request: command.request, status: "too_large" };
         throw failure;
       });
-      const conflict = reply?.status === "conflict" && Number.isSafeInteger(reply.revision) &&
-        typeof reply.note?.text === "string" && Array.isArray(reply.note.shapes);
+      const conflict = validConflict(reply, command);
       if (reply?.request !== command.request || (!conflict && reply.status !== "unavailable" && reply.status !== "too_large" &&
           (reply.status !== undefined || reply.revision !== command.expected + 1))) {
         throw new Error("Unconfirmed note save");
@@ -176,7 +188,12 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
       try {
         const value = await readView(path, signal);
         if (signal.aborted || !value) return;
-        setSaved(value);
+        const san = mistakeSan(value, color);
+        if (!san || !validRevision(value.revision) || !validNote(value.note) ||
+            (browse && (browse.fen !== value.fen || browse.movement !== value.movement))) {
+          throw new Error("Invalid mistake note");
+        }
+        setSaved({ ...value, san });
         setError("");
         if (matches(retained?.command)) {
           setDraft(retained.command.note);
@@ -193,8 +210,7 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
     });
   }, [address, active, saved]);
   if (!saved) return error && <p role="status">{error}</p>;
-  const { movement, fen, note } = saved;
-  const san = play(new Chess(fen), movement).san;
+  const { movement, fen, note, san } = saved;
   const shown = draft ?? note;
   const hasNote = Boolean(note.text || note.shapes.length);
   const board = <AnnotationBoard route={{ fen, moves: [movement] }} color={color}

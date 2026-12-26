@@ -329,7 +329,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.match(command.request, /^[a-f0-9]{32}$/);
               if (noteSaves.length === 1) return new Response(null, {status: 413});
               assert.equal(command.note.text, "\0".repeat(4096));
-              if (noteSaves.length === 2) return loseDelivery(5000)();
+              if (noteSaves.length === 2) return Response.json({
+                request: command.request, status: "conflict", revision: 1, note: { text: "Invalid", shapes: [null] },
+              });
+              if (noteSaves.length === 3) return loseDelivery(5000)();
               if (conflictCase) return delayedConflict.promise;
               return Response.json({request: command.request, revision: 1});
             }
@@ -548,6 +551,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.notEqual(noteSaves[0].request, noteSaves[1].request);
               await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
               assert.equal(noteJournal.size, 1);
+              assert.equal(document.querySelector('[aria-label="Mistake note conflict"]'), null);
+              await act(async () => click("Retry mistake note save"));
+              await until(() => button("Retry mistake note save"), "the lost note reply remains retryable");
               assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
             }
             await openMenu();
@@ -558,7 +564,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             if (miss === "wrong") {
               assert.equal(button("Add note for h3"), undefined);
               await act(async () => click("Retry mistake note save"));
-              assert.deepEqual(noteSaves.slice(1), [noteSaves[1], noteSaves[1]]);
+              assert.deepEqual(noteSaves.slice(1), [noteSaves[1], noteSaves[1], noteSaves[1]]);
               if (!conflictCase) assert.equal(noteJournal.size, 0);
             }
           } else {
@@ -953,7 +959,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
-  window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 500 });
+  window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400 });
+  t.after(installBoardGeometry(window));
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -982,10 +989,12 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   let deferFeedback = false;
   const signals = [];
   const noteReads = [];
+  let poisonedNote;
   t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname + url.search);
     if (url.pathname === "/api/study/mistake") {
+      if (poisonedNote) return Response.json(poisonedNote);
       noteReads.push(signal);
       return new Promise(resolve => signal.addEventListener("abort", resolve));
     }
@@ -1103,6 +1112,52 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       assert.doesNotMatch(document.querySelector("main").textContent, /Marked for review/);
     } finally {
       await act(async () => alternateRoot.unmount());
+    }
+
+    const invalid = { text: "Bad", shapes: [null] };
+    const valid = { text: "OK", shapes: [] };
+    const address = { dataset, run, revision: 4 };
+    const command = { request: "a".repeat(32), step: address, expected: 0, note: valid };
+    const stored = [
+      { ...command, note: invalid },
+      { command, reply: { request: command.request, revision: 2, status: "conflict", note: invalid } },
+      { ...command, step: { ...address, run: -1 } },
+      { ...command, browse: { dataset } },
+    ];
+    const payload = { fen: before, movement: "d2d4", revision: 1, note: valid };
+    const malformed = [
+      { ...payload, note: invalid }, { ...payload, note: { ...valid, shapes: [["x7", null]] } },
+      { ...payload, movement: "a1a8" }, { ...payload, fen: "broken" }, { ...payload, revision: -1 },
+    ];
+    const originalStorage = globalThis.sessionStorage;
+    try {
+      for (const item of [...stored, ...malformed]) {
+        const poisoned = stored.includes(item);
+        globalThis.sessionStorage = { getItem: () => poisoned ? JSON.stringify(item) : null };
+        poisonedNote = poisoned ? payload : item;
+        const mounted = createRoot(document.querySelector("main"));
+        try {
+          const submissions = [];
+          await act(async () => mounted.render(board({ card, playbackDelayMs: 0, sounds,
+            send: action => submissions.push(action) })));
+          assert.match(document.body.textContent, /Correct the move: e4/);
+          assert.match(document.body.textContent, poisoned ? /recovery is unavailable/ : /Mistake note unavailable/);
+          assert.equal(document.querySelector('[aria-label="Mistake note conflict"]'), null);
+          assert.deepEqual(submissions, []);
+          if (item === malformed[0]) {
+            const boardNode = document.querySelector('[aria-label="Interactive chessboard"]');
+            await act(() => new Promise(resolve => setTimeout(resolve, 1000)));
+            await act(async () => playBoardMove(window, boardNode, "e2e4"));
+            await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+            assert.deepEqual(submissions, [{ kind: "play", movement: "e2e4", repertoire_retry: true }]);
+          }
+        } finally {
+          await act(async () => mounted.unmount());
+        }
+      }
+    } finally {
+      globalThis.sessionStorage = originalStorage;
+      poisonedNote = null;
     }
 
     const root = createRoot(document.querySelector("main"));

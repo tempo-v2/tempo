@@ -23,7 +23,7 @@ test("mounted downloads remain independent of import recovery", async t => {
   const scope = { dataset: "test", repertoire: "book", color: "white" };
   const fen = new Chess().fen();
   const note = { fen, movement: "d2d4", note: { text: "Wait", shapes: [] } };
-  const snapshot = { lines: [{ fen, moves: ["e2e4"] }], notes: [note] };
+  const snapshot = { lines: [{ fen, moves: ["e2e4"] }], notes: [{ ...note, revision: 1 }] };
   const pending = JSON.stringify({ ...scope, request: "a".repeat(32), notes: [{ ...note, expected: 0 }] });
   const downloads = [];
   t.mock.method(URL, "createObjectURL", blob => {
@@ -34,6 +34,7 @@ test("mounted downloads remain independent of import recovery", async t => {
   const delayed = Promise.withResolvers();
   let exportSignal;
   let holdExport = false;
+  let badPreview = false;
   t.mock.method(globalThis, "fetch", async (path, init) => {
     requests.push(path);
     if (holdExport && !init.body) {
@@ -44,10 +45,12 @@ test("mounted downloads remain independent of import recovery", async t => {
       assert.equal(init.body, pending);
       return Response.json({ request: JSON.parse(pending).request, saved: 1 });
     }
+    if (badPreview) return Response.json({ notes: [{ ...note, revision: 1, note: { text: "Old", shapes: [null] } }] });
     if (init.body) assert.deepEqual(JSON.parse(init.body), { ...scope, notes: [{ fen }] });
     return Response.json(snapshot);
   });
-  for (const stored of [undefined, "{", "{}", "null", pending]) {
+  const malformed = JSON.stringify({ ...JSON.parse(pending), notes: [null] });
+  for (const stored of [undefined, "{", "{}", "null", malformed, pending]) {
     globalThis.sessionStorage = {
       getItem() {
         if (stored === undefined) throw new Error("Unavailable");
@@ -92,4 +95,15 @@ test("mounted downloads remain independent of import recovery", async t => {
     }
     await act(() => root.render(null));
   }
+  holdExport = false;
+  badPreview = true;
+  globalThis.sessionStorage = { getItem: () => null };
+  await act(() => root.render(createElement(RepertoireNotes, {
+    dataset: scope.dataset, selected: { id: scope.repertoire, color: scope.color },
+  })));
+  const importFile = document.querySelectorAll("input")[1];
+  Object.defineProperty(importFile, "files", { value: [new Blob(["1.e4 {[%tempo_mistake d2d4] New} *"])] });
+  await act(() => importFile.dispatchEvent(new window.Event("change", { bubbles: true })));
+  assert.match(document.body.textContent, /Mistake note preview unavailable/);
+  assert.doesNotMatch(document.body.textContent, /Replace conflicting notes/);
 });
