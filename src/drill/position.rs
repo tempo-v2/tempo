@@ -330,7 +330,7 @@ pub(super) async fn resolve(
     Ranking(Command {
         input,
         admission,
-        deadline,
+        ..
     }): Ranking,
 ) -> Result<Response, ApiError> {
     admission
@@ -346,19 +346,9 @@ pub(super) async fn resolve(
                         Err(reply) => return Ok(reply),
                     }
                 };
-                // No model execution or Games reads. Leave the main snapshot
-                // before consulting Maia's published cache, and reserve delivery time.
-                rank(
-                    page,
-                    &input.color,
-                    |history, board| {
-                        (deadline.saturating_duration_since(std::time::Instant::now())
-                            > Duration::from_millis(35))
-                        .then(|| history.distribution(board))
-                        .flatten()
-                    },
-                    stopped,
-                )
+                // Release the snapshot before reading Maia. The operation
+                // deadline rejects the page instead of scoring a partial cache.
+                rank(page, &input.color, maia_model::History::distribution, stopped)
             },
             optional_read::encode,
         )

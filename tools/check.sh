@@ -82,6 +82,7 @@ case "${1:-develop}" in
     check_boundary tactic_import::tests::confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts
     check_boundary tactic_import::tests::confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss
     check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair
+    check_boundary http_analysis::tests::browsing_reserves_before_receiving_and_times_out_slow_bodies
     check_boundary http_analysis::tests::progressive_engine_receive_failures_use_one_ndjson_frame
     check_boundary opening_engine::tests::progressive_companion_reply_payload_limit
     check_boundary opening_engine::tests::unpolled_progressive_body_releases_admission_at_deadline

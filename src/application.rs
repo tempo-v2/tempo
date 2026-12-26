@@ -1455,10 +1455,14 @@ impl FromRef<App> for OpeningBrowser {
 }
 
 impl OpeningBrowser {
-    pub(super) async fn book(&self, input: crate::opening_browser::Input) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningBrowser,
+    pub(super) async fn book(
+        &self,
+        admission: crate::optional_read::Admission,
+        input: crate::opening_browser::Input,
+    ) -> ViewResult {
+        admission.project(
             self.0.clone(),
+            crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
                 if !input.matches_dataset(&tx)? {
@@ -1467,16 +1471,21 @@ impl OpeningBrowser {
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::read(&tx, input, &withheld, stopped)
             },
+            crate::optional_read::encode,
         )
         .await
         .map(json_view)
         .map_err(ApiError)
     }
 
-    pub(super) async fn anchor(&self, input: crate::opening_browser::AnchorInput) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningBrowserAnchor,
+    pub(super) async fn anchor(
+        &self,
+        admission: crate::optional_read::Admission,
+        input: crate::opening_browser::AnchorInput,
+    ) -> ViewResult {
+        admission.project(
             self.0.clone(),
+            crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
                 if !input.matches_dataset(&tx)? {
@@ -1485,6 +1494,7 @@ impl OpeningBrowser {
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::anchor(&tx, input, &withheld, stopped)
             },
+            crate::optional_read::encode,
         )
         .await
         .map(json_view)
@@ -1493,11 +1503,12 @@ impl OpeningBrowser {
 
     pub(super) async fn conflict(
         &self,
+        admission: crate::optional_read::Admission,
         input: crate::opening_browser::ConflictInput,
     ) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningBrowserConflict,
+        admission.project(
             self.0.clone(),
+            crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
                 if !input.matches_dataset(&tx)? {
@@ -1506,6 +1517,7 @@ impl OpeningBrowser {
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::conflict(&tx, input, &withheld, stopped)
             },
+            crate::optional_read::encode,
         )
         .await
         .map(json_view)

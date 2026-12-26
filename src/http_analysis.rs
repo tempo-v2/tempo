@@ -279,18 +279,38 @@ pub(super) async fn list_variant_replacements(
     app.call(variant, query).await
 }
 
+// Reserve the addressed lookup before polling its body. SQLite setup,
+// shared worker wait and encoding all consume the same remaining budget.
+async fn browse_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    reader: crate::optional_read::Reader,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    use crate::optional_read::{Admission, DEADLINE, Unavailable};
+    let deadline = std::time::Instant::now() + DEADLINE;
+    let admission = Admission::new(reader, deadline).map_err(|e| ApiError(e).into_response())?;
+    let Json(input) = tokio::time::timeout_at(deadline.into(), Json::from_request(request, &()))
+        .await
+        .map_err(|_| ApiError(Unavailable.into()).into_response())?
+        .map_err(IntoResponse::into_response)?;
+    Ok((admission, input))
+}
+
 pub(super) async fn opening_book(
     State(app): State<application::OpeningBrowser>,
-    Json(input): Json<crate::opening_browser::Input>,
-) -> ViewResult {
-    app.book(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        browse_input(request, crate::optional_read::Reader::OpeningBrowser).await?;
+    Ok(app.book(admission, input).await.into_response())
 }
 
 pub(super) async fn opening_conflict(
     State(app): State<application::OpeningBrowser>,
-    Json(input): Json<crate::opening_browser::ConflictInput>,
-) -> ViewResult {
-    app.conflict(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        browse_input(request, crate::optional_read::Reader::OpeningBrowserConflict).await?;
+    Ok(app.conflict(admission, input).await.into_response())
 }
 
 pub(super) async fn opening_maia(
@@ -324,9 +344,11 @@ pub(super) async fn save_explorer_connection(
 
 pub(super) async fn opening_anchor(
     State(app): State<application::OpeningBrowser>,
-    Json(input): Json<crate::opening_browser::AnchorInput>,
-) -> ViewResult {
-    app.anchor(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        browse_input(request, crate::optional_read::Reader::OpeningBrowserAnchor).await?;
+    Ok(app.anchor(admission, input).await.into_response())
 }
 
 #[cfg(test)]
@@ -337,6 +359,54 @@ mod tests {
         body::Body,
         http::{StatusCode, header},
     };
+
+    #[tokio::test]
+    async fn browsing_reserves_before_receiving_and_times_out_slow_bodies() -> Result<()> {
+        use crate::optional_read::Reader;
+        use std::time::Duration;
+        async fn send<S>(mut router: S, request: Request) -> Result<Response>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            Ok(router.call(request).await?)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = crate::Database::init(&database)?;
+        let app = std::sync::Arc::new(crate::Runtime::new(
+            database,
+            crate::writer::Writer::start(db, None)?,
+            None,
+        ));
+        let router = crate::router(std::path::Path::new("."), 0, app);
+        for (suffix, reader) in [
+            ("", Reader::OpeningBrowser),
+            ("/anchor", Reader::OpeningBrowserAnchor),
+            ("/conflict", Reader::OpeningBrowserConflict),
+        ] {
+            let request = |body| {
+                Request::post(format!("/api/openings/browse{suffix}"))
+                    .header(header::HOST, "127.0.0.1:0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+            };
+            let slow = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            let mut pending = Box::pin(send(router.clone(), request(slow)?));
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending).await.is_err());
+            assert_eq!(reader.slot().available_permits(), 0, "unadmitted body {suffix}");
+            let busy = send(router.clone(), request(Body::from("{"))?).await?;
+            assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let expired = tokio::time::timeout(Duration::from_millis(600), pending).await??;
+            assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reader.slot().available_permits(), 1);
+            let rejected = send(router.clone(), request(Body::from("{"))?).await?;
+            assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn progressive_engine_receive_failures_use_one_ndjson_frame() -> Result<()> {

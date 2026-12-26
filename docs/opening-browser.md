@@ -85,8 +85,12 @@ at 16 KiB and the canonical move limit. A witness identifies a line, current
 revision and exact replacement ply. Work limits or an unavailable witness
 leave the rejected save and draft available for review.
 
-Each read has a dedicated physical reader, no queue, a 250 ms whole-operation
-deadline, two million SQLite steps, and a 2 MiB serialized reply limit. Browser
+Book, anchor and conflict each reserve one route slot before reading the
+body. A second delivery on that route is refused immediately. They share
+the interactive executor (four workers and eight waiting slots overall)
+so slow uploads never hold a database worker. The 250 ms total deadline
+includes body, worker wait, SQL and encoding. The limits are two million
+SQLite steps and a 2 MiB serialized reply. Browser
 request bodies are capped at 24 KiB for book pages and 16 KiB for anchors
 and conflict queries. The browser coalesces book reads and applies a reply
 only to its originating dataset, route, and repertoire. It refreshes on mount,
