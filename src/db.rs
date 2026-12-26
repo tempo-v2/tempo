@@ -516,6 +516,22 @@ impl Database {
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
         Self::remove_cutoff_fixture(db)?;
         let tx = db.unchecked_transaction()?;
+        // These fixtures start at the current schema. Rewind comparison storage
+        // too, so the real upgrade must install it on the predecessor image.
+        tx.execute_batch(
+            "DROP TABLE contrast_offer;
+             DROP TABLE contrast_slot;
+             DROP TABLE contrast_dirty;
+             DROP TABLE contrast_pace;
+             DROP TABLE contrast_learning;
+             DROP TABLE contrast_receipt;
+             DROP TABLE contrast_attempt;
+             DROP TABLE contrast_cross;
+             DROP TABLE contrast_pair;
+             DROP TABLE contrast_head;
+             DROP TABLE contrast_binding;
+             ALTER TABLE study DROP COLUMN comparison;",
+        )?;
         tx.execute_batch(
             "DROP TRIGGER new_opening_settings_revision;
              DROP TRIGGER study_order_pause;
@@ -2509,6 +2525,8 @@ mod tests {
         )?;
         while !crate::queue_store::seed_batch(&mut db)? {}
         crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        // Current Study reads this nullable column while seeding the predecessor.
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         let issued = crate::review::next(
             &mut db,
             crate::study::Next {
@@ -2524,6 +2542,7 @@ mod tests {
         };
         let receipt = serde_json::to_value(crate::review::answer(&mut db, intent())?)?;
         assert_eq!(receipt["rating"], "Good");
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         let pgn = crate::chess::parse_pgn("[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1",false,1)?.remove(0);
         let candidate = crate::games::archive_game(pgn?, "Learner")?;
         ensure!(
@@ -2691,6 +2710,8 @@ mod tests {
         db.execute_batch(&CAPTURE_RECALL.replace("CREATE TABLE", "CREATE TEMP TABLE").replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         daily_store::prepare_required_test_day(&mut db, now)?;
+        // Current Study reads this nullable column while seeding the predecessor.
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         let first = review::next_at(
             &mut db,
             Next {
@@ -2718,6 +2739,7 @@ mod tests {
         .context("missing second prepared review")?;
         assert_ne!(active.attempt, first.attempt);
         let active = serde_json::to_value(study_store::current(&db)?)?;
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         let order_basis = |db: &Connection| -> Result<(i64, i64, Option<i64>, Option<i64>)> {
             Ok(db.query_row(
                 "SELECT head,revision,basis,captured_revision FROM study_order_state WHERE singleton=1",
