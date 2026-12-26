@@ -25,6 +25,9 @@ setup moves to a later opponent departure. A game ending on that opponent
 move counts if the learner has a legal decision to make. Automatic
 corrections still follow the saved recovery setting and existing eligibility
 rules. A linked reply is a valid alternative during game verification.
+When a linked path returns to a shared position, follow its published base
+continuations until another replacement or a held reply. A learner miss
+there uses the actual game ply and the verified base line for correction.
 A changed base or linked publication invalidates pending verification.
 Accepted receipts keep their effects. Coverage never reads or writes correction, Learning or Queue state.
 
@@ -37,7 +40,8 @@ date describe actual games. Missing sources leave affected rows provisional.
 
 The background archive reader captures the same version of the authored
 book as Coverage under its existing 32 MiB book budget. It checks the first
-departure over at most 20 plies of each eligible game. A failed capture leaves game evidence
+departure over at most 20 plies of each eligible game. Linked paths use
+the existing branch capture limits. A failed capture leaves game evidence
 unavailable. Import changes the archive revision atomically. Visible Priority
 Gaps coalesces refresh requests and the nightly worker prepares in the
 background. Publication rechecks all revisions and the local day. Neither
@@ -210,7 +214,10 @@ local gap to its linked variant. It verifies the current authored witness.
 Previews and fresh writes authorize the recorded paths and the affected move.
 An accepted save advances to the next ranked position from its exact receipt.
 If the report's authoring basis changes, the command rechecks up to ten addressed
-learner decisions against the current authored replies and coverage marks. A
+learner decisions against the current authored replies and coverage marks.
+For a setup decision without a reply, each surviving base can supply one
+indexed page of 128 matching prefixes with a lookahead. Incomplete proof
+leaves the address unavailable. A
 linked contribution uses an exact retained proof while its owning publication
 stays current. Each learner decision retains every contributing variant under
 the same 32 MiB projection limit. Excluding one contributor on the opponent’s

@@ -1315,7 +1315,7 @@ mod tests {
             &chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3")?.main,
         )?;
         let mut daily = crate::opening_book::Cache::default();
-        let verifier = daily.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        let verifier = daily.current(&db, crate::opening_book::game_revision(&db)?, &|| false)?;
         let crate::opening_book::Decision::Miss {
             route, target, ply, ..
         } = verifier.evaluate(&game, Color::White, &|| false)?
