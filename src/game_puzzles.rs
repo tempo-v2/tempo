@@ -2385,7 +2385,7 @@ mod tests {
         let publish_collection = |db: &mut Connection| -> Result<()> {
             let tx = db.transaction()?;
             publish(
-                &tx, "legacy", 7, Some(played_day), PuzzleTheme::MateInOne, "f7e8", MATE_FEN,
+                &tx, "legacy", 7, Some(played_day), PuzzleTheme::MateInOne, "g6h6", MATE_FEN,
                 vec![branch.clone()], false,
             )?;
             let (puzzle, version): (String, String) = tx.query_row(

@@ -283,6 +283,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::expired_stopped_material_audit_cannot_complete_even_without_candidates
     check_boundary db::missed_only::tests::interrupted_upgrade_archives_once_and_keeps_earliest_miss_across_pages
     check_boundary db::missed_only::tests::bulk_conversion_requires_complete_receipts_and_preserves_individual_removals
+    check_boundary game_tactic_reconcile::tests::stopped_reconciliation_preserves_analysis_without_a_training_source
     check_boundary game_pipeline::tests::earlier_missed_mate_displaces_later_even_when_discovered_last
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
