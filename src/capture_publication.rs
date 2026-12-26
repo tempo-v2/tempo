@@ -3530,6 +3530,8 @@ mod tests {
         )?;
         let safe_card = insert("safe", "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1".into(), "a1a5", "e1e2")?;
         assert!(queue_store::seed_batch(&mut db)?);
+        // Borrow the current Study column only while seeding schema 94.
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         study_store::issue(&db, Some((&unsafe_card, "tactic")))?;
         let issued = study_store::current(&db)?.unwrap();
         let answer = || AnswerIntentV1 {
@@ -3540,6 +3542,7 @@ mod tests {
         let prior_receipt = accepted_before
             .then(|| review::answer(&mut db, answer()))
             .transpose()?;
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         drop(db);
 
         Database::migrate_games(&path)?;

@@ -4966,7 +4966,10 @@ mod tests {
                 after: None,
                 dataset: Some(dataset.clone()),
             };
+            // Only current Next needs this column while seeding schema 78.
+            db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
             let issued = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
+            db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
             let command = json!({
                 "dataset":dataset, "run":issued["opening"]["run"], "revision":issued["opening"]["revision"],
                 "action":{"kind":"play","movement":"e2e4"},
