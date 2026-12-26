@@ -681,3 +681,26 @@ for (const oversized of ["main", "variation"]) {
     assert.deepEqual(branches[oversized === "main" ? 1 : 0], ["e2e4", "e7e5"]);
   });
 }
+
+test("editing an imported PGN continues from the visible board", async t => {
+  const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";');
+  const prefix = ["e2e4", "e7e5"];
+  let moves = prefix;
+  const render = () => screen.render("WorkspacePgnImport", {
+    route: { fen: new Chess().fen(), moves }, color:"white", compact:true, allowContinuation:true,
+    onImport: branch => { moves = branch; },
+  });
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const { pgn } = JSON.parse(request.body);
+    const root = pgn.match(/\[FEN "([^"]+)"/)?.[1] ?? "";
+    return reply({main:{fen:root, moves:pgn.endsWith("d4") ? ["d2d4"] : ["g1f3","b8c6"]}, variations:[]});
+  });
+  await render();
+  await screen.click("Paste PGN");
+  for (const text of ["Nf3 Nc6", "d4"]) {
+    await screen.paste(text);
+    await screen.click("Import PGN branches");
+    await render();
+  }
+  assert.deepEqual(moves, [...prefix, "g1f3", "b8c6", "d2d4"]);
+});

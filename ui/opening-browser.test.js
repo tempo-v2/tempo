@@ -231,6 +231,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (pasteBranches && path === "/api/openings/pgn") {
+          const text = JSON.parse(request.body).pgn;
+          if (text.endsWith("cxd4")) {
+            const fen = text.match(/\[FEN "([^"]+)"/)?.[1];
+            if (!fen) return Response.json({error:"Needs a position"}, {status:400});
+            return Response.json({main:{fen, moves:["c5d4"]}, variations:[]});
+          }
           const line = reply => ({ fen: new Chess().fen(), moves: [...moves, reply, "d2d4"] });
           return Response.json({ main: line("d7d6"), variations: [line("b8c6")] });
         }
@@ -448,7 +454,16 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           });
           await act(async () => click("Import PGN branches"));
           await waitForBook(2);
+          await act(async () => click("Paste PGN"));
+          await act(async () => {
+            const input = document.querySelector(".analysis-pgn textarea");
+            input.value = "cxd4";
+            input.dispatchEvent(new window.Event("input", { bubbles: true }));
+          });
+          await act(async () => click("Import PGN branches"));
+          await waitForBook(3);
           await act(async () => click("Add branches to repertoire"));
+          assert.deepEqual(drafts[0].moves, [...moves, "d7d6", "d2d4", "c5d4"]);
           assert.equal(drafts[0].start_at, 2);
           assert.equal(drafts[0].destination.id, savedBook.id);
           assert.deepEqual(drafts[0].variations, [[...moves, "b8c6", "d2d4"]]);

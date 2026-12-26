@@ -415,7 +415,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
     setSession(prior => {
       if (!prior.analysis) {
         if (!variations.length) return { ...prior, game: moves, gamePly: moves.length };
-        return { ...prior, analysis: { moves, ply: moves.length, variations, drafted: true, authorStart: ply } };
+        return { ...prior, analysis: { moves, ply: moves.length, variations, drafted: true, fromBrowse: true, authorStart: ply } };
       }
       const [selected, ...alternatives] = mergeAnalysisBranches(prior.analysis.drafted ? [prior.analysis.moves, ...(prior.analysis.variations ?? [])] : [], [moves, ...variations]);
       return { ...prior, analysis: { ...prior.analysis, moves: selected, variations: alternatives, ply: selected.length, drafted: true, authorStart: Math.min(prior.analysis.authorStart ?? ply, ply) } };
@@ -558,7 +558,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
         </>}
         {!parkedTape && (analysis || selected) && <WorkspacePgnImport key={analysis ? "analysis" : "browse"} route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis?.savedReply, analysis?.disclosureBasis]}
           active={Boolean(dataset && dataset === activeDataset && !comparingEdit && !overlayOpen && !document.hidden && !replyWithheld)}
-          allowContinuation={!analysis} compact={!analysis} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
+          allowContinuation={!analysis || Boolean(analysis.fromBrowse)} compact={!analysis} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         </div>
         {ply >= MAX_PLIES && <small role="status">Move limit reached. Step back to play another move.</small>}

@@ -197,7 +197,11 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
 
   if (!active) return null;
   return <><AnalysisPgn compact={compact} route={route} color={color} value={pgn} open={shown} onChange={value => {
-    cancel(); setPgn(value); setBranches([]); setError("");
+    cancel();
+    // Existing sibling choices share the import anchor. Edited text is a
+    // new continuation of the board the user is looking at.
+    if (allowContinuation) anchor.current = route;
+    setPgn(value); setBranches([]); setError("");
   }} onOpen={open} onExternal={onExternal} />
     {pgn.trim() && <button type="button" onClick={read}>Import PGN branches</button>}
     {error && <p role="alert">{error}</p>}
