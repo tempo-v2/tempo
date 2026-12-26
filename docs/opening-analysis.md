@@ -219,9 +219,10 @@ An accepted save advances to the next ranked position from its exact receipt.
 If the report's authoring basis changes, the command rechecks up to ten addressed
 learner decisions against the current authored replies and coverage marks.
 For a setup decision without a reply, each surviving base can supply one
-indexed page of 128 matching prefixes with a lookahead. Incomplete proof
-leaves the address unavailable. A
-linked contribution uses an exact retained proof while its owning publication
+indexed page of 128 matching prefixes with a lookahead. A possible linked
+reply at that decision, including inheritance from a marked base, requires
+a fresh witness. Incomplete proof leaves the address unavailable. A linked
+contribution uses an exact retained proof while its owning publication
 stays current. Each learner decision retains every contributing variant under
 the same 32 MiB projection limit. Excluding one contributor on the opponent’s
 reply leaves the others eligible for inspection and saving. The addressed
