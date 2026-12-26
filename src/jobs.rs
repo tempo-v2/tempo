@@ -1390,17 +1390,69 @@ mod tests {
         let mut db=Database::init(&path)?;
         let finding=Observation::Simple(crate::scanner::SimpleFinding{ply:0,position:"fixture".into(),fen:"fixture".into(),played:"e2e4".into(),legal:vec![],captures:vec![],forks:vec![],lines:vec![],exchange:None});
         let mut line=serde_json::to_vec(&finding)?;line.push(b'\n');
-        crate::games::test_puzzle_game(&db,"older",Some("2026.08.31"))?;
-        db.execute("INSERT INTO jobs(provider,username,operation,status,tactic_detector,detector_version) VALUES('archive','','simple_tactics_all','running','simple',?1)",[Detector::Simple.current_version()])?;
+        let candidate = |extra: &str| {
+            let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[Date \"2026.09.01\"]\n{extra}\n1. e4 e5 1-0");
+            crate::games::archive_game(crate::chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")
+        };
+        let crate::games::Acceptance::Added(game) = crate::games::accept_game(&db, &candidate("")?)? else {
+            panic!("expected a new game");
+        };
+        let version = Detector::Simple.current_version();
+        db.execute("INSERT INTO jobs(provider,username,operation,status,tactic_detector,detector_version) VALUES('archive','','simple_tactics_new','running','simple',?1)",[version])?;
         let job=db.last_insert_rowid();
+        db.execute("INSERT INTO job_games(job_id,game_id) VALUES(?1,?2)", rusqlite::params![job,game])?;
         game_payload_store::stage_fixture(&mut db,"old-batch",Kind::Detector,&line.repeat(9))?;
-        game_pipeline::seal_detector(&mut db,job,"older","old-batch")?;
+        game_pipeline::seal_detector(&mut db,job,&game,"old-batch")?;
+        let claimed = job_store::next(&mut db, None, true)?.context("missing sealed detector")?;
+        assert_eq!(claimed.id, job);
         let read=JobReads::open(&path)?;
         let deadline=Instant::now()+Duration::from_secs(5);
-        let (batch,offset,finished)=read_detector_batch(&read,"old-batch",0,detector_batch_limit(Detector::Simple,true,true),deadline)?;
-        assert_eq!((batch.len(),offset,finished),(4,(4*line.len()) as u64,false));
-        let (old,_,_)=read_detector_batch(&read,"old-batch",0,8,deadline)?;
-        assert!(old.len()>ARCHIVE_APPLY_FINDINGS,"former excluded limit must exceed pacing");
+        let excluded = read.cutoff_excluded(&game)?;
+        assert!(!excluded);
+        let (findings, after, finished) = read_detector_batch(
+            &read, "old-batch", 0, detector_batch_limit(Detector::Simple, false, excluded), deadline,
+        )?;
+        assert_eq!((findings.len(), after, finished), (9, (9 * line.len()) as u64, true));
+        let batch = game_pipeline::DetectorBatch {
+            job, detector: Detector::Simple, version, game: game.clone(), file: Some("old-batch".into()),
+            before: 0, after, findings, finished, cursor: None, prefixes: Default::default(),
+        };
+        let audits = read.prepare_material_audits(&batch, deadline)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        let enriched = candidate("[UTCDate \"2026.08.31\"]\n")?;
+        writer.background_until(deadline, move |db| {
+            db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES('pgn','Learner','upload','running')", [])?;
+            let parent = db.last_insert_rowid();
+            game_pipeline::archive_upload(db, &enriched, parent, 120)?;
+            let upload = job_store::next(db, None, true)?.context("missing upload completion")?;
+            assert_eq!(upload.id, parent);
+            job_store::complete(db, parent, "pgn", "Learner", None)
+        })?;
+        assert!(read.cutoff_excluded(&game)?);
+        let stale = writer.background_until(deadline, move |db| {
+            game_pipeline::apply_prepared_detector(db, &batch, &audits)
+        });
+        assert!(matches!(stale, Err(ref error) if error.is::<crate::writer::Unavailable>() && turn_can_resume(error)),
+            "ordinary apply must defer a newly excluded seal");
+        let checkpoint = |db: &Connection| -> Result<(u64, usize)> {
+            Ok(db.query_row("SELECT window_offset,(SELECT count(*) FROM game_tactic_cutoff_retired_seals WHERE job=?1)
+                FROM jobs WHERE id=?1", [job], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        assert_eq!(checkpoint(&db)?, (0, 0));
+        assert_eq!(read.detector_checkpoint(job)?, (version, Some((game.clone(), "old-batch".into()))));
+        yield_turn(&writer, deadline, job, None, 0)?;
+        let retry = job_store::next(&mut db, None, true)?.context("missing deferred seal")?;
+        assert_eq!(retry.id, job);
+        assert!(read.within_turn(deadline, || detector_turn(
+            &read, &writer, &Staging::default(), &retry, Detector::Simple, false, deadline, &mut None,
+        ))?);
+        writer.close();
+        assert_eq!(checkpoint(&db)?, ((4 * line.len()) as u64, 1));
+        let archived: String = db.query_row("SELECT observations FROM game_tactic_cutoff_retired_seals
+            WHERE job=?1 AND before_offset=0 AND payload='old-batch'", [job], |r| r.get(0))?;
+        assert_eq!(serde_json::from_str::<Vec<Observation>>(&archived)?.len(), 4);
         Ok(())
     }
 

@@ -286,7 +286,7 @@ pub(crate) fn apply_prepared_detector(
     audits: &MaterialAudits,
 ) -> Result<QueueAdmissions> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let admissions = apply_detector_in(&tx, batch, audits)?;
+    let admissions = apply_detector_window(&tx, batch, audits, false)?;
     tx.commit()?;
     Ok(admissions)
 }
@@ -296,6 +296,15 @@ pub(crate) fn apply_detector_in(
     batch: &DetectorBatch,
     audits: &MaterialAudits,
 ) -> Result<QueueAdmissions> {
+    apply_detector_window(tx, batch, audits, true)
+}
+
+fn apply_detector_window(
+    tx: &rusqlite::Transaction<'_>,
+    batch: &DetectorBatch,
+    audits: &MaterialAudits,
+    paced: bool,
+) -> Result<QueueAdmissions> {
     ensure!(
         batch.findings.len() <= max_findings_per_apply(batch.detector),
         "scan batch exceeds row budget"
@@ -304,11 +313,14 @@ pub(crate) fn apply_detector_in(
         batch.file.is_some() || (batch.finished && batch.findings.is_empty()),
         "only empty work can skip sealing"
     );
+    let excluded = batch.detector != scanner::Detector::Repertoire
+        && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
+    // Chronology can change after sizing an ordinary batch. Retry from the
+    // intact seal so the runner selects the paced writer and window.
+    ensure!(!excluded || paced, crate::writer::Unavailable);
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
-    let excluded = batch.detector != scanner::Detector::Repertoire
-        && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
     if excluded {
         // These bytes were produced before the cutoff. Archive the sealed
         // observations without invoking publication or changing saved findings.
@@ -1209,13 +1221,17 @@ pub(crate) mod tests {
         let mate=batch.findings.iter().find_map(|finding|match finding {Observation::Mate(m) if m.ply==0=>Some(m),_=>None}).unwrap();
         assert!(game_mates::publish_shared(&tx,&game,mate).is_err());
         tx.rollback()?;
-        apply_prepared_detector(&mut db,&batch,&MaterialAudits::new())?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        apply_detector_in(&tx, &batch, &MaterialAudits::new())?;
+        tx.commit()?;
         db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
         assert_eq!(prior(&db)?,saved);
         assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings WHERE game_id=?1",[&game],|r|r.get::<_,u64>(0))?,0);
         let archived:String=db.query_row("SELECT observations FROM game_tactic_cutoff_retired_seals WHERE job=?1 AND payload=?2 AND before_offset=0",rusqlite::params![job,file],|r|r.get(0))?;
         assert_eq!(serde_json::from_str::<serde_json::Value>(&archived)?,serde_json::to_value(&batch.findings)?);
-        assert!(apply_prepared_detector(&mut db,&batch,&MaterialAudits::new()).is_err());
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(apply_detector_in(&tx, &batch, &MaterialAudits::new()).is_err());
+        tx.rollback()?;
         assert_eq!(prior(&db)?,saved);
         Ok(())
     }
