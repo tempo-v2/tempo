@@ -98,37 +98,40 @@ cannot overwrite its effects. Migration queues no new archive scan.
 Schema 114 permanently retires shared material and the older pin, skewer and
 discovery scans for games outside the automatic discovery window (before
 September 1, 2026 or without a known date). The retirement stays with the
-game across date corrections, imports, archive commands and detector revisions.
-A date correction can still admit an independent mate scan. Published puzzles,
-feedback, game findings and accepted practice remain available. A retired
-search counts neither as a completed search nor as a negative result.
+game across date corrections, imports, archive commands and detector
+revisions. A date correction can still admit an independent mate scan.
+Cleanup preserves the published puzzles, feedback, game findings and
+accepted practice present after the missed-only conversion. A retired search
+counts neither as a completed search nor as a negative result.
 
-The Runner applies the archived date and the permanent game identity at
-admission, offer and settlement. A chronology change schedules bounded
-disposal of unfinished work, with at most 24 line findings or 24 shared work
-addresses per repair turn. Earlier generations keep their cursor boundaries.
-A partially accepted search becomes a retired receipt, replayable only for
-already accepted turns. An unstarted search leaves only the game marker. Tactics checks the same
-scope on delayed deliveries. Completed receipts retain addresses and outcomes
-for replay. The legacy line token includes the exact encoded candidate roots,
-so they remain available alongside the mate flag. Raw line scores expire on
-settlement. Shared searches retain one ordered legal list and one copy of each
-candidate field, releasing search frames once verdict and pending collection
-reuse are settled. A failed optional reuse check conservatively retains the
-frame without changing the accepted result.
+Tactics determines eligibility from the archived source day and permanent
+retirement. The Runner uses that decision at admission, offer and
+settlement. A chronology change schedules bounded disposal of unfinished
+work, with at most 24 line findings or 24 shared work addresses per repair
+turn. Earlier generations keep their cursor boundaries. A partially accepted
+search becomes a retired receipt, replayable only for already accepted
+turns. An unstarted search leaves only the game marker. Tactics checks the
+same scope on delayed deliveries. Completed receipts retain addresses and
+outcomes for replay. The legacy line token includes the exact encoded
+candidate roots, so they remain available alongside the mate flag. Raw line
+scores expire on settlement. Shared searches retain one ordered legal list
+and one copy of each candidate field, releasing search frames once verdict
+and pending collection reuse are settled. A failed optional reuse check
+conservatively retains the frame without changing the accepted result.
 
 A legacy collection batch may reuse a complete score frame or introduce a
 previously unanalyzed position. An already settled compact source starts no
 new search. The upgrade checks the retained v1 collection jobs are finished
 before disposing frames they could still need.
 
-The stopped installer verifies a compressed full predecessor archive before
-compaction. The migration builds a private SQLite image, copies hidden rowids,
-retains both work ID high watermarks, checks structural and foreign key
-integrity and installs the image transactionally under the database lock.
-A failed build restarts from the predecessor. Installation verifies the
-surviving records and repeated migration. Runtime operations have no archive
-dependency.
+A managed upgrade from schema 112 first runs the missed-only release to
+complete schema 113. The stopped installer verifies a compressed archive of
+that entire schema 113 database before compacting it to schema 114. The
+migration builds a private SQLite image, copies hidden rowids, retains both
+work ID high watermarks, checks structural and foreign key integrity and
+installs the image transactionally under the database lock. A failed build
+restarts from the predecessor. Installation verifies the surviving records
+and repeated migration. Runtime operations have no archive dependency.
 
 A failed unsealed turn releases its production lease after physical reclaim.
 A failed complete seal parks its original bytes and offset. The 256 MiB active
@@ -520,21 +523,22 @@ discovery analysis when a game is excluded. A corrected date can restore
 independent mate eligibility. It cannot restore the retired families, even on
 reimport, collection intake, archive rescan or a new detector revision.
 
-The original game, accepted review and Catalog verdicts, published feedback,
-issued exercises and Learning remain available. Completed results and accepted
-search turns replay from compact receipts. Late submissions cannot advance
-retired work. The verified offline schema 113 archive preserves historical
-raw frames removed during migration. Live replay never reads that archive.
-New disposable search data expires under the material storage rules above.
+Storage cleanup preserves the original game, accepted review and Catalog
+verdicts, published feedback, issued exercises and Learning. Completed
+results and accepted search turns replay from compact receipts. Late
+submissions cannot advance retired work. The verified offline schema 113
+archive preserves historical raw frames removed during migration. Live
+replay never reads that archive. New disposable search data expires under
+the material storage rules above.
 
 Import commits date changes, Tactics eligibility and independent Runner and
-qualification repair markers together. Each
-indexed qualification lane checks its head against the authoritative scope
-while other lanes continue. The Runner repairs at most 24 assignments per
-turn. Tactics repairs qualification and collection work independently in
-bounded transactions. The Activity census resets on a scope revision and
-waits for coherent projections before reporting exact totals. A skipped game
-does not count as a completed scan or a negative finding.
+qualification repair markers together. Each indexed qualification lane
+checks its head against the authoritative scope while other lanes continue.
+The Runner repairs at most 24 assignments per turn. Tactics repairs
+qualification and collection work independently in bounded transactions. The
+Activity census resets on a scope revision and waits for coherent
+projections before reporting exact totals. A skipped game does not count as
+a completed scan or a negative finding.
 
 Archive cursors skip excluded games in pages of at most 64 headers without
 invoking Chess. The Runner preserves already sealed detector observations at
