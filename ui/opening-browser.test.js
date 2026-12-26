@@ -280,6 +280,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
               books: choices.map(repertoire => ({ repertoire, matched, next: [], lines: [] })),
             });
           }
+          if (pasteBranches && input.moves.length === 5) {
+            return Response.json({kind:"page", disclosure_basis:"before-study", books:[{
+              repertoire:savedBook, revision:7, matched:5, covered:5, in_book:true, saved_last:true,
+              next:["c5d4"], departure_next:[], lines:[],
+            }]});
+          }
           const covered = matched === null ? null : Math.min(matched, input.moves.length);
           const inBook = covered === input.moves.length || Boolean(actionPage);
           const choices = input.moves.length === 1 ? (trimAccepted ? ["c7c5"] : ["e7e5"]) :
@@ -454,7 +460,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           });
           await act(async () => click("Import PGN branches"));
           await waitForBook(2);
-          await act(async () => click("Paste PGN"));
+          await act(() => new Promise(resolve => setTimeout(resolve, 25)));
+          assert.deepEqual([...new Set(requests)], ["/api/context", "/api/openings/browse", "/api/openings/pgn"]);
+          assert.equal(document.querySelector(".book-options button")?.textContent, "cxd4");
+          assert.equal([...document.querySelectorAll(".cg-shapes g path[filter]")].map(arrowGeometry)
+            .filter(arrow => arrow.color === "#4e7ca8").length, 1);
+          if (button("Paste PGN")) await act(async () => click("Paste PGN"));
           await act(async () => {
             const input = document.querySelector(".analysis-pgn textarea");
             input.value = "cxd4";

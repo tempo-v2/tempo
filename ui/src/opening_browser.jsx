@@ -251,7 +251,8 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   // Saved playback can stay on this board but cannot seed an independently retained route.
   const enteredRoute = usesSavedTape(analysis) ? null : route;
   const game = useMemo(() => position(route), [route]);
-  const visibleAnalysis = Boolean(analysis) && !comparingEdit;
+  const analyzing = Boolean(analysis && !analysis.fromBrowse);
+  const visibleAnalysis = analyzing && !comparingEdit;
   const workspace = useWorkspaceAnalysis({ game, route, book: selected, dataset, active: visibleAnalysis });
   const legalMoves = useMemo(() => [...workspace.data.legal.keys()], [workspace.data.legal]);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
@@ -531,11 +532,11 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
     </div>
     <div className="split analysis-workspace">
       <div inert={comparingEdit || undefined}>
-        <WorkspaceBoard game={game} orientation={orientation} learnerColor={selected?.color} identity={analysis ? "opening-analysis" : "opening-game"}
+        <WorkspaceBoard game={game} orientation={orientation} learnerColor={selected?.color} identity={analyzing ? "opening-analysis" : "opening-game"}
           threatActive={!comparingEdit}
-          history={history} ply={ply} seek={seek} analysis={analysis ? workspace : { ...workspace, arrows }}
+          history={history} ply={ply} seek={seek} analysis={analyzing ? workspace : { ...workspace, arrows }}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
-          departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
+          departure={departureMove ? matched : undefined} moveLabelText={analyzing ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
       </div>
       <div>
@@ -556,13 +557,13 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             Study this line
           </button>}
         </>}
-        {!parkedTape && (analysis || selected) && <WorkspacePgnImport key={analysis ? "analysis" : "browse"} route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis?.savedReply, analysis?.disclosureBasis]}
+        {!parkedTape && (analysis || selected) && <WorkspacePgnImport key={analyzing ? "analysis" : "browse"} route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis?.savedReply, analysis?.disclosureBasis]}
           active={Boolean(dataset && dataset === activeDataset && !comparingEdit && !overlayOpen && !document.hidden && !replyWithheld)}
-          allowContinuation={!analysis || Boolean(analysis.fromBrowse)} compact={!analysis} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
+          allowContinuation={!analyzing} compact={!analyzing} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         </div>
         {ply >= MAX_PLIES && <small role="status">Move limit reached. Step back to play another move.</small>}
-        <details open={analysis || !selected ? true : undefined} className="book-input">
+        <details open={analyzing || !selected ? true : undefined} className="book-input">
           <summary>Type a move</summary>
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
@@ -621,6 +622,9 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             route: { fen: route.fen, moves: route.moves.slice(0, ply - 1) },
             movement: history[ply - 1].lan,
           } })}>Review marking {moveLabel(history[ply - 1])} outside repertoire</button>}
+        {analysis?.fromBrowse && <button type="button" onClick={() =>
+          setSession(prior => ({ ...prior, analysis: { ...prior.analysis, fromBrowse: false } }))}>
+          Analyze position</button>}
         {!analysis &&
           <div className="controls">
             <button type="button" onClick={analyze}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button>
@@ -649,7 +653,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>
               Try your game move · {gameMove.san}
             </button>}
-            {canReviewReply && !choosingReply && !resumableDraft && <button className="primary" type="button" onClick={() => {
+            {analyzing && canReviewReply && !choosingReply && !resumableDraft && <button className="primary" type="button" onClick={() => {
               setReplacementPrompt({ route, book: selected });
               notationInput.current?.focus();
             }}>{next.length === 1 ? `Replace ${savedMoves} and its variations` : "Replace a saved reply"}</button>}
@@ -666,7 +670,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
         </>}
         </div>
-        {(analysis || parkedTape) && <WorkspaceTools game={parkedGame ?? game} analysis={workspace}
+        {(analyzing || parkedTape) && <WorkspaceTools game={parkedGame ?? game} analysis={workspace}
           book={parkedTape?.origin.selected ?? selected} dataset={parkedTape?.dataset ?? dataset ?? parkedLocalComparison?.dataset}
           visible={Boolean(analysis && (!parkedLocalComparison || (dataset && dataset === activeDataset)))}
           onExternal={() => { externalTape.current = { dataset, session, primary: false }; }}

@@ -219,16 +219,22 @@ fn capture(
                 after: Some(checkpoint(&basis, cursor.ok_or(Unavailable)?)?),
             }));
         }
-        let (fen, path) =
-            drill_routes::exact_path(db, repertoire, color, &line)?.ok_or(Unavailable)?;
-        if path.len() > remaining {
+        // The final edge is a terminal marker. Seek it before fetching
+        // the move payload so the next page alone hydrates a deferred line.
+        let plies = opening_edges::count(db, repertoire, color, &line)?
+            .checked_sub(1).ok_or(Unavailable)?;
+        ensure!(plies <= chess::MAX_PLIES, Unavailable);
+        if plies > remaining {
             return Ok(Ok(Page {
                 previous: previous.clone(),
                 candidates,
                 after: Some(checkpoint(&basis, cursor.ok_or(Unavailable)?)?),
             }));
         }
-        remaining -= path.len();
+        let (fen, path) =
+            drill_routes::exact_path(db, repertoire, color, &line)?.ok_or(Unavailable)?;
+        ensure!(path.len() == plies, Unavailable);
+        remaining -= plies;
         let route = chess::Route { fen, moves: path };
         // An index/payload disagreement must never leak an answer or cursor.
         ensure!(
@@ -728,6 +734,20 @@ mod tests {
             after: None,
             previous: None,
         };
+        // Only the first payload fits. The second line's indexed endpoint
+        // must defer its poisoned payload until the next page.
+        writer.execute_batch("SAVEPOINT over_budget")?;
+        let last = std::cmp::max(&a, &b);
+        writer.execute("UPDATE opening_line_edge SET ply=1024 WHERE line=?1 AND movement=''", [last])?;
+        writer.execute("UPDATE opening_catalog_line SET drill_path='invalid' WHERE line=?1", [last])?;
+        let Ok(first) = capture(&writer, &request, &[], &|| false)? else {
+            anyhow::bail!("Expected first page")
+        };
+        assert_eq!(first.candidates.len(), 1);
+        request.after = Some(first.after.expect("Missing continuation"));
+        assert!(capture(&writer, &request, &[], &|| false).is_err());
+        request.after = None;
+        writer.execute_batch("ROLLBACK TO over_budget; RELEASE over_budget")?;
         let db = Database::read(&path)?;
         // Prepare JSON's virtual table before sealing the disposable read connection.
         db.query_row("SELECT count(*) FROM json_each('[]')", [], |_| Ok(()))?;
