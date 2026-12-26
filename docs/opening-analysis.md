@@ -26,8 +26,10 @@ move counts if the learner has a legal decision to make. Automatic
 corrections still follow the saved recovery setting and existing eligibility
 rules. A linked reply is a valid alternative during game verification.
 When a linked path returns to a shared position, follow its published base
-continuations until another replacement or a held reply. A learner miss
-there uses the actual game ply and the verified base line for correction.
+continuations. At each replacement, follow the linked moves until the next
+verified return to shared play. Held replies stop the affected path. An
+inherited learner miss uses the actual game ply and the verified base line
+for correction.
 A changed base or linked publication invalidates pending verification.
 Accepted receipts keep their effects. Coverage never reads or writes correction, Learning or Queue state.
 
@@ -41,7 +43,8 @@ date describe actual games. Missing sources leave affected rows provisional.
 The background archive reader captures the same version of the authored
 book as Coverage under its existing 32 MiB book budget. It checks the first
 departure over at most 20 plies of each eligible game. Linked paths use
-the existing branch capture limits. A failed capture leaves game evidence
+the branch capture limits of 128 scopes, 250,000 plies and 100,000 reply
+reads, including generated continuations. A failed capture leaves game evidence
 unavailable. Import changes the archive revision atomically. Visible Priority
 Gaps coalesces refresh requests and the nightly worker prepares in the
 background. Publication rechecks all revisions and the local day. Neither
