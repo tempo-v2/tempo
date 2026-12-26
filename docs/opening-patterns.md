@@ -50,13 +50,16 @@ persisted cursor for a matching source basis. Old evidence is reclaimed in small
 batches. Preparation does not change the archive, authored content, Study state,
 Learning, or Queue.
 
-The report and evidence reads have one shared physical reader, immediate
-admission, the 250 ms deadline and two-million-step optional read budget. The
-report checks only dataset and source freshness facts before aggregating the
-prepared projection, and returns at most 20 rows. Examples return at most 20
-occurrences and 32 played-move counts. Busy reads can be retried. Each source
-has its own preparing, ready, and unavailable states. A ready source stays
-usable if the other one is preparing or unavailable.
+Report reads, example reads and preparation admission checks share the
+Opening Patterns route, with one running read and one waiting delivery.
+The primary view pool has four workers and eight waiting places across all
+its routes. Each read has a 750 ms deadline from admission through encoding
+and a two-million-step SQL budget. The report checks only dataset and source
+freshness facts before aggregating the prepared projection. It returns at
+most 20 rows. Examples return at most 20 occurrences and 32 played-move
+counts. Busy reads can be retried. Each source has its own preparing, ready,
+and unavailable states. A ready source stays usable if the other one is
+preparing or unavailable.
 
 On Openings → Opening Patterns, the controller reads application context and
 paged repertoire choices, refreshes the selected report while visible, and
