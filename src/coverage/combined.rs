@@ -1445,6 +1445,76 @@ mod tests {
     }
 
     #[test]
+    fn linked_reentry_keeps_inherited_setup_until_opponent_departure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::Database::init(&dir.path().join("inherited-setup.sqlite"))?;
+        let base = save(&db, "Knight", "1. Nf3 d5 2. g3", "white", 0, None)?;
+        save(
+            &db,
+            "Fianchetto",
+            "1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bg2",
+            "white",
+            6,
+            Some(&base),
+        )?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'white','Linked')",
+            [&base],
+        )?;
+        opening_variants::insert_line(
+            &db,
+            "linked",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3")?.main,
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let route = chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3 c5")?.main;
+        let game = crate::game_ir::Mainline::validate(&route)?;
+        let replay = || -> Result<(Side, Archive)> {
+            let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+            let side = capture(&db, &|| false)?.remove(0);
+            let mut observed = Archive::default();
+            observed.observe(&side, &game, today(), &book, &|| false)?;
+            Ok((side, observed))
+        };
+        let (side, observed) = replay()?;
+        let (gaps, _) = projection(vec![side], None, Some(observed), &|| false)?;
+        assert_eq!(gaps.len(), 1);
+        let gap = &gaps[0];
+        assert_eq!(gap.route, route);
+        assert_eq!(gap.weighted, 1.);
+        save(&db, "Unrelated", "1. e4", "white", 0, None)?;
+        assert!(
+            revalidate(
+                &db,
+                "white",
+                &route,
+                &gap.position,
+                &gap.variant_witnesses,
+                &|| false
+            )
+            .unwrap_err()
+            .is::<catalog::Stale>()
+        );
+        let mut prefix = route.clone();
+        let movement = prefix.moves.pop().unwrap();
+        db.execute(
+            "INSERT INTO coverage_exclusion VALUES('white',?1,?2,'linked',?3,1,1)",
+            (
+                chess::position_id(&chess::board_at(&prefix, prefix.moves.len())?),
+                movement,
+                serde_json::to_string(&prefix)?,
+            ),
+        )?;
+        let (_, marked) = replay()?;
+        assert_eq!(marked.totals["white"].totals.outside, 1);
+        assert!(marked.evidence.gaps.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn scoped_opponent_mark_follows_the_surviving_setup() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = crate::Database::init(&dir.path().join("setup-mark.sqlite"))?;

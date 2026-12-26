@@ -175,14 +175,20 @@ impl Book {
             let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
             let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
             let start_at = if include_setup { row.get(4)? } else { 0 };
-            book.add_line(&repertoire, &color, &id, route, start_at, &replies, None, &mut bytes, stopping)?;
+            book.add_line(&repertoire, &color, &id, route, (&repertoire, 0..start_at), &replies, None, &mut bytes, stopping)?;
         }
         // Linked continuations count as valid choices in both readers.
         // They have no standalone Learning card and cannot own a correction.
         let no_cards = HashMap::new();
         crate::opening_variants::visit_book_routes(db, stopping, |scope, color, route, inherited| {
             let (line, cards) = inherited.as_ref().map_or(("", &no_cards), |source| (source.line, &replies));
-            book.add_line(scope, color, line, route, 0, cards, inherited, &mut bytes, stopping)
+            // Only the inherited suffix can carry the base line's setup.
+            // Its approach belongs to the variant, even at a different ply.
+            let setup = inherited.as_ref().filter(|_| include_setup).map_or((scope, 0..0), |s| {
+                let count = s.start_at.min(s.route.moves.len()).saturating_sub(s.base_ply);
+                (s.variant, s.game_ply..s.game_ply + count)
+            });
+            book.add_line(scope, color, line, route, setup, cards, inherited, &mut bytes, stopping)
         })?;
         Ok(book)
     }
@@ -193,7 +199,7 @@ impl Book {
         color: &str,
         line: &str,
         route: chess::Route,
-        start_at: usize,
+        (setup_owner, setup): (&str, std::ops::Range<usize>),
         replies: &HashMap<Key, MissTarget>,
         inherited: Option<crate::opening_variants::Inherited<'_>>,
         bytes: &mut usize,
@@ -227,10 +233,10 @@ impl Book {
             let edge = self.nodes[node]
                 .get_mut(&uci)
                 .expect("registered book edge");
-            if ply < start_at && chess::color_name(board.turn()) == color
-                && self.setup.entry(edge.next).or_default().insert(repertoire.to_owned())
+            if setup.contains(&ply) && chess::color_name(board.turn()) == color
+                && self.setup.entry(edge.next).or_default().insert(setup_owner.to_owned())
             {
-                *bytes += 128 + repertoire.len();
+                *bytes += 128 + setup_owner.len();
                 budget(*bytes, stopping)?;
             }
             if chess::color_name(board.turn()) == color

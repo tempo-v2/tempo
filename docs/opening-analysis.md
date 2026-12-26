@@ -26,7 +26,10 @@ move counts if the learner has a legal decision to make. Automatic
 corrections still follow the saved recovery setting and existing eligibility
 rules. A linked reply is a valid alternative during game verification.
 When a linked path returns to a shared position, follow its published base
-continuations. At each replacement, follow the linked moves until the next
+continuations. Setup moves after reentry belong to the linked path until
+the base line's authored start. If a changed publication cannot prove
+that transposed setup by an exact current prefix, refresh the ranking.
+At each replacement, follow the linked moves until the next
 verified return to shared play. Held replies stop the affected path. An
 inherited learner miss uses the actual game ply and the verified base line
 for correction.

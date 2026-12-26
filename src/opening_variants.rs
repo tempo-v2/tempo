@@ -619,6 +619,7 @@ pub(crate) fn replacement_page(
 /// The published base suffix that follows a witnessed variant reentry.
 /// The game and the authored line can reach the same position at different plies.
 pub(crate) struct Inherited<'a> {
+    pub variant: &'a str,
     pub line: &'a str,
     pub route: &'a chess::Route,
     pub base_ply: usize,
@@ -782,7 +783,7 @@ pub(crate) fn visit_book_routes(
                     }
                 }
                 visit(base, color, path, Some(Inherited {
-                    line: &source.line, route: &source.route, base_ply: *base_ply,
+                    variant: id, line: &source.line, route: &source.route, base_ply: *base_ply,
                     game_ply, start_at: source.start_at,
                 }))?;
             }
