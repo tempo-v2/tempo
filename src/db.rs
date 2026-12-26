@@ -69,6 +69,7 @@ fn check_contrast(db: &Connection) -> Result<()> {
         "SELECT generation,id,kind,rank,due FROM main.contrast_slot INDEXED BY contrast_ready",
     )?;
     db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
+    db.prepare("SELECT generation,repertoire,rank,id,other FROM main.contrast_cross")?;
     db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
     db.prepare("SELECT attempt,revision,command,reply,disclosure FROM main.contrast_receipt")?;
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
