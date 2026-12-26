@@ -281,6 +281,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::capture_publication_rejects_a_favorable_engine_score_for_a_back_rank_blunder
     check_boundary capture_publication::tests::schema_95_withdraws_the_unsafe_capture_and_preserves_accepted_work
     check_boundary capture_publication::tests::expired_stopped_material_audit_cannot_complete_even_without_candidates
+    check_boundary db::missed_only::tests::preflight_deadline_restores_connection_and_allows_resume
     check_boundary db::missed_only::tests::interrupted_upgrade_archives_once_and_keeps_earliest_miss_across_pages
     check_boundary db::missed_only::tests::bulk_conversion_requires_complete_receipts_and_preserves_individual_removals
     check_boundary game_tactic_reconcile::tests::stopped_reconciliation_preserves_analysis_without_a_training_source

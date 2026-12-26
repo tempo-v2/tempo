@@ -3308,7 +3308,15 @@ mod tests {
                     .get::<_, u16>(0))?,
                 500
             );
-            assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?, learning);
+            // This predecessor crosses schema 108, which explicitly rebases
+            // due dates at 97% retention while preserving the assessment.
+            let retention = crate::learning_store::retention(&db)?;
+            assert_eq!(retention, crate::learning::Retention::try_from(97u8).unwrap());
+            let rebased = crate::learning::due_at(learning.0 as f32, learning.2, retention)?;
+            assert_ne!(rebased, learning.3);
+            assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
+                (learning.0, learning.1, learning.2, rebased));
             assert_eq!(
                 db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
                     .get::<_, i64>(0))?,
