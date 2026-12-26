@@ -54,7 +54,7 @@ async function mountPriorityGaps(t, {
       renderEditor: onComparisonAuthor ? (target, handlers) => module.exports.renderComparisonEditor(target, { ...handlers, sounds: { cancel() {}, play() {} }, onAuthor: onComparisonAuthor }) : undefined })));
   const fen = new Chess().fen();
   const gap = (position, moves, destinations) => ({
-    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
+    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4, last_played: "2026-12-10",
     destinations, route: { fen, moves },
   });
   const fixture = {
@@ -298,7 +298,7 @@ test("an exact save receipt advances across a page while the routine first-page 
       return saves.length === 1 ? Response.json({ error: "Response lost" }, { status: 503 }) : Response.json(saveReceipt);
     },
   });
-  assert.match(screen.document.body.textContent, /Games 2 of 4/);
+  assert.match(screen.document.body.textContent, /Games 2 of 4 · Last played 2026-12-10/);
   await screen.click(/^e4 c5$/);
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, true);
@@ -1934,6 +1934,30 @@ test("priority confirmation reports conflicting learner branches even when there
   await screen.until(() => screen.document.body.textContent.includes("proposed Nf3, d4"), "explicit learner conflict");
   assert.match(screen.document.body.textContent, /Resolve the reply/);
   assert.equal(saves, 0);
+});
+
+test("a changed archive basis requests one background refresh per input version", async t => {
+  let revision = 1;
+  let reads = 0;
+  const refreshes = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      reads++;
+      return Response.json({ ...fixture, input_version: revision, stale: revision > 1 });
+    },
+    refreshPriorities: body => {
+      refreshes.push(body);
+      return Response.json({ status: "preparing" });
+    },
+  });
+  assert.deepEqual(refreshes, []);
+  revision++;
+  await screen.until(() => refreshes.length === 1, "refresh after import");
+  const prior = reads;
+  await screen.until(() => reads > prior, "same input version");
+  revision++;
+  await screen.until(() => refreshes.length === 2, "refresh after second import");
+  assert.deepEqual(refreshes, [{ dataset: "profile" }, { dataset: "profile" }]);
 });
 
 test("Priority saves advance through the prepared order while refresh is held and preserve the next draft when it publishes", async t => {

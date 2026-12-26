@@ -14,10 +14,49 @@ paths retain their own Maia history, then contribute to the same ranked gap.
 Games supplies one canonical replay per recent archive entry. Coverage sees the
 first uncovered learner decision, an intentionally outside edge, reaching move
 ten, an early end, a held reply, or a departure from all available saved learner
-moves. Games covers the latest 30 local Study days. A gap's ranking blends its
-share of those games with its overall opening probability using the existing
-20-game Maia prior. A missing source leaves its evidence unavailable and marks
-affected rows provisional.
+moves. Games covers the latest 30 local Study days.
+
+Priority Gaps ranks actual opponent-first departures ahead of every other
+gap. An opponent move beyond the last saved learner move counts. A setup move
+still in the authored line does not qualify for promotion. An uncovered
+setup can remain in the fallback list. When it leads to a verified learner
+miss within ten moves, only the correction is eligible. Follow matching
+setup moves to a later opponent departure. A game ending on that opponent
+move counts if the learner has a legal decision to make. Automatic
+corrections still follow the saved recovery setting and existing eligibility
+rules. A linked reply is a valid alternative during game verification.
+When a linked path returns to a shared position, follow its published base
+continuations. Setup moves after reentry belong to the linked path until
+the base line's authored start. If a changed publication cannot prove
+that transposed setup by an exact current prefix, refresh the ranking.
+At each replacement, follow the linked moves until the next
+verified return to shared play. Coverage stops at a held decision without
+an available reply, including one reached after a linked line returns to
+shared play. A different move order can bypass it. Game verification
+matches played moves on active authored routes even when a parent card is
+held. Only an active, unambiguous target can receive a correction. Daily
+Study separately checks whether the required parents can be practised. An
+inherited learner miss uses the actual game ply and the verified base line
+for correction.
+A changed base or linked publication invalidates pending verification.
+Accepted receipts keep their effects. Coverage never reads or writes correction, Learning or Queue state.
+
+Each game contributes 2^(-age in local days / 7) using its played date.
+For a promoted position, divide its summed opponent-first weights plus
+Maia's probability by the weighted total of games for that color plus one.
+Without Maia use the weighted game share alone. All other gaps keep their
+previous order, including the 20-game prior. Counts and the latest encounter
+date describe actual games. Missing sources leave affected rows provisional.
+
+The background archive reader captures the same version of the authored
+book as Coverage under its existing 32 MiB book budget. It checks the first
+departure over at most 20 plies of each eligible game. Linked paths use
+the branch capture limits of 128 scopes, 250,000 plies and 100,000 reply
+reads, including generated continuations. A failed capture leaves game evidence
+unavailable. Import changes the archive revision atomically. Visible Priority
+Gaps coalesces refresh requests and the nightly worker prepares in the
+background. Publication rechecks all revisions and the local day. Neither
+import nor an accepted reply waits on calculation.
 
 The board's **Outside repertoire** action records the learner color, canonical
 position, exact legal move and either one base repertoire or linked variant, or
@@ -30,7 +69,10 @@ intentionally outside outcome.
 In **Priority gaps**, choose **Review marking … outside repertoire**, select
 one repertoire under **Apply to**, and check the name before confirming.
 When the opponent replies, Coverage remembers which unmarked repertoires
-supplied your immediately preceding move. If all of those exclude that reply,
+supplied your immediately preceding move. For an opponent departure, an
+exact setup prefix and a matching authored reply can both supply that move.
+A setup cannot override a different live learner reply.
+If all contributors exclude the opponent reply,
 a missing response counts as outside in both the forecast and game replay.
 An unmarked published response at the resulting position still counts,
 including a transposition. Held responses remain unresolved. At the first
@@ -186,8 +228,12 @@ local gap to its linked variant. It verifies the current authored witness.
 Previews and fresh writes authorize the recorded paths and the affected move.
 An accepted save advances to the next ranked position from its exact receipt.
 If the report's authoring basis changes, the command rechecks up to ten addressed
-learner decisions against the current authored replies and coverage marks. A
-linked contribution uses an exact retained proof while its owning publication
+learner decisions against the current authored replies and coverage marks.
+For a setup decision without a reply, each surviving base can supply one
+indexed page of 128 matching prefixes with a lookahead. A possible linked
+reply at that decision, including inheritance from a marked base, requires
+a fresh witness. Incomplete proof leaves the address unavailable. A linked
+contribution uses an exact retained proof while its owning publication
 stays current. Each learner decision retains every contributing variant under
 the same 32 MiB projection limit. Excluding one contributor on the opponent’s
 reply leaves the others eligible for inspection and saving. The addressed

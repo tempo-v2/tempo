@@ -253,6 +253,8 @@ case "${1:-develop}" in
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
+    check_boundary book_miss::tests::linked_reentry_queues_the_witnessed_base_correction_once
+    check_boundary book_miss::tests::linked_reply_invalidates_pending_game_miss_before_acceptance
     check_boundary book_miss::tests::game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary opening_priority::tests::bounded_priority_prefix_signals_combined_capture_budget
@@ -385,6 +387,10 @@ case "${1:-develop}" in
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
     check_boundary variant_authoring::tests::variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim
+    check_boundary coverage::combined::tests::linked_reentry_keeps_inherited_setup_until_opponent_departure
+    check_boundary coverage::combined::tests::scoped_opponent_mark_follows_the_surviving_setup
+    check_boundary coverage::combined::tests::retained_setup_cannot_bypass_a_new_linked_reply
+    check_boundary coverage::combined::tests::recent_departures_include_extensions_and_exclude_later_book_corrections
     check_boundary coverage::combined::tests::published_union_skips_the_slav_e4_gap_and_counts_each_recent_game_once
     check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
     check_boundary coverage::combined::tests::london_gap_tracks_the_repertoires_that_played_nf6
