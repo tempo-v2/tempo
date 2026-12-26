@@ -497,3 +497,45 @@ tempo-tactic-worker glyph-status DATABASE
 nice tempo-tactic-worker glyph-drain DATABASE STOCKFISH
 nice tempo-tactic-worker glyph-watch DATABASE STOCKFISH
 ```
+
+## Personal opening mistake notes
+
+Study discloses the accepted legal Play at the current correction revision,
+including a missed prefix. The note owner uses the issued repertoire, practice
+color, canonical position and wrong UCI. It checks that the current published
+answer still excludes that move. Reveal, an ungraded mix-up, a blind retry and
+an advanced correction provide no mistake address. Browse checks the same
+published answer and Study disclosure before looking up an explicit move.
+Notes survive route edits and renames. A move that becomes correct suppresses
+its note until it is wrong again.
+
+The editor reads one optional note after the miss or when a Browse entry opens.
+It cancels obsolete reads when the editor closes. The explanation appears with
+the correction. Drawing uses the position after the mistake. The editor allows
+4096 UTF-8 bytes and 32 arrows or circles. Save compares the expected revision.
+Deletion saves an empty value with a new revision. An immutable request ID
+recovers an accepted write before checking the current correction. The browser
+retains an uncertain command for explicit retry. A conflicting edit shows the
+saved value alongside the draft. Neither note delivery nor the editor owns
+Study progression, grading, Learning or Queue effects.
+
+Explicit PGN transfer reads a single disclosed published repertoire snapshot.
+It admits at most 512 lines, 4096 plies, 512 saved revisions, 128 live notes
+and 1 MiB of JSON. PGN processing in the browser accepts up to 2 MiB and 128
+nested variations. The export renders canonical routes as games and attaches
+a comment to the first matching repertoire reply. The directive identifies
+the alternative move from the parent position. Drawings refer to the resulting
+position after the alternative.
+
+```pgn
+1. e4 {[%tempo_mistake d2d4] Remember the e-pawn first. [%cal Rd4e5]} *
+```
+
+The importer reads conditional comments across games and variations. Ordinary
+comments and branches remain in the source PGN. Preview compares addressed
+notes in the chosen existing repertoire. A confirmed import applies all changes
+and the request receipt in one transaction. A stale revision, illegal move,
+protected position or missing published answer rejects the batch. The command
+writes only notes and the receipt. Import admission allows one 1 MiB delivery
+with a ten-second deadline, using the existing foreground writer. Optional reads
+use the shared 250 ms and two-million-step read budget.
