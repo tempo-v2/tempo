@@ -731,7 +731,7 @@ pub(crate) async fn hold_optional_projections(
 async fn hold_projection(
     database: &std::path::Path,
     reader: Reader,
-    ownership: Arc<tokio::sync::MutexGuard<'static, ()>>,
+    ownership: impl Send + 'static,
     timeout: Duration,
 ) -> Result<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<()>>)> {
     let (started, running) = tokio::sync::oneshot::channel();
@@ -809,20 +809,21 @@ mod tests {
 
     #[tokio::test]
     async fn timed_out_fixture_keeps_ownership_until_physical_release() -> Result<()> {
-        use crate::db::interactive::study::CURRENT_STUDY_TEST;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("fixture.sqlite3");
         let _db = Database::init(&path)?;
-        let guard = Arc::new(optional_read_fixture().await?);
+        let _suite = optional_read_fixture().await?;
+        let ownership = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = ownership.clone().lock_owned().await;
         let (release, task) = hold_projection(
             &path, Reader::OpeningLabel, guard, Duration::from_millis(250),
         ).await?;
         let result = tokio::time::timeout(Duration::from_secs(1), task).await??;
         assert!(result.unwrap_err().is::<Unavailable>());
-        assert!(CURRENT_STUDY_TEST.try_lock().is_err());
+        assert!(ownership.try_lock().is_err());
         assert!(Reader::OpeningLabel.slot().try_acquire().is_err());
         release.send(()).unwrap();
-        let _guard = tokio::time::timeout(Duration::from_secs(1), CURRENT_STUDY_TEST.lock()).await?;
+        let _guard = tokio::time::timeout(Duration::from_secs(1), ownership.lock()).await?;
         drop(tokio::time::timeout(Duration::from_secs(1), Reader::OpeningLabel.slot().acquire()).await??);
         Ok(())
     }
