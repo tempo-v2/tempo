@@ -334,6 +334,12 @@ pub(super) fn revalidate(
             };
             if probe.played.is_none() {
                 inherited_terminal = Some(reply_move.clone());
+            } else if probe.marked.contains(&base)
+                && variants.iter().any(|v| !probe.marked.contains(&v.id))
+            {
+                // Marking the base does not remove a surviving variant's
+                // possible inheritance. Only a current witness can prove it.
+                probe.has_reply = true;
             }
             probe.observe(db, color, &base, reply_move.as_deref(), reply.quarantined)?;
         }
@@ -407,6 +413,22 @@ pub(super) fn revalidate(
         .iter_mut()
         .filter(|p| p.played.is_some() && !p.covered && !p.has_reply)
     {
+        // Setup history cannot overrule a newly published local decision.
+        // An unresolved variant address requires a fresh ranked witness.
+        for (_, variants, _) in &roster {
+            for variant in variants {
+                ensure!(!stopped(), optional_read::Unavailable);
+                ensure!(
+                    probe.marked.contains(&variant.id)
+                        || !opening_variants::has_local_coverage_address(
+                            db,
+                            &variant.id,
+                            &probe.position,
+                        )?,
+                    catalog::Stale
+                );
+            }
+        }
         for base in &bases {
             ensure!(!stopped(), optional_read::Unavailable);
             if !probe.marked.contains(base)
@@ -1418,6 +1440,48 @@ mod tests {
             book.coverage_departure(&Chess::default(), Color::White, game.moves().take(20)),
             Some(crate::opening_book::CoverageDeparture::LearnerMiss)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn retained_setup_cannot_bypass_a_new_linked_reply() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::Database::init(&dir.path().join("setup-recheck.sqlite"))?;
+        save(&db, "Setup", "1. Nf3 d5 2. g3 Nf6 3. Bg2", "white", 4, None)?;
+        save(&db, "Knight", "1. Nf3", "white", 0, None)?;
+        let base = save(&db, "Queen", "1. d4", "white", 0, None)?;
+        let route = chess::parse_gap_pgn("1. Nf3 d5 2. g3 c5")?.main;
+        let game = crate::game_ir::Mainline::validate(&route)?;
+        let replay = || -> Result<Archive> {
+            let side = capture(&db, &|| false)?.remove(0);
+            let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+            let mut observed = Archive::default();
+            observed.observe(&side, &game, today(), &book, &|| false)?;
+            Ok(observed)
+        };
+        let observed = replay()?;
+        let ((_, position), gap) = observed.evidence.gaps.iter().next().unwrap();
+        assert_eq!(gap.weighted, 1.);
+        let recheck = || revalidate(&db, "white", &route, position, &[], &|| false);
+        recheck()?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('alt',?1,'white','Alternate')",
+            [&base],
+        )?;
+        recheck()?;
+        opening_variants::insert_line(
+            &db,
+            "alt",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 d5 2. d4")?.main,
+                start_at: 0,
+                replaces: true,
+            },
+        )?;
+        let fresh = replay()?;
+        assert_eq!(fresh.totals["white"].deviated, 1);
+        assert!(fresh.evidence.gaps.is_empty());
+        assert!(recheck().unwrap_err().is::<catalog::Stale>());
         Ok(())
     }
 
