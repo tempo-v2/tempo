@@ -1077,6 +1077,28 @@ impl Database {
         Ok(())
     }
 
+    // A predecessor may already have released a hold after the confirmation
+    // matured, leaving no reservation. This is indistinguishable from a later
+    // deliberate abandonment. Refuse to guess while ordinary Captured selection
+    // cannot offer it. Only the stopped upgrade inspects these retained facts.
+    fn check_retained_capture_expiry(db: &Connection) -> Result<()> {
+        let now = chrono::Local::now();
+        let ambiguous: bool = db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM study_card_holds h
+                JOIN prepared_queue p ON p.card_id=h.card
+                JOIN capture_recall_outstanding r ON r.card_id=p.card_id
+                WHERE h.until_day<=?1 AND p.active=1 AND p.tactic_source='captured'
+                  AND p.tactic_hold_until IS NULL AND p.due_at>?2
+                  AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
+                  AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id))",
+            (now.date_naive().to_string(), now.timestamp()), |row| row.get(0),
+        )?;
+        ensure!(!ambiguous,
+            "Cannot determine whether a previously held capture confirmation was abandoned or lost before its review is due. Migration stopped without changing the database.");
+        Ok(())
+    }
+
     pub fn migrate_games(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
@@ -1096,6 +1118,7 @@ impl Database {
             // A held confirmation can mature while waiting for release. Restore
             // its reservation by outstanding identity only at actual unhold.
             // Do not re-enrol already abandoned, unheld offers on upgrade.
+            Self::check_retained_capture_expiry(&tx)?;
             tx.execute_batch("DROP TRIGGER capture_recall_unhold")?;
             tx.execute_batch(CAPTURE_RECALL_UNHOLD)?;
             Self::require_capture_expiry_layout(&tx)?;
@@ -1129,6 +1152,8 @@ impl Database {
             tx.execute_batch(CAPTURE_RECALL_READY)?;
             tx.execute_batch(CAPTURE_RECALL_RESERVATION)?;
             Self::install_capture_recall_candidates(&tx)?;
+            // Schema 107 first restores unequivocally waiting reservations.
+            Self::check_retained_capture_expiry(&tx)?;
             crate::learning_store::migrate(&tx)?;
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
@@ -2181,6 +2206,48 @@ mod tests {
     #[test]
     fn capture_expiry_upgrade_preserves_reservations_and_rejects_invalid_layout() -> Result<()> {
         let files = tempfile::tempdir()?;
+        for version in [107, 111] {
+            let path = files.path().join(format!("already-expired-{version}.sqlite3"));
+            let mut db = Database::create(&path, version)?;
+            let now = chrono::Utc::now().timestamp();
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+                 VALUES('lost','tactic','lost','white',?1,'lost',json_array('e2e4'),1)",
+                [crate::chess::fen(&crate::chess::position("")?)])?;
+            db.execute("INSERT INTO learning VALUES('lost',30,3,?1,?2)", (now, now + 30 * 86_400))?;
+            crate::capture_recall::restart(&db, "lost", 0)?;
+            db.execute("INSERT INTO study_card_holds VALUES('lost','2000-01-01')", [])?;
+            db.execute("DELETE FROM queue_pending WHERE card_id='lost'", [])?;
+            assert!(crate::capture_recall::waiting(&db, "lost")?);
+            for other in ["one", "two", "three"] {
+                crate::opening_retry::completed(&db, other)?;
+            }
+            assert!(!crate::capture_recall::waiting(&db, "lost")?);
+            // Run the actual expiry write with the predecessor's persisted schema.
+            crate::daily_store::release_tactic_holds(&mut db, "2000-01-01")?;
+            let facts = |db: &Connection| db.query_row(
+                "SELECT json_array(p.tactic_hold_until,h.until_day,p.due_at,l.due_at,r.after_completion,
+                    (SELECT count(*) FROM queue_pending),(SELECT count(*) FROM queue_issued),
+                    (SELECT sql FROM sqlite_schema WHERE name='capture_recall_unhold'),
+                    (SELECT count(*) FROM sqlite_schema WHERE name='capture_recall_candidates'))
+                 FROM prepared_queue p JOIN study_card_holds h ON h.card=p.card_id
+                 JOIN capture_recall r USING(card_id) JOIN learning l USING(card_id) WHERE p.card_id='lost'",
+                [], |r| r.get::<_,String>(0));
+            let before = facts(&db)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_,i64>(0))?, 0);
+            drop(db);
+            let failure = Database::migrate_games(&path).expect_err("ambiguous prior release");
+            assert!(failure.to_string().contains("abandoned or lost"), "{failure:#}");
+            let db = Database::open(&path)?;
+            assert_eq!(Database::version(&db)?, version);
+            assert_eq!(facts(&db)?, before);
+            // An ordinary due review can already be offered without a reservation.
+            db.execute("UPDATE learning SET last_at=1,due_at=2 WHERE card_id='lost'", [])?;
+            drop(db);
+            Database::migrate_games(&path)?;
+            let db = Database::init(&path)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_,i64>(0))?, 0);
+        }
         for version in [108, 109, 110, 111] {
             let path = files.path().join(format!("expiry-{version}.sqlite3"));
             let db = Database::create(&path, version)?;
@@ -2202,6 +2269,8 @@ mod tests {
                  INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at)
                  SELECT card_id,kind,availability_version,schedule_version,19 FROM prepared_queue WHERE card_id='issued';",
             )?;
+            // Future-due unheld abandonments without an expired hold remain untouched.
+            db.execute("INSERT INTO learning VALUES('abandoned',30,3,1,9999999999)", [])?;
             let reservations = |db: &Connection| db.query_row(
                 "SELECT json_array(
                     (SELECT json_group_array(json_array(card_id,availability,available_after,accepted_at)) FROM queue_pending),
