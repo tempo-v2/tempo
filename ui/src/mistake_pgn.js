@@ -52,22 +52,42 @@ function decode(comment, fen) {
 
 // Replay the main line and each RAV from the position before its preceding
 // move. Keep byte-for-byte source slices for all unrelated PGN material.
-function visit(pgn, onMove, onNote) {
+function visit(pgn, onNote) {
   if (bytes(pgn) > 2 * 1024 * 1024) invalid();
   const tokens = /\s+|;[^\r\n]*|\{[^}]*\}|\[\w+\s+"(?:\\.|[^"\\])*"\s*\]|\d+\.{1,3}|\$\d+|[!?]+|[()]|[^\s{}()[\]$;!?]+/gy;
   let board = new Chess();
   let parent;
   let plies = 0;
   const stack = [];
+  const moves = [];
+  let current;
   while (tokens.lastIndex < pgn.length) {
     const token = tokens.exec(pgn)?.[0];
     if (!token) invalid();
     if (token.startsWith("{") || token.startsWith(";")) {
       const comment = token.slice(1, token.startsWith("{") ? -1 : undefined);
-      if (comment.includes("[%tempo_mistake")) {
-        onNote(decode(comment, parent), tokens.lastIndex - token.length, tokens.lastIndex);
+      const start = tokens.lastIndex - token.length;
+      const marker = comment.indexOf("[%tempo_mistake");
+      if (marker >= 0) {
+        for (const part of comment.slice(marker).split(/(?=\[%tempo_mistake)/)) {
+          onNote(decode(part, parent));
+        }
       }
+      if (current && (!current.comments.length || marker >= 0)) {
+        const prose = marker < 0 ? comment : comment.slice(0, marker);
+        current.comments.push({
+          start: start + 1 + prose.length,
+          end: tokens.lastIndex - (token.startsWith("{") ? 1 : 0),
+          separator: prose && !/\s$/.test(prose) ? " " : "",
+          whole: marker === 0 ? { start, end: tokens.lastIndex } : null,
+        });
+      }
+    } else if (/^[$!?]/.test(token)) {
+      if (current && !current.comments.length) current.offset = tokens.lastIndex;
+    } else if (/^\s/.test(token)) {
+      continue;
     } else if (token.startsWith("[")) {
+      current = undefined;
       if (stack.length) invalid();
       if (parent) board = new Chess();
       parent = undefined;
@@ -75,13 +95,16 @@ function visit(pgn, onMove, onNote) {
       if (fen) board = new Chess(fen[1]);
     } else if (token === "(") {
       if (!parent || stack.length >= 128) invalid();
+      current = undefined;
       stack.push({ board, parent });
       board = new Chess(parent);
       parent = undefined;
     } else if (token === ")") {
       if (!stack.length || !parent) invalid();
+      current = undefined;
       ({ board, parent } = stack.pop());
     } else if (/^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) {
+      current = undefined;
       if (stack.length) invalid();
       board = new Chess();
       parent = undefined;
@@ -89,21 +112,23 @@ function visit(pgn, onMove, onNote) {
       if (++plies > 4096) invalid();
       parent = board.fen();
       board.move(token, { strict: true });
-      onMove(parent, tokens.lastIndex);
+      current = { fen: parent, offset: tokens.lastIndex, comments: [] };
+      moves.push(current);
     }
   }
   if (stack.length) invalid();
+  return moves;
 }
 
 export function pgnPositions(pgn) {
   const positions = new Map();
-  visit(pgn, fen => positions.set(mistakeKey({ fen, movement: "" }), { fen }), () => {});
+  for (const { fen } of visit(pgn, () => {})) positions.set(mistakeKey({ fen, movement: "" }), { fen });
   return [...positions.values()];
 }
 
 export function readMistakes(pgn) {
   const rows = new Map();
-  visit(pgn, () => {}, row => {
+  visit(pgn, row => {
     const key = mistakeKey(row);
     if (rows.has(key) && JSON.stringify(rows.get(key).note) !== JSON.stringify(row.note)) {
       throw new Error("Conflicting notes for the same position and mistake.");
@@ -123,17 +148,26 @@ export function annotateMistakes(pgn, notes) {
     pending.set(key, row);
   }
   const edits = [];
-  visit(pgn, (fen, offset) => {
+  for (const { fen, offset, comments: existing } of visit(pgn, () => {})) {
     const position = mistakeKey({ fen, movement: "" });
     const comments = [];
     for (const [key, row] of pending) {
       if (key.startsWith(position)) {
-        comments.push(" {" + encode(row) + "}");
+        comments.push(encode(row));
         pending.delete(key);
       }
     }
-    if (comments.length) edits.push({ start: offset, end: offset, value: comments.join("") });
-  }, (_, start, end) => edits.push({ start, end, value: "" }));
+    const text = comments.join(" ");
+    if (existing.length) {
+      for (const [index, comment] of existing.entries()) {
+        const value = !index && text ? comment.separator + text : "";
+        const range = !value && comment.whole ? comment.whole : comment;
+        edits.push({ start: range.start, end: range.end, value });
+      }
+    } else if (text) {
+      edits.push({ start: offset, end: offset, value: " {" + text + "}" });
+    }
+  }
   if (pending.size) throw new Error("A note has no matching repertoire position.");
   let output = "";
   let cursor = 0;

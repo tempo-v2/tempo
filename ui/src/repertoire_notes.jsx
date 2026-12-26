@@ -13,14 +13,18 @@ export function RepertoireNotes({ dataset, selected, active = true }) {
 }
 
 function Transfer({ journal, scope, active }) {
+  const [storage] = useState(() => {
+    try { return sessionStorage; } catch { return null; }
+  });
   const [pending, setPending] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem(journal));
+      return JSON.parse(storage.getItem(journal));
     } catch {
       return undefined;
     }
   });
   const [preview, setPreview] = useState([]);
+  const [replacement, setReplacement] = useState(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const request = useRef(null);
@@ -41,6 +45,7 @@ function Transfer({ journal, scope, active }) {
     setBusy(true);
     setStatus("");
     setPreview([]);
+    setReplacement(null);
     try {
       if (file?.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
       if (!file) {
@@ -57,9 +62,23 @@ function Transfer({ journal, scope, active }) {
       if (!notes.length) throw new Error("No moves found.");
       const snapshot = await disposableAttempt(endpoint + "/preview", { ...scope, notes }, controller.signal, AUTHORING_ATTEMPT_MS);
       if (annotate) {
-        const merged = new Map([...incoming, ...snapshot.notes].map(row => [mistakeKey(row), row]));
-        download(annotateMistakes(source, [...merged.values()]), "annotated.pgn");
-        setStatus("Added saved notes for " + snapshot.notes.length + " mistakes.");
+        const merged = new Map(incoming.map(row => [mistakeKey(row), row]));
+        const conflicts = [];
+        for (const row of snapshot.notes) {
+          const key = mistakeKey(row);
+          const previous = merged.get(key)?.note;
+          if (previous && JSON.stringify(previous) !== JSON.stringify(row.note)) {
+            conflicts.push({ ...row, previous });
+          }
+          merged.set(key, row);
+        }
+        const pgn = annotateMistakes(source, [...merged.values()]);
+        if (conflicts.length) {
+          setReplacement({ pgn, conflicts });
+        } else {
+          download(pgn, "annotated.pgn");
+          setStatus("Added saved notes for " + snapshot.notes.length + " mistakes.");
+        }
         return;
       }
       const saved = new Map(snapshot.notes.map(row => [mistakeKey(row), row]));
@@ -92,7 +111,13 @@ function Transfer({ journal, scope, active }) {
       return;
     }
     try {
-      localStorage.setItem(journal, payload);
+      const saved = storage.getItem(journal);
+      if (saved && saved !== payload) {
+        setPending(JSON.parse(saved));
+        setStatus("Retry the pending import first.");
+        return;
+      }
+      storage.setItem(journal, payload);
     } catch {
       setStatus("Could not keep this import for retry.");
       return;
@@ -104,13 +129,13 @@ function Transfer({ journal, scope, active }) {
       if (receipt?.request !== command.request || receipt.saved !== command.notes.length) {
         throw new Error("Import confirmation missing.");
       }
-      localStorage.removeItem(journal);
+      if (storage.getItem(journal) === payload) storage.removeItem(journal);
       setPending(null);
       setPreview([]);
       setStatus("Imported " + receipt.saved + " notes.");
     } catch (error) {
       if (error.code === "mistake_import_rejected") {
-        localStorage.removeItem(journal);
+        if (storage.getItem(journal) === payload) storage.removeItem(journal);
         setPending(null);
         setPreview([]);
         setStatus(error.serverMessage);
@@ -138,6 +163,19 @@ function Transfer({ journal, scope, active }) {
           event.target.value = "";
           if (file) prepare(file);
         }} /></label>
+        {replacement && <>
+          <p>These notes differ from the saved notes. Replace them in the downloaded PGN?</p>
+          <ul>{replacement.conflicts.map(row => <li key={mistakeKey(row)}>
+            <strong>{row.movement}</strong> {row.fen}
+            <p>PGN {describe(row.previous)}</p>
+            <p>Saved {describe(row.note)}</p>
+          </li>)}</ul>
+          <button type="button" onClick={() => {
+            download(replacement.pgn, "annotated.pgn");
+            setReplacement(null);
+          }}>Replace notes and download</button>
+          <button type="button" onClick={() => setReplacement(null)}>Cancel</button>
+        </>}
         {preview.length > 0 && <>
           <p>{preview.length - conflicts.length} new notes. {conflicts.length} replacements.</p>
           <ul>{preview.map(row => <li key={mistakeKey(row)}>
