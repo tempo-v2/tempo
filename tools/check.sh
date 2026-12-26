@@ -53,6 +53,7 @@ case "${1:-develop}" in
     check_boundary contrast_discovery::tests::worker_recovers_missing_head_without_learning_changes
     check_boundary contrast_queue::tests::projection_resumes_and_repairs_missing_slots
     check_boundary contrast_discovery::tests::game_labels_do_not_invalidate_comparisons
+    check_boundary contrast_discovery::tests::missing_pace_retires_prepared_comparison
     check_boundary contrast_discovery::tests::manual_publication_survives_rejected_queue_projection
     check_boundary contrast_discovery::tests::expired_substitution_blocks_only_new_comparisons
     check_boundary contrast_discovery::tests::contrast_aggregate_reply_budget_stops_before_overflow_decode
