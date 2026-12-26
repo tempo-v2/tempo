@@ -105,7 +105,7 @@ pub(crate) fn record_collection(
     }
     let shared: Option<i64> = tx.query_row(
         "SELECT id FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3
-         AND engine IS NOT NULL AND json_array_length(scores)=json_array_length(legal)",
+         AND outcome IS NOT 'retired' AND engine IS NOT NULL AND json_array_length(scores)=json_array_length(legal)",
         params![game, finding.ply, detector_revision], |row| row.get(0),
     ).optional()?;
     if let Some(id) = shared {
@@ -278,7 +278,7 @@ pub(crate) fn advance_collection_reuse(
                     "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
                         archive,review_saved,collection_detector_revision)
                      SELECT game_id,ply,?3,position_id,played,fen,candidates,legal,?2,1,revision
-                     FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL
+                     FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL AND outcome IS NOT 'retired'
                      ON CONFLICT(game_id,ply,revision) DO NOTHING",
                     params![id, archive, COLLECTION_SLOT],
                 )?;
@@ -296,7 +296,8 @@ fn reuse_shared_frame(tx: &Transaction<'_>, id: i64, archive: bool) -> Result<us
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
              archive,review_saved,scores,engine,cursor,collection_detector_revision)
          SELECT game_id,ply,?3,position_id,played,fen,candidates,legal,?2,1,scores,engine,json_array_length(legal),revision
-         FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL AND engine IS NOT NULL
+         FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL
+             AND outcome IS NOT 'retired' AND engine IS NOT NULL
              AND json_array_length(scores)=json_array_length(legal)
          ON CONFLICT(game_id,ply,revision) DO NOTHING",
         params![id, archive, COLLECTION_SLOT],
@@ -632,6 +633,9 @@ fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
         return Err(StaleWork.into());
     }
     let found = occurrence(db, id)?.ok_or(StaleWork)?;
+    // Retirement closes the next (unaccepted) turn. Earlier turns and the
+    // restart that closed each older generation still have their receipts.
+    ensure!(found.outcome.as_deref() != Some("retired") || work.kind != found.work.kind, StaleWork);
     let accepted_cursor =
         if generation == found.generation {
             Some(found.cursor + found.exchange_step)
@@ -1802,15 +1806,41 @@ mod tests {
             forks: vec![], lines: vec![],
         };
         record(&tx, 2, game, &finding, false)?;
-        let work: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
+        let id = tx.last_insert_rowid();
+        let prior: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
+        apply(&tx, &prior, &Prepared::Restart, PublicationPermit::Probe, 0)?;
+        let accepted = occurrence(&tx, id)?.context("restarted search")?.work;
+        let score = Prepared::Score {
+            scores: serde_json::to_string(&scores(&board, &[])[..1])?,
+            engine: "fixture".into(),
+            variations: None,
+        };
+        apply(&tx, &accepted, &score, PublicationPermit::Probe, 1)?;
+        let work = occurrence(&tx, id)?.context("next root")?.work;
         tx.execute("INSERT INTO retired_material_game(game_id) VALUES(?1)", [game])?;
         let before = tx.total_changes();
-        assert!(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].is_null());
+        assert!(offer(&tx, 2, CollectionAdmission::RecentOnly)?["work"].is_null());
         assert_eq!(record(&tx, 3, game, &finding, false)?, 0);
         assert_eq!(record_collection(&tx, 1, game, &finding, false, false)?.changed, 0);
         assert!(matches!(retry(&tx, &work, Failure::Busy, 0), Err(e) if e.is::<StaleWork>()));
         assert!(matches!(apply(&tx, &work, &Prepared::Shared(None, false), PublicationPermit::Granted, 0),
             Err(e) if e.is::<StaleWork>()));
+        assert_eq!(tx.total_changes(), before);
+        assert_eq!(tx.execute(COMPACT_RECEIPT, (id, "retired"))?, 1);
+        let before = tx.total_changes();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for receipt in [&prior, &accepted] {
+            assert!(matches!(prepare(&tx, receipt, &Evidence::Terminal, &[], deadline)?,
+                Prepared::Replay(value) if value == "kept"));
+            assert_eq!(apply(&tx, receipt, &score, PublicationPermit::Probe, 2)?, "kept");
+            retry(&tx, receipt, Failure::Busy, 2)?;
+        }
+        assert!(matches!(prepare(&tx, &work, &Evidence::Terminal, &[], deadline),
+            Err(e) if e.is::<StaleWork>()));
+        assert!(matches!(retry(&tx, &work, Failure::Busy, 2), Err(e) if e.is::<StaleWork>()));
+        assert!(matches!(apply(&tx, &work, &score, PublicationPermit::Probe, 2),
+            Err(e) if e.is::<StaleWork>()));
+        assert_eq!(reuse_shared_frame(&tx, id, true)?, 0);
         assert_eq!(tx.total_changes(), before);
         Ok(())
     }
