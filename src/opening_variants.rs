@@ -713,14 +713,12 @@ pub(crate) fn visit_book_routes(
             route: chess::Route,
             start_at: usize,
             end: usize,
-            holds: Vec<usize>,
             replacement: Option<String>,
         }
         let mut suffixes = BTreeMap::<String, Vec<(usize, std::sync::Arc<Suffix>)>>::new();
         let complete = catalog::visit_named_authored_routes(db, base, color, stopped, |line, route, start_at| {
             budget.plies(route.moves.len())?;
             let mut joins = Vec::new();
-            let mut holds = Vec::new();
             let mut replacement = None;
             let mut end = route.moves.len();
             walk(&route, |board, movement, ply| {
@@ -731,16 +729,15 @@ pub(crate) fn visit_book_routes(
                     end = ply;
                     return Ok(false);
                 }
-                // A later reentry can bypass this decision entirely.
-                if book.quarantined.contains(&key) {
-                    holds.push(ply);
-                } else if !movement.is_empty() && rejoins.contains_key(&key) {
+                // Match the published path. Coverage checks held decisions
+                // as it traverses them. Only active cards can own a miss.
+                if !movement.is_empty() && rejoins.contains_key(&key) {
                     joins.push((key, ply));
                 }
                 Ok(true)
             })?;
             let suffix = std::sync::Arc::new(Suffix {
-                line: line.to_owned(), route, start_at, end, holds, replacement,
+                line: line.to_owned(), route, start_at, end, replacement,
             });
             for (key, ply) in joins {
                 suffixes.entry(key).or_default().push((ply, suffix.clone()));
@@ -767,9 +764,7 @@ pub(crate) fn visit_book_routes(
             let Some(entries) = suffixes.get(&key) else { continue };
             for (base_ply, source) in entries {
                 ensure!(!stopped(), crate::optional_read::Unavailable);
-                let next_hold = source.holds.partition_point(|ply| ply < base_ply);
-                let limit = source.holds.get(next_hold).copied().unwrap_or(source.end);
-                let end = limit.min(*base_ply + chess::MAX_PLIES - game_ply);
+                let end = source.end.min(*base_ply + chess::MAX_PLIES - game_ply);
                 budget.plies(game_ply + end - *base_ply)?;
                 let mut path = prefix.clone();
                 path.moves.extend_from_slice(&source.route.moves[*base_ply..end]);

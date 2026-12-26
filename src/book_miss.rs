@@ -1115,12 +1115,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn linked_reentry_queues_the_witnessed_base_correction_once() -> Result<()> {
-        check_linked_correction(false, false)?;
-        check_linked_correction(true, false)?;
-        check_linked_correction(false, true)
+        check_linked_correction(false, None)?;
+        check_linked_correction(true, None)?;
+        check_linked_correction(false, Some("g1f3"))?;
+        check_linked_correction(false, Some("f1g2"))
     }
 
-    fn check_linked_correction(twice: bool, held_approach: bool) -> Result<()> {
+    fn check_linked_correction(twice: bool, held: Option<&str>) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("reentry.sqlite3");
         let mut db = db::Database::init(&path)?;
@@ -1149,16 +1150,20 @@ mod tests {
                 start_at: 6, replaces: true,
             })?;
             (final_line, "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. h3 Be7 5. Bg2 O-O 6. h4")
+        } else if held == Some("f1g2") {
+            let extended = "1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bg2 Be7 5. O-O";
+            save(extended, Some(&base))?;
+            (extended, "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bg2 Be7 5. h3")
         } else {
             (shared, "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3")
         };
-        if held_approach {
+        if let Some(movement) = held {
             // The active route still witnesses the played prefix. Only the
             // later, unheld target can own the automatic correction.
             assert_eq!(db.execute(
                 "UPDATE opening_catalog_reply SET quarantined=1 WHERE card IN
-                 (SELECT id FROM current_opening_cards WHERE repertoire_id=?1 AND answers=json_array('g1f3'))",
-                [&base],
+                 (SELECT id FROM current_opening_cards WHERE repertoire_id=?1 AND answers=json_array(?2))",
+                (&base, movement),
             )?, 1);
         }
         while !crate::queue_store::seed_batch(&mut db)? {}
@@ -1173,7 +1178,7 @@ mod tests {
              JOIN cards c ON c.id=p.target WHERE c.answers=json_array(?1)", [expected.moves.last().unwrap()], |r| r.get(0))?;
         let saved: crate::opening_catalog::MissRoute = serde_json::from_str(&prefix)?;
         assert_eq!(saved.moves, expected.moves);
-        if held_approach {
+        if held.is_some() {
             // Scheduling and issuance independently validate required parents.
             return Ok(());
         }

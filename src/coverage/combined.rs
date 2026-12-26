@@ -1419,6 +1419,24 @@ mod tests {
         assert_eq!(gap.route.as_ref().unwrap().moves, bypass.moves);
         assert_eq!(gap.weighted, 1.);
         hold(false)?;
+        // Reaching a held reply after the reentry still stops Coverage.
+        assert_eq!(db.execute(
+            "UPDATE opening_catalog_reply SET quarantined=1 WHERE card IN
+             (SELECT id FROM current_opening_cards WHERE repertoire_id=?1 AND answers=json_array('f1g2'))",
+            [&white],
+        )?, 1);
+        let held_book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        let held_side = capture(&db, &|| false)?.remove(0);
+        let mut observed = Archive::default();
+        let played = crate::game_ir::Mainline::validate(&bypass)?;
+        observed.observe(&held_side, &played, today(), &held_book, &|| false)?;
+        assert_eq!(observed.totals["white"].totals.unresolved, 1);
+        assert!(observed.evidence.gaps.is_empty());
+        db.execute(
+            "UPDATE opening_catalog_reply SET quarantined=0 WHERE card IN
+             (SELECT id FROM current_opening_cards WHERE repertoire_id=?1 AND answers=json_array('f1g2'))",
+            [&white],
+        )?;
 
         // The same reentry can reach another linked reply, saved via the
         // base move order. Neither the replacement nor its tail is a miss.

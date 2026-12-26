@@ -31,8 +31,8 @@ the base line's authored start. If a changed publication cannot prove
 that transposed setup by an exact current prefix, refresh the ranking.
 At each replacement, follow the linked moves until the next
 verified return to shared play. Coverage stops at a held decision without
-an available reply. A linked continuation cannot inherit through a held
-decision, but a later shared entry can bypass it. As before, game verification
+an available reply, including one reached after a linked line returns to
+shared play. A different move order can bypass it. Game verification
 matches played moves on active authored routes even when a parent card is
 held. Only an active, unambiguous target can receive a correction. Daily
 Study separately checks whether the required parents can be practised. An
