@@ -155,7 +155,7 @@ struct Filter {
     cursor: Cursor,
     repertoire_ids: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Cursor {
     incarnation: String,
     session_id: String,
@@ -251,6 +251,7 @@ pub(super) fn routes() -> Router<App> {
             "/api/drill/continue",
             post(continue_page).layer(DefaultBodyLimit::max(1024)),
         )
+        .route("/api/drill/stop-cursor", post(stop_cursor).layer(DefaultBodyLimit::max(1024)))
         .route("/api/drill/resume", post(resume).layer(DefaultBodyLimit::max(1024)))
         .route(
             "/api/drill/stop",
@@ -850,6 +851,32 @@ async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<
         .map_err(ApiError)
 }
 
+// Stop recovery addresses a disposable session, never its exercise. Do
+// not allocate, extend the idle lifetime or open a database to return it.
+async fn stop_cursor(
+    State(service): State<Service>,
+    cmd: Command<Resume>,
+) -> Result<Json<Cursor>, ApiError> {
+    let slots = service.sessions.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
+    let slot = slots.get(&cmd.input.session_id)
+        .filter(|slot| slot.touched.elapsed() < IDLE_LIMIT)
+        .ok_or_else(|| ApiError(Conflict::Expired.into()))?;
+    let state = slot.state.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
+    let session = state.as_ref().ok_or_else(|| ApiError(optional_read::Unavailable.into()))?;
+    let view = &session.view;
+    if cmd.input.incarnation.as_ref().is_some_and(|id| id != &view.incarnation) {
+        return Err(ApiError(Conflict::Expired.into()));
+    }
+    if Instant::now() >= cmd.deadline {
+        return Err(ApiError(optional_read::Unavailable.into()));
+    }
+    Ok(Json(Cursor {
+        session_id: cmd.input.session_id,
+        incarnation: view.incarnation.clone(),
+        revision: view.revision,
+    }))
+}
+
 async fn stop(
     State(s): State<Service>,
     cmd: Command<Cursor>,
@@ -984,6 +1011,7 @@ mod tests {
             .route("/reveal", post(reveal))
             .route("/resume", post(resume))
             .route("/restart", post(restart))
+            .route("/stop-cursor", post(stop_cursor))
             .route("/stop", post(stop))
             .with_state(service.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1042,6 +1070,13 @@ mod tests {
         protected("move", &play_move(&general, "e2e4")).await?;
         protected("reveal", &cursor(&active)).await?;
         protected("resume", &cursor(&revealed)).await?;
+        assert_eq!(send("stop", &cursor(&active)).await?.0, reqwest::StatusCode::CONFLICT);
+        let mut address = json!({"session_id":revealed["session_id"]});
+        assert_eq!(ok("stop-cursor", &address).await?, cursor(&revealed));
+        address["incarnation"] = json!("old");
+        assert_eq!(send("stop-cursor", &address).await?.0, reqwest::StatusCode::CONFLICT);
+        address["incarnation"] = revealed["incarnation"].clone();
+        assert_eq!(ok("stop-cursor", &address).await?, cursor(&revealed));
         protected("start", &selected).await?;
         protected("start", &launch("4", &book, json!(book))).await?;
         assert_eq!(ok("start", &launch("5", &other, json!(other))).await?["status"], "playing");
@@ -1245,11 +1280,13 @@ mod tests {
                 crate::opening_catalog::set_test_canonical_route(db, &unavailable_line, None)?;
                 Ok(canonical)
             }).await?;
+            assert_eq!(response("stop-cursor", resume_address.clone()).await?, cursor(&reveal));
             let refused = post("resume", resume_address).await?;
             assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
             let error = refused.json::<Value>().await?;
             assert_eq!(error["code"], "drill_session_expired");
             assert!(!error.to_string().contains("g1f3"));
+            assert_eq!(response("stop", cursor(&reveal)).await?["stopped"], true);
             assert_eq!(response("stop", cursor(&reveal)).await?["stopped"], true);
             view = response("restart", cursor(&view)).await?;
             assert_eq!(view["status"], "empty");

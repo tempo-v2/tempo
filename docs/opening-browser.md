@@ -61,6 +61,12 @@ Each explicit position Review creates a fresh Recall session. Retries of
 that launch reuse the session, independent of any saved Library session.
 Leaving the page releases the exact disposable session when its revision
 is known. Unconfirmed stops expire under the normal Drill idle limit.
+After a lost Start or a revision conflict, Stop can request only the cursor
+from `POST /api/drill/stop-cursor`. Drill checks the session and any known
+incarnation without loading exercise content, extending the session, or
+opening SQLite. The existing command slot and 250 ms deadline cover the
+1 KiB body and immediate lock attempts. Only the exact returned cursor
+can stop the session. A missing or replaced incarnation is already gone.
 Recall checks authorization again at start, on moves, Reveal, resume and
 replay. On visibility loss the Drill client clears the board and feedback.
 A late delivery can supply a cursor but cannot display the move. On return

@@ -69,6 +69,44 @@ function cursor(view) {
   return { session_id: view.session_id, incarnation: view.incarnation, revision: view.revision };
 }
 
+// Dispose without requesting permission to redisplay an exercise. If an
+// accepted reply was lost, only its cursor is needed for an exact retry.
+async function stopSession(sessionId, saved, storageKey) {
+  async function existingAddress(incarnation) {
+    try {
+      const current = await api("drill/stop-cursor", { session_id: sessionId, incarnation },
+        AbortSignal.timeout(2000), { requireJson: true });
+      if (current?.session_id !== sessionId || typeof current.incarnation !== "string" ||
+          (incarnation && current.incarnation !== incarnation) || !Number.isSafeInteger(current.revision) ||
+          current.revision < 0) throw new Error("Drill stop address was not confirmed.");
+      return cursor(current);
+    } catch (error) {
+      if (error.code === "drill_session_expired") return null;
+      throw error;
+    }
+  }
+  let address = saved ?? await existingAddress();
+  async function terminate(target) {
+    if (!target) return { stopped: true };
+    try { if (storageKey) sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
+    try {
+      return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
+    } catch (error) {
+      if (error.code === "drill_session_expired") return { stopped: true };
+      throw error;
+    }
+  }
+  let receipt;
+  try {
+    receipt = await terminate(address);
+  } catch (error) {
+    if (error.code !== "drill_revision_conflict") throw error;
+    address = await existingAddress(address.incarnation);
+    receipt = await terminate(address);
+  }
+  if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
+}
+
 function drillPlayback(view, operation, body, issued) {
   const playback = view?.playback;
   if (!playback || view.session_id !== body.session_id || typeof playback.before !== "string" ||
@@ -112,6 +150,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [stopFailure, setStopFailure] = useState(null);
   const [stopping, setStopping] = useState(false);
   const stopInFlight = useRef(false);
+  const stoppedSession = useRef(null);
   useEffect(() => {
     if (!storageKey) return;
     try {
@@ -166,44 +205,13 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
     setStopping(true);
     setStopFailure(null);
     try {
-      async function existingAddress(incarnation) {
-        try {
-          const current = await api("drill/resume", { session_id: sessionId, incarnation },
-            AbortSignal.timeout(2000), { requireJson: true });
-          if (current?.session_id !== sessionId || typeof current.incarnation !== "string" ||
-              (incarnation && current.incarnation !== incarnation) || !Number.isSafeInteger(current.revision) ||
-              current.revision < 0) throw new Error("Drill resume was not confirmed.");
-          return cursor(current);
-        } catch (error) {
-          if (error.code === "drill_session_expired") return null;
-          throw error;
-        }
-      }
-      let address = saved ?? await existingAddress();
-      async function terminate(target) {
-        if (!target) return { stopped: true };
-        try { if (storageKey) sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
-        try {
-          return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
-        } catch (error) {
-          if (error.code === "drill_session_expired") return { stopped: true };
-          throw error;
-        }
-      }
-      let receipt;
-      try {
-        receipt = await terminate(address);
-      } catch (error) {
-        if (error.code !== "drill_revision_conflict") throw error;
-        address = await existingAddress(address.incarnation);
-        receipt = await terminate(address);
-      }
-      if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
+      await stopSession(sessionId, saved, storageKey);
       if (storageKey) try {
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");
         sessionStorage.removeItem(storageKey + "/stop");
       } catch {}
+      stoppedSession.current = sessionId;
       if (launch) latest.current = null;
       if (mounted.current) stop();
     } catch (error) {
@@ -237,13 +245,13 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       document.removeEventListener("visibilitychange", visibility);
       visibilityEpoch.current++;
       mounted.current = false;
-      if (!launch) return;
+      if (!launch || stoppedSession.current === sessionId) return;
       // Main navigation can bypass the Stop button. Release the abandoned
       // session after any in-flight delivery, using only its exact cursor.
-      Promise.resolve(active.current).then(() => {
+      Promise.resolve(active.current).catch(() => {}).then(() => {
         const last = latest.current;
-        if (!mounted.current && !stopInFlight.current && last?.session_id === sessionId) {
-          return api("drill/stop", cursor(last), AbortSignal.timeout(2000), { requireJson: true });
+        if (!mounted.current && !stopInFlight.current && (last?.session_id === sessionId || !last)) {
+          return stopSession(sessionId, last && cursor(last), null);
         }
       }).catch(() => {}); // Unconfirmed disposable sessions expire server-side.
     };
