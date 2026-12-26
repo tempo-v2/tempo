@@ -97,7 +97,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, hiddenOptions, transposed, seekHistory, lookupFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis, deleteRace, externalTrim } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, pasteBranches, addPlayedLine, enterAtMatch, repliesWithheld, hiddenOptions, transposed, seekHistory, lookupFailure, profileSwitch, namedChoices, deleteLine, deleteAnalysis, deleteRace, externalTrim } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -151,6 +151,9 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], profileSwitch: true },
     { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
       san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
+    { label: "pasted branches include an unsaved learner move played before the paste", dataset: "A",
+      moves: ["e2e4", "c7c5", "g1f3"], san: ["1. e4", "1… c5", "2. Nf3"],
+      selected: true, next: ["e7e5"], matched: 1, pasteBranches: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
       selected: true, next: [], matched: null, addPlayedLine: false },
     { label: "an opponent's departure without a played learner reply cannot be added", dataset: "A",
@@ -227,6 +230,10 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         repertoire: { id: savedBook.id, color: savedBook.color } };
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
+        if (pasteBranches && path === "/api/openings/pgn") {
+          const line = reply => ({ fen: new Chess().fen(), moves: [...moves, reply, "d2d4"] });
+          return Response.json({ main: line("d7d6"), variations: [line("b8c6")] });
+        }
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (transfer && path === "/api/openings/mistake-notes?" + new URLSearchParams(scope)) {
           return Response.json({ lines: [{ moves: ["e2e4"] }], notes: [] });
@@ -430,6 +437,21 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Use saved note"));
           assert.equal(values.has(recovery), false);
           assert.ok(button("Edit note"));
+          return;
+        }
+        if (pasteBranches) {
+          await act(async () => click("Paste PGN"));
+          await act(async () => {
+            const input = document.querySelector(".analysis-pgn textarea");
+            input.value = "2...d6 (2...Nc6 3.d4) 3.d4";
+            input.dispatchEvent(new window.Event("input", { bubbles: true }));
+          });
+          await act(async () => click("Import PGN branches"));
+          await waitForBook(2);
+          await act(async () => click("Add branches to repertoire"));
+          assert.equal(drafts[0].start_at, 2);
+          assert.equal(drafts[0].destination.id, savedBook.id);
+          assert.deepEqual(drafts[0].variations, [[...moves, "b8c6", "d2d4"]]);
           return;
         }
         if (moves.length === 1024) {

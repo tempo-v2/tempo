@@ -340,7 +340,10 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   const completeBranches = analysis?.variations?.length ? mergeAnalysisBranches([], [analysis.moves, ...analysis.variations]) : null;
   const commonStart = completeBranches ? completeBranches[0].findIndex((move, index) =>
     completeBranches.some(branch => branch[index] !== move)) : -1;
-  const branchStart = completeBranches ? Math.min(analysis.authorStart ?? 0, commonStart < 0 ? completeBranches[0].length : commonStart) : continuationStart;
+  // A pasted suffix may follow a learner move that still needs to be saved.
+  const branchStart = completeBranches ? Math.min(analysis.authorStart ?? 0,
+    commonStart < 0 ? completeBranches[0].length : commonStart,
+    departed ? continuationStart : completeBranches[0].length) : continuationStart;
   const branchColor = selected?.color ?? "white";
   const branchesReady = Boolean(completeBranches?.length > 1 && completeBranches.every(branch =>
     branch.length > branchStart + Number((branchStart % 2 ? "black" : "white") !== branchColor)));

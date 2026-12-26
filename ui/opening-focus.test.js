@@ -480,6 +480,23 @@ test("mounted Opening study settles the original start before starting a differe
             assert.equal(drills[2].line, "second");
             const fen = () => document.querySelector('[aria-label="Interactive chessboard"]')?.getAttribute("data-fen");
             await until(() => fen() === route.fen, "fresh Review begins at move one");
+            if (!scenario.lateStart) {
+              await click("Openings");
+              await until(() => button("e5"), "revisit first scope");
+              await click("e5");
+              await until(() => button("Study this line"), "second scope");
+              await click("Study this line");
+              await click("Review");
+              assert.deepEqual(ranked.at(-1).exclude, []);
+              await click("Openings");
+              await until(() => button("1. e4"), "seek earlier position");
+              await click("1. e4");
+              await until(() => button("e5"), "return to first scope");
+              await click("Study this line");
+              const before = ranked.length;
+              await click("Review");
+              assert.deepEqual(ranked[before].exclude, ["second"]);
+            }
             assert.deepEqual(scopeEffects, []);
           } else if (scenario.hideRank || scenario.hideCommitted) {
             const pending = session.get(journalKey);

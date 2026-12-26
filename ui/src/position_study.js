@@ -5,7 +5,7 @@ import { disposableAttempt } from "./api.js";
 export async function selectStudyRoute(selection, mode, previous, signal) {
   const { dataset, repertoire, color, revision, moves } = selection;
   const key = JSON.stringify([dataset, repertoire, color, revision, moves, mode]);
-  let exclude = previous?.key === key ? previous.lines : [];
+  let exclude = previous.get(key) ?? [];
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
   for (;;) {
     let best = null;

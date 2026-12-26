@@ -69,7 +69,8 @@ eligibility for Learn. Prefer the entered order, then compare opponent Maia
 probabilities after the anchor in sequence. A missing cache entry contributes
 zero and ties keep stable route order. Neither Games data nor model execution
 is required. The browser keeps one read outstanding for at most 30 seconds
-across pages and rotates the last 128 selected routes per mode and scope.
+across pages and rotates the last 128 selected routes for each of the
+32 most recently used mode and position combinations in this tab.
 Hiding the page cancels outstanding selection reads and preserves any already journaled start.
 Only the resolved line enters existing exact Recall or focused Study.
 Selection and rotation supply no practice evidence. Focus retains its

@@ -126,7 +126,13 @@ function App({ privateAccess }) {
     setPage("Opening study");
   }
 
-  const previousRoutes = useRef({});
+  const previousRoutes = useRef(new Map());
+  function rememberRoute({ key, lines }) {
+    const recent = previousRoutes.current;
+    recent.delete(key);
+    recent.set(key, lines);
+    if (recent.size > 32) recent.delete(recent.keys().next().value);
+  }
   async function startOpeningIntroductions(mode = "learn") {
     const selection = openingStudySelection.current;
     if (!selection || openingStudyDelivery.current || document.hidden) return;
@@ -147,7 +153,7 @@ function App({ privateAccess }) {
         setOpeningStudyError("The selected Study scope changed. Choose Learn new moves again.");
         return;
       }
-      if (ranked) previousRoutes.current[mode] = ranked;
+      if (ranked) rememberRoute(ranked);
       setOpeningStudy(current => ({ ...current, line, focusRequest: receipt.request }));
       setPage("Study");
     }
@@ -159,9 +165,9 @@ function App({ privateAccess }) {
     try {
       if (mode === "review") {
         if (selection.moves) {
-          ranked = await selectStudyRoute(selection, mode, previousRoutes.current[mode], delivery.signal);
+          ranked = await selectStudyRoute(selection, mode, previousRoutes.current, delivery.signal);
           if (!stillSelected()) return;
-          previousRoutes.current[mode] = ranked;
+          rememberRoute(ranked);
           // A fresh Review owns one session even if ranking returns the
           // same route. Retries within this launch reuse the same identity.
           setOpeningStudy({ ...selection, line: ranked.line,
@@ -188,7 +194,7 @@ function App({ privateAccess }) {
       }
 
       if (selection.moves) {
-        ranked = await selectStudyRoute(selection, mode, previousRoutes.current[mode], delivery.signal);
+        ranked = await selectStudyRoute(selection, mode, previousRoutes.current, delivery.signal);
         if (!stillSelected()) return;
         line = ranked.line;
       }
