@@ -1,4 +1,4 @@
-use crate::db::Database;
+use crate::db::{Database, ReadSetup, READ_SETUP_STEPS};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, ErrorCode};
 use serde::Serialize;
@@ -159,15 +159,16 @@ thread_local! {
     static IDLE_STUDY_READER: RefCell<Option<IdleStudyReader>> = const { RefCell::new(None) };
 }
 
-fn acquire_study_reader(path: PathBuf) -> Result<IdleStudyReader> {
+fn acquire_study_reader(path: PathBuf, setup: &ReadSetup) -> Result<IdleStudyReader> {
     let identity = std::fs::metadata(&path)?;
     if let Some(reader) = IDLE_STUDY_READER.take()
         && reader.path == path && reader.device == identity.dev() && reader.inode == identity.ino()
     {
+        setup.resolve(&reader.connection)?;
         return Ok(reader);
     }
     Ok(IdleStudyReader {
-        connection: Database::read_with_busy_timeout(&path, Duration::ZERO)?,
+        connection: Database::read_with_setup(&path, Duration::ZERO, setup)?,
         path,
         device: identity.dev(),
         inode: identity.ino(),
@@ -338,6 +339,7 @@ pub(super) struct ReadDiagnostic {
     open_ms: u32,
     query_ms: u32,
     encode_ms: u32,
+    setup_steps: u32,
     sql_steps_sample: u32,
     sqlite_code: i32,
     lane_occupied: bool,
@@ -347,7 +349,7 @@ impl std::fmt::Display for ReadDiagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "reader={:?} stage={} reason={} elapsed_ms={} queue_ms={} dispatch_ms={} query_ms={} encode_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={}",
+            "reader={:?} stage={} reason={} elapsed_ms={} queue_ms={} dispatch_ms={} query_ms={} encode_ms={} setup_steps={} sql_steps_sample={} sqlite_code={} lane_occupied={}",
             self.reader,
             self.stage,
             self.reason,
@@ -356,6 +358,7 @@ impl std::fmt::Display for ReadDiagnostic {
             self.dispatch_ms,
             self.query_ms,
             self.encode_ms,
+            self.setup_steps,
             self.sql_steps_sample,
             self.sqlite_code,
             self.lane_occupied,
@@ -369,6 +372,7 @@ struct ReadTrace {
     started: Instant,
     stage: AtomicU8,
     times: [AtomicU32; 5],
+    setup_steps: Arc<AtomicU32>,
     steps: AtomicU32,
     sqlite_code: AtomicI32,
 }
@@ -381,6 +385,7 @@ impl ReadTrace {
                 started: Instant::now(),
                 stage: AtomicU8::new(0),
                 times: Default::default(),
+                setup_steps: Arc::default(),
                 steps: AtomicU32::new(0),
                 sqlite_code: AtomicI32::new(0),
             })
@@ -427,6 +432,7 @@ impl ReadTrace {
             open_ms: time(3).saturating_sub(time(2)),
             query_ms: time(4).saturating_sub(time(3)),
             encode_ms: time(5).saturating_sub(time(4)),
+            setup_steps: self.setup_steps.load(Ordering::Relaxed),
             sql_steps_sample: self.steps.load(Ordering::Relaxed),
             sqlite_code: self.sqlite_code.load(Ordering::Relaxed),
             lane_occupied,
@@ -554,18 +560,24 @@ impl Admission {
                     }
                     Unavailable
                 };
+                let setup = ReadSetup {
+                    deadline,
+                    cancelled: cancelled.clone(),
+                    steps: trace.as_ref().map(|trace| trace.setup_steps.clone()).unwrap_or_default(),
+                };
                 let mut cached = None;
                 let mut fresh;
                 let db = if reuse {
-                    &mut cached.insert(acquire_study_reader(database).map_err(on_open_error)?).connection
+                    &mut cached.insert(acquire_study_reader(database, &setup).map_err(on_open_error)?).connection
                 } else {
-                    fresh = Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(on_open_error)?;
+                    fresh = Database::read_with_setup(&database, Duration::ZERO, &setup).map_err(on_open_error)?;
                     &mut fresh
                 };
                 if let Some(trace) = &trace {
                     trace.stage(3);
                 }
-                limit_query_traced(db, deadline, sql_steps, cancelled.clone(), trace.clone());
+                let query_budget = sql_steps.min(VM_BUDGET - setup.steps.load(Ordering::Relaxed));
+                limit_query_traced(db, deadline, query_budget, cancelled.clone(), trace.clone());
                 let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
                 let value = work(db, &stopped).map_err(|error| {
                     if let Some(trace) = &trace {
@@ -615,7 +627,10 @@ impl Admission {
             let reason = if error.is::<Unavailable>() {
                 if Instant::now() >= self.deadline {
                     "deadline"
-                } else if trace.steps.load(Ordering::Relaxed) >= sql_steps {
+                } else if trace.setup_steps.load(Ordering::Relaxed) >= READ_SETUP_STEPS {
+                    "setup_budget"
+                } else if trace.steps.load(Ordering::Relaxed) >= sql_steps.min(
+                    VM_BUDGET.saturating_sub(trace.setup_steps.load(Ordering::Relaxed))) {
                     "sql_budget"
                 } else {
                     "unavailable"
@@ -783,6 +798,62 @@ fn limit_query_traced(
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn cold_setup_is_budgeted_before_opening_patterns() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("patterns.sqlite3");
+        let db = Database::init(&path)?;
+        let query: crate::opening_patterns::Query = serde_json::from_value(serde_json::json!({
+            "dataset": crate::db::dataset(&db)?, "repertoire": "a".repeat(64),
+            "color": "white", "days": 30,
+        }))?;
+        let reader = Reader::OpeningPatterns;
+        let admission = Admission::enqueue(reader, reader.deadline())?;
+        let trace = admission.trace.clone().unwrap();
+        let report = admission.project(path.clone(), 5_000,
+            move |db, _| crate::opening_patterns::read(db, query), |value, _, _| Ok(value)).await?;
+        assert_eq!(report["rows"], serde_json::json!([]));
+        let measured = trace.snapshot("test", false);
+        assert!(measured.setup_steps > 0 && measured.setup_steps < READ_SETUP_STEPS);
+        assert!(measured.sql_steps_sample < 5_000);
+
+        // A larger schema must stop at the setup limit before the consumer starts.
+        let mut ddl = String::new();
+        for index in 0..4_096 {
+            ddl.push_str(&format!("CREATE VIEW probe_{index} AS SELECT 1;"));
+        }
+        db.execute_batch(&ddl)?;
+        let admission = Admission::enqueue(reader, Instant::now() + Duration::from_secs(5))?;
+        let trace = admission.trace.clone().unwrap();
+        let failure = admission.project(path, 5_000,
+            |_, _| panic!("oversized schema reached the query"),
+            |_: (), _, _| Ok(())).await.unwrap_err();
+        assert!(failure.is::<Unavailable>());
+        assert_eq!(trace.setup_steps.load(Ordering::Relaxed), READ_SETUP_STEPS);
+        assert_eq!(trace.steps.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn setup_checks_cancellation_on_reused_connections() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("reader.sqlite3");
+        Database::init(&path)?;
+        let setup = ReadSetup {
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: Arc::default(),
+            steps: Arc::default(),
+        };
+        let reader = acquire_study_reader(path.clone(), &setup)?;
+        IDLE_STUDY_READER.set(Some(reader));
+        setup.cancelled.store(true, Ordering::Relaxed);
+        assert!(acquire_study_reader(path.clone(), &setup).is_err());
+        assert!(IDLE_STUDY_READER.take().is_none());
+        let expired = ReadSetup { deadline: Instant::now(), cancelled: Arc::default(), steps: Arc::default() };
+        assert!(Database::read_with_setup(&path, Duration::ZERO, &expired).is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn study_reader_reuses_idle_handles_and_releases_snapshots() -> Result<()> {

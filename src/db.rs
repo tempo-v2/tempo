@@ -2,7 +2,11 @@ pub(crate) mod interactive;
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}},
+    time::{Duration, Instant},
+};
 
 pub(crate) const CAPTURE_ANSWER_SCHEMA: i32 = 72;
 const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
@@ -157,6 +161,38 @@ fn upgrade_drill(db: &Connection) -> Result<()> {
     crate::games::miss_counts::upgrade(db)
 }
 
+pub(crate) const READ_SETUP_STEPS: u32 = 32_768;
+
+pub(crate) struct ReadSetup {
+    pub(crate) deadline: Instant,
+    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) steps: Arc<AtomicU32>,
+}
+
+impl ReadSetup {
+    fn check(&self) -> Result<()> {
+        ensure!(Instant::now() < self.deadline && !self.cancelled.load(Ordering::Relaxed),
+                "Read setup interrupted");
+        Ok(())
+    }
+
+    pub(crate) fn resolve(&self, db: &Connection) -> Result<()> {
+        self.check()?;
+        let deadline = self.deadline;
+        let cancelled = self.cancelled.clone();
+        let count = self.steps.clone();
+        db.progress_handler(1, Some(move || {
+            let steps = count.fetch_add(1, Ordering::Relaxed) + 1;
+            steps >= READ_SETUP_STEPS || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
+        }));
+        let result = Database::require_complete_schema(db);
+        db.progress_handler(0, None::<fn() -> bool>);
+        result?;
+        ensure!(self.steps.load(Ordering::Relaxed) < READ_SETUP_STEPS, "Read setup exceeded its VM budget");
+        self.check()
+    }
+}
+
 pub struct Database;
 
 impl Database {
@@ -186,10 +222,20 @@ impl Database {
     }
 
     pub fn read_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
+        let setup = ReadSetup {
+            deadline: Instant::now() + Duration::from_secs(2),
+            cancelled: Arc::default(),
+            steps: Arc::default(),
+        };
+        Self::read_with_setup(path, busy_timeout, &setup)
+    }
+
+    pub(crate) fn read_with_setup(path: &Path, busy_timeout: Duration, setup: &ReadSetup) -> Result<Connection> {
+        setup.check()?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(busy_timeout)?;
+        db.busy_timeout(busy_timeout.min(setup.deadline.saturating_duration_since(Instant::now())))?;
         Self::configure_connection_policies(&db)?;
-        Self::require_complete_schema(&db)?;
+        setup.resolve(&db)?;
         Ok(db)
     }
 
