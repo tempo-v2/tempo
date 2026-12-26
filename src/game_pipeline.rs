@@ -2037,3 +2037,6 @@ pub(crate) fn tactic_scan_status(db: &mut Connection, query: TacticStatusQuery) 
         qualification_pending: capture_publication::simplest::review_pending(&snapshot)?,
     })
 }
+
+#[cfg(test)]
+mod retained_collection_tests;

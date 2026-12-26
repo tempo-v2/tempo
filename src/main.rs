@@ -2847,6 +2847,11 @@ async fn main() -> Result<()> {
         [command, db, backup] if command == "migrate-tactic-storage" => {
             let path = Path::new(db);
             let _lock = lock_database(path)?;
+            let source = Database::read(path)?;
+            if Database::version(&source)? < db::TACTIC_STORAGE_SCHEMA {
+                job_store::check_material_upgrade(&source)?;
+            }
+            drop(source);
             Database::migrate_tactic_storage(path, Path::new(backup))
         }
         [command, db] if command == "migrate-games" => {

@@ -71,6 +71,7 @@ fn retained_collection_batch_distinguishes_compact_reusable_and_new_occurrences(
             [],
         )?;
         let job = db.last_insert_rowid();
+        assert!(job_store::check_material_upgrade(&db).is_err());
         let file = "retained-material";
         game_payload_store::stage_fixture(&mut db, file, Kind::Detector, &bytes)?;
         seal_detector(&mut db, job, &game, file)?;

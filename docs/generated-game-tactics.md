@@ -107,7 +107,9 @@ search counts neither as a completed search nor as a negative result.
 The Runner applies the archived date and the permanent game identity at
 admission, offer and settlement. A chronology change schedules bounded
 disposal of unfinished work, with at most 24 line findings or 24 shared work
-addresses and 24 older generations per repair turn. Tactics checks the same
+addresses per repair turn. Earlier generations keep their cursor boundaries.
+A partially accepted search becomes a retired receipt, replayable only for
+already accepted turns. An unstarted search leaves only the game marker. Tactics checks the same
 scope on delayed deliveries. Completed receipts retain addresses and outcomes
 for replay. The legacy line token includes the exact encoded candidate roots,
 so they remain available alongside the mate flag. Raw line scores expire on
@@ -115,6 +117,11 @@ settlement. Shared searches retain one ordered legal list and one copy of each
 candidate field, releasing search frames once verdict and pending collection
 reuse are settled. A failed optional reuse check conservatively retains the
 frame without changing the accepted result.
+
+A legacy collection batch may reuse a complete score frame or introduce a
+previously unanalyzed position. An already settled compact source starts no
+new search. The upgrade checks the retained v1 collection jobs are finished
+before disposing frames they could still need.
 
 The stopped installer verifies a compressed full predecessor archive before
 compaction. The migration builds a private SQLite image, copies hidden rowids,

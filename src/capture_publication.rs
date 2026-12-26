@@ -28,6 +28,7 @@ mod answer_recheck;
 mod line_qualification;
 pub(crate) mod exchange;
 pub(crate) mod simplest;
+pub(crate) mod retirement;
 pub(crate) use line_qualification::record as record_line;
 
 #[derive(Debug)]
