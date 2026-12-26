@@ -17,10 +17,13 @@ to execute and pass, so an empty run fails verification. It then requires
 each named Rust case to execute and pass:
 
 - Daily preparation reads Queue readiness and priority facts without calling the
-  selector. The day worker expires up to 32 due tactic holds per writer turn,
-  advances the personal tactics revision once per changed batch, and leaves
-  future holds, permanent holds and authoritative hold records alone. An injected
-  revision failure must roll back the entire batch so the next turn can retry.
+  selector. The day worker expires at most 18 due tactic holds per writer turn.
+  Including trigger effects, each turn changes at most 128 rows. The test measures
+  the writer connection’s total changes for retained waiting captures with missing
+  reservations under both trigger registration orders. A changed batch restores
+  reservations and candidates, invalidates the current order and advances the
+  personal tactics revision once. Future, permanent and authoritative holds remain
+  unchanged. An injected revision failure must roll back the entire batch for retry.
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
 - Queue planning and selection cannot read Study state.
 - Answer stays bounded with 10,000 unpublished Queue slots.

@@ -201,13 +201,18 @@ pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bo
 /// The day worker refreshes only the Queue projection, in bounded writes.
 /// Expiry and its trigger effects must roll back if the revision cannot advance.
 pub(crate) fn release_tactic_holds(db: &mut Connection, day: &str) -> Result<()> {
+    // Each release can update the hold, insert pending work, reserve the card,
+    // invalidate order and change the candidate up to three times under either
+    // trigger order. Reserve two more writes for the clock and its order fence.
+    const BATCH_LIMIT: usize = (128 - 2) / 7;
     let tx = db.transaction_with_behavior(Immediate)?;
+    let before = tx.total_changes();
     let released = tx.execute(
         "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
             SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
-            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
+            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT ?2
         )",
-        [day],
+        (day, BATCH_LIMIT),
     )?;
     if released != 0 {
         // daily_clock has a single key constrained to 1 by daily_queue.sql.
@@ -217,6 +222,7 @@ pub(crate) fn release_tactic_holds(db: &mut Connection, day: &str) -> Result<()>
         )?;
         ensure!(revised == 1, "Missing daily Queue revision");
     }
+    ensure!(tx.total_changes() - before <= 128, "Tactic expiry exceeded the writer budget");
     tx.commit()?;
     Ok(())
 }
@@ -3349,24 +3355,56 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn day_worker_expires_only_one_due_tactic_hold_batch() -> Result<()> {
+        for recreate_unhold in [false, true] {
+            exercise_hold_expiry(recreate_unhold).await?;
+        }
+        Ok(())
+    }
+
+    async fn exercise_hold_expiry(recreate_unhold: bool) -> Result<()> {
         let files = tempfile::tempdir()?;
         let path = files.path().join("day-expiry.sqlite3");
         let mut db = Database::init(&path)?;
+        if recreate_unhold {
+            // SQLite does not promise a relative order for two AFTER UPDATE
+            // triggers. Re-register the same trigger after the candidate trigger.
+            let sql: String = db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='capture_recall_unhold'",
+                [], |row| row.get(0))?;
+            db.execute_batch("DROP TRIGGER capture_recall_unhold")?;
+            db.execute_batch(&sql)?;
+        }
         let now = Utc::now().timestamp();
         let today = day_at(now)?;
         for n in 0..35 {
             tactic(&db, &format!("held-{n:02}"), None)?;
         }
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id LIKE 'held-%'", [])?;
         while !queue_store::seed_batch(&mut db)? {}
-        prepare_test_day(&mut db, now)?;
         for n in 0..35 {
             let until = match n {
                 33 => Some("9999-12-31"),
                 34 => None,
                 _ => Some(today.as_str()),
             };
-            queue_store::hold_card(&db, &format!("held-{n:02}"), "tactic", until)?;
+            let card = format!("held-{n:02}");
+            crate::capture_recall::restart(&db, &card, 0)?;
+            queue_store::hold_card(&db, &card, "tactic", until)?;
         }
+        // Retained waiting captures may have lost their reservation before
+        // confirmation-aware cancellation. Expiry must rebuild every projection.
+        db.execute("DELETE FROM queue_pending WHERE card_id LIKE 'held-%'", [])?;
+        prepare_test_day(&mut db, now)?;
+        let current = |db: &Connection| db.query_row(
+            "SELECT basis=revision FROM study_order_state", [], |r| r.get::<_, bool>(0));
+        assert!(current(&db)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_waiting", [], |r| r.get::<_, i64>(0))?, 35);
+        let restored = |db: &Connection| db.query_row(
+            "SELECT count(*) FROM prepared_queue p JOIN queue_pending q USING(card_id)
+             JOIN capture_recall_candidates c USING(card_id)
+             WHERE p.reserved=1 AND p.tactic_hold_until IS NULL AND p.availability_version=q.availability
+               AND c.started_at_completion=0", [], |r| r.get::<_, i64>(0));
+        assert_eq!(restored(&db)?, 0);
         db.execute_batch(
             "CREATE TRIGGER reject_revision BEFORE UPDATE OF personal_tactics ON daily_clock
              BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END;",
@@ -3380,6 +3418,9 @@ mod tests {
             .expect_err("the expiry revision must fail");
         assert!(format!("{failure:#}").contains("injected revision failure"), "{failure:#}");
         assert_eq!(revision()?, initial);
+        assert!(current(&db)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_candidates", [], |r| r.get::<_, i64>(0))?, 0);
         assert_eq!(db.query_row(
             "SELECT count(*) FROM prepared_queue WHERE tactic_hold_until=?1",
             [&today], |r| r.get::<_, i64>(0))?, 33, "expiry must roll back with its revision");
@@ -3387,10 +3428,21 @@ mod tests {
             db.execute_batch("DROP TRIGGER reject_revision")?;
             Ok(())
         })?.wait().await?;
+        async fn changes(writer: &Writer) -> Result<u64> {
+            writer.submit_before(false, Instant::now() + Duration::from_secs(2), None,
+                |db| Ok(db.total_changes()))?.wait().await
+        }
         let guard = WorkerSqlGuard::default();
-        for (worked, released, delta) in [(true, 32, 1), (true, 33, 2), (false, 33, 2)] {
+        for (worked, released, delta) in [(true, 18, 1), (true, 33, 2), (false, 33, 2)] {
+            let before = changes(&writer).await?;
             let changed = guarded_worker_turn(&path, &writer, now, Lane::Day, &mut None, &guard).await?;
+            let affected = changes(&writer).await? - before;
+            eprintln!("Day hold expiry changed {affected} rows including triggers");
+            assert!(affected <= 128, "expiry changed {affected} rows including triggers");
+            assert_eq!(affected != 0, worked);
             assert_eq!(changed, worked);
+            assert!(!current(&db)?);
+            assert_eq!(restored(&db)?, released);
             assert_eq!(revision()?, initial + delta);
             assert_eq!(db.query_row(
                 "SELECT count(*) FROM prepared_queue WHERE card_id LIKE 'held-%' AND tactic_hold_until IS NULL",
