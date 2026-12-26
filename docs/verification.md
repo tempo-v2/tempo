@@ -129,3 +129,15 @@ Admission into that slot is limited to 15 ms and the transaction receives a
 10 ms pre-commit budget. Detector apply takes at most four observations per turn. Comparison
 report apply takes at most four decisions per turn. An expired apply leaves the last committed checkpoint available for
 retry. Existing single-writer commit semantics preserve any accepted effects.
+
+### Optional SQLite reader setup
+
+Physical reader admission covers both connection setup and the query. The
+request deadline and cancellation apply to schema resolution on fresh and
+reused handles. Setup checks cancellation on each SQLite VM step and stops at
+32,768 steps. Query execution receives the smaller of the operation's existing
+allowance and the remainder of the two-million-step total after setup.
+Diagnostics distinguish setup steps and sampled query steps. The opening
+patterns regression keeps its 5,000-step query ceiling. A cold reader with an
+oversized schema must fail before invoking its consumer. Delivery timeout
+retains physical admission until the worker exits.
