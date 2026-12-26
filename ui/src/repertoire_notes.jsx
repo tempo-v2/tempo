@@ -1,0 +1,141 @@
+import React, { useEffect, useRef, useState } from "react";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, readView } from "./api.js";
+import { mistakeKey, readMistakes, repertoirePgn } from "./mistake_pgn.js";
+
+const endpoint = "openings/mistake-notes";
+const live = note => Boolean(note?.text || note?.shapes.length);
+
+export function RepertoireNotes({ dataset, selected }) {
+  if (!dataset || !selected) return null;
+  const scope = { dataset, repertoire: selected.id, color: selected.color };
+  const key = "tempo.mistake-import:" + JSON.stringify(scope);
+  return <Transfer key={key} journal={key} scope={scope} />;
+}
+
+function Transfer({ journal, scope }) {
+  const [pending, setPending] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(journal));
+    } catch {
+      return undefined;
+    }
+  });
+  const [preview, setPreview] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const request = useRef(null);
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function prepare(file) {
+    if (request.current || pending) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setStatus("");
+    setPreview([]);
+    try {
+      if (file?.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
+      const incoming = file && readMistakes(await file.text());
+      if (file && !incoming.length) throw new Error("No mistake notes found.");
+      const snapshot = await readView(endpoint + "?" + new URLSearchParams(scope), controller.signal, AUTHORING_ATTEMPT_MS);
+      if (!file) {
+        const pgn = repertoirePgn(snapshot.lines, snapshot.notes.filter(row => live(row.note)));
+        const url = URL.createObjectURL(new Blob([pgn], { type: "application/x-chess-pgn;charset=utf-8" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "repertoire.pgn";
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        if (snapshot.omitted) setStatus(snapshot.omitted + " notes are outside the current repertoire.");
+        return;
+      }
+      const saved = new Map(snapshot.notes.map(row => [mistakeKey(row), row]));
+      const changes = [];
+      for (const row of incoming) {
+        const prior = saved.get(mistakeKey(row));
+        if (JSON.stringify(prior?.note) === JSON.stringify(row.note)) continue;
+        changes.push({ ...row, expected: prior?.revision ?? 0, previous: prior?.note });
+      }
+      setPreview(changes);
+      if (!changes.length) setStatus("All imported notes already match.");
+    } catch (error) {
+      if (!controller.signal.aborted) setStatus(error.message);
+    } finally {
+      request.current = null;
+      setBusy(false);
+    }
+  }
+
+  async function save() {
+    if (busy) return;
+    const command = pending ?? {
+      ...scope,
+      request: crypto.randomUUID().replaceAll("-", ""),
+      notes: preview.map(({ previous, ...row }) => row),
+    };
+    const payload = JSON.stringify(command);
+    if (new TextEncoder().encode(payload).length > 1024 * 1024) {
+      setStatus("Import exceeds 1 MiB.");
+      return;
+    }
+    try {
+      localStorage.setItem(journal, payload);
+    } catch {
+      setStatus("Could not keep this import for retry.");
+      return;
+    }
+    setPending(command);
+    setBusy(true);
+    try {
+      const receipt = await commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS);
+      if (receipt?.request !== command.request || receipt.saved !== command.notes.length) {
+        throw new Error("Import confirmation missing.");
+      }
+      localStorage.removeItem(journal);
+      setPending(null);
+      setPreview([]);
+      setStatus("Imported " + receipt.saved + " notes.");
+    } catch (error) {
+      if (error.code === "mistake_import_rejected") {
+        localStorage.removeItem(journal);
+        setPending(null);
+        setPreview([]);
+        setStatus(error.serverMessage);
+      } else {
+        setStatus("Import unconfirmed. Retry the same request.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const conflicts = preview.filter(row => live(row.previous));
+  return <details>
+    <summary>Repertoire PGN and mistake notes</summary>
+    <fieldset disabled={busy}>
+      {pending === undefined ? <p>Import recovery is unavailable. Check browser storage.</p> : pending ? <button type="button" onClick={save}>Retry note import</button> : <>
+        <button type="button" onClick={() => prepare()}>Export repertoire PGN</button>
+        <label>Preview notes from PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) prepare(file);
+        }} /></label>
+        {preview.length > 0 && <>
+          <p>{preview.length - conflicts.length} new notes. {conflicts.length} replacements.</p>
+          <ul>{preview.map(row => <li key={mistakeKey(row)}>
+            <strong>{row.movement}</strong> {row.fen}
+            {live(row.previous) && <p>Saved {describe(row.previous)}</p>}
+            <p>Import {describe(row.note)}</p>
+          </li>)}</ul>
+          <button type="button" onClick={save}>{conflicts.length ? "Replace conflicting notes and import" : "Import notes"}</button>
+          <button type="button" onClick={() => setPreview([])}>Cancel</button>
+        </>}
+      </>}
+    </fieldset>
+    {status && <p role="status">{status}</p>}
+  </details>;
+}
+
+function describe(note) {
+  return [note.text, ...note.shapes.map(([from, to]) => to ? from + " → " + to : from)].join(" ");
+}

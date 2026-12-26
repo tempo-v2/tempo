@@ -1,0 +1,152 @@
+import { Chess } from "chess.js";
+
+const bytes = value => new TextEncoder().encode(value).length;
+const invalid = () => { throw new Error("Invalid mistake note or PGN."); };
+
+export function mistakeKey({ fen, movement }) {
+  const position = new Chess(fen).fen().split(" ").slice(0, 4).join(" ");
+  return position + " " + movement;
+}
+
+function validate({ fen, movement, note }) {
+  if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(movement)) invalid();
+  new Chess(fen).move({ from: movement.slice(0, 2), to: movement.slice(2, 4), promotion: movement[4] });
+  if (bytes(note.text) > 4096 || note.shapes.length > 32 || (!note.text && !note.shapes.length)) invalid();
+  for (const [from, to] of note.shapes) {
+    const square = value => /^[a-h][1-8]$/.test(value);
+    if (!square(from) || (to !== null && !square(to))) invalid();
+  }
+}
+
+function encode({ movement, note }) {
+  // Keep prose readable and reserve brackets, braces, newlines and percent escapes.
+  const prose = note.text.replace(/[%[\]{}\x00-\x1f]|^ | $/g, encodeURIComponent) || "%EMPTY";
+  const parts = ["[%tempo_mistake " + movement + "]", prose];
+  let group;
+  for (const [from, to] of note.shapes) {
+    const tag = to ? "cal" : "csl";
+    if (group?.tag !== tag) {
+      group = { tag, values: [] };
+      parts.push(group);
+    }
+    group.values.push("R" + from + (to ?? ""));
+  }
+  return parts.map(part => typeof part === "string" ? part : "[%" + part.tag + " " + part.values.join(",") + "]").join(" ");
+}
+
+function decode(comment, fen) {
+  const match = comment.trim().match(/^\[%tempo_mistake (\S+)\] ([^[]*)((?: \[%(?:cal|csl) [^\]]+\])*)$/);
+  if (!match || !fen || comment.length > 16384) invalid();
+  const shapes = [];
+  for (const [, tag, values] of match[3].matchAll(/\[%(cal|csl) ([^\]]+)\]/g)) {
+    for (const value of values.split(",")) {
+      if (!/^R[a-h][1-8](?:[a-h][1-8])?$/.test(value) || value.length !== (tag === "cal" ? 5 : 3)) invalid();
+      shapes.push([value.slice(1, 3), value.slice(3) || null]);
+    }
+  }
+  const text = match[2] === "%EMPTY" ? "" : decodeURIComponent(match[2]);
+  const row = { fen, movement: match[1], note: { text, shapes } };
+  validate(row);
+  return row;
+}
+
+// Replay the main line and each RAV from the position before its preceding
+// move. Keep byte-for-byte source slices for all unrelated PGN material.
+function visit(pgn, onMove, onNote) {
+  if (bytes(pgn) > 2 * 1024 * 1024) invalid();
+  const tokens = /\s+|;[^\r\n]*|\{[^}]*\}|\[\w+\s+"(?:\\.|[^"\\])*"\s*\]|\d+\.{1,3}|\$\d+|[!?]+|[()]|[^\s{}()[\]$;!?]+/gy;
+  let board = new Chess();
+  let parent;
+  let plies = 0;
+  const stack = [];
+  while (tokens.lastIndex < pgn.length) {
+    const token = tokens.exec(pgn)?.[0];
+    if (!token) invalid();
+    if (token.startsWith("{") || token.startsWith(";")) {
+      const comment = token.slice(1, token.startsWith("{") ? -1 : undefined);
+      if (comment.includes("[%tempo_mistake")) {
+        onNote(decode(comment, parent), tokens.lastIndex - token.length, tokens.lastIndex);
+      }
+    } else if (token.startsWith("[")) {
+      if (stack.length) invalid();
+      if (parent) board = new Chess();
+      parent = undefined;
+      const fen = token.match(/^\[FEN\s+"([^"]+)"/);
+      if (fen) board = new Chess(fen[1]);
+    } else if (token === "(") {
+      if (!parent || stack.length >= 128) invalid();
+      stack.push({ board, parent });
+      board = new Chess(parent);
+      parent = undefined;
+    } else if (token === ")") {
+      if (!stack.length || !parent) invalid();
+      ({ board, parent } = stack.pop());
+    } else if (/^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) {
+      if (stack.length) invalid();
+      board = new Chess();
+      parent = undefined;
+    } else if (!/^(?:\s|\d+\.|\$|[!?])/.test(token)) {
+      if (++plies > 4096) invalid();
+      parent = board.fen();
+      board.move(token, { strict: true });
+      onMove(parent, tokens.lastIndex);
+    }
+  }
+  if (stack.length) invalid();
+}
+
+export function readMistakes(pgn) {
+  const rows = new Map();
+  visit(pgn, () => {}, row => {
+    const key = mistakeKey(row);
+    if (rows.has(key) && JSON.stringify(rows.get(key).note) !== JSON.stringify(row.note)) {
+      throw new Error("Conflicting notes for the same position and mistake.");
+    }
+    rows.set(key, row);
+    if (rows.size > 128) invalid();
+  });
+  return [...rows.values()];
+}
+
+export function annotateMistakes(pgn, notes) {
+  const pending = new Map();
+  for (const row of notes) {
+    validate(row);
+    const key = mistakeKey(row);
+    if (pending.has(key)) invalid();
+    pending.set(key, row);
+  }
+  const edits = [];
+  visit(pgn, (fen, offset) => {
+    const position = mistakeKey({ fen, movement: "" });
+    const comments = [];
+    for (const [key, row] of pending) {
+      if (key.startsWith(position)) {
+        comments.push(" {" + encode(row) + "}");
+        pending.delete(key);
+      }
+    }
+    if (comments.length) edits.push({ start: offset, end: offset, value: comments.join("") });
+  }, (_, start, end) => edits.push({ start, end, value: "" }));
+  if (pending.size) throw new Error("A note has no matching repertoire position.");
+  let output = "";
+  let cursor = 0;
+  for (const { start, end, value } of edits) {
+    output += pgn.slice(cursor, start) + value;
+    cursor = end;
+  }
+  output += pgn.slice(cursor);
+  if (bytes(output) > 2 * 1024 * 1024) invalid();
+  return output;
+}
+
+export function repertoirePgn(lines, notes) {
+  const games = lines.map(({ fen, moves }) => {
+    const board = new Chess(fen || undefined);
+    for (const movement of moves) {
+      board.move({ from: movement.slice(0, 2), to: movement.slice(2, 4), promotion: movement[4] });
+    }
+    return board.pgn();
+  });
+  return annotateMistakes(games.join("\n\n"), notes);
+}

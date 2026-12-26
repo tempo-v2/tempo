@@ -1,0 +1,82 @@
+use super::*;
+use crate::{catalog, db::Database, opening_disclosure_tests::issue_blind_position};
+
+#[test]
+fn transfer_is_atomic_addressed_replayable_and_respects_disclosure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite3");
+    let mut db = Database::init(&path)?;
+    let line = catalog::OpeningInput {
+        name: "Sicilian".into(),
+        color: "white".into(),
+        start_at: 0,
+        route: chess::Route {
+            fen: "".into(),
+            moves: ["e2e4", "c7c5", "g1f3"].map(str::to_owned).to_vec(),
+        },
+    };
+    let repertoire = catalog::save_opening(&db, &line, None)?;
+    let dataset = db::dataset(&db)?;
+    let scope = || Scope {
+        dataset: dataset.clone(),
+        repertoire: repertoire.clone(),
+        color: "white".into(),
+    };
+    let change = |ply, movement: &str, expected| -> Result<Change> {
+        Ok(Change {
+            fen: chess::fen(&chess::board_at(&line.route, ply)?),
+            movement: movement.into(),
+            expected,
+            note: MistakeNote {
+                text: "Watch the fork".into(),
+                shapes: vec![("d4".into(), None)],
+            },
+        })
+    };
+    let command = |id: u8, notes| Import {
+        scope: scope(),
+        request: format!("{id:032x}"),
+        notes,
+    };
+    let first = || -> Result<Import> {
+        Ok(command(
+            1,
+            vec![change(0, "a2a3", 0)?, change(2, "d2d4", 0)?],
+        ))
+    };
+    let result = import(&mut db, first()?)?;
+    assert_eq!(result["saved"], 2);
+    let snapshot = export(&mut db, scope())?;
+    assert_eq!(snapshot["lines"][0]["moves"], json!(line.route.moves));
+    assert_eq!(snapshot["notes"].as_array().unwrap().len(), 2);
+
+    for invalid in [
+        change(2, "g1f3", 0)?,
+        change(2, "d2d4", 0)?,
+        change(0, "b2b3", 0)?,
+        change(1, "e7e5", 0)?,
+    ] {
+        let error = import(&mut db, command(2, vec![change(0, "b2b3", 0)?, invalid])).unwrap_err();
+        assert!(error.is::<Rejected>());
+        assert_eq!(export(&mut db, scope())?, snapshot);
+    }
+    let mut replacement = change(0, "a2a3", 1)?;
+    replacement.note.text = "Newer text".into();
+    import(&mut db, command(2, vec![replacement]))?;
+    issue_blind_position(&mut db, &["e2e4", "c7c5"], "g1f3")?;
+    assert!(
+        export(&mut db, scope())
+            .unwrap_err()
+            .is::<study_disclosure::OpeningAnswerWithheld>()
+    );
+    assert!(import(&mut db, command(3, vec![change(2, "d2d4", 1)?])).is_err());
+    assert_eq!(import(&mut db, first()?)?, result);
+    assert!(import(&mut db, command(1, vec![change(0, "a2a3", 2)?])).is_err());
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM mistake_notes WHERE movement='a2a3'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(revision, 2);
+    Ok(())
+}
