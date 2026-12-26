@@ -11,6 +11,25 @@ import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn
 const start = new Chess().fen();
 const row = (fen, movement, text = "Watch the fork", shapes = []) => ({ fen, movement, note: { text, shapes } });
 
+test("moving or combining compact note comments keeps adjacent moves separate", () => {
+  const marker = "{[%tempo_mistake d2d4] why [%tempo_end]}";
+  const note = row(start, "d2d4", "why");
+  for (const source of [
+    "1.e4 e5 *\n\n1.e4" + marker + "e5 *",
+    "1.e4 e5 *\n\n1.e4" + marker + marker + "e5 *",
+    "1.e4 e5 *\n\n1.e4" + marker + "1...e5 *",
+    "1.e4 (1.c4" + marker + "e5) e5 *",
+    "1.e4 {ordinary}" + marker + "e5 *",
+    "1.e4" + marker + "e5 *\r\n\r\n1.e4" + marker + "e5 *",
+  ]) {
+    const output = annotateMistakes(source, readMistakes(source));
+    assert.deepEqual(readMistakes(output), [note]);
+    assert.deepEqual(pgnPositions(output), pgnPositions(source));
+    assert.equal(annotateMistakes(output, [note]), output);
+  }
+  assert.equal(annotateMistakes("1.e4" + marker + "e5 *", []), "1.e4 e5 *");
+});
+
 test("column-one escape lines survive annotation and never supply moves or notes", () => {
   const note = row(start, "d2d4", "New");
   for (const newline of ["\n", "\r\n", "\r"]) {

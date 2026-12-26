@@ -217,6 +217,9 @@ export function annotateMistakes(pgn, notes) {
   let cursor = 0;
   for (const { start, end, value } of edits) {
     output += pgn.slice(cursor, start) + value;
+    // A standalone comment can be the only separator between two SAN tokens.
+    if (!value && pgn[start] === "{" && /[a-zA-Z0-9+#-]/.test(output.at(-1) ?? "") &&
+        /[a-zA-Z0-9]/.test(pgn[end] ?? "")) output += " ";
     cursor = end;
   }
   output += pgn.slice(cursor);
