@@ -659,7 +659,7 @@ pub(crate) fn visit_book_routes(
             Err(error) => return Err(error),
         };
         let mut rejoins = BTreeMap::<String, Vec<chess::Route>>::new();
-        let mut replacements = BTreeMap::<String, BTreeSet<Vec<String>>>::new();
+        let mut replacements = BTreeMap::<String, BTreeMap<Vec<String>, Option<String>>>::new();
         for mut line in local {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             budget.plies(line.start_at + 2 * line.route.moves.len())?;
@@ -671,16 +671,17 @@ pub(crate) fn visit_book_routes(
                 continue;
             }
             line.route.moves.truncate(end);
-            match book.scope(&line.route, color) {
+            let endpoint = match book.scope(&line.route, color) {
                 Ok(Scope::Shared(_)) => {
                     budget.plies(end)?;
                     let key = chess::position_id(&chess::board_at(&line.route, end)?);
-                    if book.shared.contains_key(&key) {
-                        rejoins.entry(key).or_default().push(line.route.clone());
-                    }
+                    book.shared.contains_key(&key).then_some(key)
                 }
-                Ok(Scope::Variant(_)) => {}
+                Ok(Scope::Variant(_)) => None,
                 _ => continue,
+            };
+            if let Some(key) = &endpoint {
+                rejoins.entry(key.clone()).or_default().push(line.route.clone());
             }
             // Index the verified local segment following its actual anchor.
             // Separate continuation saves may extend the same replacement.
@@ -697,60 +698,95 @@ pub(crate) fn visit_book_routes(
                 Ok(true)
             })?;
             if let Some((key, ply)) = anchor {
-                replacements.entry(key).or_default().insert(line.route.moves[ply..].to_vec());
+                replacements.entry(key).or_default().insert(line.route.moves[ply..].to_vec(), endpoint);
             }
             visit(id, color, line.route, None)?;
         }
         if rejoins.is_empty() {
             continue;
         }
-        // Only a witnessed local endpoint can enter a published base route.
-        // Follow retained suffixes to the next replacement. Emit that exact
-        // variant's local continuations once, without recursively expanding paths.
-        let mut extended = BTreeSet::new();
+        // Index only witnessed entrances into retained shared play. Keep
+        // each named route once even when it contains several entrances.
+        struct Suffix {
+            line: String,
+            route: chess::Route,
+            start_at: usize,
+            end: usize,
+            replacement: Option<String>,
+        }
+        let mut suffixes = BTreeMap::<String, Vec<(usize, std::sync::Arc<Suffix>)>>::new();
         let complete = catalog::visit_named_authored_routes(db, base, color, stopped, |line, route, start_at| {
             budget.plies(route.moves.len())?;
             let mut joins = Vec::new();
-            let mut next = None;
+            let mut replacement = None;
             let mut end = route.moves.len();
             walk(&route, |board, movement, ply| {
                 ensure!(!stopped(), crate::optional_read::Unavailable);
                 let key = chess::position_id(board);
                 if anchors.contains_key(&key) || book.quarantined.contains(&key) {
-                    next = replacements.get(&key);
+                    replacement = replacements.contains_key(&key).then_some(key);
                     end = ply;
                     return Ok(false);
                 }
-                if !movement.is_empty() && let Some(prefixes) = rejoins.get(&key) {
-                    joins.push((ply, prefixes));
+                if !movement.is_empty() && rejoins.contains_key(&key) {
+                    joins.push((key, ply));
                 }
                 Ok(true)
             })?;
-            for (base_ply, prefixes) in joins {
-                for prefix in prefixes {
-                    let game_ply = prefix.moves.len();
-                    budget.plies(game_ply + end - base_ply)?;
-                    let mut path = prefix.clone();
-                    path.moves.extend_from_slice(&route.moves[base_ply..end]);
-                    if let Some(tails) = next
-                        && extended.insert((path.fen.clone(), path.moves.clone()))
-                    {
-                        for tail in tails {
-                            ensure!(!stopped(), crate::optional_read::Unavailable);
-                            budget.plies(path.moves.len() + tail.len())?;
-                            let mut local = path.clone();
-                            local.moves.extend_from_slice(tail);
-                            visit(id, color, local, None)?;
-                        }
-                    }
-                    visit(base, color, path, Some(Inherited {
-                        line, route: &route, base_ply, game_ply, start_at,
-                    }))?;
-                }
+            let suffix = std::sync::Arc::new(Suffix {
+                line: line.to_owned(), route, start_at, end, replacement,
+            });
+            for (key, ply) in joins {
+                suffixes.entry(key).or_default().push((ply, suffix.clone()));
             }
             Ok(())
         })?;
         ensure!(complete, crate::optional_read::Unavailable);
+
+        // Each transition consumes at least one actual move. Charge generated
+        // paths before allocation and never expand beyond a legal game length.
+        let mut pending: Vec<_> = rejoins.into_iter().flat_map(|(key, prefixes)| {
+            prefixes.into_iter().map(move |path| (key.clone(), path))
+        }).collect();
+        let mut seen = BTreeSet::new();
+        let mut extended = BTreeSet::new();
+        while let Some((key, prefix)) = pending.pop() {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            let game_ply = prefix.moves.len();
+            if game_ply >= chess::MAX_PLIES
+                || !seen.insert((key.clone(), prefix.fen.clone(), prefix.moves.clone()))
+            {
+                continue;
+            }
+            let Some(entries) = suffixes.get(&key) else { continue };
+            for (base_ply, source) in entries {
+                ensure!(!stopped(), crate::optional_read::Unavailable);
+                let end = source.end.min(*base_ply + chess::MAX_PLIES - game_ply);
+                budget.plies(game_ply + end - *base_ply)?;
+                let mut path = prefix.clone();
+                path.moves.extend_from_slice(&source.route.moves[*base_ply..end]);
+                if path.moves.len() < chess::MAX_PLIES
+                    && let Some(anchor) = &source.replacement
+                    && extended.insert((path.fen.clone(), path.moves.clone()))
+                {
+                    for (tail, endpoint) in &replacements[anchor] {
+                        ensure!(!stopped(), crate::optional_read::Unavailable);
+                        let count = tail.len().min(chess::MAX_PLIES - path.moves.len());
+                        budget.plies(path.moves.len() + count)?;
+                        let mut local = path.clone();
+                        local.moves.extend_from_slice(&tail[..count]);
+                        if local.moves.len() < chess::MAX_PLIES && let Some(endpoint) = endpoint {
+                            pending.push((endpoint.clone(), local.clone()));
+                        }
+                        visit(id, color, local, None)?;
+                    }
+                }
+                visit(base, color, path, Some(Inherited {
+                    line: &source.line, route: &source.route, base_ply: *base_ply,
+                    game_ply, start_at: source.start_at,
+                }))?;
+            }
+        }
     }
     Ok(())
 }

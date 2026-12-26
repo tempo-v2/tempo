@@ -1390,6 +1390,34 @@ mod tests {
             assert_eq!(gap.weighted, 1.);
             assert_eq!(gap.route.as_ref().unwrap().moves, route.moves);
         }
+        // After the second override the game rejoins yet another retained
+        // path. The correction must use that path, even on the first move order.
+        let second_base = "1. Nf3 Nf6 2. d4 d5 3. g3 c5 4. Bh3 e6 5. O-O Nc6 6. c3";
+        save(&db, "Second reentry", second_base, "white", 0, Some(&white))?;
+        opening_variants::insert_line(
+            &db,
+            "rejoin",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bh3 c5")?.main,
+                start_at: 6,
+                replaces: true,
+            },
+        )?;
+        let game = crate::game_ir::Mainline::validate(
+            &chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3 c5 5. O-O Nc6 6. c4")?.main,
+        )?;
+        let verifier = daily.current(&db, crate::opening_book::game_revision(&db)?, &|| false)?;
+        let crate::opening_book::Decision::Miss { route, ply: 10, .. } =
+            verifier.evaluate(&game, Color::White, &|| false)?
+        else {
+            anyhow::bail!("expected inherited correction after two linked reentries");
+        };
+        assert_eq!(route.moves, chess::parse_gap_pgn(second_base)?.main.moves);
+        let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        assert!(matches!(
+            book.coverage_departure(&Chess::default(), Color::White, game.moves().take(20)),
+            Some(crate::opening_book::CoverageDeparture::LearnerMiss)
+        ));
         Ok(())
     }
 
