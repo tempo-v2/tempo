@@ -82,16 +82,15 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   const root = createRoot(document.querySelector("main"));
   t.after(() => act(() => root.unmount()));
   const posts = [];
-  const snapshot = {
-    lines: [{ fen: "", moves: ["e2e4"] }],
-    notes: [{ ...row(start, "a2a3", "Old"), revision: 3 }],
-  };
+  const snapshot = { notes: [{ ...row(start, "a2a3", "Old"), revision: 3 }] };
+  const previews = [];
   t.mock.method(globalThis, "fetch", async (path, init) => {
-    if (!init.body) {
-      assert.equal(path, "/api/openings/mistake-notes?dataset=test&repertoire=book&color=white");
+    const command = JSON.parse(init.body);
+    if (path === "/api/openings/mistake-notes/preview") {
+      previews.push(command);
       return Response.json(snapshot);
     }
-    const command = JSON.parse(init.body);
+    assert.equal(path, "/api/openings/mistake-notes");
     posts.push(command);
     if (posts.length === 1) throw new Error("Lost response");
     return Response.json({ request: command.request, saved: 1 });
@@ -99,10 +98,26 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   const render = visible => act(() => root.render(visible
     ? createElement(RepertoireNotes, { dataset: "test", selected: { id: "book", color: "white" } }) : null));
   await render(true);
-  const input = document.querySelector("input");
+  const [annotate, input] = document.querySelectorAll("input");
+  const original = "1.e4 {main} (1.d4 d5 {other}) 1...c5 *";
+  Object.defineProperty(annotate, "files", { value: [new Blob([original])] });
+  let downloaded;
+  t.mock.method(URL, "createObjectURL", blob => {
+    downloaded = blob;
+    return "blob:preview";
+  });
+  await act(async () => annotate.dispatchEvent(new window.Event("change", { bubbles: true })));
+  const annotated = await downloaded.text();
+  assert.equal(annotated.replace(/ \{\[%tempo_mistake [^}]*\}/g, ""), original);
+  assert.deepEqual(readMistakes(annotated), [row(start, "a2a3", "Old")]);
+  assert.equal(previews[0].notes.length, 3);
+  assert.ok(previews[0].notes.every(address => Object.keys(address).join() === "fen"));
+  assert.equal(storage.size, 0);
   Object.defineProperty(input, "files", { value: [new Blob(["1.e4 {[%tempo_mistake a2a3] New} *"])] });
   await act(async () => input.dispatchEvent(new window.Event("change", { bubbles: true })));
   assert.match(document.body.textContent, /Saved OldImport New/);
+  assert.deepEqual(previews[1], { dataset: "test", repertoire: "book", color: "white",
+    notes: [{ fen: start, movement: "a2a3" }] });
   assert.equal(posts.length, 0);
   const click = label => act(async () => {
     const button = [...document.querySelectorAll("button")].find(item => item.textContent === label);

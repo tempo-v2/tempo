@@ -71,6 +71,140 @@ impl Scope {
     }
 }
 
+#[derive(Deserialize)]
+pub struct Preview {
+    #[serde(flatten)]
+    scope: Scope,
+    notes: Vec<Address>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Address {
+    fen: String,
+    movement: Option<String>,
+}
+
+impl Scope {
+    fn key(
+        &self,
+        db: &Connection,
+        withheld: &[String],
+        fen: &str,
+        movement: &str,
+    ) -> Result<[String; 4]> {
+        ensure!(
+            (1..=128).contains(&fen.len()) && movement.len() <= 5,
+            Rejected("Invalid mistake address")
+        );
+        let board = chess::position(fen).map_err(|_| Rejected("Invalid position"))?;
+        let position = chess::position_id(&board);
+        let legal = chess::parse_move(&board, movement).map_err(|_| Rejected("Invalid move"))?;
+        ensure!(chess::uci(legal) == movement, Rejected("Invalid move"));
+        study_disclosure::check_opening_positions(std::slice::from_ref(&position), withheld)
+            .map_err(|_| {
+                Rejected("Finish the active Study exercise before viewing these notes.")
+            })?;
+        ensure!(
+            self.eligible(db, &position, movement)?,
+            Rejected("Mistake does not match this repertoire")
+        );
+        Ok([
+            self.repertoire.clone(),
+            self.color.clone(),
+            position,
+            movement.into(),
+        ])
+    }
+}
+
+/// Import previews read exactly the requested notes. A separate, explicit
+/// annotation request reads only notes at the uploaded PGN's parent positions.
+pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let scope = input.scope;
+    scope.validate(&tx)?;
+    let withheld = study_disclosure::withheld_opening_positions(&tx)?;
+    let mut notes = Vec::new();
+    let mut seen = HashSet::new();
+    let annotate = input
+        .notes
+        .first()
+        .is_some_and(|address| address.movement.is_none());
+    let limit = if annotate { MAX_PLIES } else { MAX_NOTES };
+    ensure!(
+        (1..=limit).contains(&input.notes.len()),
+        Rejected("Invalid note preview size")
+    );
+    let mut examined = 0;
+    for address in input.notes {
+        let fen = address.fen;
+        if let Some(movement) = address.movement {
+            ensure!(!annotate, Rejected("Mixed preview requests"));
+            let key = scope.key(&tx, &withheld, &fen, &movement)?;
+            ensure!(
+                seen.insert((key[2].clone(), movement.clone())),
+                Rejected("Duplicate mistake")
+            );
+            let (revision, note) = saved_mistake(&tx, &key)?;
+            notes.push(json!({"fen":fen,"movement":movement,"revision":revision,"note":note}));
+            continue;
+        }
+        ensure!(
+            annotate && (1..=128).contains(&fen.len()),
+            Rejected("Invalid position")
+        );
+        let board = chess::position(&fen).map_err(|_| Rejected("Invalid position"))?;
+        let position = chess::position_id(&board);
+        if !seen.insert((position.clone(), String::new())) {
+            continue;
+        }
+        study_disclosure::check_opening_positions(std::slice::from_ref(&position), &withheld)?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT movement FROM mistake_notes WHERE (repertoire,color,position)=(?1,?2,?3)
+             ORDER BY movement LIMIT ?4",
+        )?;
+        let mut rows = stmt.query((
+            &scope.repertoire,
+            &scope.color,
+            &position,
+            MAX_LINES + 1 - examined,
+        ))?;
+        while let Some(row) = rows.next()? {
+            examined += 1;
+            ensure!(
+                examined <= MAX_LINES,
+                Rejected("Too many saved note revisions")
+            );
+            let movement: String = row.get(0)?;
+            if !scope.eligible(&tx, &position, &movement)? {
+                continue;
+            }
+            let key = [
+                scope.repertoire.clone(),
+                scope.color.clone(),
+                position.clone(),
+                movement.clone(),
+            ];
+            let (revision, note) = saved_mistake(&tx, &key)?;
+            if note.text.is_empty() && note.shapes.is_empty() {
+                continue;
+            }
+            ensure!(
+                notes.len() < MAX_NOTES,
+                Rejected("Too many notes to annotate")
+            );
+            notes.push(json!({"fen":fen,"movement":movement,"revision":revision,"note":note}));
+        }
+    }
+    let result = json!({"notes":notes});
+    ensure!(
+        serde_json::to_vec(&result)?.len() <= MAX_BYTES,
+        Rejected("Preview too large")
+    );
+    Ok(result)
+}
+
 pub fn export(db: &mut Connection, scope: Scope) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     scope.validate(&tx)?;
@@ -196,37 +330,14 @@ pub fn import(db: &mut Connection, input: Import) -> Result<Value> {
             .validate()
             .map_err(|_| Rejected("Invalid mistake note"))?;
         ensure!(
-            (1..=128).contains(&change.fen.len())
-                && change.movement.len() <= 5
-                && (0..i64::MAX).contains(&change.expected)
+            (0..i64::MAX).contains(&change.expected)
                 && (!change.note.text.is_empty() || !change.note.shapes.is_empty()),
             Rejected("Invalid mistake note")
         );
-        let board = chess::position(&change.fen).map_err(|_| Rejected("Invalid position"))?;
-        let position = chess::position_id(&board);
-        ensure!(
-            chess::uci(
-                chess::parse_move(&board, &change.movement)
-                    .map_err(|_| Rejected("Invalid move"))?
-            ) == change.movement
-                && seen.insert((position.clone(), &change.movement)),
-            Rejected("Duplicate or invalid mistake")
-        );
-        study_disclosure::check_opening_positions(std::slice::from_ref(&position), &withheld)
-            .map_err(|_| {
-                Rejected("Finish the active Study exercise before importing these notes.")
-            })?;
-        ensure!(
-            input.scope.eligible(&tx, &position, &change.movement)?,
-            Rejected("Mistake does not match this repertoire")
-        );
-        let key = [
-            input.scope.repertoire.clone(),
-            input.scope.color.clone(),
-            position,
-            change.movement.clone(),
-        ];
-
+        let key = input
+            .scope
+            .key(&tx, &withheld, &change.fen, &change.movement)?;
+        ensure!(seen.insert(key.clone()), Rejected("Duplicate mistake"));
         ensure!(
             saved_mistake(&tx, &key)?.0 == change.expected,
             Rejected("Note changed. Preview the import again.")

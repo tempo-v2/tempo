@@ -95,6 +95,12 @@ function visit(pgn, onMove, onNote) {
   if (stack.length) invalid();
 }
 
+export function pgnPositions(pgn) {
+  const positions = new Map();
+  visit(pgn, fen => positions.set(mistakeKey({ fen, movement: "" }), { fen }), () => {});
+  return [...positions.values()];
+}
+
 export function readMistakes(pgn) {
   const rows = new Map();
   visit(pgn, () => {}, row => {

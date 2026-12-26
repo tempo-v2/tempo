@@ -69,6 +69,25 @@ fn transfer_is_atomic_addressed_replayable_and_respects_disclosure() -> Result<(
             .unwrap_err()
             .is::<study_disclosure::OpeningAnswerWithheld>()
     );
+    let preview_at = |ply, movement: Option<&str>| -> Result<Preview> {
+        Ok(Preview {
+            scope: scope(),
+            notes: vec![Address {
+                fen: chess::fen(&chess::board_at(&line.route, ply)?),
+                movement: movement.map(str::to_owned),
+            }],
+        })
+    };
+    let expected = preview(&mut db, preview_at(0, Some("a2a3"))?)?;
+    assert_eq!(expected["notes"][0]["note"]["text"], "Newer text");
+    assert_eq!(expected["notes"][0]["revision"], 2);
+    assert_eq!(preview(&mut db, preview_at(0, None)?)?, expected);
+    assert!(preview(&mut db, preview_at(2, Some("d2d4"))?).is_err());
+    assert!(preview(&mut db, preview_at(0, Some("e2e4"))?).is_err());
+    assert_eq!(
+        preview(&mut db, preview_at(0, Some("b2b3"))?)?["notes"][0]["revision"],
+        0
+    );
     assert!(import(&mut db, command(3, vec![change(2, "d2d4", 1)?])).is_err());
     assert_eq!(import(&mut db, first()?)?, result);
     assert!(import(&mut db, command(1, vec![change(0, "a2a3", 2)?])).is_err());
@@ -78,5 +97,22 @@ fn transfer_is_atomic_addressed_replayable_and_respects_disclosure() -> Result<(
         |r| r.get(0),
     )?;
     assert_eq!(revision, 2);
+
+    // The real preview must neither load the route nor decode an unrelated note.
+    db.execute(
+        "UPDATE mistake_notes SET note='broken' WHERE movement='d2d4'",
+        [],
+    )?;
+    db.flush_prepared_statement_cache();
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "openings" | "active_opening_routes",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert_eq!(preview(&mut db, preview_at(0, Some("a2a3"))?)?, expected);
+    assert_eq!(preview(&mut db, preview_at(0, None)?)?, expected);
     Ok(())
 }

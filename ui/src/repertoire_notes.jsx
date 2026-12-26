@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, readView } from "./api.js";
-import { mistakeKey, readMistakes, repertoirePgn } from "./mistake_pgn.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView } from "./api.js";
+import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn } from "./mistake_pgn.js";
 
 const endpoint = "openings/mistake-notes";
 const live = note => Boolean(note?.text || note?.shapes.length);
@@ -26,7 +26,7 @@ function Transfer({ journal, scope }) {
   const request = useRef(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  async function prepare(file) {
+  async function prepare(file, annotate = false) {
     if (request.current || pending) return;
     const controller = new AbortController();
     request.current = controller;
@@ -35,18 +35,23 @@ function Transfer({ journal, scope }) {
     setPreview([]);
     try {
       if (file?.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
-      const incoming = file && readMistakes(await file.text());
-      if (file && !incoming.length) throw new Error("No mistake notes found.");
-      const snapshot = await readView(endpoint + "?" + new URLSearchParams(scope), controller.signal, AUTHORING_ATTEMPT_MS);
       if (!file) {
-        const pgn = repertoirePgn(snapshot.lines, snapshot.notes.filter(row => live(row.note)));
-        const url = URL.createObjectURL(new Blob([pgn], { type: "application/x-chess-pgn;charset=utf-8" }));
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = "repertoire.pgn";
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        const snapshot = await readView(endpoint + "?" + new URLSearchParams(scope), controller.signal, AUTHORING_ATTEMPT_MS);
+        download(repertoirePgn(snapshot.lines, snapshot.notes.filter(row => live(row.note))), "repertoire.pgn");
         if (snapshot.omitted) setStatus(snapshot.omitted + " notes are outside the current repertoire.");
+        return;
+      }
+      const source = await file.text();
+      controller.signal.throwIfAborted();
+      const incoming = readMistakes(source);
+      if (!annotate && !incoming.length) throw new Error("No mistake notes found.");
+      const notes = annotate ? pgnPositions(source) : incoming.map(({ fen, movement }) => ({ fen, movement }));
+      if (!notes.length) throw new Error("No moves found.");
+      const snapshot = await disposableAttempt(endpoint + "/preview", { ...scope, notes }, controller.signal, AUTHORING_ATTEMPT_MS);
+      if (annotate) {
+        const merged = new Map([...incoming, ...snapshot.notes].map(row => [mistakeKey(row), row]));
+        download(annotateMistakes(source, [...merged.values()]), "annotated.pgn");
+        setStatus("Added saved notes for " + snapshot.notes.length + " mistakes.");
         return;
       }
       const saved = new Map(snapshot.notes.map(row => [mistakeKey(row), row]));
@@ -115,6 +120,11 @@ function Transfer({ journal, scope }) {
     <fieldset disabled={busy}>
       {pending === undefined ? <p>Import recovery is unavailable. Check browser storage.</p> : pending ? <button type="button" onClick={save}>Retry note import</button> : <>
         <button type="button" onClick={() => prepare()}>Export repertoire PGN</button>
+        <label>Download annotated PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) prepare(file, true);
+        }} /></label>
         <label>Preview notes from PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
           const file = event.target.files?.[0];
           event.target.value = "";
@@ -134,6 +144,15 @@ function Transfer({ journal, scope }) {
     </fieldset>
     {status && <p role="status">{status}</p>}
   </details>;
+}
+
+function download(pgn, name) {
+  const url = URL.createObjectURL(new Blob([pgn], { type: "application/x-chess-pgn;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function describe(note) {
