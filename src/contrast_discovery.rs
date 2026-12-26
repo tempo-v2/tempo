@@ -65,7 +65,7 @@ fn repertoires(db: &Connection, color: &str) -> Result<Vec<String>> {
 #[derive(Default)]
 struct Choice {
     answers: BTreeSet<String>,
-    introduced: Option<Board>,
+    introduced: BTreeMap<String, Board>,
 }
 
 impl Choice {
@@ -79,28 +79,54 @@ impl Choice {
         version: String,
     ) -> Result<()> {
         self.answers.insert(answer.clone());
-        if self.introduced.is_some() || self.answers.len() != 1 {
+        if self.answers.len() != 1 {
             return Ok(());
         }
         let card = catalog::opening_card_id(rep, position, &version);
         if opening_learning_store::basis(db, &card)?.0 && catalog::study_available(db, &card)? {
             if let Some(epoch) = opening_catalog::reply_epoch(db, &card)? {
-                self.introduced = Some(Board {
-                    position: position.into(),
-                    fen,
-                    answer,
-                    version,
-                    repertoire: rep.into(),
-                    confused: false,
-                    epoch,
-                    reset: opening_learning_store::reset_revision(db, rep)?,
-                });
+                self.introduced.insert(
+                    rep.to_owned(),
+                    Board {
+                        position: position.into(),
+                        fen,
+                        answer,
+                        version,
+                        repertoire: rep.into(),
+                        confused: false,
+                        epoch,
+                        reset: opening_learning_store::reset_revision(db, rep)?,
+                    },
+                );
             }
         }
         Ok(())
     }
-    fn finish(self) -> Option<Board> {
-        self.introduced.filter(|_| self.answers.len() == 1)
+    fn finish(mut self, db: &Connection, position: &str) -> Result<Option<Candidate>> {
+        if self.answers.len() != 1 || self.introduced.is_empty() {
+            return Ok(None);
+        }
+        let members = self.introduced.keys().cloned().collect();
+        // One representative per position across the published generation.
+        // Preserve its binding when a second book introduces the same move.
+        let previous: Option<String> = if self.introduced.len() > 1 {
+            db.prepare_cached(
+                "SELECT coalesce(
+                   (SELECT json_extract(content,'$.boards[0].repertoire') FROM contrast_pair
+                    WHERE generation=h.generation AND a=?1 LIMIT 1),
+                   (SELECT json_extract(content,'$.boards[1].repertoire') FROM contrast_pair
+                    WHERE generation=h.generation AND b=?1 LIMIT 1))
+                 FROM contrast_head h WHERE singleton=1",
+            )?
+            .query_row([position], |row| row.get(0))?
+        } else {
+            None
+        };
+        let board = previous
+            .and_then(|rep| self.introduced.remove(&rep))
+            .or_else(|| self.introduced.into_values().next())
+            .expect("introduced board");
+        Ok(Some(Candidate::new(board, members)?))
     }
 }
 
@@ -145,6 +171,30 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
         }
     }
     Ok(Some(pair))
+}
+
+/// Only a book covering exactly one introduced board is a cross-book
+/// selection. The caller has validated the pair against the current head.
+pub(crate) fn cross_available(
+    db: &Connection,
+    pair: &Pair,
+    selected: &str,
+    other: &str,
+) -> Result<bool> {
+    let mut membership = [false; 2];
+    for (i, board) in pair.boards.iter().enumerate() {
+        if let Some(target) =
+            catalog::opening_comparison_target(db, (selected, &pair.color), &board.position, None)?
+        {
+            membership[i] = catalog::study_available(db, &target.card)?
+                && opening_learning_store::basis(db, &target.card)?.0;
+        }
+    }
+    Ok(match membership {
+        [true, false] => other == pair.boards[1].repertoire,
+        [false, true] => other == pair.boards[0].repertoire,
+        _ => false,
+    })
 }
 
 #[derive(Clone)]
@@ -204,6 +254,7 @@ impl Stats {
 }
 
 struct Candidate {
+    members: BTreeSet<String>,
     board: Board,
     chess: Chess,
     features: Fingerprint,
@@ -211,13 +262,14 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn new(board: Board) -> Result<Self> {
+    fn new(board: Board, members: BTreeSet<String>) -> Result<Self> {
         let chess = chess::strict_position(&board.fen)?;
         ensure!(
             chess::position_id(&chess) == board.position
                 && chess::uci(chess::parse_move(&chess, &board.answer)?) == board.answer
         );
         Ok(Self {
+            members,
             features: Fingerprint::of(&chess),
             board,
             chess,
@@ -482,8 +534,8 @@ fn capture(
     }
     let mut positions = BTreeMap::new();
     for (key, choice) in choices {
-        if let Some(board) = choice.finish() {
-            positions.insert(key, Candidate::new(board)?);
+        if let Some(candidate) = choice.finish(db, &key)? {
+            positions.insert(key, candidate);
         }
     }
     for g in &history.study {
@@ -574,6 +626,30 @@ fn turn(
     drop(tx);
     let pairs = rank(&positions, &stop)?;
     let expected = pairs.len();
+    let members: BTreeMap<_, _> = positions
+        .iter()
+        .map(|p| (&p.board.position, &p.members))
+        .collect();
+    let mut counts = BTreeMap::<&str, usize>::new();
+    let mut cross = Vec::new();
+    for (index, row) in pairs.iter().enumerate() {
+        ensure!(!stop(), crate::optional_read::Unavailable);
+        let [a, b] = &row.pair.boards;
+        for (from, to) in [(a, b), (b, a)] {
+            for rep in members[&from.position].difference(members[&to.position]) {
+                let count = counts.entry(rep).or_default();
+                if *count < 24 {
+                    *count += 1;
+                    cross.push((
+                        rep.clone(),
+                        index + 1,
+                        row.pair.id.clone(),
+                        to.repertoire.clone(),
+                    ));
+                }
+            }
+        }
+    }
     let generation = current + 1;
     let mut ordinal = 0i64;
     let mut pairs = pairs.into_iter().peekable();
@@ -615,6 +691,20 @@ fn turn(
             Ok(())
         })?;
     }
+    for page in cross.chunks(32) {
+        ensure!(!stop(), crate::optional_read::Unavailable);
+        let rows = page.to_vec();
+        write(writer, deadline, move |db| {
+            let mut insert = db.prepare_cached(
+                "INSERT INTO contrast_cross(generation,repertoire,rank,id,other)
+                VALUES(?1,?2,?3,?4,?5)",
+            )?;
+            for (rep, rank, id, other) in rows {
+                insert.execute((generation, rep, rank, id, other))?;
+            }
+            Ok(())
+        })?;
+    }
     write(writer, deadline, move |db| {
         ensure!(basis(db)? == input, "Comparison basis changed");
         ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5,introduced=?6 WHERE singleton=1 AND generation=?3
@@ -631,6 +721,20 @@ fn reclaim(
     deadline: Instant,
 ) -> Result<()> {
     for op in ["<", ">"] {
+        // Reclaim the fan-out first to keep cascades bounded.
+        let cross = format!(
+            "SELECT generation,repertoire,rank FROM contrast_cross WHERE generation {op}
+             (SELECT generation FROM contrast_head WHERE singleton=1) LIMIT 32"
+        );
+        while db.query_row(&format!("SELECT EXISTS({cross})"), [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            ensure!(!*shutdown.borrow(), crate::optional_read::Unavailable);
+            let delete = format!(
+                "DELETE FROM contrast_cross WHERE (generation,repertoire,rank) IN ({cross})"
+            );
+            write(writer, deadline, move |tx| Ok(tx.execute(&delete, [])?))?;
+        }
         let sql = format!(
             "SELECT generation,id FROM contrast_pair WHERE generation {op}
                     (SELECT generation FROM contrast_head WHERE singleton=1) LIMIT 32"
@@ -723,6 +827,11 @@ pub(crate) fn start(
 }
 
 #[cfg(test)]
+pub(crate) async fn publish_without_labels(path: &std::path::Path) -> Result<()> {
+    tests::publish_without_labels(path, History::default()).await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -807,6 +916,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redundant_membership_preserves_graduated_comparison() -> Result<()> {
+        use crate::contrast_learning as learning;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("members.sqlite");
+        let db = db::Database::init(&path)?;
+        let duplicate = |name: &str| {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+                },
+                None,
+            )
+        };
+        let mut books = [duplicate("First")?, duplicate("Duplicate")?];
+        books.sort();
+        let [earlier, original] = books;
+        assert_ne!(earlier, original);
+        save(&db, "e7e6", "b1c3")?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening' AND repertoire_id<>?1",[&earlier])?;
+        super::publish_without_labels(&path).await?;
+        let current = || {
+            db.query_row(
+                "SELECT id FROM contrast_pair JOIN contrast_head USING(generation) WHERE tier=2",
+                [], |r| r.get::<_, String>(0),
+            )
+        };
+        let id = current()?;
+        let pair = load(&db, &id)?.unwrap();
+        for clock in 0..5 {
+            learning::assess(&db, &id, &pair.evidence, true, &basis(&db)?.day, clock)?;
+        }
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE repertoire_id=?1",
+            [&earlier],
+        )?;
+        super::publish_without_labels(&path).await?;
+        assert_eq!(current()?, id);
+        let counts = || {
+            db.query_row(
+                "SELECT count(*),count(DISTINCT id) FROM contrast_cross JOIN contrast_head USING(generation)",
+                [], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
+            )
+        };
+        assert_eq!(counts()?, (3, 1));
+        assert_eq!(
+            db.query_row(
+                "SELECT kind FROM contrast_slot JOIN contrast_head USING(generation) WHERE id=?1",
+                [&id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            3
+        );
+        db.execute(
+            "DELETE FROM learning WHERE card_id IN (SELECT id FROM cards WHERE repertoire_id=?1)",
+            [&earlier],
+        )?;
+        super::publish_without_labels(&path).await?;
+        assert_eq!(current()?, id);
+        assert_eq!(counts()?, (2, 1));
+        assert!(
+            learning::active(&db, &id, &pair.evidence)?
+                .unwrap()
+                .graduated()
+        );
+        db.execute(
+            "DELETE FROM learning WHERE card_id IN (SELECT id FROM cards WHERE repertoire_id=?1)",
+            [&original],
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE repertoire_id=?1",
+            [&earlier],
+        )?;
+        super::publish_without_labels(&path).await?;
+        assert_ne!(current()?, id);
+        assert!(load(&db, &id)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn same_day_membership_rebuilds_without_new_plays() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("membership.sqlite");
@@ -867,7 +1060,10 @@ mod tests {
         .await?
     }
 
-    async fn publish_without_labels(path: &std::path::Path, mut history: History) -> Result<()> {
+    pub(super) async fn publish_without_labels(
+        path: &std::path::Path,
+        mut history: History,
+    ) -> Result<()> {
         // The read snapshot and publication transaction must independently
         // succeed without permission to inspect repertoire presentation.
         let publication = db::Database::open(path)?;

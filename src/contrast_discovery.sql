@@ -21,7 +21,15 @@ CREATE TABLE contrast_pair (
 ) WITHOUT ROWID, STRICT;
 CREATE INDEX contrast_order ON contrast_pair(generation,rank,id);
 CREATE UNIQUE INDEX contrast_positions ON contrast_pair(generation,a,b);
-CREATE INDEX contrast_left ON contrast_pair(generation,json_extract(content,'$.boards[0].repertoire'),rank)
- WHERE json_extract(content,'$.boards[0].repertoire') <> json_extract(content,'$.boards[1].repertoire');
-CREATE INDEX contrast_right ON contrast_pair(generation,json_extract(content,'$.boards[1].repertoire'),rank)
- WHERE json_extract(content,'$.boards[0].repertoire') <> json_extract(content,'$.boards[1].repertoire');
+CREATE INDEX contrast_second_position ON contrast_pair(generation,b);
+CREATE TABLE contrast_cross (
+  generation INTEGER NOT NULL,
+  repertoire TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  id TEXT NOT NULL,
+  other TEXT NOT NULL,
+  PRIMARY KEY(generation,repertoire,rank),
+  UNIQUE(generation,repertoire,id),
+  FOREIGN KEY(generation,id) REFERENCES contrast_pair(generation,id) ON DELETE CASCADE
+) WITHOUT ROWID, STRICT;
+CREATE INDEX contrast_cross_pair ON contrast_cross(generation,id);

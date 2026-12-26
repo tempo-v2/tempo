@@ -6,7 +6,14 @@ Openings publishes pairs of introduced positions of the same learner colour,
 across repertoires. All current replies at each position must agree. Distinct
 positions and replies, and the existing similarity distance at most eight,
 are required. A canonical move includes origin, destination and promotion.
-Pair identity includes both reply versions, epochs and reset revisions.
+Daily Study has one representative per distinct position. The first
+publication takes the first eligible repertoire in Catalog ID order. Later
+generations retain the previous representative while eligible, including
+when another repertoire introduces an identical reply. Pair identity
+includes both representatives, positions, moves, versions, epochs and reset
+revisions. Replacing or resetting a representative changes that binding.
+Resetting another book removes its practice membership and preserves the
+daily pair's schedule. Issued attempts retain their original versions.
 
 Opening Study supplies the first accepted blind Play per decision, including
 the guess preceding an ungraded retry. The cursor pages immutable receipts,
@@ -87,7 +94,11 @@ No comparison attempt or assessment is synthesized by migration.
 
 Review similar positions displays the authored scan first. An independent,
 optional POST `/api/openings/consistency/offers` then retrieves practice
-eligibility for that page and up to 24 cross-repertoire offers from two
-ranked indexes. Practice stays disabled while offers are unavailable.
+eligibility for that page and up to 24 cross-repertoire offers. Every
+repertoire with an introduced, available reply on exactly one board gets its
+first 24 pairs in rank order. The opposite board's representative supplies
+the partner. The worker stages and reclaims this index in batches of 32,
+with at most 2,400 rows per generation. The previous representatives come
+from at most two indexed position lookups per duplicated position. Practice stays disabled while offers are unavailable.
 The authored report remains usable if this read fails. Starting practice
 rechecks the published pair, scope and withheld positions.
