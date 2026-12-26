@@ -29,6 +29,21 @@ test("ordinary annotations and nested alternatives survive conditional note tran
   assert.deepEqual(readMistakes(pgn), []);
 });
 
+test("PGN preserves all note text including Unicode boundary whitespace", () => {
+  for (const text of [
+    "\u00a0", "last\u2028", "last\u00a0", "\u2003\u00a0text\u2029\ufeff",
+    "\u0085", "a\u2028b\u2029c", "\r\n\t", "%EMPTY", "literal [%tempo_mistake] {x}",
+    "♞🙂e\u0301", "\u2028".repeat(1365), "\0".repeat(4096),
+  ]) {
+    const note = row(start, "a2a3", text);
+    const output = annotateMistakes("1.e4 *", [note]);
+    assert.deepEqual(readMistakes(output), [note]);
+    const reader = new Chess();
+    reader.loadPgn(output);
+    assert.deepEqual(readMistakes(reader.pgn()), [note]);
+  }
+});
+
 test("replace comments after variations without disturbing the intervening source", () => {
   const note = row(start, "d2d4", "new");
   const simple = "1. e4 (1. c4) {[%tempo_mistake d2d4] old} e5 *";

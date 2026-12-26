@@ -20,7 +20,7 @@ function validate({ fen, movement, note }) {
 
 function encode({ movement, note }) {
   // Keep prose readable and reserve brackets, braces, newlines and percent escapes.
-  const prose = note.text.replace(/[%[\]{}\x00-\x1f]|^ | $/g, encodeURIComponent) || "%EMPTY";
+  const prose = note.text.replace(/[%[\]{}\x00-\x1f\u0085\u2028\u2029]|^\s+|\s+$/g, encodeURIComponent) || "%EMPTY";
   const parts = ["[%tempo_mistake " + movement + "]", prose];
   let group;
   for (const [from, to] of note.shapes) {
