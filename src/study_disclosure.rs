@@ -7,11 +7,13 @@ pub(crate) fn blind_positions(
     db: &Connection,
     now: i64,
 ) -> Result<Option<(ActivityAddress, Vec<String>)>> {
-    if let Some((id, positions)) = crate::contrast::blind_positions(db)? {
-        return Ok(Some((ActivityAddress::Contrast { id }, positions)));
-    }
+    // Next resumes an existing opening before it can issue another activity.
+    // Even an opening with no hidden replies owns this disclosure decision.
     if opening_line::has_current(db)? {
         return opening_line::blind_positions(db, now);
+    }
+    if let Some((id, positions)) = crate::contrast::blind_positions(db)? {
+        return Ok(Some((ActivityAddress::Contrast { id }, positions)));
     }
     Ok(study_store::blind_position(db)?.map(|(activity, position)| (activity, vec![position])))
 }

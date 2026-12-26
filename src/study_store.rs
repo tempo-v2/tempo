@@ -153,6 +153,16 @@ pub(crate) fn test_attempt_card(db: &Connection, attempt: i64) -> Result<String>
     )?)
 }
 
+/// Only a Daily successor occupies the singleton. Independent practice
+/// requests never acknowledge a pending opening handoff.
+pub(crate) fn has_successor(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT active IS NOT NULL OR comparison IS NOT NULL FROM study WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn state(db: &Connection) -> Result<Option<i64>> {
     Ok(db.query_row("SELECT active FROM study", [], |r| r.get(0))?)
 }

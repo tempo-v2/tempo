@@ -2178,7 +2178,54 @@ mod tests {
         assert!(status.execute(step(revision + 1)).await.is_err());
         assert_eq!(status.execute(step(revision)).await?, b"false");
         daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
-        assert!(next(&mut db, next_command())?.is_some());
+        let successor = serde_json::to_value(next(&mut db, next_command())?.unwrap())?;
+        assert_eq!(status.execute(step(revision)).await?, b"true");
+        opening_command(
+            &mut db,
+            opening_line::Command {
+                dataset: dataset.clone(),
+                run: successor["opening"]["run"].as_i64().unwrap(),
+                revision: successor["opening"]["revision"].as_i64().unwrap(),
+                action: json!({"kind":"leave"}),
+            },
+        )?;
+
+        // An independent practice request cannot settle a Daily handoff.
+        use crate::contrast_content::{Board, Pair};
+        let board = |fen: &str, answer: &str| Board {
+            position: crate::chess::position_id(&crate::chess::position(fen).unwrap()),
+            fen: fen.into(),
+            answer: answer.into(),
+            version: "v1".into(),
+            repertoire: "book".into(),
+            confused: false,
+            epoch: 1,
+            reset: 1,
+        };
+        let pair = Pair {
+            id: "pair".into(),
+            evidence: String::new(),
+            color: "white".into(),
+            boards: [
+                board(
+                    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                    "g1f3",
+                ),
+                board(
+                    "rnbqkb1r/pppppppp/5n2/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 2",
+                    "b1c3",
+                ),
+            ],
+        };
+        let request = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
+        let crate::contrast::Practice::Start(start) =
+            crate::contrast::practice(&db, request, Ok(vec![]))?
+        else {
+            unreachable!()
+        };
+        crate::contrast::start(&db, start, &pair)?;
+        assert_eq!(status.execute(step(revision)).await?, b"false");
+        crate::contrast::issue(&db, &pair)?;
         assert_eq!(status.execute(step(revision)).await?, b"true");
         Ok(())
     }

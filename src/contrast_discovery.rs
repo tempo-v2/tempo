@@ -1566,6 +1566,17 @@ mod tests {
         };
         let first = serde_json::to_value(review::next_at(&mut db, next(), now)?)?;
         assert_eq!(first["activity_mode"], "contrast", "{first}");
+        let protected = |db: &Connection| -> Result<()> {
+            let positions = crate::study_disclosure::withheld_opening_positions(db)?;
+            assert_eq!(positions.len(), 2);
+            assert!(
+                pair.boards
+                    .iter()
+                    .all(|board| positions.contains(&board.position))
+            );
+            Ok(())
+        };
+        protected(&db)?;
         let command = |side: usize| {
             let board = &first["contrast"]["boards"][side];
             assert!(board.get("answer").is_none());
@@ -1582,6 +1593,7 @@ mod tests {
         assert!(crate::contrast_learning::read(&db, &pair.id)?.is_none());
         let resumed = serde_json::to_value(review::next_at(&mut db, next(), now)?)?;
         assert_eq!(resumed["contrast"], locked["contrast"]);
+        protected(&db)?;
         // An accepted first guess survives loss of every disposable Queue row.
         db.execute_batch("DELETE FROM contrast_slot; DELETE FROM contrast_pace;")?;
         db.execute_batch(
@@ -1594,6 +1606,7 @@ mod tests {
         assert!(crate::contrast_learning::read(&db, &pair.id)?.is_none());
         db.execute_batch("DROP TRIGGER require_old_lease;")?;
         let grade = review::contrast_command(&mut db, (command(1), false))?;
+        assert!(crate::study_disclosure::withheld_opening_positions(&db)?.is_empty());
         assert_eq!(
             db.query_row(
                 "SELECT evidence FROM contrast_learning WHERE id=?1",

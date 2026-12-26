@@ -186,7 +186,7 @@ pub(crate) fn opening_handoff(database: PathBuf) -> Query<opening_line::StepQuer
         read: |db, step| {
             let tx = db.transaction()?;
             opening_line::require_accepted_leave(&tx, step)?;
-            Ok(opening_line::has_current(&tx)? || study_store::state(&tx)?.is_some())
+            Ok(opening_line::has_current(&tx)? || study_store::has_successor(&tx)?)
         },
     }
 }
