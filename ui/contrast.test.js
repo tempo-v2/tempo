@@ -18,6 +18,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   window.matchMedia = () => ({ matches: true });
   const saved = new Map();
   const globals = {
@@ -48,15 +50,78 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   }
 
   const answers = ["c2c3", "d2d4"];
+  const newBoards = () => ["Bc5", "Nf6"].map(reply => {
+    const game = new Chess();
+    for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", reply]) game.move(move);
+    return { fen: game.fen(), legal: game.moves({ verbose: true }).map(m => m.lan) };
+  });
+
+  // A completed tactic can share either position, even with different clocks.
+  for (const match of [0, 1, null]) {
+    const boards = newBoards();
+    const pair = { id: 8, practice: false, revision: 0, boards, phase: "prompt", color: "white" };
+    const view = { dataset, activity_mode: "contrast", contrast: pair };
+    const fen = match === null ? new Chess().fen() : boards[match].fen.replace(/\d+ \d+$/, "9 22");
+    const answer = answers[match ?? 0];
+    const tactic = { dataset, attempt: 19, kind: "tactic", activity_mode: "single_answer", color: "white", fen,
+      legal: [answer], result: { rating: "Again", display_move: answer, answers: [answer] } };
+    const button = label => [...document.querySelectorAll("button")].find(b => b.textContent === label);
+    const note = () => document.querySelector('dialog[aria-label="Position note"]');
+    const next = Promise.withResolvers();
+    let reads = 0;
+    const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+      switch (new URL(path, "http://tempo.test").pathname) {
+        case "/api/context": return Response.json({ dataset });
+        case "/api/study": return Response.json(tactic);
+        case "/api/study/notes/19/address": return Response.json({ game: "g", ply: 6 });
+        case "/api/study/notes/19":
+          reads++;
+          return Response.json({ game: "g", ply: 6, revision: 0, text: answer });
+        case "/api/study/next": return next.promise;
+        case "/api/study/contrast": {
+          const { side, movement } = JSON.parse(options.body);
+          boards[side].played = movement;
+          boards[side].legal = [];
+          if (++pair.revision === 2) {
+            pair.phase = "correction";
+            pair.passed = false;
+            boards.forEach((b, i) => Object.assign(b, { answer: answers[i], correct: false, corrected: false }));
+          }
+          return Response.json(view);
+        }
+        default: return Response.json(null);
+      }
+    });
+    await act(async () => root.render(createElement(Notifications, null, createElement(Study,
+      { key: "note-" + match, sounds: { play() {}, cancel() {} }, playbackDelayMs: 0 }))));
+    await until(() => button("Add note"), "confirmed tactic note");
+    await act(async () => {
+      button("Next card").click();
+      if (match === 1) button("Add note").click();
+    });
+    if (match === 1) assert.ok(note(), "note opened before Next returned");
+    await act(async () => next.resolve(Response.json(view)));
+    await until(() => board(1), "comparison issued");
+    const checkBlind = () => {
+      assert.equal(Boolean(button("Last tactic note")), match === null);
+      assert.ok(!note(), "matching note editor closed");
+      assert.equal(reads, Number(match === 1));
+    };
+    checkBlind();
+    await move(0, answers[1]);
+    await until(() => document.body.textContent.includes("Locked"), "locked first guess");
+    checkBlind();
+    await move(1, answers[0]);
+    await until(() => button("Last tactic note"), "available again after joint grading");
+    assert.ok(!note(), "matching note editor closed");
+    http.mock.restore();
+  }
+
   for (const mask of [0, 1, 2, 3, 5]) {
     const cross = mask === 5;
     const manual = mask === 2 || cross;
     const id = 42; // Scope can vary independently of the numeric address.
-    const boards = ["Bc5", "Nf6"].map(reply => {
-      const game = new Chess();
-      for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", reply]) game.move(move);
-      return { fen: game.fen(), legal: game.moves({ verbose: true }).map(m => m.lan) };
-    });
+    const boards = newBoards();
     const pair = { id, practice: manual, revision: 0, boards, phase: "prompt", color: "white" };
     const repertoire = { id: "italian", color: "white", example_line: "Italian" };
     const address = { basis: { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, replies: 1, lines: 1 },

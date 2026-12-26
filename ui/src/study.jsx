@@ -47,6 +47,15 @@ function positionIdentity(fen) {
   return fen?.split(" ", 4).join(" ");
 }
 
+function hidesTacticNote(card, note) {
+  if (!card || !note) return false;
+  if (card.contrast) {
+    return card.contrast.phase === "prompt" &&
+      card.contrast.boards.some(board => positionIdentity(board.fen) === note.position);
+  }
+  return !card.result && !card.puzzle?.result && positionIdentity(card.fen) === note.position;
+}
+
 function studyDecision(card) {
   if (!card) return null;
   if (card.contrast) return [card.dataset, "contrast", card.contrast.id, card.contrast.revision].join("/");
@@ -380,7 +389,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [lastTactic, setLastTactic] = useState(null);
   const [lastTacticNote, setLastTacticNote] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
-  const studyCovered = overlayOpen || Boolean(noteAddress);
+  const hideOpenNote = card?.contrast && hidesTacticNote(card, noteAddress);
+  useLayoutEffect(() => {
+    if (hideOpenNote) setNoteAddress(null);
+  }, [hideOpenNote]);
+  const studyCovered = overlayOpen || Boolean(noteAddress && !hideOpenNote);
   const pendingEditNotice = useRef(openingEdited);
   const noticeId = useRef(null);
   useLayoutEffect(() => () => {
@@ -1406,7 +1419,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }, [lastTactic]);
 
   const atResult = Boolean(card?.result || card?.puzzle?.result);
-  const hidesPreviousNote = card && !atResult && lastTacticNote?.position === positionIdentity(card.fen);
+  const hidesPreviousNote = hidesTacticNote(card, lastTacticNote);
   const activeNote = lastTacticNote?.dataset === recoveryDataset && !staleDataset && !hidesPreviousNote && lastTacticNote;
   const showingTacticResult = atResult && activeNote && card.attempt === activeNote.attempt;
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
@@ -1424,7 +1437,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}
     side={opening && desktop ? "right" : undefined}>
     {exercise}
-  </FloatingActionMenu>{noteAddress &&
+  </FloatingActionMenu>{noteAddress && !hideOpenNote &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}
   </MistakeSaveJournal>;

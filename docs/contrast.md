@@ -96,6 +96,11 @@ similar positions address. Request limits are 1 KiB and 8 KiB respectively.
 The Study writer transaction records issued content, progress and command
 receipts. Daily attempts use the Study singleton. Manual attempts use a
 separate request identity and cannot reveal an overlapping blind daily move.
+Until both guesses are graded, Daily Study hides Last tactic note and closes
+an open note if its position matches either issued board, ignoring move clocks.
+Unrelated notes remain available. Grading restores access without reopening
+the editor.
+
 Study returns a positive opaque attempt id and a boolean practice flag
 from the retained request association. The browser checks this flag against
 the caller and journals commands separately per dataset and mode. Commands
