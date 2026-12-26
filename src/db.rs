@@ -66,6 +66,7 @@ fn install_contrast(db: &Connection) -> Result<()> {
 // rebuilt by the comparison preparer, never by startup or a Study read.
 fn check_contrast_layout(db: &Connection) -> Result<()> {
     db.prepare("SELECT singleton,generation,authored,introduced,basis,day FROM main.contrast_head")?;
+    db.prepare("SELECT position,answer,repertoire FROM main.contrast_binding")?;
     db.prepare("SELECT comparison FROM main.study")?;
     db.prepare("SELECT generation,id,is_new,day FROM main.contrast_offer")?;
     db.prepare(
