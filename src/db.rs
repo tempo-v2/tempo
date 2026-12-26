@@ -167,6 +167,8 @@ impl Database {
     pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Self::open_for_migration(path, busy_timeout)?;
         Self::require_complete_schema(&db)?;
+        // Resolve the writable schema before the first bounded transaction.
+        db.prepare(DATASET_SQL)?;
         Ok(db)
     }
 
@@ -1827,8 +1829,10 @@ fn upgrade_daily_queue(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+const DATASET_SQL: &str = "SELECT dataset FROM metadata";
+
 pub fn dataset(db: &Connection) -> Result<String> {
-    Ok(db.query_row("SELECT dataset FROM metadata", [], |r| r.get(0))?)
+    Ok(db.query_row(DATASET_SQL, [], |r| r.get(0))?)
 }
 
 pub(crate) fn opened_file_is_current(db: &Connection) -> Result<bool> {
