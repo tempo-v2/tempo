@@ -52,7 +52,14 @@ before switching generations. Both capture and publication read only
 repertoire IDs for each colour, with a 50-address limit and one lookahead.
 An excess count or address longer than 256 bytes rejects the snapshot.
 Neither step reads repertoire labels or name revisions. Interrupted staging is reclaimed before reuse.
-Existing published work survives unavailable inputs. Fresh issuance checks
+The head records the publication's local Study day. Queue prepares and issues
+a new pair only from a publication for today. If discovery fails after
+midnight, the previous publication still supports due reviews, retries,
+practice, and dirty slot repair. An active attempt resumes from its issued
+content. A missing head is rebuilt in the background. An empty generation
+hides old offers while bounded reclamation removes orphan generations and
+their offers before reuse. This recovery does not write Learning.
+Fresh issuance checks
 authored revision, both memberships, Learning and reset versions.
 
 ## Scheduling and commands

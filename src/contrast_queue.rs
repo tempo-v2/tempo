@@ -68,6 +68,7 @@ pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
         "SELECT s.id FROM contrast_head h
         CROSS JOIN contrast_slot s INDEXED BY contrast_ready
         WHERE h.singleton=1 AND s.generation=h.generation AND s.kind=?1 AND s.due<=?2
+          AND (?1<>2 OR h.day=?2)
         ORDER BY s.due,s.rank LIMIT 8",
     )?;
     for kind in 0..=2 {
@@ -83,7 +84,8 @@ pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
             db.execute("INSERT INTO contrast_offer SELECT 1,generation,?1,?2,?3 FROM contrast_head WHERE singleton=1
                 ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation,id=excluded.id,day=excluded.day,
                     is_new=excluded.is_new
-                WHERE generation!=excluded.generation OR id!=excluded.id OR day!=excluded.day",
+                WHERE generation!=excluded.generation OR id!=excluded.id OR day!=excluded.day
+                   OR is_new!=excluded.is_new",
                 (&id,&today,kind==2))?;
             return Ok(());
         }
@@ -97,7 +99,8 @@ pub(crate) fn prepared(db: &Connection, now: i64) -> Result<Option<Offer>> {
         .query_row(
             "SELECT o.id,o.is_new,o.day FROM contrast_offer o
         JOIN contrast_head h ON h.singleton=o.singleton AND h.generation=o.generation
-        WHERE o.singleton=1 AND o.day=?1 AND NOT EXISTS(SELECT 1 FROM contrast_dirty)",
+        WHERE o.singleton=1 AND o.day=?1 AND (o.is_new=0 OR h.day=?1)
+          AND NOT EXISTS(SELECT 1 FROM contrast_dirty)",
             [&today],
             |r| {
                 Ok(Offer {

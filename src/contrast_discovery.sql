@@ -3,6 +3,7 @@ CREATE TABLE contrast_head (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   generation INTEGER NOT NULL,
   introduced INTEGER NOT NULL DEFAULT 0,
+  day TEXT NOT NULL DEFAULT '',
   authored INTEGER NOT NULL DEFAULT 0,
   basis TEXT NOT NULL DEFAULT ''
 ) STRICT;

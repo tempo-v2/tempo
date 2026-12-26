@@ -718,9 +718,9 @@ fn turn(
     }
     write(writer, deadline, move |db| {
         ensure!(basis(db)? == input, "Comparison basis changed");
-        ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5,introduced=?6 WHERE singleton=1 AND generation=?3
+        ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5,introduced=?6,day=?7 WHERE singleton=1 AND generation=?3
             AND (SELECT coalesce(max(rank),0) FROM contrast_pair WHERE generation=?1)=?4",
-            params![generation,key,current,expected,input.authored,input.introduced])?==1);
+            params![generation,key,current,expected,input.authored,input.introduced,input.day])?==1);
         Ok(())
     })
 }
@@ -761,6 +761,25 @@ fn reclaim(
     Ok(())
 }
 
+fn recover_missing_head(db: &Connection, writer: &writer::Writer, deadline: Instant) -> Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contrast_head WHERE singleton=1)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        // Published generations start at one. Generation zero fences all
+        // old offers until bounded reclamation has cascaded to their rows.
+        write(writer, deadline, |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO contrast_head(singleton,generation) VALUES(1,0)",
+                [],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn worker_turn(
     path: &std::path::Path,
     writer: &writer::Writer,
@@ -776,7 +795,8 @@ fn worker_turn(
             1000,
             Some(move || *cancelled.borrow() || Instant::now() >= deadline),
         );
-        let work = reclaim(&db, writer, shutdown, deadline)
+        let work = recover_missing_head(&db, writer, deadline)
+            .and_then(|_| reclaim(&db, writer, shutdown, deadline))
             .and_then(|_| turn(REPLY_LIMIT, &db, writer, history, stage, shutdown, deadline))
             .and_then(|_| reclaim(&db, writer, shutdown, deadline));
         db.progress_handler(0, None::<fn() -> bool>);
@@ -865,7 +885,11 @@ mod tests {
     }
 
     fn game(db: &Connection, moves: &str) -> Result<()> {
-        let day = Local::now().format("%Y.%m.%d");
+        game_on(db, moves, Local::now().date_naive())
+    }
+
+    fn game_on(db: &Connection, moves: &str, date: chrono::NaiveDate) -> Result<()> {
+        let day = date.format("%Y.%m.%d");
         let text = format!(
             "[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"{day}\"]\n[Result \"1-0\"]\n\n{moves} 1-0"
         );
@@ -955,7 +979,8 @@ mod tests {
         let current = || {
             db.query_row(
                 "SELECT id FROM contrast_pair JOIN contrast_head USING(generation) WHERE tier=2",
-                [], |r| r.get::<_, String>(0),
+                [],
+                |r| r.get::<_, String>(0),
             )
         };
         let id = current()?;
@@ -1120,12 +1145,16 @@ mod tests {
             ("Tested", "1. e4 e5 2. Nf3 Nc6 3. Bc4"),
             ("Other", "1. e4 e5 2. Nf3 Nf6 3. d4"),
         ] {
-            catalog::save_opening(&db, &catalog::OpeningInput {
-                name: name.into(),
-                color: "white".into(),
-                route: chess::parse_gap_pgn(pgn)?.main,
-                start_at: 0,
-            }, None)?;
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                    start_at: 0,
+                },
+                None,
+            )?;
         }
         let now = chrono::Utc::now().timestamp();
         db.execute(
@@ -1136,7 +1165,10 @@ mod tests {
         )?;
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
-        let next = Next { after: None, dataset: None };
+        let next = Next {
+            after: None,
+            dataset: None,
+        };
         let mut view = serde_json::to_value(review::next_at(&mut db, next, now)?.unwrap())?;
         let run = view["opening"]["run"].as_i64().unwrap();
         for action in [
@@ -1162,22 +1194,31 @@ mod tests {
         assert_eq!(read(0)?, ["e2e4", "g1f3", "d2d4"]);
         // The invalid Advance is both a page member and a prior receipt of
         // the middle decision. Reading after it still needs the prior check.
-        db.execute("UPDATE opening_session_receipt SET reply='{' WHERE run=?1 AND revision=1", [run])?;
+        db.execute(
+            "UPDATE opening_session_receipt SET reply='{' WHERE run=?1 AND revision=1",
+            [run],
+        )?;
         assert_eq!(read(0)?, ["e2e4", "d2d4"]);
         assert_eq!(read(through - 3)?, ["d2d4"]);
-        db.execute("UPDATE opening_session_receipt SET reply=json_set(reply,'$.view.opening.index',-1)
-                    WHERE run=?1 AND revision=2", [run])?;
+        db.execute(
+            "UPDATE opening_session_receipt SET reply=json_set(reply,'$.view.opening.index',-1)
+                    WHERE run=?1 AND revision=2",
+            [run],
+        )?;
         assert_eq!(read(0)?, ["e2e4", "d2d4"]);
         // The persisted exercise column enforces json_valid. Model an
         // unreadable source without weakening its constraint.
-        db.execute_batch("CREATE TEMP VIEW opening_session_run AS
-            SELECT id,day,'{' AS exercise FROM main.opening_session_run")?;
+        db.execute_batch(
+            "CREATE TEMP VIEW opening_session_run AS
+            SELECT id,day,'{' AS exercise FROM main.opening_session_run",
+        )?;
         assert!(read(0)?.is_empty());
         db.execute_batch("DROP VIEW temp.opening_session_run")?;
         publish_without_labels(&path, History::default()).await?;
-        let (id,tier) = db.query_row(
+        let (id, tier) = db.query_row(
             "SELECT id,tier FROM contrast_pair ORDER BY rank LIMIT 1",
-            [], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?)),
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?;
         assert_eq!(tier, 2);
         let pair = load(&db, &id)?.unwrap();
@@ -1395,6 +1436,153 @@ mod tests {
         review::contrast_command(&mut db, (finish, false))?;
         assert!(crate::contrast::current(&db)?.is_none());
         assert_eq!(opening_retry::completion_basis(&db)?, 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_recovers_missing_head_without_learning_changes() -> Result<()> {
+        use crate::{contrast_learning, contrast_queue};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recover.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        super::publish_without_labels(&path).await?;
+        let id: String = db.query_row("SELECT id FROM contrast_pair WHERE tier=2", [], |r| {
+            r.get(0)
+        })?;
+        let now = chrono::Utc::now().timestamp();
+        for i in 0..10 {
+            crate::opening_retry::completed(&db, &format!("other-{i}"))?;
+        }
+        contrast_queue::prepare(&db, now)?;
+        let offers = || {
+            db.query_row("SELECT count(*) FROM contrast_offer", [], |r| {
+                r.get::<_, usize>(0)
+            })
+        };
+        assert_eq!(offers()?, 1);
+        let pair = load(&db, &id)?.unwrap();
+        contrast_learning::assess(
+            &db,
+            &id,
+            &pair.evidence,
+            true,
+            &crate::learning::day_at(now)?,
+            10,
+        )?;
+        let due = contrast_learning::read(&db, &id)?.unwrap().due;
+        let writer_db = db::Database::open(&path)?;
+        writer_db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Update {
+                table_name: "learning" | "contrast_learning",
+                ..
+            }
+            | AuthAction::Insert {
+                table_name: "learning" | "contrast_learning",
+            }
+            | AuthAction::Delete {
+                table_name: "learning" | "contrast_learning",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let writer = writer::Writer::start(writer_db, None)?;
+        db.execute("DELETE FROM contrast_head", [])?;
+        assert!(load(&db, &id)?.is_none());
+        tokio::task::spawn_blocking(move || {
+            let result = worker_turn(
+                &path,
+                &writer,
+                &mut History::default(),
+                contrast_queue::stage,
+                contrast_queue::prepare,
+                &writer.stopping(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            writer.close();
+            result
+        })
+        .await??;
+        assert!(load(&db, &id)?.is_some());
+        assert_eq!(offers()?, 0);
+        assert_eq!(contrast_learning::read(&db, &id)?.unwrap().due, due);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_substitution_blocks_only_new_comparisons() -> Result<()> {
+        use crate::{contrast_learning, contrast_queue, learning};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("expired.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        let today = learning::day_at(now)?;
+        let (tomorrow, day) = learning::next_study_day(now)?;
+        game_on(
+            &db,
+            "1. e4 e5 2. Nc3",
+            today.parse::<chrono::NaiveDate>()? - Days::new(89),
+        )?;
+        super::publish_without_labels(&path).await?;
+        let id: String = db.query_row("SELECT id FROM contrast_pair WHERE tier=2", [], |r| {
+            r.get(0)
+        })?;
+        let pair = load(&db, &id)?.unwrap();
+        for i in 0..10 {
+            crate::opening_retry::completed(&db, &format!("other-{i}"))?;
+        }
+        contrast_queue::prepare(&db, now)?;
+        let offer = || {
+            db.query_row(
+                "SELECT day,is_new FROM contrast_offer WHERE id=?1",
+                [&id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()
+        };
+        assert_eq!(offer()?, Some((today.clone(), true)));
+        // The substitution drops outside the 90-day window at midnight.
+        // A timed-out refresh must not roll yesterday's new offer forward.
+        game(&db, "1. e4 e5 2. d4")?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let result = worker_turn(
+                &path,
+                &writer,
+                &mut History::default(),
+                contrast_queue::stage,
+                |db, now| contrast_queue::prepare(db, learning::next_study_day(now)?.0),
+                &writer.stopping(),
+                Instant::now(),
+            );
+            writer.close();
+            assert!(result.is_err());
+            Ok(())
+        })
+        .await??;
+        assert_ne!(offer()?, Some((day.clone(), true)));
+        assert!(contrast_queue::prepared(&db, tomorrow)?.is_none());
+        assert!(load(&db, &id)?.is_some());
+        contrast_learning::assess(&db, &id, &pair.evidence, true, &today, 10)?;
+        contrast_queue::invalidate(&db, &id)?;
+        contrast_queue::prepare(&db, tomorrow)?;
+        assert_eq!(offer()?, Some((day, false)));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM contrast_dirty", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
         Ok(())
     }
 
