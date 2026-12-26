@@ -17,8 +17,12 @@ Only the latest 90 local days contribute. Comparisons never feed discovery.
 
 Preparation ranks reciprocal substitutions first, then one-way substitutions,
 then positions with at least two misses and mutually legal replies. Ties use
-substitution count, recency, pooled miss rate, structural distance and pair
-identity. A move matching another answer is evidence of a possible mix-up.
+substitution count, recency, Study miss rate, structural distance and pair
+identity. Both sources contribute verified misses, substitutions and recency.
+Games supplies only misses, so the rate divides wrong Study first guesses
+across both positions by all Study first guesses across those positions.
+It is zero without Study exposure and rounded down to parts per million.
+A move matching another answer is evidence of a possible mix-up.
 Feedback describes the move and avoids attributing motive. Remaining eligible
 pairs support practice and retained schedules.
 
@@ -72,7 +76,9 @@ Schema 115 adds comparison storage and a nullable Study cursor during stopped
 migration from 114. The existing receipt history supplies the backfill.
 No comparison attempt or assessment is synthesized by migration.
 
-Review similar positions shows eligible same-repertoire pairs and up to 24
-cross-repertoire offers from two ranked indexes. An explicit practice request
-rechecks the published pair, scope and withheld positions. The ordinary
-authoring report can still display without a comparison publication.
+Review similar positions displays the authored scan first. An independent,
+optional POST `/api/openings/consistency/offers` then retrieves practice
+eligibility for that page and up to 24 cross-repertoire offers from two
+ranked indexes. Practice stays disabled while offers are unavailable.
+The authored report remains usable if this read fails. Starting practice
+rechecks the published pair, scope and withheld positions.

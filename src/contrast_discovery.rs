@@ -169,7 +169,8 @@ struct Substitutions {
 
 #[derive(Default)]
 struct Stats {
-    total: u32,
+    study_guesses: u32,
+    study_misses: u32,
     misses: u32,
     last: String,
     wrong: BTreeMap<String, Substitutions>,
@@ -177,7 +178,12 @@ struct Stats {
 
 impl Stats {
     fn observe(&mut self, expected: &str, played: &str, event: Event) {
-        self.total += 1;
+        // Games contributes verified departures only. Only Study observes
+        // both hits and misses, so both parts of the rate use Study.
+        if matches!(event.observation, Observation::Study(_)) {
+            self.study_guesses += 1;
+            self.study_misses += u32::from(expected != played);
+        }
         if expected == played {
             return;
         }
@@ -279,8 +285,8 @@ fn compare(a: &Candidate, b: &Candidate) -> Option<Ranked> {
         .max()
         .unwrap_or_else(|| std::cmp::max(&a.stats.last, &b.stats.last))
         .clone();
-    let miss_rate = u64::from(a.stats.misses + b.stats.misses) * 1_000_000
-        / u64::from((a.stats.total + b.stats.total).max(1));
+    let miss_rate = u64::from(a.stats.study_misses + b.stats.study_misses) * 1_000_000
+        / u64::from((a.stats.study_guesses + b.stats.study_guesses).max(1));
     Some(Ranked {
         rank: Rank {
             tier,
@@ -827,6 +833,27 @@ mod tests {
         let pair = &ranked[0].pair;
         let [a, b] = &pair.boards;
         assert_ne!(a.repertoire, b.repertoire);
+        // Game observations supply substitutions and recency but have no
+        // exposure denominator. Pool first guesses across both boards.
+        assert_eq!(ranked[0].rank.instances, Reverse(1));
+        assert_eq!(ranked[0].rank.last.0, input.day);
+        assert_eq!(ranked[0].rank.miss_rate, Reverse(0));
+        for (occurrence, board, movement) in [(1, a, &a.answer), (2, b, &a.answer)] {
+            history.study.push(opening_line::FirstGuess {
+                occurrence,
+                day: input.day.clone(),
+                repertoire: board.repertoire.clone(),
+                position: board.position.clone(),
+                version: board.version.clone(),
+                epoch: board.epoch,
+                expected: board.answer.clone(),
+                played: movement.clone(),
+            });
+        }
+        let mixed = rank(&capture(&db, &input, &history, &|| false)?, &|| false)?;
+        assert_eq!(mixed[0].rank.instances, Reverse(2));
+        assert_eq!(mixed[0].rank.miss_rate, Reverse(500_000));
+        history.study.clear();
         assert_eq!(
             manual(&db, "white", &b.position, &a.position)?.unwrap().id,
             pair.id
