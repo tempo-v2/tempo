@@ -122,8 +122,9 @@ A miss resets the interval and saves a random 3–15 distinct other-card
 requirement. The ten-card frequency limit still applies. Corrections are
 ungraded. Manual practice changes no schedules.
 
-Schema 115 adds comparison storage and a nullable Study cursor during stopped
-migration from 114. The existing receipt history supplies the backfill.
+Schema 116 adds comparison storage and a nullable Study cursor during stopped
+migration from 115. Upgrading from 114 first installs the schema 115 opening
+edge index from published and staged catalog paths in the same transaction.
 No comparison attempt or assessment is synthesized by migration.
 
 Review similar positions displays the authored scan first. An independent,

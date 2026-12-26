@@ -6,10 +6,11 @@ keeps the game and the working analysis line separately. After application
 context verifies the dataset, an untouched board may restore the matching
 session. Moves, resets, board options and in-progress notation entered during
 the wait take precedence. Before verification, the browser reads and writes no
-saved board state and makes no repertoire lookups. The repertoire filter uses
-the exact canonical move order from the standard root. A pinned repertoire identifies
-the earliest uncovered move and the saved continuations at that point. An
-exhausted saved line has its own message. Linked variants and other starting
+saved board state and makes no repertoire lookups. The visible cursor determines the route. Selecting a repertoire shows its
+distinct saved next moves in SAN, with blue arrows for each origin and
+destination. The same move handler accepts board play, SAN buttons and
+keyboard notation. Transpositions share continuations within one repertoire.
+Linked variants and other starting
 positions remain available through their existing workflows.
 
 ## Read operations
@@ -19,11 +20,74 @@ Catalog owns the addressed repertoire, published route membership, and exact
 reply facts. The book query accepts the active dataset, up to 1,024 canonical
 moves, and a repertoire address or a repertoire page cursor. It checks one
 indexed page of up to 50 repertoire choices. Matching rows use an indexed
-prefix range. A selected repertoire supplies up to 20 line previews and one
-cursor tied to the addressed revision. The indexed lower bound follows the
-cursor even when multiple lines share one path. A newer revision restarts the
-page. A learner departure is described as a missed move only when the
-repertoire has a prepared continuation at that position.
+prefix range. For a selected repertoire, the position projection checks the
+current publication's indexed moves, including terminal positions. Both
+the position and move indexes begin with repertoire, color and generation.
+Seek directly within the current generation and check line membership to
+exclude any partial gap preparation. An unreserved archive removes that line's edges.
+Gap saves, route edits and retained trims share at most 64 temporary line IDs per repertoire, color and
+generation before staging edges or deferring a large archive. Reject excess
+work before accepting a new command. Seek past all plies of a nonmember in
+one step. After 120 seconds the existing publication worker checks membership
+again, reclaiming up to 126 unpublished edges from the end per writer turn
+and releasing the reservation. A resumed batch checks the remaining prefix.
+An expired replacement with an incomplete index cannot publish.
+A replacement stages retained and rewritten edges in groups of four before
+the head switch. Reclaim up to 126 old references per cleanup transaction.
+Exact prefix membership remains separate for Spar. Starting at
+the first exact disagreement, test the entered edges up to the first
+unsaved move, then check the last edge independently for deletion.
+Suppress protected positions before sending arrows, alternatives or edit
+actions. No line labels or line payloads are needed to play a move.
+Schema 115 streams the existing standard-start catalog paths during a
+stopped atomic migration. New route references are prepared at publication
+and become visible only through current catalog membership.
+
+## Study this line
+
+Review and Learn new moves resolve a published route through the displayed
+position, starting from move one. The disposable Drill position read uses
+the selected dataset, repertoire, color, moves, catalog revision and mode.
+A separate disposable permit covers ingestion and ranking. Each page
+examines at most 16 public routes and 1,024 plies under the 250 ms and
+two-million-step limits. Fence pagination on publication and disclosure.
+Reject a protected prefix. A page checks up to 256 supporting identities and
+8,192 protection probes. The server keeps the last seek key private even
+when every scanned line is protected. The browser receives an opaque
+continuation token bound to dataset, book, color, revision, selected moves,
+mode, rotation bookmark and disclosure. Up to 128 checkpoints live in memory for
+30 seconds. Expiry, eviction or restart requires a fresh selection.
+Each explicit position Review creates a fresh Recall session. Retries of
+that launch reuse the session, independent of any saved Library session.
+Leaving the page releases the exact disposable session when its revision
+is known. Unconfirmed stops expire under the normal Drill idle limit.
+After a lost Start or a revision conflict, Stop can request only the cursor
+from `POST /api/drill/stop-cursor`. Drill checks the session and any known
+incarnation without loading exercise content, extending the session, or
+opening SQLite. The existing command slot and 250 ms deadline cover the
+1 KiB body and immediate lock attempts. Only the exact returned cursor
+can stop the session. A missing or replaced incarnation is already gone.
+Recall checks authorization again at start, on moves, Reveal, resume and
+replay. On visibility loss the Drill client clears the board and feedback.
+A late delivery can supply a cursor but cannot display the move. On return
+the client resumes that session and incarnation after pending work settles.
+A withheld answer clears the presentation until a successful retry.
+A final opponent move is playback only. A line may end on a
+protected board without exposing any response from that position.
+Review can end on the last introduced move even when the saved line
+continues. A nonterminal opponent move needs its next learned reply.
+Learn uses existing focused introduction eligibility. Prefer the entered order, then compare opponent Maia
+probabilities after the anchor in sequence. A missing cache entry contributes
+zero and ties keep stable route order. Neither Games data nor model execution
+is required. The browser keeps one read outstanding for at most 30 seconds
+across pages. It stores the last selected exactness, score and line for
+each of the 32 most recently used mode and position combinations in this
+tab. Resume strictly after that rank, wrapping once only when exhausted.
+The bookmark cannot authorize a move or establish eligibility.
+Hiding the page cancels outstanding selection reads and preserves any already journaled start.
+Only the resolved line enters existing exact Recall or focused Study.
+Selection and rotation supply no practice evidence. Focus retains its
+original request, day and revision across uncertain delivery.
 
 Changing the draft destination uses a separate addressed anchor read that
 needs only prefix membership and legal move order. A rejected save can request
@@ -34,8 +98,12 @@ at 16 KiB and the canonical move limit. A witness identifies a line, current
 revision and exact replacement ply. Work limits or an unavailable witness
 leave the rejected save and draft available for review.
 
-Each read has a dedicated physical reader, no queue, a 250 ms whole-operation
-deadline, two million SQLite steps, and a 2 MiB serialized reply limit. Browser
+Book, anchor and conflict each reserve one route slot before reading the
+body. A second delivery on that route is refused immediately. They share
+the interactive executor (four workers and eight waiting slots overall)
+so slow uploads never hold a database worker. The 250 ms total deadline
+includes body, worker wait, SQL and encoding. The limits are two million
+SQLite steps and a 2 MiB serialized reply. Browser
 request bodies are capped at 24 KiB for book pages and 16 KiB for anchors
 and conflict queries. The browser coalesces book reads and applies a reply
 only to its originating dataset, route, and repertoire. It refreshes on mount,
@@ -112,48 +180,31 @@ for that measure. Returning to Browse removes the arrows and stops analysis read
 
 ## Authoring and recovery
 
-### Delete moves from a saved line
+### Delete from here
 
-Browse exposes **Delete from a move onward** beside each disclosed saved line in a selected
-repertoire. Select the first move to remove and review both the retained prefix
-and the deleted suffix before confirming. The selected line is the scope of
-this command. Other lines and their shared replies stay published. A prefix
-without any authored learner reply archives the entire line; a prefix already
-saved in the same repertoire reuses that line. The old version remains archived.
+The last move is addressed by its preceding chess position and canonical
+move. POST /api/openings/edit/branch-preview admits one independent reader
+before the first body frame, with no wait, 16 KiB input, 2 MiB output,
+two million SQLite steps and a ten-second total deadline. Preview checks the current repertoire revision, publication and
+disclosure. It reports affected lines, archives, retired practice positions
+and surviving shared positions. Cancel has no durable effect. Confirm sends
+the preview basis and an immutable request through the shared edit journal.
+Openings stages the affected repertoire under the existing reply publication
+limits, rechecks its basis and commits the head switch and receipt together.
+Keep the preceding prefix where it still contains a learner move. Archive
+shorter lines and preserve shared replies and accepted history. Previous
+single-route trim requests can still settle through the journal.
+After acceptance, refresh the addressed dataset and return to the parent
+only if still displaying the submitted route. A changed tab, position or
+disclosure invalidates a preview without cancelling accepted work.
 
-The Browse response carries the current selected repertoire's edit revision and
-the visible line's authoring start. Confirmation sends `trim_route` through the
-existing `/api/openings/edit` operation with dataset, immutable line identity,
-revision and the retained canonical prefix. Catalog validates that it is a
-strict prefix of that exact saved route, and the writer checks revision and
-active membership again before archiving the line, retiring unshared replies,
-and publishing the prefix. Existing route-edit limits apply: 1,024 plies,
-2,048 shared-reply support probes, 128 online writes, and the ten-second command
-deadline. Study disclosure is checked before both preparation and acceptance.
-The operation uses the existing route-edit receipt and browser journal with a
-separate command identity and the previewed archival outcome. A matching
-receipt must confirm that outcome before the journal settles. A lost response
-can be retried using the original payload with zero additional effects. A
-retry waiting for journal admission keeps its own live presentation and may
-share the exact request only once it is dispatched. A queued retry also joins
-the accepted receipt if its peer settles before journal admission. The journal
-publishes a dataset-scoped conclusive trim outcome to the mounted Browse
-controller independently of the original preview or route navigation. That
-controller discards obsolete saved-line reads and saved playback and refreshes
-its authorized position even if the originating view was remounted. When another
-browser window removes or replaces a valid retained trim, Browse invalidates
-its addressed page and saved playback without inferring acceptance or displaying
-a success notice from storage. A stale
-or unavailable edit leaves the catalog unchanged and requests a refreshed
-Browse view. The browser discards unconfirmed deletion previews on hide or a
-changed profile, repertoire, disclosure basis or edit revision. Analysis
-sources never gate confirmation.
+### Save a continuation
 
-The handoff provides the chosen complete route and exact continuation start
-to the existing Openings form. In Browse, Add played line uses all entered
-moves, even with the board rewound. It is available when the selected
-repertoire has a known departure and the entered route includes a learner
-reply at the authoring anchor. An addressed draft from Browse, Games or
+Play or paste a continuation at the visible cursor. Save passes only that
+route and its first uncovered learner decision to the existing authoring
+preview. Explicit imported variations retain their shared lead-in.
+A conflicting reply still requires a reviewed replacement.
+An addressed draft from Browse, Games or
 Opening Patterns carries its original dataset. The Library destination page
 checks that dataset in the same read snapshot before looking up repertoires.
 Saved-line navigation and retained rename refresh also check the dataset in

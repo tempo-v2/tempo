@@ -78,6 +78,7 @@ pub enum Reader {
     GameSyncSettings,
     CaptureReceipt,
     Drill,
+    DrillPosition,
     GameDeparture,
     OpeningPlaybackSettings,
     RepertoireReviewScan,
@@ -99,6 +100,7 @@ pub enum Reader {
     MarkedCardDetail,
     StudyCardNotes,
     OpeningRemovalPreview,
+    OpeningBranchPreview,
     TacticFeedback,
     TacticDemonstration,
     TacticForEdit,
@@ -144,6 +146,8 @@ static INTERACTIVE_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-interactive", 4, 8));
 static OPTIONAL_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-optional", 2, 0));
+static BRANCH_PREVIEW_READS: LazyLock<ReadExecutor> =
+    LazyLock::new(|| ReadExecutor::new("tempo-read-branch-preview", 1, 0));
 static COMMAND_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-command", 2, 0));
 
@@ -188,6 +192,7 @@ impl Reader {
     fn executor(self) -> &'static LazyLock<ReadExecutor> {
         use Reader::*;
         match self {
+            OpeningBranchPreview => &BRANCH_PREVIEW_READS,
             CurrentStudy | ApplicationContext => &STUDY_READS,
             Coverage
             | CoverageApplyReceipt

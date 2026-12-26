@@ -1,4 +1,4 @@
-//! An issued single-answer decision is still active when 115 adds comparisons.
+//! An issued single-answer decision is still active when 116 adds comparisons.
 //! The saved IndexedDB item, request body and key came from Chrome running
 //! 7cff8321 ui/src/answer-journal.js (saveAnswer then nextSavedAnswer).
 use crate::{
@@ -15,6 +15,15 @@ const PENDING: &str = r#"{"item":{"version":1,"dataset":"0044226688aaeecc0044226
 
 #[test]
 fn schema_114_pending_answers_survive_contrast_upgrade() -> Result<()> {
+    pending_answers_survive(114)
+}
+
+#[test]
+fn schema_115_pending_answers_survive_contrast_upgrade() -> Result<()> {
+    pending_answers_survive(115)
+}
+
+fn pending_answers_survive(version: i32) -> Result<()> {
     // Run the current client's actual journal decoder on the predecessor entry.
     let decoded = std::process::Command::new("node")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -40,8 +49,8 @@ fn schema_114_pending_answers_survive_contrast_upgrade() -> Result<()> {
     for accepted_lost in [true, false] {
         let files = tempfile::tempdir()?;
         let path = files.path().join("pending.sqlite");
-        let mut prior = Database::create(&path, 114)?;
-        assert_eq!(Database::version(&prior)?, 114);
+        let mut prior = Database::create(&path, version)?;
+        assert_eq!(Database::version(&prior)?, version);
         prior.execute(
             "UPDATE metadata SET dataset=?1",
             [recovered["item"]["dataset"].as_str().unwrap()],
@@ -68,7 +77,7 @@ fn schema_114_pending_answers_survive_contrast_upgrade() -> Result<()> {
         drop(prior);
         Database::migrate_games(&path)?;
         let mut upgraded = Database::init(&path)?;
-        assert_eq!(Database::version(&upgraded)?, 115);
+        assert_eq!(Database::version(&upgraded)?, 116);
         assert_eq!(result(&upgraded)?, before);
         let active = serde_json::to_value(study_store::current(&upgraded)?.unwrap())?;
         assert_eq!(active["activity_mode"], "single_answer");

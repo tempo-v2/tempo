@@ -210,7 +210,7 @@ mod tests {
         Database::migrate_empty_or_current(&path)?;
         let db = Database::init(&path)?;
         assert_eq!(crate::db::dataset(&db)?, dataset);
-        assert_eq!(Database::version(&db)?, 115);
+        assert_eq!(Database::version(&db)?, 116);
         assert!(crate::contrast::current(&db)?.is_none());
         assert_eq!(
             db.query_row("SELECT count(*) FROM contrast_learning", [], |r| r

@@ -428,6 +428,12 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
             retire.push(card);
         }
     }
+    // Defer edge reclamation before removing membership. Even a line with
+    // a single learner reply can have a long standard-start lead-in.
+    ensure!(
+        crate::opening_edges::reserve(&tx, &edit.repertoire, &edit.color, &edit.line)?,
+        crate::writer::Unavailable
+    );
     opening_catalog::archive_line(&tx, &edit.line)?;
     for card in retire {
         opening_authoring::retire_reply(&tx, card, before)?;
@@ -773,6 +779,59 @@ mod tests {
             "e2e4 c7c5",
         )?;
         apply(&mut db, extend)?;
+        Ok(())
+    }
+
+    #[test]
+    fn long_lead_in_edit_and_predecessor_trim_bound_physical_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("long-edit.db"))?;
+        let mut moves = ["g1f3", "g8f6", "f3g1", "f6g8"].repeat(40)
+            .into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let start_at = moves.len();
+        moves.extend(["e2e4".to_owned(), "e7e5".to_owned()]);
+        let line = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Long lead-in".into(),
+            color: "white".into(),
+            start_at,
+            route: chess::Route { fen: String::new(), moves: moves.clone() },
+        }, None)?;
+        let dataset = db::dataset(&db)?;
+        let revision = opening_replacement::revision(&db, &line)?;
+        let request = |moves| Edit {
+            dataset: dataset.clone(), line_id: line.clone(), revision, moves,
+        };
+        let edge_count = |db: &Connection| db.query_row(
+            "SELECT count(*) FROM opening_line_edge WHERE line=?1",
+            [&line], |row| row.get::<_, usize>(0),
+        );
+        assert_eq!(edge_count(&db)?, moves.len() + 1);
+        // SQLite counts physical writes even when the edit rolls back.
+        moves.push("g1f3".into());
+        let edit = request(moves).prepare_route(&db)?;
+        let before = db.total_changes();
+        let rejected = apply(&mut db, edit).unwrap_err();
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        assert!(matches!(rejected.downcast_ref::<Rejected>(), Some(Rejected::OverBudget)));
+        assert_eq!(opening_replacement::revision(&db, &line)?, revision);
+        let trim = || request(Vec::new());
+        let RouteEditDelivery::Prepared(plan) = trim().prepare_or_replay_trim(&db, &|| false)? else {
+            anyhow::bail!("Unaccepted trim must prepare");
+        };
+        let before = db.total_changes();
+        let receipt = apply(&mut db, plan)?;
+        assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
+        assert_eq!(receipt["archived"], true);
+        assert_eq!(edge_count(&db)?, start_at + 3);
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+            [&line], |row| row.get::<_, bool>(0))?);
+        let before = db.total_changes();
+        let RouteEditDelivery::Replay(replayed) = trim().prepare_or_replay_trim(&db, &|| false)? else {
+            anyhow::bail!("Accepted predecessor trim must replay");
+        };
+        assert_eq!(replayed["id"], receipt["id"]);
+        assert_eq!(replayed["revision"], receipt["revision"]);
+        assert_eq!(db.total_changes(), before);
         Ok(())
     }
 

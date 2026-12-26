@@ -1467,12 +1467,15 @@ async fn authoring_disclosure_reads_only_addressed_opening_facts() -> Result<()>
     let browse = async |ply: usize| -> Result<Value> {
         let reply = crate::http_analysis::opening_book(
             State(FromRef::from_ref(&app)),
-            axum::Json(serde_json::from_value(json!({
-                "dataset":dataset,"book":{"id":repertoire,"color":"white"},"moves":&GP[..ply],
-            }))?),
+            axum::http::Request::post("/api/openings/browse")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&json!({
+                    "dataset":dataset,"book":{"id":repertoire,"color":"white"},"moves":&GP[..ply],
+                }))?))?,
         )
         .await
-        .map_err(|error| error.0)?;
+        .map_err(|error| anyhow::anyhow!("Book ingress rejected: {}", error.status()))?;
+        assert!(reply.status().is_success());
         Ok(serde_json::from_slice(
             &axum::body::to_bytes(reply.into_body(), 64 * 1024).await?,
         )?)

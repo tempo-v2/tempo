@@ -9,7 +9,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry } from "./board-fixture.js";
 
-async function mount(t, entry) {
+async function mount(t, entry, transform = text => text) {
   const { outputFiles: [bundle] } = await build({ absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: { resolveDir: fileURLToPath(new URL(".", import.meta.url)), contents: entry }, bundle: true,
     platform: "node", format: "cjs", external: ["react", "react-dom"], write: false });
@@ -28,7 +28,7 @@ async function mount(t, entry) {
     sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } };
   const before = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  new Function("require", "module", "exports", transform(bundle.text))(createRequire(import.meta.url), module, module.exports);
   const root = createRoot(document.querySelector("main"));
   t.after(async () => {
     await act(async () => root.unmount());
@@ -163,14 +163,15 @@ for (const changedProfile of [false, true]) test(`Browse export conceals the sav
     if (path === "/api/openings/browse") {
       requests.push(body);
       return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
-        books: body.dataset === "profile" ? [{ repertoire: origin, matched: 2, next: [], lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] : [] });
+        books: body.dataset === "profile" ? [{ repertoire: origin, matched: 4, in_book: true, next: [], lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] : [] });
     }
     return reply({ status: "unavailable" });
   });
-  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.render("OpeningBrowser", { start: { dataset: "profile", book: origin,
+    route: { fen: new Chess().fen(), moves: ["e2e4","e7e5","g1f3","b8c6"] } }, sounds: { cancel() {}, play() {} } });
   await screen.until(() => context, "initial context");
   await act(async () => context(reply({ dataset })));
-  await screen.click("Saved example");
+  await screen.until(() => screen.button("2… Nc6"), "authorized saved reply");
   assert.ok(screen.button("2… Nc6"));
   assert.equal(screen.document.querySelectorAll("a.lichess-analysis-link").length, 1, "one Lichess handoff for the displayed position");
   await screen.click("Paste PGN");
@@ -339,7 +340,7 @@ for (const withheld of [false, true]) test(`Nearby comparison Lichess return ${w
 for (const outcome of ["authorized", "book-withheld", "basis-changed", "comparison-withheld", "different-profile"]) test(`Browse saved-tape nested Lichess handoff ${outcome}`, async t => {
   const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
   screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
-  const book = { kind: "page", disclosure_basis: "basis", replies_withheld: false, books: [{ repertoire: origin, matched: 2, next: [],
+  const book = { kind: "page", disclosure_basis: "basis", replies_withheld: false, books: [{ repertoire: origin, matched: 4, in_book: true, next: [],
     lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] };
   const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
     target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
@@ -368,8 +369,9 @@ for (const outcome of ["authorized", "book-withheld", "basis-changed", "comparis
     }
     return reply({ status: "unavailable" });
   });
-  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
-  await screen.click("Saved example");
+  await screen.render("OpeningBrowser", { start: { dataset: "profile", book: origin,
+    route: { fen: new Chess().fen(), moves: ["e2e4","e7e5","g1f3","b8c6"] } }, sounds: { cancel() {}, play() {} } });
+  await screen.until(() => screen.button("2… Nc6"), "authorized saved reply");
   await screen.click("Similar positions");
   await screen.click("Nf3 · Distance 3");
   const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
@@ -444,7 +446,7 @@ test("Browse local analysis retains only its explicitly exported nested comparis
     return reply({ status: "unavailable" });
   });
   await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
-  await screen.click("Edit repertoire at this position");
+  await screen.click("Analyze position");
   await screen.click("Similar positions");
   await screen.click("Nf3 · Distance 3");
   const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
@@ -593,7 +595,7 @@ for (const covered of [false, true]) test(`Browse hands off all imported leaves 
     return reply({ status: "unavailable" });
   });
   await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} }, onDraft: draft => { handoff = draft; } });
-  await screen.click("Edit repertoire at this position");
+  await screen.click("Analyze position");
   await screen.click("Paste PGN");
   await screen.paste("1. e4 e5 (1... c5 2. Nf3) 2. Nf3");
   await screen.click("Import PGN branches");
@@ -605,4 +607,100 @@ for (const covered of [false, true]) test(`Browse hands off all imported leaves 
   assert.deepEqual(handoff.variations, [sibling]);
   assert.equal(handoff.start_at, 1);
   assert.deepEqual(handoff.destination, origin);
+});
+
+for (const compact of [false, true]) for (const allowContinuation of [true, false]) {
+  test(`PGN anchor capability controls bare legal moves independently of wording and layout (${allowContinuation}, ${compact})`, async t => {
+    const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";',
+      source => source.replaceAll("Every PGN branch must continue the original analysis position.", "Wrong starting board."));
+    const moves = ["e2e4", "e7e5"];
+    const imported = [];
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      assert.equal(path, "/api/openings/pgn");
+      const { pgn } = JSON.parse(request.body);
+      calls.push(pgn);
+      return reply({ main: { fen: pgn === "Nf3" ? "" : fen, moves: ["g1f3"] }, variations: [] });
+    });
+    await screen.render("WorkspacePgnImport", {
+      route: { fen: new Chess().fen(), moves }, color: "white", compact, allowContinuation,
+      onImport: branch => imported.push(branch),
+    });
+    await screen.click("Paste PGN");
+    await screen.paste("Nf3");
+    await screen.click("Import PGN branches");
+    if (allowContinuation) {
+      assert.deepEqual(calls, ["Nf3", `[SetUp "1"]\n[FEN "${fen}"]\n\nNf3`]);
+      assert.deepEqual(imported, [[...moves, "g1f3"]]);
+    } else {
+      assert.deepEqual(calls, ["Nf3"]);
+      assert.deepEqual(imported, []);
+      assert.equal(screen.document.querySelector('[role="alert"]').textContent, "Wrong starting board.");
+    }
+  });
+}
+
+for (const oversized of ["main", "variation"]) {
+  test(`anchored PGN rejects an oversized ${oversized} before replacing the displayed route or draft`, async t => {
+    const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";');
+    const board = new Chess();
+    board.move("e4");
+    const anchor = { fen: new Chess().fen(), moves: ["e2e4"] };
+    const draft = { moves: anchor.moves, variations: [["e2e4", "c7c5"]] };
+    const before = structuredClone(draft);
+    const cycle = ["g8f6", "g1f3", "f6g8", "f3g1"];
+    const fragment = Array.from({ length: 1024 }, (_, i) => cycle[i % cycle.length]);
+    const short = { fen: board.fen(), moves: ["e7e5"] };
+    const attempts = [];
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      assert.equal(path, "/api/openings/pgn");
+      const { pgn } = JSON.parse(request.body);
+      attempts.push(pgn);
+      const long = { fen: board.fen(), moves: pgn === "corrected" ? fragment.slice(0, -1) : fragment };
+      return reply(oversized === "main"
+        ? { main: long, variations: [short] } : { main: short, variations: [long] });
+    });
+    await screen.render("WorkspacePgnImport", {
+      route: anchor, color: "white", compact: true, allowContinuation: true,
+      onImport: (moves, variations) => Object.assign(draft, { moves, variations }),
+    });
+    await screen.click("Paste PGN");
+    await screen.paste("too long");
+    await screen.click("Import PGN branches");
+    assert.equal(draft.moves, anchor.moves, "no branch is dispatched");
+    assert.deepEqual(draft, before);
+    assert.equal(screen.document.querySelector("textarea").value, "too long");
+    assert.match(screen.document.querySelector('[role="alert"]').textContent, /1024/);
+    assert.equal(screen.button("View imported branch 1"), undefined);
+    await screen.paste("corrected");
+    await screen.click("Import PGN branches");
+    assert.deepEqual(attempts, ["too long", "corrected"]);
+    assert.equal(screen.document.querySelector('[role="alert"]'), null);
+    const branches = [draft.moves, ...draft.variations];
+    assert.deepEqual(branches[oversized === "main" ? 0 : 1], [...anchor.moves, ...fragment.slice(0, -1)]);
+    assert.deepEqual(branches[oversized === "main" ? 1 : 0], ["e2e4", "e7e5"]);
+  });
+}
+
+test("editing an imported PGN continues from the visible board", async t => {
+  const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";');
+  const prefix = ["e2e4", "e7e5"];
+  let moves = prefix;
+  const render = () => screen.render("WorkspacePgnImport", {
+    route: { fen: new Chess().fen(), moves }, color:"white", compact:true, allowContinuation:true,
+    onImport: branch => { moves = branch; },
+  });
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const { pgn } = JSON.parse(request.body);
+    const root = pgn.match(/\[FEN "([^"]+)"/)?.[1] ?? "";
+    return reply({main:{fen:root, moves:pgn.endsWith("d4") ? ["d2d4"] : ["g1f3","b8c6"]}, variations:[]});
+  });
+  await render();
+  await screen.click("Paste PGN");
+  for (const text of ["Nf3 Nc6", "d4"]) {
+    await screen.paste(text);
+    await screen.click("Import PGN branches");
+    await render();
+  }
+  assert.deepEqual(moves, [...prefix, "g1f3", "b8c6", "d2d4"]);
 });

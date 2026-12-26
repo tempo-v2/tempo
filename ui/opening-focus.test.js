@@ -27,6 +27,23 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    ...["Italian", "Renamed", undefined].flatMap(name => ["review", "learn"].map(position => ({
+      label: "position " + position + " resolves across pages with title " + String(name), position, name,
+    }))),
+    ...["review", "learn"].flatMap(position => [1, 2].map(hideRank => ({
+      label: "hiding cancels position " + position + " at page " + hideRank, position, hideRank,
+    }))),
+    { label: "hidden position study retains its already delivered Focus command",
+      position: "learn", lostPosition: true, hideCommitted: true, accepted: true },
+    ...[false, true].map(lateReveal => ({ label: "position Review reauthorizes after hiding " +
+      (lateReveal ? "a pending reveal" : "a visible answer"), position: "review", conceal: true, lateReveal })),
+    { label: "each position Review starts at move one while a lost launch retries its own session",
+      position: "review", relaunch: true },
+    { label: "leaving a pending position Review releases only the late session",
+      position: "review", relaunch: true, lateStart: true },
+    { label: "lost position start recovers without resolving another line", position:"learn", lostPosition:true },
+    { label: "protected position never starts a session", position:"review", protectedPosition:true },
+    { label: "empty position never starts a focus", position:"learn", emptyPosition:true },
     { label: "playback follows mounted recall and backlog Study", playback: true, names: ["First line", "Second line"] },
     { label: "accepted start with a lost reply and an unavailable Study status", accepted: true,
       failStatus: true, names: ["First line", "Second line"] },
@@ -64,6 +81,9 @@ test("mounted Opening study settles the original start before starting a differe
       const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
       window.matchMedia = () => ({ matches: true });
       const session = new Map();
+      const libraryKey = JSON.stringify(["tempo.drill.session","white","original","italian","second"]);
+      const libraryId = "b".repeat(32);
+      if (scenario.relaunch) session.set(libraryKey, libraryId);
       const legacyKey = "tempo.study.add-new";
       const savedLegacy = { request: "a".repeat(32), dataset: "replacement", day: firstDay, kind: "opening", quantity: 2 };
       if (scenario.legacy) session.set(legacyKey, JSON.stringify(savedLegacy));
@@ -111,6 +131,8 @@ test("mounted Opening study settles the original start before starting a differe
       let additionReceipt = null;
       let activeStudy = scenario.foreignFocus;
       const recovery = Promise.withResolvers();
+      const resumes = [];
+      let withheld = true;
       let replayHeld = false;
       const trace = [];
       const scopeReads = [];
@@ -119,6 +141,9 @@ test("mounted Opening study settles the original start before starting a differe
       const additions = [];
       const additionDeliveries = [];
       const drills = [];
+      const drillStops = [];
+      const ranked = [];
+      let rankingSignal;
       const playbackReads = [];
       let playbackDelay = 100;
       let playbackUnavailable = false;
@@ -181,7 +206,31 @@ test("mounted Opening study settles the original start before starting a differe
             activeStudy = false;
             return Response.json(null);
           }
-          case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
+          case "/api/openings/browse": {
+            const {book, moves} = JSON.parse(options.body);
+            const label = book ? scenario.name : "Italian";
+            return Response.json({ kind: "page", disclosure_basis: "constant", books: scenario.position ? [{
+              repertoire: {...repertoire, example_line:label}, revision: 34, next: moves.length ? ["e7e5"] : ["e2e4"],
+              in_book:true, matched:moves.length, lines:[],
+            }] : [] });
+          }
+          case "/api/drill/position": {
+            const input = JSON.parse(options.body);
+            ranked.push(input);
+            if (ranked.length === scenario.hideRank) {
+              rankingSignal = options.signal;
+              await recovery.promise; // Deliberately deliver despite cancellation.
+            }
+            if (scenario.lostPosition && input.previous?.line === "first") {
+              return Response.json({kind:"page",best:{line:"second",exact:true,score:"07000"},after:null});
+            }
+            if (scenario.relaunch && input.previous?.line === "second") return Response.json({kind:"page",best:null,after:null});
+            if (scenario.protectedPosition) return Response.json({kind:"withheld"});
+            if (scenario.emptyPosition) return Response.json({kind:"page",best:null,after:null});
+            return Response.json({kind:"page", best: input.after
+              ? {line: scenario.lostPosition ? "first" : "second", exact:true, score:"08000"}
+              : {line:"other",exact:true,score:"02000"}, after:input.after ? null : "page2"});
+          }
           case "/api/openings/repertoires": return Response.json([repertoire]);
           case "/api/openings/repertoires/italian/white/lines":
             return Response.json({ kind: "page", disclosure_basis: "constant",
@@ -222,6 +271,7 @@ test("mounted Opening study settles the original start before starting a differe
               oldDeliveries += 1;
               if (oldDeliveries === 1) {
                 if (scenario.accepted) accept(intent);
+                if (scenario.hideCommitted) await recovery.promise;
                 throw new TypeError("Start reply lost");
               }
               if (scenario.uncertain && oldDeliveries === 2) return Response.json({ active: true, request: "unrelated" });
@@ -271,11 +321,34 @@ test("mounted Opening study settles the original start before starting a differe
             if (focus) focus = { ...focus, remaining_slots: 1 };
             return Response.json({ status: "added", added: 1 });
           }
+          case "/api/drill/reveal":
+          case "/api/drill/resume": {
+            const intent = JSON.parse(options.body);
+            if (url.pathname.endsWith("resume")) {
+              resumes.push(intent);
+              if (withheld) return Response.json({ code: "opening_answer_withheld",
+                error: "Finish the blind exercise." }, { status: 409 });
+            } else if (scenario.lateReveal) await recovery.promise;
+            return Response.json({session_id: intent.session_id, incarnation:"issued", revision:1,
+              status:"playing", color:"white", fen:route.fen, legal_moves:["e2e4"], revealed_uci:"e2e4"});
+          }
           case "/api/drill/start": {
             const intent = JSON.parse(options.body);
             drills.push(intent);
             if (intent.dataset !== dataset) return stale();
             recallDeliveries += 1;
+            if (scenario.conceal) return Response.json({session_id:intent.session_id, incarnation:"issued",
+              revision:0, status:"playing", color:"white", fen:route.fen, legal_moves:["e2e4"]});
+            if (scenario.relaunch) {
+              if (recallDeliveries === 1) throw new TypeError("Lost Review start");
+              if (scenario.lateStart && recallDeliveries === 2) await recovery.promise;
+              const resumed = intent.session_id === libraryId ||
+                (recallDeliveries > 2 && intent.session_id === drills[0].session_id);
+              const board = new Chess();
+              if (resumed) { board.move("e4"); board.move("e5"); }
+              return Response.json({ session_id:intent.session_id, incarnation:"issued", color:"white",
+                revision:resumed ? 1 : 0, status:"playing", fen:board.fen(), legal_moves:[resumed ? "g1f3" : "e2e4"] });
+            }
             if (scenario.playback) {
               return Response.json({ session_id: intent.session_id, incarnation: "issued", color: "white",
                 revision: 0, status: "playing", fen: route.fen, revealed_uci: "e2e4", legal_moves: ["e2e4"] });
@@ -296,7 +369,9 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/tactics/packs": return Response.json({ dataset, revision: null, themes: [] });
           case "/api/drill/restart":
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
-          case "/api/drill/stop": return Response.json({stopped:true});
+          case "/api/drill/stop":
+            drillStops.push(JSON.parse(options.body));
+            return Response.json({stopped:true});
           default:
             if (url.pathname.startsWith("/api/study/add-new/") && ["poll", "worker", "missing"].includes(scenario.recoverAddition)) {
               const addressDataset = url.searchParams.get("dataset");
@@ -391,6 +466,142 @@ test("mounted Opening study settles the original start before starting a differe
           await click("Next card");
           assert.deepEqual(nexts, [{ dataset: "original", after: 91 }]);
           assert.deepEqual(unexpected, []);
+          return;
+        }
+        if (scenario.position) {
+          await click("Openings");
+          await until(() => button("Italian (white)"), "choose a repertoire");
+          await click("Italian (white)");
+          await until(() => button("e4"), "next move");
+          await click("e4");
+          await until(() => button("e5"), "next position");
+          await click("Study this line");
+          assert.deepEqual(ranked, [], "the mode must be chosen first");
+          await click(scenario.position === "review" ? "Review" : "Learn new moves");
+          const expected = { dataset:"original",repertoire:"italian",color:"white",mode:scenario.position,
+            revision:34,moves:["e2e4"],previous:null };
+          if (scenario.conceal) {
+            const visibleAnswer = () => document.body.textContent.includes("Correct the move");
+            const visibility = hidden => act(async () => {
+              Object.defineProperty(document, "hidden", {value:hidden, configurable:true});
+              document.dispatchEvent(new window.Event("visibilitychange"));
+            });
+            await click("Show move");
+            if (!scenario.lateReveal) assert.ok(visibleAnswer());
+            await visibility(true);
+            assert.equal(visibleAnswer(), false);
+            assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'));
+            await visibility(false);
+            await act(async () => recovery.resolve());
+            const address = {session_id:drills[0].session_id, incarnation:"issued"};
+            assert.deepEqual(resumes, [address]);
+            assert.equal(visibleAnswer(), false);
+            assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'));
+            withheld = false;
+            await click("Retry");
+            assert.deepEqual(resumes, [address, address]);
+            assert.ok(visibleAnswer());
+            assert.equal(drills.length, 1);
+          } else if (scenario.relaunch) {
+            await click("Retry");
+            assert.deepEqual(drills[0], drills[1], "a lost launch keeps its original identity");
+            assert.deepEqual(drillStops, []);
+            await click("Openings");
+            if (scenario.lateStart) {
+              assert.deepEqual(drillStops, []);
+              await act(async () => recovery.resolve());
+            }
+            await until(() => button("e5"), "restored position");
+            await click("Study this line");
+            await click("Review");
+            assert.equal(drills.length, 3);
+            assert.notEqual(drills[2].session_id, drills[0].session_id, "fresh Review cannot resume the abandoned session");
+            assert.notEqual(drills[0].session_id, libraryId, "position Review cannot resume Library");
+            assert.deepEqual(drillStops, [{session_id:drills[0].session_id, incarnation:"issued", revision:0}]);
+            assert.equal(session.get(libraryKey), libraryId);
+            assert.equal(drills[2].line, "second");
+            const fen = () => document.querySelector('[aria-label="Interactive chessboard"]')?.getAttribute("data-fen");
+            await until(() => fen() === route.fen, "fresh Review begins at move one");
+            if (!scenario.lateStart) {
+              await click("Openings");
+              await until(() => button("e5"), "revisit first scope");
+              await click("e5");
+              await until(() => button("Study this line"), "second scope");
+              await click("Study this line");
+              await click("Review");
+              assert.deepEqual(ranked.at(-1).previous, null);
+              await click("Openings");
+              await until(() => button("1. e4"), "seek earlier position");
+              await click("1. e4");
+              await until(() => button("e5"), "return to first scope");
+              await click("Study this line");
+              const before = ranked.length;
+              await click("Review");
+              assert.deepEqual(ranked[before].previous, { line:"second", exact:true, score:"08000" });
+            }
+            assert.deepEqual(scopeEffects, []);
+          } else if (scenario.hideRank || scenario.hideCommitted) {
+            const pending = session.get(journalKey);
+            const pages = [expected, {...expected, after: "page2"}].slice(0, scenario.hideRank ?? 2);
+            assert.deepEqual(ranked, pages);
+            assert.equal(Boolean(pending), Boolean(scenario.hideCommitted));
+            Object.defineProperty(document, "hidden", {value:true, configurable:true});
+            const visibility = () => act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+            await visibility();
+            await act(async () => recovery.resolve());
+            assert.deepEqual(ranked, pages, "a hidden page never requests another page");
+            assert.deepEqual(drills, [], "a hidden ranking never starts Recall");
+            assert.deepEqual(trace.filter(item => item.action), pending ? [JSON.parse(pending)] : [],
+              "no new Focus starts after hiding");
+            assert.equal(session.get(journalKey), pending, "an uncertain command stays recoverable");
+            if (scenario.hideRank) assert.equal(rankingSignal.aborted, true);
+            delete document.hidden;
+            await visibility();
+            assert.ok(button("Learn new moves") && button("Review"), "showing restores the chooser");
+            assert.deepEqual(ranked, pages);
+            if (pending) {
+              await click("Learn new moves");
+              await until(() => button("End focused study"), "resume accepted intent");
+              assert.deepEqual(trace.filter(item => item.action), [JSON.parse(pending), JSON.parse(pending)]);
+              assert.deepEqual(ranked, pages, "replay never ranks a new line");
+              assert.deepEqual(scopeEffects, [{line:"first", dataset, day}]);
+            } else {
+              assert.deepEqual(scopeEffects, []);
+            }
+          } else if (scenario.protectedPosition || scenario.emptyPosition) {
+            assert.deepEqual(ranked,[expected]);
+            assert.match(document.querySelector("[role=alert]").textContent,
+              scenario.protectedPosition ? /Finish the active/ : /No new moves/);
+            assert.deepEqual(scopeEffects,[]);
+            assert.deepEqual(drills,[]);
+          } else {
+            assert.deepEqual(ranked,[expected,{...expected,after:"page2"}]);
+            if (scenario.position === "review") {
+              assert.deepEqual(drills,[{session_id:drills[0].session_id,color:"white",
+                repertoire_ids:["italian"],line:"second",dataset:"original"}]);
+              assert.deepEqual(scopeEffects,[]);
+            } else {
+              if (scenario.lostPosition) {
+                const pending = JSON.parse(session.get(journalKey));
+                await click("Learn new moves");
+                assert.deepEqual(trace.filter(item=>item.action), [pending,pending]);
+                assert.equal(ranked.length,2,"replay does not rank again");
+              }
+              await until(() => button("End focused study"),"focused study");
+              assert.deepEqual(scopeEffects,[{line:scenario.lostPosition ? "first" : "second",dataset,day}]);
+              if (scenario.lostPosition) {
+                await click("Openings");
+                await until(() => button("e5"), "return to the same position after recovery");
+                await click("Study this line");
+                await click("Learn new moves");
+                assert.deepEqual(ranked[2].previous, {line:"first",exact:true,score:"08000"});
+                assert.deepEqual(scopeEffects.map(effect => effect.line), ["first", "second"]);
+              }
+              assert.deepEqual(drills,[]);
+            }
+          }
+          assert.deepEqual(additions,[]);
+          assert.deepEqual(unexpected,[]);
           return;
         }
         await chooseLine(scenario.names[0]);
@@ -696,5 +907,32 @@ test("mounted Opening study settles the original start before starting a differe
         }
       }
     });
+  }
+});
+
+test("position rotation wraps after every eligible route, including tied scores", async t => {
+  const { selectStudyRoute } = await import("./src/position_study.js");
+  const prior = globalThis.document;
+  globalThis.document = { hidden: false };
+  t.after(() => { if (prior === undefined) delete globalThis.document; else globalThis.document = prior; });
+  let lines;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    assert.equal(path, "/api/drill/position");
+    const { previous } = JSON.parse(request.body);
+    const index = previous ? lines.findIndex(choice => choice.line === previous.line) + 1 : 0;
+    if (previous) assert.deepEqual(previous, lines[index - 1]);
+    return Response.json({kind:"page", best:lines[index] ?? null, after:null});
+  });
+  for (const tied of [true, false]) {
+    lines = Array.from({length:130}, (_, index) => ({
+      line: String(index).padStart(3, "0"), exact:true, score:tied ? "" : String(9999 - index),
+    }));
+    const recent = new Map();
+    const signal = new AbortController().signal;
+    for (const expected of [...lines, lines[0]]) {
+      const result = await selectStudyRoute({moves:[]}, "review", recent, signal);
+      assert.equal(result.line, expected.line);
+      recent.set(result.key, result.choice);
+    }
   }
 });

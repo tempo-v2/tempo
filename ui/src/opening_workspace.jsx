@@ -7,7 +7,7 @@ import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
 import { useArrowLimit } from "./arrow_limit.js";
 import { AUTHORING_ATTEMPT_MS, disposableAttempt, readViewWithRetry } from "./api.js";
-import { analysisPgnRoutes } from "./analysis_pgn.js";
+import { importAnalysisPgn } from "./analysis_pgn.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
@@ -75,14 +75,14 @@ export function AnalysisWorkspace({ board, tools, children, className = "", labe
   </div>;
 }
 
-export function AnalysisPgn({ route, color, value, onChange, disabled, open, onOpen, onExternal }) {
+export function AnalysisPgn({ route, color, value, onChange, disabled, open, onOpen, onExternal, compact }) {
   const [localShown, show] = useState(Boolean(value));
   const shown = open ?? localShown;
   const reveal = () => { show(true); onOpen?.(); };
   return <div className="analysis-pgn">
-    <LichessAnalysis route={route} color={color} opening fromCurrentPosition onOpen={() => { reveal(); onExternal?.(); }} />
+    {!compact && <LichessAnalysis route={route} color={color} opening fromCurrentPosition onOpen={() => { reveal(); onExternal?.(); }} />}
     {!shown && <button type="button" onClick={reveal}>Paste PGN</button>}
-    {shown && <label>Paste PGN from Lichess <textarea value={value ?? ""} disabled={disabled}
+    {shown && <label>{compact ? "Continuation or full PGN" : "Paste PGN from Lichess"} <textarea value={value ?? ""} disabled={disabled}
       onInput={event => onChange(event.target.value)} /></label>}
   </div>;
 }
@@ -99,7 +99,7 @@ export function WorkspacePgnImport(props) {
 
 // The authoring owner can retain this disposable draft while it rechecks
 // disclosure. Inactive imports expose no controls and admit no callbacks.
-export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport, active = true, initialOpen = false, onExternal, retainedDraft }) {
+export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport, compact = false, allowContinuation = false, active = true, initialOpen = false, onExternal, retainedDraft }) {
   const routeKey = pgnRouteIdentity(route);
   const scopeKey = JSON.stringify([color, scope]);
   const saved = retainedDraft?.current?.routeKey === routeKey && retainedDraft.current.scopeKey === scopeKey
@@ -109,7 +109,7 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
   const [branches, setBranches] = useState(saved?.branches ?? []);
   const [error, setError] = useState(saved?.error ?? "");
   const request = useRef(null);
-  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport, active });
+  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport, active, allowContinuation });
   const anchor = useRef(saved?.anchor ?? route);
   const expectedRoute = useRef(saved?.expectedRoute ?? null);
 
@@ -120,8 +120,8 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
 
   useLayoutEffect(() => {
     const previous = current.current;
-    current.current = { routeKey, scopeKey, route, onChoose, onImport, active };
-    if (!active) cancel();
+    current.current = { routeKey, scopeKey, route, onChoose, onImport, active, allowContinuation };
+    if (!active || previous.allowContinuation !== allowContinuation) cancel();
     if (previous.scopeKey === scopeKey && previous.routeKey === routeKey) return;
     cancel();
     // An accepted import or branch choice intentionally moves the board. Its
@@ -170,9 +170,10 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
       !document.hidden && current.current.active && current.current.scopeKey === identity.scopeKey &&
       current.current.routeKey === identity.routeKey && anchor.current === origin;
     try {
-      const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
+      const parse = text => disposableAttempt("openings/pgn", { pgn: text, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
+      const imported = await importAnalysisPgn({ parse, text: pgn, anchor: origin, allowContinuation, stillCurrent });
       if (!stillCurrent()) return;
-      const imported = analysisPgnRoutes(parsed, origin);
+
       setBranches(imported);
       setError("");
       deliver(current.current.onImport, imported[0], imported.slice(1), origin);
@@ -195,8 +196,12 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
   }
 
   if (!active) return null;
-  return <><AnalysisPgn route={route} color={color} value={pgn} open={shown} onChange={value => {
-    cancel(); setPgn(value); setBranches([]); setError("");
+  return <><AnalysisPgn compact={compact} route={route} color={color} value={pgn} open={shown} onChange={value => {
+    cancel();
+    // Existing sibling choices share the import anchor. Edited text is a
+    // new continuation of the board the user is looking at.
+    if (allowContinuation) anchor.current = route;
+    setPgn(value); setBranches([]); setError("");
   }} onOpen={open} onExternal={onExternal} />
     {pgn.trim() && <button type="button" onClick={read}>Import PGN branches</button>}
     {error && <p role="alert">{error}</p>}

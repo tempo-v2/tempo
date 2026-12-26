@@ -149,7 +149,7 @@ fn build_save(
     }
     let batched = 1
         + catalog::OPENING_LINE_WRITES * edit.plans.len()
-        + edit.plans.iter().map(|plan| plan.cards.len()).sum::<usize>()
+        + edit.plans.iter().map(|plan| plan.cards.len() + plan.edges.len()).sum::<usize>()
         + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &edit.command)?;
@@ -674,7 +674,7 @@ fn plan_replacement(
 ) -> Result<opening_replacement::Replacement> {
     ensure!(input.draft.priority_repertoire.is_none(), "A priority gap cannot replace saved replies.");
     let (scan, _, _) = coverage::selected(c, &input.draft.report, input.draft.gap)?;
-    opening_replacement::plan_until(
+    let mut replacement = opening_replacement::plan_until(
         c,
         &edit.repertoire,
         &scan.color,
@@ -684,7 +684,45 @@ fn plan_replacement(
             ensure!(!stopped(), writer::Unavailable);
             Ok(())
         },
-    )
+    )?;
+    // Position references for this operation have their own bounded turns.
+    // The atomic phase retains all authored, receipt and Learning costs.
+    replacement.reserve_edge_staging(&edit.plans)?;
+    Ok(replacement)
+}
+
+struct EdgeBatch {
+    line: String,
+    color: String,
+    offset: usize,
+    edges: crate::opening_edges::Edges,
+}
+
+fn replacement_edges(
+    db: &Connection,
+    edit: &mut Edit,
+    replacement: &mut opening_replacement::Replacement,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<EdgeBatch>> {
+    ensure!(
+        opening_authoring::replacement_fits(db, replacement, GAP_REPLACEMENT_WRITE_LIMIT)?,
+        opening_replacement::OverBudget
+    );
+    let mut batches = Vec::new();
+    for plan in replacement.rewritten.iter_mut().chain(&mut edit.plans) {
+        ensure!(!stopped(), writer::Unavailable);
+        let (line, _) = catalog::opening_destination(db, plan, Some(&edit.repertoire))?;
+        let mut offset = crate::opening_edges::count(db, &edit.repertoire, &plan.color, &line)?;
+        let edges = &plan.edges;
+        ensure!(offset <= edges.len(), "Invalid position index checkpoint");
+        for chunk in edges[offset..].chunks(catalog::ONLINE_WRITE_LIMIT - 1) {
+            batches.push(EdgeBatch {
+                line: line.clone(), color: plan.color.clone(), offset, edges: chunk.to_vec(),
+            });
+            offset += chunk.len();
+        }
+    }
+    Ok(batches)
 }
 
 fn replacement_id(
@@ -764,28 +802,56 @@ pub async fn replace(
                 !edit.has_conflicts && staged.iter().all(|choice| choice.valid),
                 Conflicts
             );
-            let replacement = plan_replacement(tx, &preview, &edit, stopped)?;
+            let mut replacement = plan_replacement(tx, &preview, &edit, stopped)?;
             disclosure.replacement(&replacement, stopped)?;
-            Ok(Ok((edit, replacement, disclosure)))
+            let batches = replacement_edges(tx, &mut edit, &mut replacement, stopped)?;
+            Ok(Ok((edit, replacement, disclosure, batches)))
         },
     )
     .await?;
     match prepared {
-        Ok((edit, replacement, disclosure)) => writer
-            .foreground_until(deadline, move |c| {
+        Ok((edit, replacement, disclosure, batches)) => {
+            // No route is visible until the atomic head/membership change.
+            // An interrupted save can reuse only identical immutable references.
+            let disclosure = std::sync::Arc::new(disclosure);
+            for batch in batches {
+                let dataset = edit.dataset.clone();
+                let command = edit.command.clone();
+                let repertoire = edit.repertoire.clone();
+                let revision = edit.revision;
+                let line_revision = replacement.line_revision;
+                let disclosure = disclosure.clone();
+                let prior = writer.foreground_until(deadline, move |db| {
+                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    crate::db::check_dataset(&tx, &dataset)?;
+                    if let Some(prior) = receipt(&tx, &command)? {
+                        return Ok(Some(prior));
+                    }
+                    disclosure.recheck(&withheld(&tx)?)?;
+                    ensure!(coverage::revision(&tx, &repertoire)? == revision
+                        && opening_replacement::revision(&tx, &repertoire)? == line_revision, Stale);
+                    let before = tx.total_changes();
+                    ensure!(crate::opening_edges::count(&tx,&repertoire,&batch.color,&batch.line)? >= batch.offset,Stale);
+                    ensure!(crate::opening_edges::reserve(&tx,&repertoire,&batch.color,&batch.line)?, writer::Unavailable);
+                    crate::opening_edges::write(&tx, &repertoire, &batch.color, &batch.line, &batch.edges, batch.offset)?;
+                    catalog::check_opening_write_budget(&tx, before)?;
+                    tx.commit()?;
+                    Ok(None)
+                }).await.map_err(ApiError)?;
+                if let Some(prior) = prior { return Ok(Json(prior)); }
+            }
+            writer.foreground_until(deadline, move |c| {
                 commit_replacement(c, edit, replacement, |tx| disclosure.recheck(&withheld(tx)?))
-            })
-            .await
-            .map(Json)
-            .map_err(ApiError),
+            }).await.map(Json).map_err(ApiError)
+        }
         Err(prior) => Ok(Json(prior)),
     }
 }
 
 fn commit_replacement(
     c: &mut Connection,
-    edit: Edit,
-    replacement: opening_replacement::Replacement,
+    mut edit: Edit,
+    mut replacement: opening_replacement::Replacement,
     authorize: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -798,7 +864,22 @@ fn commit_replacement(
         coverage::revision(&tx, &edit.repertoire)? == edit.revision,
         Stale
     );
+    ensure!(
+        opening_replacement::revision(&tx, &edit.repertoire)? == replacement.line_revision,
+        Stale
+    );
     let before = tx.total_changes();
+    let color = &edit.plans.first().ok_or(Stale)?.color;
+    for id in &replacement.archived {
+        ensure!(crate::opening_edges::reserve(&tx,&edit.repertoire,color,id)?, writer::Unavailable);
+    }
+    // An expired staging reservation can be reclaimed between turns. Never
+    // publish a missing suffix or rebuild it inside the atomic commit.
+    for plan in replacement.rewritten.iter_mut().chain(&mut edit.plans) {
+        let (line,_)=catalog::opening_destination(&tx,plan,Some(&edit.repertoire))?;
+        ensure!(crate::opening_edges::count(&tx,&edit.repertoire,&plan.color,&line)?==plan.edges.len(),Stale);
+        plan.edges.clear();
+    }
     opening_authoring::apply_replacement_with_limit(
         &tx,
         &edit.repertoire,
@@ -1243,7 +1324,10 @@ fn batch_turn(
     ensure!(!edit.has_conflicts, Conflicts);
     let before = tx.total_changes();
     let plan = &edit.plans[batch.line];
-    if batch.indexed < batch.card {
+    // The predecessor checkpoint counts reply references. Preserve that
+    // meaning, and spend residual capacity on immutable position references.
+    let indexing_prefix = batch.indexed < batch.card;
+    if indexing_prefix {
         let end = catalog::index_predecessor_prefix(
             &tx,
             plan,
@@ -1255,17 +1339,36 @@ fn batch_turn(
             "UPDATE gap_batch SET indexed=?2 WHERE command=?1",
             (&edit.command, end),
         )?;
+    }
+    let (line, _) = catalog::opening_destination(&tx, plan, Some(&edit.repertoire))?;
+    let indexed = crate::opening_edges::count(&tx, &edit.repertoire, &plan.color, &line)?;
+    if indexed < plan.edges.len() {
+        // Reserve one write for gap_batch on the first admission, even if
+        // all this turn can do is prepare invisible position references.
+        let used = (tx.total_changes() - before) as usize;
+        let capacity = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used + usize::from(!indexing_prefix));
+        let end = plan.edges.len().min(indexed + capacity.saturating_sub(1));
+        if end > indexed {
+            ensure!(crate::opening_edges::reserve(&tx, &edit.repertoire, &plan.color, &line)?, writer::Unavailable);
+        }
+        crate::opening_edges::write(&tx, &edit.repertoire, &plan.color, &line, &plan.edges[indexed..end], indexed)?;
+    }
+    let used = (tx.total_changes() - before) as usize;
+    if !indexing_prefix && used+catalog::OPENING_LINE_WRITES+catalog::OPENING_REPLY_WRITES+5 <= catalog::ONLINE_WRITE_LIMIT
+        && crate::opening_edges::count(&tx,&edit.repertoire,&plan.color,&line)?==plan.edges.len() {
+        match opening_authoring::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card,used)? {
+            opening_authoring::OpeningBatch::More(next) => batch.card = next,
+            opening_authoring::OpeningBatch::Finished(id) => {
+                batch.resolved_lines.push(id);
+                batch.line += 1;
+                batch.card = 0;
+            }
+        }
+    }
+    if indexing_prefix {
         catalog::check_opening_write_budget(&tx, before)?;
         tx.commit()?;
         return Ok(None);
-    }
-    match opening_authoring::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card)? {
-        opening_authoring::OpeningBatch::More(next) => batch.card = next,
-        opening_authoring::OpeningBatch::Finished(id) => {
-            batch.resolved_lines.push(id);
-            batch.line += 1;
-            batch.card = 0;
-        }
     }
     let result = if batch.line == edit.plans.len() {
         let reply = json!({"command": edit.command, "lines": batch.resolved_lines});
@@ -2097,8 +2200,14 @@ mod tests {
 
         let mut edition = build(&c, draft.clone())?;
         assert!(stage(&mut edition, &choices)[0].valid);
-        let replacement =
-            opening_replacement::plan(&c, &repertoire, "white", &choices, &edition.plans)?;
+        let inline = opening_replacement::plan(&c, &repertoire, "white", &choices, &edition.plans)?;
+        assert!(!opening_authoring::replacement_fits(&c, &inline, catalog::ONLINE_WRITE_LIMIT)?);
+        let replacement = plan_replacement(
+            &c,
+            &Preview { draft: draft.clone(), replacements: choices.clone() },
+            &edition,
+            &|| false,
+        )?;
         assert_eq!(replacement.impact.len(), 2);
         assert!(opening_authoring::replacement_fits(
             &c,
@@ -2455,6 +2564,14 @@ mod tests {
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
+        // BEFORE INSERT also sees attempts suppressed by ON CONFLICT. A
+        // total_changes check alone cannot detect replaying a staged prefix.
+        db.execute_batch(
+            "CREATE TEMP TRIGGER reject_repeated_edge BEFORE INSERT ON main.opening_line_edge
+             WHEN EXISTS(SELECT 1 FROM opening_line_edge
+                         WHERE (line,generation,ply)=(NEW.line,NEW.generation,NEW.ply))
+             BEGIN SELECT RAISE(ABORT, 'reinserted a staged position edge'); END;"
+        )?;
         let mut turns = Vec::new();
         let mut checkpoints = Vec::new();
         let receipt = loop {
@@ -2466,8 +2583,8 @@ mod tests {
             }
             checkpoints.push(checkpoint(&db, &edit, &[])?.unwrap().card);
         };
-        assert_eq!(checkpoints, [13, 26, 39], "writes per turn: {turns:?}");
-        assert_eq!(turns, [118, 118, 118, 71]);
+        assert_eq!(checkpoints, [2, 15, 28, 41], "writes per turn: {turns:?}");
+        assert_eq!(turns, [113, 118, 118, 118, 53]);
         assert!(
             turns
                 .into_iter()
@@ -2476,6 +2593,16 @@ mod tests {
         let before = db.total_changes();
         assert_eq!(batch_turn(&mut db, &edit, &[], |_| Ok(()))?, Some(receipt));
         assert_eq!(db.total_changes(), before);
+
+        // Ordinary publication must continue an incomplete checkpoint too.
+        let partial = catalog::prepare_opening(&opening("", "g1f3 g8f6 g2g3"))?;
+        let (id, _) = catalog::opening_destination(&db, &partial, Some(&edit.repertoire))?;
+        let tx = db.transaction()?;
+        assert!(crate::opening_edges::reserve(&tx, &edit.repertoire, &partial.color, &id)?);
+        crate::opening_edges::write(&tx, &edit.repertoire, &partial.color, &id, &partial.edges[..2], 0)?;
+        assert_eq!(catalog::apply_opening(&tx, &partial, Some(&edit.repertoire), true)?, id);
+        assert_eq!(crate::opening_edges::count(&tx, &edit.repertoire, &partial.color, &id)?, partial.edges.len());
+        tx.commit()?;
         Ok(())
     }
 

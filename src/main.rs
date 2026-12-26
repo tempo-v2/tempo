@@ -43,6 +43,7 @@ mod maia_model;
 mod maintenance_pacing;
 mod opening_book;
 mod opening_browser;
+mod opening_edges;
 mod opening_disclosure;
 mod opening_catalog;
 mod opening_edit;
@@ -817,6 +818,23 @@ async fn edit_opening(
     Json(input): Json<application::OpeningEditInput>,
 ) -> std::result::Result<Response, ApiError> {
     api.edit_opening(input).await
+}
+
+async fn preview_opening_branch(
+    State(api): State<application::PreviewOpeningBranch>,
+    request: Request,
+) -> Response {
+    // Reserve the only physical lane before reading even the first body frame.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let admission = match optional_read::Admission::new(optional_read::Reader::OpeningBranchPreview, deadline) {
+        Ok(admission) => admission,
+        Err(error) => return ApiError(error).into_response(),
+    };
+    match tokio::time::timeout_at(deadline.into(), Json::from_request(request, &())).await {
+        Ok(Ok(Json(input))) => api.read(admission, input).await.into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ApiError(optional_read::Unavailable.into()).into_response(),
+    }
 }
 
 async fn preview_opening_removal(
@@ -2634,6 +2652,10 @@ fn browser_routes(app: &App) -> Router<App> {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/openings/edit/branch-preview",
+            post(preview_opening_branch).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/api/openings/edit/preview",
             post(preview_opening_replacement).layer(DefaultBodyLimit::max(2048)),
         )
@@ -4384,8 +4406,7 @@ mod preview_tests {
             let book = json!({"dataset":dataset,"moves":[],"book":{"id":line,"color":"white"}});
             let page: Value = client.post(format!("{url}/browse")).json(&book).send().await?.error_for_status()?.json().await?;
             let revision = page["books"][0]["revision"].as_i64().expect("Browse edit revision");
-            let lines = page["books"][0]["lines"].as_array().unwrap();
-            assert!(lines.iter().any(|entry| entry["id"] == line && entry["moves"] == json!(moves)));
+            assert_eq!(page["books"][0]["next"], json!(["e2e4"]));
             let command = json!({"kind":"trim_route","dataset":dataset,"line_id":line,"revision":revision,"moves":&moves[..5]});
             let edit = |body: &Value| client.post(format!("{url}/edit")).json(body).send();
             let mut invalid = command.clone();
@@ -4407,10 +4428,15 @@ mod preview_tests {
             stale["moves"] = json!([]);
             assert_eq!(edit(&stale).await?.status(), StatusCode::CONFLICT);
             let page: Value = client.post(format!("{url}/browse")).json(&book).send().await?.error_for_status()?.json().await?;
-            let lines = page["books"][0]["lines"].as_array().unwrap();
-            assert_eq!(lines.len(), 2);
-            assert!(lines.iter().any(|entry| entry["id"] == receipt["id"] && entry["moves"] == json!(&moves[..5])));
-            assert!(lines.iter().any(|entry| entry["id"] == sibling && entry["moves"] == json!(sibling_moves)));
+            for (id, expected) in [(&receipt["id"], json!(&moves[..5])), (&json!(sibling), json!(sibling_moves))] {
+                let route: String = read.query_row("SELECT route FROM authored_openings WHERE id=?1",
+                    [id.as_str().unwrap()], |row| row.get(0))?;
+                assert_eq!(serde_json::from_str::<Value>(&route)?["moves"], expected);
+            }
+            let mut fork = book.clone();
+            fork["moves"] = json!(&moves[..5]);
+            let fork: Value = client.post(format!("{url}/browse")).json(&fork).send().await?.error_for_status()?.json().await?;
+            assert_eq!(fork["books"][0]["next"], json!(["f8c5"]));
             let archive = json!({"kind":"trim_route","dataset":dataset,"line_id":receipt["id"],"revision":page["books"][0]["revision"],"moves":[]});
             let archived: Value = edit(&archive).await?.error_for_status()?.json().await?;
             assert_eq!(archived["archived"], true);
@@ -4591,17 +4617,9 @@ mod preview_tests {
             assert_eq!(browse(&prefix, &selected).await?["books"][0]["next"], json!(["b1c3"]));
             assert_eq!(post("browse/anchor", &json!({"dataset":dataset,"moves":&old_line[..5],"book":selected})).await?["kind"], "covered");
             let before_page = browse(&prefix, &paged).await?;
-            let stale_cursor = &before_page["books"][0]["more_lines"];
-            assert!(stale_cursor["path"].as_str().is_some_and(|path| path.contains("b1c3")));
-            let before_mixed = browse(&prefix[..3], &paged).await?;
-            let mixed = post("browse", &json!({
-                "dataset":dataset,"moves":&prefix[..3],"book":paged,
-                "line_after":before_mixed["books"][0]["more_lines"],
-                "disclosure_basis":before_mixed["disclosure_basis"],
-            })).await?;
-            let still_public_cursor = &mixed["books"][0]["more_lines"];
-            assert!(still_public_cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
-            assert_eq!(mixed["disclosure_basis"], before_mixed["disclosure_basis"]);
+            assert_eq!(before_page["books"][0]["next"], json!(["b1c3"]));
+            assert!(before_page["books"][0].get("lines").is_none());
+            let mixed = browse(&prefix[..3], &paged).await?;
             let conflict = post("browse/conflict", &check).await?;
             assert_eq!(conflict["saved"], "b1c3");
             assert_eq!(conflict["proposed"], "c2c3");
@@ -4646,7 +4664,7 @@ mod preview_tests {
                 assert_eq!(browse(&proposed, selection).await?, at_reply);
                 for row in at_reply["books"].as_array().unwrap() {
                     assert_eq!(row["next"], json!([]));
-                    assert_eq!(row["lines"], json!([]));
+                    assert!(row.get("lines").is_none());
                     assert!(row["more_lines"].is_null());
                 }
             }
@@ -4654,36 +4672,18 @@ mod preview_tests {
                 assert_eq!(post("browse/anchor",
                     &json!({"dataset":dataset,"moves":guess,"book":selected})).await?, hidden_check);
             }
-            assert_eq!(post("browse",
-                &json!({"dataset":dataset,"moves":prefix,"book":paged,"line_after":stale_cursor,
-                    "disclosure_basis":before_page["disclosure_basis"]})).await?,
-                json!({"kind":"changed"}));
+            assert_eq!(browse(&prefix, &paged).await?["books"][0]["next"], json!([]));
             let public_page = browse(&prefix[..3], &paged).await?;
             assert_eq!(public_page["replies_withheld"], false);
             assert_ne!(public_page["disclosure_basis"], mixed["disclosure_basis"]);
-            assert_eq!(post("browse", &json!({
-                "dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":still_public_cursor,
-                "disclosure_basis":mixed["disclosure_basis"],
-            })).await?, json!({"kind":"changed"}), "a public cursor cannot extend older protected pages");
             assert_eq!(post("browse", &json!({
                 "dataset":dataset,"moves":&prefix[..3],"after":paged,
                 "disclosure_basis":mixed["disclosure_basis"],
             })).await?, json!({"kind":"changed"}), "all-repertoires paging also requires the current basis");
             assert!(public_page["books"][0]["next"].as_array().unwrap().contains(&json!("d7d6")));
-            let public_lines = public_page["books"][0]["lines"].as_array().unwrap();
-            assert_eq!(public_lines.len(), 20);
-            let cursor = &public_page["books"][0]["more_lines"];
-            assert!(cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
-            let second = post("browse",
-                &json!({"dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":cursor,
-                    "disclosure_basis":public_page["disclosure_basis"]})).await?;
-            assert_eq!(second["disclosure_basis"], public_page["disclosure_basis"]);
-            let more = second["books"][0]["lines"].as_array().unwrap();
-            assert!(!more.is_empty());
-            for line in public_lines.iter().chain(more) {
-                assert_eq!(line["moves"][3], "d7d6");
-                assert!(line["moves"].as_array().unwrap().iter().all(|movement| movement != "b1c3"));
-            }
+            assert!(public_page["books"][0].get("lines").is_none());
+            assert!(public_page["books"][0].get("more_lines").is_none());
+            assert!(!public_page.to_string().contains("b1c3"));
             assert_eq!(post("browse/conflict", &check).await?, hidden_check);
             let mut matching = check;
             matching["moves"] = json!(&old_line[..5]);
@@ -7791,6 +7791,11 @@ mod preview_tests {
             Database::read(&database)?
                 .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
         assert_eq!(jobs, 0);
+        let branch_slot = optional_read::Reader::OpeningBranchPreview.slot().try_acquire()?;
+        let preview_path = "openings/edit/branch-preview";
+        let blocked = post(preview_path, json!({})).await?;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE,
+            "branch capacity must be claimed before JSON extraction");
         for (route, payload) in [
             ("tactics/import-options", json!({"pgn":"1. d4 d5 1-0"})),
             (
@@ -7803,6 +7808,25 @@ mod preview_tests {
         }
         drop(staging_slots);
         let content_slots = app.test_content_slots().try_acquire_many_owned(2)?;
+        drop(branch_slot);
+        let branch = {
+            let db = Database::read(&database)?;
+            let repertoire: String = db.query_row(
+                "SELECT repertoire_id FROM authored_openings WHERE name='Line'", [], |row| row.get(0),
+            )?;
+            let revision = opening_replacement::revision(&db, &repertoire)?;
+            json!({"dataset":dataset,"repertoire":repertoire,"color":"white","revision":revision,"moves":["e2e4"]})
+        };
+        let response = post(preview_path, branch.clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK, "branch preview must not require a content permit");
+        let impact = response.json::<Value>().await?;
+        assert_eq!(impact["kind"], "branch_preview");
+        assert_eq!(impact["lines"], 1);
+        let oversized = post(preview_path, json!({"dataset":"x".repeat(16 * 1024)})).await?;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut retired = branch;
+        retired["kind"] = json!("preview_branch");
+        assert_eq!(post("openings/edit", retired).await?.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let mut upload = post("games/uploads", upload_payload.clone()).await?;
         if upload.status() == StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(upload.json::<Value>().await?["code"], "staging_unavailable");
