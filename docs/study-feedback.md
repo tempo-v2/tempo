@@ -512,7 +512,8 @@ its note until it is wrong again.
 The editor reads one optional note after the miss or when a Browse entry opens.
 It cancels obsolete reads when the editor closes. The explanation appears with
 the correction. Drawing uses the position after the mistake. The editor allows
-4096 UTF-8 bytes and 32 arrows or circles. Save compares the expected revision.
+4096 UTF-8 bytes and 32 arrows or circles. The note save route admits up to
+32 KiB of JSON to accommodate escaped text. Save compares the expected revision.
 Deletion saves an empty value with a new revision. An immutable request ID
 recovers an accepted write before checking the current correction. The browser
 retains an uncertain command for explicit retry. A conflicting edit shows the
@@ -522,7 +523,8 @@ Study progression, grading, Learning or Queue effects.
 Explicit PGN transfer reads a single disclosed published repertoire snapshot.
 It admits at most 512 lines, 4096 plies, 512 saved revisions, 128 live notes
 and 1 MiB of JSON. PGN processing in the browser accepts up to 2 MiB and 128
-nested variations. The export renders canonical routes as games and attaches
+nested variations. The merged download is also limited to 128 distinct notes.
+The export renders canonical routes as games and attaches
 a comment to the first matching repertoire reply. The directive identifies
 the alternative move from the parent position. Drawings refer to the resulting
 position after the alternative.

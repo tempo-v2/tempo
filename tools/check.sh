@@ -34,6 +34,7 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary preview_tests::mistake_save_body_budget
     check_boundary repertoire_notes::tests::transfer_is_atomic_addressed_replayable_and_respects_disclosure
     check_boundary db::tests::mistake_notes_refuse_uncombined_cutoff_schema
     check_boundary db::tests::mistake_notes_preserve_schema_109_study
