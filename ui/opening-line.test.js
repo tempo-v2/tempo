@@ -325,7 +325,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.equal(command.step.dataset, dataset);
               assert.equal(command.step.revision, 7);
               assert.match(command.request, /^[a-f0-9]{32}$/);
-              if (noteSaves.length === 1) return loseDelivery(5000)();
+              if (noteSaves.length === 1) return new Response(null, {status: 413});
+              assert.equal(command.note.text, "\0".repeat(4096));
+              if (noteSaves.length === 2) return loseDelivery(5000)();
               return Response.json({request: command.request, revision: 1});
             }
             case "/api/study/game-departure": return Response.json(null);
@@ -528,7 +530,19 @@ test("mounted Study delivers the same opening commands and effects for every tit
             if (miss === "wrong") {
               await until(() => button("Add note for h3"), "accepted Play exposes the note editor");
               await act(async () => click("Add note for h3"));
+              const edit = value => act(async () => {
+                const field = document.querySelector('[aria-label="Mistake note"] textarea');
+                field.value = value;
+                field.dispatchEvent(new window.Event("input", {bubbles: true}));
+              });
+              await edit("é".repeat(2049));
+              assert.ok(button("Save").disabled);
+              await edit("\0".repeat(4096));
               await act(async () => click("Save"));
+              assert.equal(noteJournal.size, 0, "a rejected oversized request releases the journal");
+              assert.equal(button("Retry mistake note save"), undefined);
+              await act(async () => click("Save"));
+              assert.notEqual(noteSaves[0].request, noteSaves[1].request);
               await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
               assert.equal(noteJournal.size, 1);
               assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
@@ -541,7 +555,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             if (miss === "wrong") {
               assert.equal(button("Add note for h3"), undefined);
               await act(async () => click("Retry mistake note save"));
-              assert.deepEqual(noteSaves, [noteSaves[0], noteSaves[0]]);
+              assert.deepEqual(noteSaves.slice(1), [noteSaves[1], noteSaves[1]]);
               assert.equal(noteJournal.size, 0);
             }
           } else {

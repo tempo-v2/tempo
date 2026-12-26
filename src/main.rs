@@ -2486,7 +2486,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/study/marked/card", get(marked_card_detail))
         .route("/api/openings/mistake", get(browse_mistake))
-        .route("/api/study/mistake", get(mistake).post(save_mistake))
+        .route("/api/study/mistake", get(mistake).post(save_mistake).layer(DefaultBodyLimit::max(32 * 1024)))
         .route("/api/study/card-notes", get(study_card_notes))
         .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))
@@ -2935,6 +2935,45 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn mistake_save_body_budget() -> Result<()> {
+        use axum::body::{Body, to_bytes};
+        async fn send<S>(mut routes: S, path: &str, body: String) -> Result<Response>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = Request::builder().uri(path).method("POST")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(body))?;
+            Ok(routes.call(request).await?)
+        }
+
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("notes.sqlite3");
+        let db = Database::init(&database)?;
+        let request = "a".repeat(32);
+        let payload = json!({
+            "request":request,"step":{"dataset":db::dataset(&db)?,"run":1,"revision":2},
+            "expected":0,"note":{"text":"\0".repeat(4096),"shapes":vec![["a1","h8"];32]}
+        });
+        let command: mistake_notes::SaveMistake = serde_json::from_value(payload.clone())?;
+        db.execute("INSERT INTO mistake_note_receipts(request,command,revision) VALUES(?1,?2,1)",
+            (&request, serde_json::to_string(&command)?))?;
+        let writer = writer::Writer::start(db,None)?;
+        let routes = router(root.path(),0,Arc::new(Runtime::new(database,writer,None)));
+        let body = payload.to_string();
+        assert!(body.len() > 16 * 1024 && body.len() < 32 * 1024);
+        let path = "/api/study/mistake";
+        let response = send(routes.clone(), path, body.clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt: Value = serde_json::from_slice(&to_bytes(response.into_body(),4096).await?)?;
+        assert_eq!(receipt, json!({"request":request,"revision":1}));
+        let oversized = format!("{body:32769}");
+        assert_eq!(send(routes.clone(),path,oversized).await?.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(send(routes,"/api/settings/learning",body).await?.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn learning_settings_route_fences_stale_dataset_and_revision() -> Result<()> {

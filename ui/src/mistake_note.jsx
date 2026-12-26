@@ -5,6 +5,8 @@ import { AnnotationBoard } from "./marked_cards.jsx";
 import { commandAttempt, readView, visibleRead } from "./api.js";
 
 const Journal = createContext(null);
+const bytes = text => new TextEncoder().encode(text).length;
+const tooLarge = command => bytes(command.note.text) > 4096 || bytes(JSON.stringify(command)) > 32 * 1024;
 
 function pendingSave(key, dataset) {
   const command = JSON.parse(sessionStorage.getItem(key));
@@ -45,20 +47,28 @@ export function MistakeSaveJournal({ dataset, children }) {
       let command = pending;
       if (!command) {
         command = { ...input, request: crypto.randomUUID().replaceAll("-", "") };
+        if (tooLarge(command)) {
+          setResult({ tooLarge: true });
+          return;
+        }
         sessionStorage.setItem(key, JSON.stringify(command));
         setPending(command);
       }
-      const reply = await commandAttempt("study/mistake", command);
+      const reply = await commandAttempt("study/mistake", command).catch(failure => {
+        // A 413 rejects the body before dispatch. Keep the editable draft.
+        if (failure.status === 413) return { request: command.request, status: "too_large" };
+        throw failure;
+      });
       const conflict = reply?.status === "conflict" && Number.isSafeInteger(reply.revision) &&
         typeof reply.note?.text === "string" && Array.isArray(reply.note.shapes);
-      if (reply?.request !== command.request || (!conflict && reply.status !== "unavailable" &&
+      if (reply?.request !== command.request || (!conflict && reply.status !== "unavailable" && reply.status !== "too_large" &&
           (reply.status !== undefined || reply.revision !== command.expected + 1))) {
         throw new Error("Unconfirmed note save");
       }
       if (pendingSave(key, dataset)?.request === command.request) sessionStorage.removeItem(key);
       if (delivering.current === key) {
         setPending(null);
-        setResult({ command, reply });
+        setResult(reply.status === "too_large" ? { tooLarge: true } : { command, reply });
       }
     } catch {
       if (delivering.current === key) setResult({ error: true });
@@ -76,6 +86,7 @@ export function MistakeSaveJournal({ dataset, children }) {
     {dataset && pending && <div role="status">
       {busy ? "Saving mistake note…" : <button onClick={() => save()}>Retry mistake note save</button>}
     </div>}
+    {result?.tooLarge && <p role="alert">The note was too large to save. Shorten it and try again.</p>}
     {result?.error && !pending && <p role="alert">Couldn’t store the note request. Try again.</p>}
     {result?.reply?.status === "unavailable" && <p role="alert">The mistake is no longer available. The note was not saved.</p>}
     {result?.reply?.status === "conflict" && <p role="alert">The saved note changed. Compare it with your draft before saving.</p>}
@@ -159,7 +170,7 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
     {draft ? <fieldset disabled={locked || conflict}>
       <label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>
       {board}
-      <button disabled={new TextEncoder().encode(draft.text).length > 4096} onClick={() => submit(draft)}>Save</button>
+      <button disabled={bytes(draft.text) > 4096} onClick={() => submit(draft)}>Save</button>
       <button onClick={() => setDraft(null)}>Cancel</button>
       {hasNote && <button onClick={() => submit({ text: "", shapes: [] })}>Delete</button>}
     </fieldset> : <button disabled={locked} onClick={() => setDraft(note)}>{hasNote ? "Edit note" : "Add note for " + san}</button>}
