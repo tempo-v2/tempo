@@ -2,7 +2,7 @@
 use super::{Day, Preparation, Preparing, day, day_at, opening_pass, ready_work};
 use crate::{
     daily_plan::{self, Group},
-    queue_store,
+    queue, queue_projection,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
@@ -102,7 +102,7 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         .ok_or(Preparing)?;
     let regular = if cursor < size { read_entry(db, generation, cursor)? } else { None };
     if regular.as_ref().is_some_and(|entry| {
-        crate::queue_store::is_immediate_priority(entry.pending_after)
+        queue::is_immediate_priority(entry.pending_after)
     }) {
         return Ok(regular);
     }
@@ -519,7 +519,7 @@ async fn capture_resumable(
     stop: Option<&tokio::sync::watch::Receiver<bool>>,
     quantum: &super::Quantum,
 ) -> Result<Option<Input>> {
-    if !queue_store::prepared(db)? {
+    if !queue_projection::prepared(db)? {
         return Ok(None);
     }
     let revision = db.query_row(
@@ -1353,7 +1353,7 @@ impl Input {
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
             }
-            if crate::queue_store::is_capture_priority(entry.pending_after) {
+            if queue::is_capture_priority(entry.pending_after) {
                 inserted_captures += 1;
             }
             entries.push(entry);
@@ -1452,7 +1452,7 @@ impl Input {
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
             }
-            if !crate::queue_store::is_capture_priority(entry.pending_after) {
+            if !queue::is_capture_priority(entry.pending_after) {
                 selected += 1;
             }
             entries.push(entry);
@@ -2102,7 +2102,7 @@ pub(super) fn peek_test(db: &Connection, now: i64) -> Result<Option<(String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
+    use crate::{db::Database, queue_store};
 
     fn prepare_two_due_opening_moves(db: &mut Connection, now: i64) -> Result<()> {
         crate::catalog::save_opening(

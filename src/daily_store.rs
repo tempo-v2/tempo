@@ -13,6 +13,7 @@ use crate::{
     daily_openings::{self, ForecastReply, OpeningProjectionExpired, Projection, Reply, SavedLine},
     daily_plan::{self, Candidate, Prerequisites, Selection},
     db::{self, Database},
+    queue::Preparing,
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
@@ -188,14 +189,32 @@ impl Quantum {
 
 }
 
-#[derive(Debug)]
-pub struct Preparing;
-impl std::fmt::Display for Preparing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Study is temporarily unavailable.")
-    }
+pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue
+         INDEXED BY prepared_tactic_backlog_expiry WHERE tactic_hold_until<=?1)",
+        [day],
+        |row| row.get(0),
+    )?)
 }
-impl std::error::Error for Preparing {}
+
+/// The day worker refreshes only the Queue projection, in bounded writes.
+pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
+    let released = db.execute(
+        "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
+            SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
+            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
+        )",
+        [day],
+    )?;
+    if released != 0 {
+        db.execute(
+            "UPDATE daily_clock SET personal_tactics=personal_tactics+1 WHERE singleton=1",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 pub(crate) fn day_at(now: i64) -> Result<String> {
     Ok(DateTime::from_timestamp(now, 0)
@@ -2873,12 +2892,12 @@ async fn turn_controlled(
     let clock = clock(&tx)?;
     if matches!(lane, Lane::Day) {
         if clock.current_day.as_ref() == Some(&key) {
-            if !crate::queue_store::tactic_holds_need_release(&tx, &key)? {
+            if !tactic_holds_need_release(&tx, &key)? {
                 return Ok(false);
             }
             tx.commit()?;
             preparation.write_resumable(deadline, |db| {
-                crate::queue_store::release_tactic_holds(db, &day_at(Utc::now().timestamp())?)
+                release_tactic_holds(db, &day_at(Utc::now().timestamp())?)
             }).await?;
             return Ok(true);
         }
@@ -3291,6 +3310,71 @@ mod tests {
         study::{AnswerAction, AnswerIntentV1, Next},
     };
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn daily_preparation_does_not_depend_on_selection() {
+        // The test fixtures exercise the selector, but production must be able to
+        // refresh projections and check the seeding fence without calling it.
+        for (path, source, end) in [
+            ("daily_store", include_str!("daily_store.rs"), "mod tests {"),
+            ("order", include_str!("daily_store/order.rs"), "mod tests {"),
+            ("add_new", include_str!("daily_store/add_new.rs"), "mod tests {"),
+            ("game_openings", include_str!("daily_store/game_openings.rs"), "mod tests {"),
+            ("opening_pass", include_str!("daily_store/opening_pass.rs"), "mod tests {"),
+            ("priority", include_str!("daily_store/priority.rs"), "mod tests {"),
+            ("rebuild", include_str!("daily_store/rebuild.rs"), "pub(crate) fn fixture("),
+        ] {
+            let production = source.split_once(end).expect("missing fixture boundary").0;
+            assert!(!production.contains("queue_store"), "{path} imports the selector");
+        }
+        for leaf in [include_str!("queue.rs"), include_str!("queue_projection.rs")] {
+            assert!(!leaf.contains("crate::"), "Queue value and seeding contracts must stay independent");
+        }
+        let priority = include_str!("opening_priority.rs").split_once("mod tests {").unwrap().0;
+        assert!(!priority.contains("daily_store"), "priority proof depends on daily preparation");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn day_worker_expires_only_one_due_tactic_hold_batch() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("day-expiry.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        for n in 0..35 {
+            tactic(&db, &format!("held-{n:02}"), None)?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        for n in 0..35 {
+            let until = match n {
+                33 => Some("9999-12-31"),
+                34 => None,
+                _ => Some(today.as_str()),
+            };
+            queue_store::hold_card(&db, &format!("held-{n:02}"), "tactic", until)?;
+        }
+        let writer = Writer::start(db, None)?;
+        let db = Database::read(&path)?;
+        let revision = || db.query_row("SELECT personal_tactics FROM daily_clock WHERE singleton=1",
+            [], |r| r.get::<_, i64>(0));
+        let initial = revision()?;
+        let guard = WorkerSqlGuard::default();
+        for (worked, released, delta) in [(true, 32, 1), (true, 33, 2), (false, 33, 2)] {
+            let changed = guarded_worker_turn(&path, &writer, now, Lane::Day, &mut None, &guard).await?;
+            assert_eq!(changed, worked);
+            assert_eq!(revision()?, initial + delta);
+            assert_eq!(db.query_row(
+                "SELECT count(*) FROM prepared_queue WHERE card_id LIKE 'held-%' AND tactic_hold_until IS NULL",
+                [], |r| r.get::<_, i64>(0))?, released);
+            assert_eq!(db.query_row(
+                "SELECT count(*) FROM prepared_queue WHERE (card_id='held-33' AND tactic_hold_until='9999-12-31')
+                 OR (card_id='held-34' AND tactic_hold_until='~')", [], |r| r.get::<_, i64>(0))?, 2);
+            assert_eq!(db.query_row("SELECT count(*) FROM study_card_holds", [], |r| r.get::<_, i64>(0))?, 35);
+        }
+        assert_worker_guard(&guard);
+        Ok(())
+    }
 
     fn peek(db: &Connection, now: i64) -> Result<Option<(String, String)>> {
         order::peek_test(db, now)

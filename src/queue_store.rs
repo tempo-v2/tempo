@@ -1,7 +1,11 @@
 use crate::{
-    daily_store::{self, Preparing, opening_pass},
+    daily_store::{self, opening_pass},
     opening_retry,
-    queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
+    queue::{
+        self, GAME_PUZZLE_MISS_PRIORITY, NewOpeningOrder, NewOpeningSettings, Preparing,
+        UpdateNewOpeningSettings, is_capture_priority, is_immediate_priority,
+    },
+    queue_projection::prepared,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -257,20 +261,9 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
     })
 }
 
-// Selected positions are nonnegative; this priority precedes all spaced work.
-pub(crate) const GAME_PUZZLE_MISS_PRIORITY: i64 = -1;
 // Positive obligation IDs are Study attempts and negative IDs are Tactics plays.
 // Zero is a Queue-local lease marker for an issued one-shot PGN capture.
 const CAPTURE_LEASE: i64 = 0;
-
-pub(crate) fn is_immediate_priority(after: Option<i64>) -> bool {
-    after.is_some_and(|after| after <= GAME_PUZZLE_MISS_PRIORITY)
-}
-
-/// Priority values before the game-miss band are one-shot PGN captures.
-pub(crate) fn is_capture_priority(after: Option<i64>) -> bool {
-    after.is_some_and(|after| after < GAME_PUZZLE_MISS_PRIORITY)
-}
 
 /// Add only an unissued, unscheduled published capture. The first pending index
 /// entry supplies the front position, without renumbering any existing work.
@@ -1079,33 +1072,6 @@ pub(crate) fn select_tactic(
     Ok(None)
 }
 
-pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM prepared_queue
-         INDEXED BY prepared_tactic_backlog_expiry WHERE tactic_hold_until<=?1)",
-        [day],
-        |row| row.get(0),
-    )?)
-}
-
-/// The day worker refreshes only the Queue projection, in bounded writes.
-pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
-    let released = db.execute(
-        "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
-            SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
-            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
-        )",
-        [day],
-    )?;
-    if released != 0 {
-        db.execute(
-            "UPDATE daily_clock SET personal_tactics=personal_tactics+1 WHERE singleton=1",
-            [],
-        )?;
-    }
-    Ok(())
-}
-
 fn pass_member_current(
     db: &Connection,
     day: &str,
@@ -1682,14 +1648,6 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
         insert.execute((card, active))?;
     }
     Ok(())
-}
-
-pub fn prepared(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT ready FROM prepared_queue_state WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?)
 }
 
 pub(crate) fn maintenance_order(db: &Connection, now: i64) -> Result<MaintenanceOrder> {
@@ -2382,7 +2340,7 @@ mod tests {
         assert_eq!(tx.query_row("SELECT available_after FROM queue_pending WHERE card_id='b-retained-00001'",
             [], |row| row.get::<_,i64>(0))?, 0);
         tx.commit()?;
-        release_tactic_holds(&db, &next_day)?;
+        daily_store::release_tactic_holds(&db, &next_day)?;
         assert!(crate::capture_recall::waiting(&db, "b-retained-00001")?);
         measure(&mut db, "zz")?;
         // A previously held marker can also lack its pending row. On release,

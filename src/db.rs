@@ -2531,7 +2531,7 @@ mod tests {
         let mut db = Database::init(&path)?;
         assert_eq!(priority_tables(&db)?, 4);
         assert_eq!(order_basis(&db)?, rebased_basis);
-        assert!(daily_store::order::head(&db, &day).unwrap_err().is::<daily_store::Preparing>());
+        assert!(daily_store::order::head(&db, &day).unwrap_err().is::<crate::queue::Preparing>());
         assert_eq!(
             db.query_row("SELECT card FROM study_order_entry WHERE generation=?1 AND ordinal=?2",
                 (retained_target.0, retained_target.1), |row| row.get::<_, String>(0))?,

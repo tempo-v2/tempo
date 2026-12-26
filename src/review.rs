@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate};
 
-pub use crate::daily_store::Preparing;
+pub use crate::queue::Preparing;
 
 pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     let snapshot = db.transaction()?;
@@ -2946,7 +2946,7 @@ mod tests {
                 )
             );
             assert!(matches!(daily_store::order::head(&db, &day),
-                Err(error) if error.is::<daily_store::Preparing>()));
+                Err(error) if error.is::<crate::queue::Preparing>()));
             if let Some((first, action, receipt, retained_view)) = issued {
                 let before = db.total_changes();
                 assert_eq!(evans_next(&mut db, now)?, retained_view);
@@ -2967,7 +2967,7 @@ mod tests {
                 let before = db.total_changes();
                 assert!(matches!(
                     next_at(&mut db, Next { after: None, dataset: None }, now),
-                    Err(error) if error.is::<daily_store::Preparing>()
+                    Err(error) if error.is::<crate::queue::Preparing>()
                 ));
                 assert_eq!(db.total_changes(), before);
                 // Schema migration also fenced the day's opening lane. The worker
@@ -3367,7 +3367,7 @@ mod tests {
         assert!(
             daily_store::order::head(&db, &day)
                 .unwrap_err()
-                .is::<daily_store::Preparing>()
+                .is::<crate::queue::Preparing>()
         );
         assert_eq!(db::learning_snapshot(&db, &card)?,
             Some(accepted_memory.with_retention(crate::learning_store::retention(&db)?)?));

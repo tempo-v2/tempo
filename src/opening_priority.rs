@@ -436,7 +436,7 @@ impl PrefixScan {
 
     fn encoded_value<T>(&self, value: Option<T>) -> Result<T> {
         if self.capture_limit.is_some() {
-            value.ok_or_else(|| crate::daily_store::Preparing.into())
+            value.ok_or_else(|| crate::queue::Preparing.into())
         } else {
             value.ok_or_else(|| anyhow::anyhow!("Opening priority prefix exceeds its byte budget"))
         }
@@ -528,7 +528,7 @@ impl PrefixScan {
             self.decode += items.byte_offset();
             if self.capture_limit.is_some() {
                 self.decoded_bytes += entry.decoded_bytes();
-                ensure!(self.within_budget(self.payload.len(), self.decoded_bytes), crate::daily_store::Preparing);
+                ensure!(self.within_budget(self.payload.len(), self.decoded_bytes), crate::queue::Preparing);
             }
             self.decoded_entries += 1;
             if !self.count_only {
@@ -843,7 +843,7 @@ pub fn publish_updates(db: &Connection, basis: &Basis, entries: &[Update]) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daily_store::Preparing;
+    use crate::queue::Preparing;
 
     #[tokio::test]
     async fn bounded_priority_prefix_signals_combined_capture_budget() -> Result<()> {

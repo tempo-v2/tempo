@@ -2,7 +2,7 @@
 use super::{Day, order::Entry};
 use crate::{
     catalog, chess, opening_retry,
-    daily_store::Preparing,
+    queue::Preparing,
     opening_catalog::{daily_reads, study_content},
 };
 use anyhow::{Result, ensure};

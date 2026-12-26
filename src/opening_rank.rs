@@ -32,7 +32,7 @@ impl StagedOrder {
     ) -> Result<Self> {
         ensure!(reach.len() <= 4096, "Forecast exceeds supported rank depth");
         ensure!(
-            crate::queue_store::prepared(db)?,
+            crate::queue_projection::prepared(db)?,
             "Study is preparing. Retry after preparation completes."
         );
         let active = active_bank(db)?;

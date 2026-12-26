@@ -155,7 +155,7 @@ mod tests {
         db.execute("UPDATE queue_pending SET available_after=-2000000 WHERE card_id='waiting'", [])?;
         db.execute("INSERT INTO study_card_holds VALUES('waiting','2026-12-20')", [])?;
         db.execute("DELETE FROM queue_pending WHERE card_id='waiting'", [])?;
-        queue_store::release_tactic_holds(&db, "2026-12-21")?;
+        crate::daily_store::release_tactic_holds(&db, "2026-12-21")?;
         assert!(waiting(&db, "waiting")?);
         assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id='waiting')", [], |row| row.get::<_,bool>(0))?);
         drop(db);
