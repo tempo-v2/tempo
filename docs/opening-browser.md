@@ -56,8 +56,14 @@ Reject a protected prefix. A page checks up to 256 supporting identities and
 when every scanned line is protected. The browser receives an opaque
 continuation token bound to dataset, book, color, revision, selected moves,
 mode, exclusions and disclosure. Up to 128 checkpoints live in memory for
-30 seconds. Expiry, eviction or restart requires a fresh selection. Recall checks authorization again at start, on moves, Reveal,
-resume and replay. A final opponent move is playback only.
+30 seconds. Expiry, eviction or restart requires a fresh selection.
+Each explicit position Review creates a fresh Recall session. Retries of
+that launch reuse the session, independent of any saved Library session.
+Leaving the page releases the exact disposable session when its revision
+is known. Unconfirmed stops expire under the normal Drill idle limit.
+Recall checks authorization again at start, on moves, Reveal, resume and
+replay. A final opponent move is playback only. A line may end on a
+protected board without exposing any response from that position.
 Use introduced replies for Review and existing focused introduction
 eligibility for Learn. Prefer the entered order, then compare opponent Maia
 probabilities after the anchor in sequence. A missing cache entry contributes

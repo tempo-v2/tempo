@@ -366,9 +366,13 @@ impl Session {
         if let Some(root) = &self.root
             && !withheld.is_empty()
         {
-            crate::study_disclosure::check_opening_positions(
-                &[chess::position_id(&self.board)], withheld,
-            )?;
+            // The published exact path checks every move origin below. Its
+            // terminal board has no issued reply to expose or grade.
+            if self.source.line.is_none() || self.exact_reply.is_some() || self.view.revealed_uci.is_some() {
+                crate::study_disclosure::check_opening_positions(
+                    &[chess::position_id(&self.board)], withheld,
+                )?;
+            }
             root.check_disclosure(&self.prefix, withheld, stopped)?;
         }
         Ok(())
@@ -961,6 +965,9 @@ mod tests {
         };
         let book = save(["e2e4", "e7e5", "g1f3"])?;
         let other = save(["d2d4", "d7d5", "c2c4"])?;
+        let terminal = catalog::save_opening(&db, &serde_json::from_value(json!({
+            "name":"Terminal", "color":"white", "route":{"fen":"", "moves":["e2e4","e7e5"]}
+        }))?, None)?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
         let dataset = crate::db::dataset(&db)?;
         let service = Service::new(path);
@@ -1032,6 +1039,23 @@ mod tests {
         protected("start", &selected).await?;
         protected("start", &launch("4", &book, json!(book))).await?;
         assert_eq!(ok("start", &launch("5", &other, json!(other))).await?["status"], "playing");
+        // A blind answer after e4 e5 blocks the exercises above. An exact
+        // route ending there only plays the opponent's final move.
+        let choice = ok("position", &json!({
+            "dataset":dataset, "repertoire":terminal, "color":"white", "mode":"review",
+            "revision":catalog::game_review_revision(&db, &terminal, "white")?, "moves":[]
+        })).await?;
+        assert_eq!(choice["best"]["line"], terminal);
+        let start = ok("start", &launch("6", &terminal, choice["best"]["line"].clone())).await?;
+        let move_input = play_move(&start, "e2e4");
+        let completed = ok("move", &move_input).await?;
+        assert_eq!(completed["status"], "complete");
+        assert_eq!(completed["last_move"], "e7e5");
+        assert_eq!(completed["legal_moves"], json!([]));
+        assert!(completed.get("revealed_uci").is_none());
+        assert!(!completed.to_string().contains("g1f3"));
+        assert_eq!(ok("move", &move_input).await?, completed);
+        assert_eq!(ok("resume", &cursor(&completed)).await?, completed);
         for view in [&pending, &revealed, &general] {
             assert_eq!(ok("stop", &cursor(view)).await?["stopped"], true,
                 "withheld operations leave the original revision intact and stoppable");

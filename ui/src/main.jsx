@@ -162,7 +162,10 @@ function App({ privateAccess }) {
           ranked = await selectStudyRoute(selection, mode, previousRoutes.current[mode], delivery.signal);
           if (!stillSelected()) return;
           previousRoutes.current[mode] = ranked;
-          setOpeningStudy({ ...selection, line: ranked.line });
+          // A fresh Review owns one session even if ranking returns the
+          // same route. Retries within this launch reuse the same identity.
+          setOpeningStudy({ ...selection, line: ranked.line,
+            reviewLaunch: crypto.randomUUID().replaceAll("-", "") });
         }
         setOpeningStudyMode("recall");
         return;

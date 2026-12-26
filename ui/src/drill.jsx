@@ -86,8 +86,11 @@ function drillPlayback(view, operation, body, issued) {
 function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
-  const storageKey = JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
-  const startSelection = useRef(null);
+  // Position Review is launch-scoped. Library and general Drill retain
+  // their independent resumable sessions, including pending Stop requests.
+  const launch = opening?.reviewLaunch;
+  const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  const startSelection = useRef(launch ? [] : null);
   if (startSelection.current === null) {
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
     catch { startSelection.current = []; }
@@ -101,12 +104,15 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   const latest = useRef(null);
   const mounted = useRef(true);
   const [sessionId, setSessionId] = useState(() => {
+    if (launch) return launch;
     try { return sessionStorage.getItem(storageKey) || crypto.randomUUID().replaceAll("-", ""); }
     catch { return crypto.randomUUID().replaceAll("-", ""); }
   });
   const [stopFailure, setStopFailure] = useState(null);
   const [stopping, setStopping] = useState(false);
+  const stopInFlight = useRef(false);
   useEffect(() => {
+    if (!storageKey) return;
     try {
       sessionStorage.setItem(storageKey, sessionId);
       sessionStorage.setItem(storageKey + "/scope", JSON.stringify(startSelection.current));
@@ -152,6 +158,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   }, [color, opening, sessionId]);
   const start = useCallback(() => send("start", startBody()), [send, startBody]);
   const finishStop = useCallback(async saved => {
+    stopInFlight.current = true;
     setStopping(true);
     setStopFailure(null);
     try {
@@ -171,7 +178,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       let address = saved ?? await existingAddress();
       async function terminate(target) {
         if (!target) return { stopped: true };
-        try { sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
+        try { if (storageKey) sessionStorage.setItem(storageKey + "/stop", JSON.stringify(target)); } catch {}
         try {
           return await api("drill/stop", target, AbortSignal.timeout(2000), { requireJson: true });
         } catch (error) {
@@ -188,30 +195,41 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
         receipt = await terminate(address);
       }
       if (receipt?.stopped !== true) throw new Error("Drill stop was not confirmed.");
-      try {
+      if (storageKey) try {
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");
         sessionStorage.removeItem(storageKey + "/stop");
       } catch {}
+      if (launch) latest.current = null;
       if (mounted.current) stop();
     } catch (error) {
       if (mounted.current) setStopFailure(error.message);
     } finally {
+      stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop]);
+  }, [sessionId, storageKey, stop, launch]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
     show(null);
     let pendingStop;
-    try { pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+    try { if (storageKey) pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
     if (pendingStop) void finishStop(pendingStop);
     else start();
     return () => {
       mounted.current = false;
+      if (!launch) return;
+      // Main navigation can bypass the Stop button. Release the abandoned
+      // session after any in-flight delivery, using only its exact cursor.
+      Promise.resolve(active.current).then(() => {
+        const last = latest.current;
+        if (!mounted.current && !stopInFlight.current && last?.session_id === sessionId) {
+          return api("drill/stop", cursor(last), AbortSignal.timeout(2000), { requireJson: true });
+        }
+      }).catch(() => {}); // Unconfirmed disposable sessions expire server-side.
     };
-  }, [start, sessionId]);
+  }, [start, sessionId, launch]);
   const command = useCallback((op, extra) => send(op, {
     ...cursor(view), ...extra,
   }), [view, send]);
@@ -292,7 +310,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       {stopFailure && <p role="alert">{stopFailure}</p>}
       <button disabled={busy || stopping} onClick={() => {
         let address;
-        try { address = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
+        try { if (storageKey) address = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
         void finishStop(address ?? (latest.current ? cursor(latest.current) : null));
       }}>{stopping ? "Stopping…" : stopFailure ? "Retry stop" : opening ? "Back to study options" : "Stop"}</button>
     </div>
