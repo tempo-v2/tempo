@@ -54,7 +54,7 @@ async function mountPriorityGaps(t, {
       renderEditor: onComparisonAuthor ? (target, handlers) => module.exports.renderComparisonEditor(target, { ...handlers, sounds: { cancel() {}, play() {} }, onAuthor: onComparisonAuthor }) : undefined })));
   const fen = new Chess().fen();
   const gap = (position, moves, destinations) => ({
-    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
+    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4, last_played: "2026-12-10",
     destinations, route: { fen, moves },
   });
   const fixture = {
@@ -298,7 +298,7 @@ test("an exact save receipt advances across a page while the routine first-page 
       return saves.length === 1 ? Response.json({ error: "Response lost" }, { status: 503 }) : Response.json(saveReceipt);
     },
   });
-  assert.match(screen.document.body.textContent, /Games 2 of 4/);
+  assert.match(screen.document.body.textContent, /Games 2 of 4 · Last played 2026-12-10/);
   await screen.click(/^e4 c5$/);
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, true);

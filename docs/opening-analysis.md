@@ -14,10 +14,29 @@ paths retain their own Maia history, then contribute to the same ranked gap.
 Games supplies one canonical replay per recent archive entry. Coverage sees the
 first uncovered learner decision, an intentionally outside edge, reaching move
 ten, an early end, a held reply, or a departure from all available saved learner
-moves. Games covers the latest 30 local Study days. A gap's ranking blends its
-share of those games with its overall opening probability using the existing
-20-game Maia prior. A missing source leaves its evidence unavailable and marks
-affected rows provisional.
+moves. Games covers the latest 30 local Study days.
+
+Priority Gaps ranks actual opponent-first departures ahead of every other
+gap. An opponent move beyond the last saved learner move counts. A setup move
+still in the authored line does not. When an uncovered setup position leads
+to a verified learner miss, only the correction is eligible. Automatic
+corrections still follow the saved recovery setting and existing eligibility
+rules. Coverage never reads or writes correction, Learning or Queue state.
+
+Each game contributes 2^(-age in local days / 7) using its played date.
+For a promoted position, divide its summed opponent-first weights plus
+Maia's probability by the weighted total of games for that color plus one.
+Without Maia use the weighted game share alone. All other gaps keep their
+previous order, including the 20-game prior. Counts and the latest encounter
+date describe actual games. Missing sources leave affected rows provisional.
+
+The background archive reader captures the same version of the authored
+book as Coverage under its existing 32 MiB book budget. It checks the first
+departure for open candidates only. A failed capture leaves game evidence
+unavailable. Import changes the archive revision atomically. Visible Priority
+Gaps coalesces refresh requests and the nightly worker prepares in the
+background. Publication rechecks all revisions and the local day. Neither
+import nor an accepted reply waits on calculation.
 
 The board's **Outside repertoire** action records the learner color, canonical
 position, exact legal move and either one base repertoire or linked variant, or

@@ -21,8 +21,8 @@ use super::{
     combined::{self, GapEvidence},
 };
 
-const MAIA_PRIOR_GAMES: f64 = 20.0;
-const ARCHIVE_INPUT_VERSION: &str = "combined-standard-horizon-v3";
+const FALLBACK_PRIOR: f64 = 20.0;
+const ARCHIVE_INPUT_VERSION: &str = "combined-recent-horizon-v4";
 const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -98,6 +98,10 @@ struct RankedGap {
     pub score: f64,
     pub maia: Option<f64>,
     pub encounters: Option<u64>,
+    #[serde(default)]
+    last_played: Option<String>,
+    #[serde(default)]
+    opponent_first: bool,
     pub reached_anchor: Option<u64>,
     pub distinct_games: Option<u64>,
     pub provisional: bool,
@@ -126,6 +130,8 @@ impl RankedGap {
             color: evidence.color,
             maia: evidence.maia,
             encounters: evidence.encounters,
+            opponent_first: evidence.weighted > 0.,
+            last_played: evidence.last_played.map(|day| day.to_string()),
             reached_anchor: evidence.games,
             proof: evidence.proof,
             combined: true,
@@ -136,7 +142,13 @@ impl RankedGap {
             authority: None,
             variant_witnesses: evidence.variant_witnesses,
             distinct_games: evidence.encounters,
-            score: score(evidence.maia, evidence.encounters, evidence.games).unwrap_or_default(),
+            score: score(
+                evidence.maia,
+                evidence.games,
+                evidence.encounters,
+                evidence.weighted,
+                evidence.exposure,
+            ),
             provisional: evidence.maia.is_none()
                 || evidence.games.is_none()
                 || evidence.forecast_incomplete,
@@ -145,7 +157,7 @@ impl RankedGap {
 
     fn public(&self) -> Value {
         json!({"position":self.position,"color":self.color,"score":self.score,"maia":self.maia,
-            "encounters":self.encounters,"reached_anchor":self.reached_anchor,"distinct_games":self.distinct_games,
+            "last_played":self.last_played,"encounters":self.encounters,"reached_anchor":self.reached_anchor,"distinct_games":self.distinct_games,
             "provisional":self.provisional,"route":self.route,"destination":self.destination,"destinations":self.destinations})
     }
 }
@@ -185,6 +197,7 @@ async fn prepare(
     let input = serde_json::to_vec(&json!({"combined":sides}))?;
     let encoded_basis = serde_json::to_string(&captured)?;
     let archive_revision = captured.archive;
+    let openings = captured.openings;
     let day = captured.day.clone();
     let game_stop = shutdown.clone();
     let archive = tokio::task::spawn_blocking(move || {
@@ -196,7 +209,23 @@ async fn prepare(
                 1000,
                 Some(move || Instant::now() >= deadline || *sql_stop.borrow()),
             );
-            combined::archive(&mut db, &sides, &day, through, archive_revision, &stopped)
+            let mut cache = crate::opening_book::Cache::default();
+            let tx = db.transaction()?;
+            ensure!(
+                crate::opening_book::revision(&tx)? == openings,
+                catalog::Stale
+            );
+            let book = cache.current(&tx, openings, &stopped)?;
+            tx.commit()?;
+            combined::archive(
+                &mut db,
+                &sides,
+                &day,
+                through,
+                archive_revision,
+                book,
+                &stopped,
+            )
         };
         let observed = project().ok();
         (sides, observed)
@@ -734,24 +763,39 @@ fn compare(a: Score, b: Score) -> std::cmp::Ordering {
         .then(a.2.unwrap_or(-1.0).total_cmp(&b.2.unwrap_or(-1.0)))
 }
 
-fn score(maia: Option<f64>, count: Option<u64>, exposure: Option<u64>) -> Option<f64> {
-    match (maia, count, exposure) {
-        (Some(p), Some(count), Some(exposure)) => {
-            Some((count as f64 + MAIA_PRIOR_GAMES * p) / (exposure as f64 + MAIA_PRIOR_GAMES))
+fn score(
+    maia: Option<f64>,
+    games: Option<u64>,
+    count: Option<u64>,
+    weighted: f64,
+    exposure: f64,
+) -> f64 {
+    if weighted > 0. {
+        // One game of prior evidence, omitted when Maia is unavailable.
+        return match maia {
+            Some(p) => (weighted + p) / (exposure + 1.),
+            None => weighted / exposure,
+        };
+    }
+    // Preserve the previous cross-color ordering for the remaining gaps.
+    match (games, count, maia) {
+        (Some(n), Some(k), Some(p)) => {
+            (k as f64 + FALLBACK_PRIOR * p) / (n as f64 + FALLBACK_PRIOR)
         }
-        (Some(p), _, _) => Some(p),
-        (None, Some(count), Some(exposure)) if exposure > 0 => Some(count as f64 / exposure as f64),
-        _ => None,
+        (Some(n), Some(k), None) if n > 0 => k as f64 / n as f64,
+        _ => maia.unwrap_or_default(),
     }
 }
 
 fn compare_rows(a: &RankedGap, b: &RankedGap) -> std::cmp::Ordering {
-    compare(
-        (b.score, b.encounters, b.maia),
-        (a.score, a.encounters, a.maia),
-    )
-    .then_with(|| a.position.cmp(&b.position))
-    .then_with(|| a.color.cmp(&b.color))
+    b.opponent_first.cmp(&a.opponent_first).then_with(|| {
+        compare(
+            (b.score, b.encounters, b.maia),
+            (a.score, a.encounters, a.maia),
+        )
+        .then_with(|| a.position.cmp(&b.position))
+        .then_with(|| a.color.cmp(&b.color))
+    })
 }
 
 #[cfg(test)]
@@ -783,6 +827,9 @@ mod tests {
             color: "white".into(),
             maia: Some(0.12),
             encounters: None,
+            weighted: 0.,
+            exposure: 0.,
+            last_played: None,
             games: None,
             forecast_incomplete: false,
             proof: Some(BTreeSet::new()),
@@ -1317,6 +1364,9 @@ mod tests {
                 color: "white".into(),
                 maia: Some(0.9),
                 encounters: Some(3),
+                weighted: 3.,
+                exposure: 4.,
+                last_played: Some("2026-12-10".parse()?),
                 games: Some(4),
                 forecast_incomplete: false,
                 proof: Some(BTreeSet::from([
@@ -1333,6 +1383,9 @@ mod tests {
                 color: "white".into(),
                 maia: Some(0.2),
                 encounters: Some(1),
+                weighted: 1.,
+                exposure: 4.,
+                last_played: Some("2026-12-10".parse()?),
                 games: Some(4),
                 forecast_incomplete: false,
                 proof: Some(BTreeSet::new()),
@@ -1342,7 +1395,17 @@ mod tests {
                 variant_witnesses: Vec::new(),
             }),
         ];
-        assert!((rows[0].score - (3. + 20. * 0.9) / 24.).abs() < 1e-8);
+        assert!((rows[0].score - (3. + 0.9) / 5.).abs() < 1e-8);
+        assert_eq!(score(None, Some(4), Some(1), 0.5, 2.5), 0.2);
+        let mut fallback = serde_json::from_value::<RankedGap>(serde_json::to_value(&rows[0])?)?;
+        fallback.opponent_first = false;
+        fallback.last_played = None;
+        fallback.encounters = Some(0);
+        fallback.score = score(Some(0.9), Some(4), Some(0), 0., 2.5);
+        assert_eq!(fallback.score, 20. * 0.9 / 24.);
+        assert!(fallback.score > rows[1].score);
+        assert!(compare_rows(&rows[1], &fallback).is_lt());
+        assert!(compare_rows(&rows[0], &rows[1]).is_lt());
         for row in &mut rows {
             row.authority = Some(AuthoringBasis::capture(&db)?);
         }
@@ -1374,6 +1437,7 @@ mod tests {
         let open = body(list(path.clone(), page(0), unprotected).await).await?;
         assert_eq!(open["gaps"][0]["destinations"], json!([0, 1]));
         assert_eq!(open["gaps"][0]["distinct_games"], 3);
+        assert_eq!(open["gaps"][0]["last_played"], "2026-12-10");
         let inspected = body(inspect(path.clone(), address(), unprotected).await).await?;
         assert_eq!(inspected["position"], rows[0].position);
         for withheld in [

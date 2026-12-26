@@ -501,6 +501,8 @@ pub(super) struct Totals<T> {
 struct Observed {
     #[serde(flatten)]
     totals: Totals<u64>,
+    #[serde(skip)]
+    exposure: f64,
     deviated: u64,
     total: u64,
 }
@@ -594,6 +596,8 @@ struct Predicted {
 struct Evidence {
     maia: Option<f64>,
     games: u64,
+    weighted: f64,
+    last_played: Option<chrono::NaiveDate>,
     route: Option<chess::Route>,
     proof: Option<BTreeSet<String>>,
 }
@@ -604,13 +608,34 @@ struct EvidenceSet {
     proof_positions: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Encounter {
+    day: chrono::NaiveDate,
+    weight: f64,
+}
+
+impl Encounter {
+    fn new(today: chrono::NaiveDate, day: chrono::NaiveDate) -> Self {
+        let age = (today - day).num_days();
+        Self {
+            day,
+            weight: 2f64.powf(-(age as f64) / 7.),
+        }
+    }
+}
+
+enum Contribution {
+    Game(Encounter, bool),
+    Forecast(f64),
+}
+
 impl EvidenceSet {
     fn contributes(
         &mut self,
         color: &str,
         position: String,
         moves: Vec<String>,
-        probability: Option<f64>,
+        contribution: Contribution,
         proof: Vec<String>,
     ) -> Result<()> {
         let may_add = self.gaps.len() < MAX_ROWS;
@@ -624,14 +649,21 @@ impl EvidenceSet {
                 })
             }
         };
-        if let Some(probability) = probability {
-            ensure!(
-                probability.is_finite() && (0. ..=1.).contains(&probability),
-                optional_read::Unavailable
-            );
-            *gap.maia.get_or_insert(0.) += probability;
-        } else {
-            gap.games += 1;
+        match contribution {
+            Contribution::Forecast(probability) => {
+                ensure!(
+                    probability.is_finite() && (0. ..=1.).contains(&probability),
+                    optional_read::Unavailable
+                );
+                *gap.maia.get_or_insert(0.) += probability;
+            }
+            Contribution::Game(encounter, opponent_first) => {
+                gap.games += 1;
+                if opponent_first {
+                    gap.weighted += encounter.weight;
+                }
+                gap.last_played = gap.last_played.max(Some(encounter.day));
+            }
         }
         if gap
             .route
@@ -665,13 +697,21 @@ impl EvidenceSet {
 }
 
 impl Archive {
-    fn observe(&mut self, side: &Side, game: &crate::game_ir::Mainline) -> Result<()> {
+    fn observe(
+        &mut self,
+        side: &Side,
+        game: &crate::game_ir::Mainline,
+        encounter: Encounter,
+        book: &crate::opening_book::Book,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if game.start() != STARTING_FEN {
             return Ok(());
         }
         let count = self.totals.entry(side.color.clone()).or_default();
         ensure!(count.total < MAX_GAMES, optional_read::Unavailable);
         count.total += 1;
+        count.exposure += encounter.weight;
         let learner = if side.color == "white" {
             Color::White
         } else {
@@ -703,10 +743,24 @@ impl Archive {
                         count.totals.unresolved += 1;
                     } else if declined {
                         count.totals.outside += 1;
+                    } else if matches!(
+                        book.evaluate(game, learner, stopped)?,
+                        crate::opening_book::Decision::Miss { .. }
+                    ) {
+                        // A lead-in or variant can expose a gap before a verified
+                        // learner departure on the authored line. Correction wins.
+                        count.deviated += 1;
                     } else {
                         count.totals.open += 1;
-                        self.evidence
-                            .contributes(&side.color, position, route, None, proof)?;
+                        let opponent_first =
+                            book.opponent_first(&Chess::default(), learner, &route);
+                        self.evidence.contributes(
+                            &side.color,
+                            position,
+                            route,
+                            Contribution::Game(encounter, opponent_first),
+                            proof,
+                        )?;
                     }
                     return Ok(());
                 }
@@ -746,6 +800,7 @@ pub(super) fn archive(
     day: &str,
     through: i64,
     archive_revision: i64,
+    book: &crate::opening_book::Book,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Archive> {
     let day_date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")?;
@@ -776,7 +831,13 @@ pub(super) fn archive(
             };
             let (game, color) = games::book_game(&tx, &row.id)?;
             ensure!(chess::color_name(color) == row.color, catalog::Stale);
-            archive.observe(side, &game)?;
+            archive.observe(
+                side,
+                &game,
+                Encounter::new(day_date, played.parse()?),
+                book,
+                stopped,
+            )?;
         }
     }
     Err(optional_read::Unavailable.into())
@@ -787,6 +848,9 @@ pub(super) struct GapEvidence {
     pub color: String,
     pub maia: Option<f64>,
     pub encounters: Option<u64>,
+    pub weighted: f64,
+    pub exposure: f64,
+    pub last_played: Option<chrono::NaiveDate>,
     pub games: Option<u64>,
     pub forecast_incomplete: bool,
     pub proof: Option<BTreeSet<String>>,
@@ -841,7 +905,7 @@ pub(super) fn projection(
                     &side.color,
                     chess::position_id(&board),
                     gap.moves,
-                    Some(gap.probability),
+                    Contribution::Forecast(gap.probability),
                     proof,
                 )?;
             }
@@ -884,6 +948,9 @@ pub(super) fn projection(
                     .map(|mass| mass.min(1.))
                     .or_else(|| forecast_complete.then_some(0.)),
                 encounters: games.map(|_| gap.games),
+                weighted: gap.weighted,
+                exposure: observed.as_ref().map_or(0., |o| o.exposure),
+                last_played: gap.last_played,
                 games,
                 forecast_incomplete,
                 proof: gap.proof,
@@ -935,6 +1002,11 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("Missing Black coverage"))
     }
 
+    fn today() -> Encounter {
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        Encounter::new(day, day)
+    }
+
     fn archive_game(db: &Connection, route: &str, day: &str, opponent: &str) -> Result<()> {
         let game = format!(
             "[White \"{opponent}\"]\n[Black \"Learner\"]\n[Date \"{}\"]\n[Result \"1-0\"]\n\n{route} 1-0",
@@ -980,6 +1052,8 @@ mod tests {
         let through = games::pattern_high_water(&db)?;
         let revision = games::coverage_archive_revision(&db)?;
         save(&db, "Unrelated White", "1. Nf3", "white", 0, None)?;
+        let mut cache = crate::opening_book::Cache::default();
+        let book = cache.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
         let mut archive_db = crate::Database::open(&path)?;
         archive_db.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
             use rusqlite::hooks::{AuthAction, Authorization};
@@ -1009,6 +1083,7 @@ mod tests {
             "2026-12-10",
             through,
             revision,
+            book,
             &|| false,
         )?;
         archive_game(&db, "1. e4 c5 2. Nc3 e6", "2026-12-10", "New arrival")?;
@@ -1019,6 +1094,7 @@ mod tests {
                 "2026-12-10",
                 through,
                 revision,
+                book,
                 &|| false,
             ),
             Err(error) if error.is::<catalog::Stale>()
@@ -1032,6 +1108,9 @@ mod tests {
         );
         assert_eq!(rows[0].encounters, Some(2));
         assert_eq!(rows[0].games, Some(4));
+        assert_eq!(rows[0].last_played, Some(today().day));
+        assert!((rows[0].weighted - (1. + 2f64.powf(-29. / 7.))).abs() < 1e-10);
+        assert!((rows[0].exposure - rows[0].weighted - 2.).abs() < 1e-10);
         assert_eq!(
             serde_json::to_value(&summary[0])?["games"],
             json!({"covered":0,"open":2,"outside":0,"ended":1,"unresolved":0,"deviated":1,"total":4})
@@ -1041,7 +1120,13 @@ mod tests {
         let side = black(&db)?;
         let mut observed = Archive::default();
         let played = chess::parse_gap_pgn("1. d4 d5")?.main;
-        observed.observe(&side, &crate::game_ir::Mainline::validate(&played)?)?;
+        observed.observe(
+            &side,
+            &crate::game_ir::Mainline::validate(&played)?,
+            today(),
+            &Default::default(),
+            &|| false,
+        )?;
         assert_eq!(
             observed.evidence.gaps.len(),
             1,
@@ -1056,6 +1141,51 @@ mod tests {
     }
 
     #[test]
+    fn recent_departures_include_extensions_and_exclude_later_book_corrections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("departures.sqlite"))?;
+        save(&db, "Sicilian", "1. e4 c5", "black", 1, None)?;
+        save(&db, "Slav", "1. d4 d5 2. c4 c6", "black", 3, None)?;
+        let old = games::coverage_archive_revision(&db)?;
+        archive_game(&db, "1. e4 c5 2. Nc3 Nc6", "2026-12-10", "Today")?;
+        archive_game(&db, "1. e4 c5 2. Nf3 d6", "2026-12-03", "Last week")?;
+        archive_game(&db, "1. d4 d5 2. c4 e6", "2026-12-10", "Correction")?;
+        let revision = games::coverage_archive_revision(&db)?;
+        assert_eq!(revision, old + 3);
+        let side = black(&db)?;
+        let mut cache = crate::opening_book::Cache::default();
+        let book = cache.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        let correction = chess::parse_gap_pgn("1. d4 d5 2. c4 e6")?.main;
+        assert!(matches!(
+            book.evaluate(
+                &crate::game_ir::Mainline::validate(&correction)?,
+                Color::Black,
+                &|| false
+            )?,
+            crate::opening_book::Decision::Miss { ply: 3, .. }
+        ));
+        let through = games::pattern_high_water(&db)?;
+        let observed = archive(
+            &mut db,
+            std::slice::from_ref(&side),
+            "2026-12-10",
+            through,
+            revision,
+            book,
+            &|| false,
+        )?;
+        assert_eq!(observed.totals["black"].deviated, 1);
+        let (mut gaps, _) = projection(vec![side], None, Some(observed), &|| false)?;
+        gaps.sort_by_key(|g| g.last_played);
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0].weighted, 0.5);
+        assert_eq!(gaps[1].weighted, 1.);
+        assert_eq!(gaps[1].exposure, 2.5);
+        assert_eq!(gaps[1].last_played, Some(today().day));
+        Ok(())
+    }
+
+    #[test]
     fn london_gap_tracks_the_repertoires_that_played_nf6() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = crate::Database::init(&dir.path().join("london.sqlite"))?;
@@ -1066,7 +1196,7 @@ mod tests {
             crate::game_ir::Mainline::validate(&chess::parse_gap_pgn("1. d4 Nf6 2. Bf4 d5")?.main)?;
         let observe = || -> Result<_> {
             let mut archive = Archive::default();
-            archive.observe(&black(&db)?, &game)?;
+            archive.observe(&black(&db)?, &game, today(), &Default::default(), &|| false)?;
             let t = &archive.totals["black"].totals;
             Ok((t.open, t.outside, t.ended, archive.evidence.gaps.len()))
         };
@@ -1112,7 +1242,9 @@ mod tests {
         };
         set(&other)?;
         let mut totals = Archive::default();
-        totals.observe(&black(&db)?, &played)?;
+        totals.observe(&black(&db)?, &played, today(), &Default::default(), &|| {
+            false
+        })?;
         assert_eq!(
             totals.totals["black"].totals.ended, 1,
             "Sicilian still covers e4"
@@ -1131,14 +1263,18 @@ mod tests {
             [other.as_str(), "slav-variant"]
         );
         let mut totals = Archive::default();
-        totals.observe(&black(&db)?, &played)?;
+        totals.observe(&black(&db)?, &played, today(), &Default::default(), &|| {
+            false
+        })?;
         assert_eq!(
             totals.totals["black"].totals.open, 1,
             "a marked scope may no longer furnish its reply"
         );
         set("")?;
         let mut totals = Archive::default();
-        totals.observe(&black(&db)?, &played)?;
+        totals.observe(&black(&db)?, &played, today(), &Default::default(), &|| {
+            false
+        })?;
         assert_eq!(totals.totals["black"].totals.outside, 1);
         assert!(totals.evidence.gaps.is_empty());
         Ok(())
@@ -1200,7 +1336,13 @@ mod tests {
             // replay checks the gap only when the learner actually moves.
             let terminal = chess::board_at(&game, game.moves.len())?;
             game.moves.push(chess::legal(&terminal).remove(0));
-            archive.observe(&side, &crate::game_ir::Mainline::validate(&game)?)?;
+            archive.observe(
+                &side,
+                &crate::game_ir::Mainline::validate(&game)?,
+                today(),
+                &Default::default(),
+                &|| false,
+            )?;
         }
         let retained: usize = archive
             .evidence
@@ -1282,7 +1424,13 @@ mod tests {
         let mut observed = Archive::default();
         for pgn in ["1. Nf3 d5 2. d4 Nf6 3. c4", "1. d4 Nf6 2. Nf3 d5 3. c4"] {
             let route = chess::parse_gap_pgn(pgn)?.main;
-            observed.observe(&side, &crate::game_ir::Mainline::validate(&route)?)?;
+            observed.observe(
+                &side,
+                &crate::game_ir::Mainline::validate(&route)?,
+                today(),
+                &Default::default(),
+                &|| false,
+            )?;
         }
         let first = chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6")?.main;
         let model: Forecast = serde_json::from_value(json!({

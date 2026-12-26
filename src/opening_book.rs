@@ -1,7 +1,7 @@
 //! First-departure evidence over all live authored lines, independent of Games reports.
 use crate::{catalog::MissTarget, chess, game_ir::Mainline, opening_catalog::MissRoute};
 use anyhow::{Result, ensure};
-use pgn_reader::shakmaty::{Color, Position};
+use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
@@ -196,6 +196,31 @@ impl Book {
             board.play_unchecked(movement);
         }
         budget(*bytes, stopping)
+    }
+
+    /// Does this validated prefix first depart on the opponent's turn?
+    /// The first move past a leaf also counts. A lead-in still in the book
+    /// cannot be a departure, even when it has no published learner card.
+    pub(crate) fn opponent_first(
+        &self,
+        start: &Chess,
+        learner: Color,
+        moves: &[String],
+    ) -> bool {
+        let key = (chess::color_name(learner).to_owned(), chess::position_id(start));
+        let Some(&root) = self.roots.get(&key) else {
+            return false;
+        };
+        let mut node = root;
+        let mut turn = start.turn();
+        for movement in moves {
+            let Some(edge) = self.nodes[node].get(movement) else {
+                return turn != learner;
+            };
+            node = edge.next;
+            turn = !turn;
+        }
+        false
     }
 
     pub fn evaluate(
