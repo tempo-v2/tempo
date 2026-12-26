@@ -45,6 +45,8 @@ case "${1:-develop}" in
     check_boundary contrast_learning::tests::comparison_spacing_graduation_and_reactivation
     check_boundary contrast_learning::tests::contrast_upgrade_preserves_114_and_is_atomic
     check_boundary contrast_discovery::tests::contrast_discovery_ranks_cross_repertoire_games_and_fences_ambiguity
+    check_boundary opening_study_branches::tests::expired_plays_never_count_as_first_guesses
+    check_boundary contrast_discovery::tests::contrast_aggregate_reply_budget_stops_before_overflow_decode
     check_boundary contrast_discovery::tests::frequent_misses_require_mutual_legality_and_exact_versions
     check_boundary daily_store::tests::mature_held_capture_recovers_on_expiry_and_upgrade
     check_boundary db::tests::capture_expiry_upgrade_preserves_reservations_and_rejects_invalid_layout
