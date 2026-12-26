@@ -2,7 +2,7 @@
 //! rowids (including opening receipt watermarks), then install by SQLite backup.
 //! A failed stage never advances the source. SQLite rolls back an interrupted
 //! backup on the registered inode. The managed installer owns archive readback.
-use super::{CAPTURE_EXPIRY_SCHEMA, Database, SCHEMA};
+use super::{Database, MISSED_ONLY_SCHEMA, SCHEMA, missed_only};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection,
@@ -45,15 +45,15 @@ pub(super) fn check_layout(db: &Connection) -> Result<()> {
 
 impl Database {
     pub fn migrate_empty_or_current(path: &Path) -> Result<()> {
-        // A stopped retry may be at the schema-83 payload fence. Serving
-        // connections must refuse it, but the migration owner must resume it.
+        // Resume stopped payload and missed-only conversions without allowing
+        // serving connections to open an interrupted database.
         let db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         ensure!(
-            version <= SCHEMA,
+            version <= SCHEMA || version == missed_only::INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version < SCHEMA {
+        if version != SCHEMA {
             for table in [SIMPLE, LINE] {
                 if db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
@@ -75,12 +75,14 @@ impl Database {
     pub fn migrate_tactic_storage(path: &Path, backup: &Path) -> Result<()> {
         let db = Self::open(path)?;
         if Self::version(&db)? == SCHEMA {
+            missed_only::require_layout(&db)?;
             return check_layout(&db);
         }
         ensure!(
-            Self::version(&db)? == CAPTURE_EXPIRY_SCHEMA,
-            "Expected schema 112 predecessor"
+            Self::version(&db)? == MISSED_ONLY_SCHEMA,
+            "Expected schema 113 predecessor"
         );
+        missed_only::require_layout(&db)?;
         ensure!(
             db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
                 .get::<_, i64>(0))?
@@ -99,7 +101,7 @@ impl Database {
             return Ok(());
         }
         ensure!(
-            Self::version(&db)? == CAPTURE_EXPIRY_SCHEMA,
+            Self::version(&db)? == MISSED_ONLY_SCHEMA,
             "Unexpected predecessor"
         );
         let deadline = Instant::now() + Duration::from_secs(900);
@@ -111,6 +113,7 @@ impl Database {
         let basis = version()?;
         build(&mut stage, path)?;
         check_layout(&stage)?;
+        missed_only::require_layout(&stage)?;
         ensure!(
             stage.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
             "Bad compact image"
@@ -146,6 +149,7 @@ impl Database {
             }
         }
         drop(backup);
+        missed_only::require_layout(&db)?;
         ensure!(
             db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r
                 .get::<_, i64>(0))?
@@ -322,7 +326,7 @@ mod tests {
     fn anonymous_stage_interruption_preserves_source_and_fences_future_schema() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("interrupted");
-        drop(Database::predecessor(&path, CAPTURE_EXPIRY_SCHEMA)?);
+        drop(Database::predecessor(&path, MISSED_ONLY_SCHEMA)?);
         let before = std::fs::read(&path)?;
         {
             let mut stage = anonymous_stage(root.path(), before.len() as u64)?;
@@ -358,7 +362,21 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("live");
         let archive = root.path().join("archive");
-        let db = Database::predecessor(&path, 112)?;
+        // Managed cleanup accepts only the fully converted missed-only image.
+        let old = root.path().join("pre-missed");
+        drop(Database::predecessor(
+            &old,
+            crate::db::CAPTURE_EXPIRY_SCHEMA,
+        )?);
+        std::fs::copy(&old, &archive)?;
+        assert!(
+            Database::migrate_tactic_storage(&old, &archive)
+                .unwrap_err()
+                .to_string()
+                .contains("Expected schema 113 predecessor")
+        );
+        assert_eq!(std::fs::read(&archive)?, std::fs::read(&old)?);
+        let db = Database::predecessor(&path, MISSED_ONLY_SCHEMA)?;
         crate::games::test_puzzle_game(&db, "past", None)?;
         crate::games::test_puzzle_game(&db, "current", Some("2026.09.01"))?;
         db.execute_batch(r#"
@@ -382,7 +400,10 @@ mod tests {
         copy.execute("UPDATE line_tactic_findings SET evidence='bad'", [])?;
         drop(copy);
         assert!(Database::migrate_tactic_storage(&path, &archive).is_err());
-        assert_eq!(Database::version(&Database::open(&path)?)?, 112);
+        assert_eq!(
+            Database::version(&Database::open(&path)?)?,
+            MISSED_ONLY_SCHEMA
+        );
         std::fs::copy(&path, &archive)?;
         Database::migrate_tactic_storage(&path, &archive)?;
         Database::migrate_empty_or_current(&path)?;
@@ -413,7 +434,10 @@ mod tests {
         db.execute("INSERT INTO line_tactic_findings(game_id,ply,detector,detector_version,position_id,played_move,fen,roots)
             VALUES ('current',1,'pin',1,'p','m','f','[]')",[])?;
         assert_eq!(db.last_insert_rowid(), 10);
-        assert_eq!(Database::version(&Database::read(&archive)?)?, 112);
+        assert_eq!(
+            Database::version(&Database::read(&archive)?)?,
+            MISSED_ONLY_SCHEMA
+        );
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 pub(crate) mod interactive;
+mod missed_only;
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
@@ -50,7 +51,8 @@ const TACTIC_CORRECTION_SCHEMA: i32 = 109;
 pub(crate) const GAME_TACTICS_CUTOFF_SCHEMA: i32 = 110;
 const MISTAKE_NOTES_SCHEMA: i32 = 111;
 const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
-pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 113;
+const MISSED_ONLY_SCHEMA: i32 = 113;
+pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const SCHEMA: i32 = TACTIC_STORAGE_SCHEMA;
 mod tactic_storage;
 mod cutoff_schema;
@@ -272,6 +274,7 @@ impl Database {
             if version == SCHEMA { tactic_storage::check_layout(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
+            missed_only::require_layout(&db)?;
             ensure!(
                 Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?
                     && !crate::game_tactic_reconcile::pending(&db)?,
@@ -355,6 +358,17 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
+        if Self::version(db)? >= MISSED_ONLY_SCHEMA {
+            db.execute_batch(
+                "DROP INDEX game_mate_first_miss;
+                 DROP INDEX game_puzzle_single_mate;
+                 ALTER TABLE game_puzzle_collection ADD COLUMN found INTEGER NOT NULL DEFAULT 0 CHECK(found IN (0,1));
+                 CREATE INDEX game_puzzle_collection_found ON game_puzzle_collection(found,played_day,game,ply);
+                 CREATE INDEX game_puzzle_collection_motif_found ON game_puzzle_collection(verified_motif,found,played_day,game,ply);
+                 CREATE INDEX game_puzzle_collection_piece_found ON game_puzzle_collection(first_piece,found,played_day,game,ply);
+                 CREATE INDEX game_puzzle_collection_motif_piece_found ON game_puzzle_collection(verified_motif,first_piece,found,played_day,game,ply);",
+            )?;
+        }
         // These disposable fixtures rewind before schema 100. Restore the
         // exact earlier trigger definitions before removing the later views
         // that depend on the completion clock. TEMP predecessor setup stays
@@ -492,7 +506,8 @@ impl Database {
             Self::remove_cutoff_fixture(db)?;
         }
         db.execute_batch(
-            "DROP TABLE game_puzzle_tactics_grade;
+            "DROP INDEX IF EXISTS game_mate_first_miss;
+             DROP TABLE game_puzzle_tactics_grade;
              DROP TABLE game_puzzle_study_seed;
              DROP TABLE game_puzzle_study_intake;
              DROP TRIGGER game_puzzle_study_occurrence_insert;
@@ -1013,6 +1028,7 @@ impl Database {
         if version >= TACTIC_CORRECTION_SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
         if version >= GAME_TACTICS_CUTOFF_SCHEMA { cutoff_schema::install(&db)?; }
         if version >= MISTAKE_NOTES_SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
+        if version >= MISSED_ONLY_SCHEMA { db.execute_batch(missed_only::LAYOUT)?; }
         #[cfg(test)]
         if (RETENTION_SCHEMA..CAPTURE_EXPIRY_SCHEMA).contains(&version) {
             // Historical fixtures must reproduce the former waiting-only trigger.
@@ -1110,14 +1126,25 @@ impl Database {
     fn migrate_prior(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
-        if version >= CAPTURE_EXPIRY_SCHEMA {
-            if version == SCHEMA { tactic_storage::check_layout(&db)?; }
-            Self::require_mistake_layout(&db)?;
-            Self::require_capture_expiry_layout(&db)?;
-            ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
-                    "earlier candidate layout is unsupported");
-            return crate::game_tactic_reconcile::finish(&mut db);
+        if version < CAPTURE_EXPIRY_SCHEMA {
+            Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
+        let version = Self::version(&db)?;
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | SCHEMA),
+                "this Tempo database requires a different release");
+        Self::require_mistake_layout(&db)?;
+        Self::require_capture_expiry_layout(&db)?;
+        ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
+                "earlier candidate layout is unsupported");
+        if version == SCHEMA { tactic_storage::check_layout(&db)?; }
+        if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
+            missed_only::migrate(&mut db)?;
+        }
+        missed_only::require_layout(&db)?;
+        crate::game_tactic_reconcile::finish(&mut db)
+    }
+
+    fn migrate_through_capture_expiry(path: &Path, db: &mut Connection, version: i32) -> Result<()> {
         if version < GAME_MATERIAL_MATE_SCHEMA {
             Self::migrate_through_missed_mate_review(path)?;
         }
@@ -1136,7 +1163,7 @@ impl Database {
             Self::require_mistake_layout(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if matches!(previous, TACTIC_CORRECTION_SCHEMA | GAME_TACTICS_CUTOFF_SCHEMA) {
             if previous == TACTIC_CORRECTION_SCHEMA {
@@ -1146,7 +1173,7 @@ impl Database {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if previous == RETENTION_SCHEMA {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
@@ -1155,7 +1182,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if previous == CAPTURE_RECALL_SCHEMA {
             tx.execute_batch(CAPTURE_RECALL_READY)?;
@@ -1172,7 +1199,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if previous == SPAR_REVIEW_SCHEMA {
             tx.execute_batch(CAPTURE_RECALL)?;
@@ -1189,7 +1216,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if previous == SPAR_SCHEMA {
             tx.execute_batch(include_str!("spar/review.sql"))?;
@@ -1207,7 +1234,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if previous == DAILY_QUEUE_PREFERENCES_SCHEMA {
             tx.execute_batch(include_str!("spar.sql"))?;
@@ -1226,7 +1253,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA | OPENING_RETRY_SPACING_SCHEMA) {
             ensure!(Self::current_game_layout(&tx)?
@@ -1255,7 +1282,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
             tx.commit()?;
-            return crate::game_tactic_reconcile::finish(&mut db);
+            return Ok(());
         }
         match previous {
             MISSED_MATE_REVIEW_SCHEMA => {
@@ -1308,7 +1335,7 @@ impl Database {
             cutoff_schema::install(&tx)?;
             tx.pragma_update(None, "user_version", CAPTURE_EXPIRY_SCHEMA)?;
         tx.commit()?;
-        crate::game_tactic_reconcile::finish(&mut db)
+        Ok(())
     }
 
     fn migrate_through_missed_mate_review(path: &Path) -> Result<()> {
@@ -3295,7 +3322,15 @@ mod tests {
                     .get::<_, u16>(0))?,
                 500
             );
-            assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?, learning);
+            // This predecessor crosses schema 108, which explicitly rebases
+            // due dates at 97% retention while preserving the assessment.
+            let retention = crate::learning_store::retention(&db)?;
+            assert_eq!(retention, crate::learning::Retention::try_from(97u8).unwrap());
+            let rebased = crate::learning::due_at(learning.0 as f32, learning.2, retention)?;
+            assert_ne!(rebased, learning.3);
+            assert_eq!(db.query_row("SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id='retry'", [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?,
+                (learning.0, learning.1, learning.2, rebased));
             assert_eq!(
                 db.query_row("SELECT count(*) FROM queue_pending", [], |r| r
                     .get::<_, i64>(0))?,

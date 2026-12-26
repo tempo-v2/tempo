@@ -29,6 +29,7 @@ sha2 = "0.10.9"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "process", "signal", "time"] }
 tower-http = { version = "0.6", features = ["fs"] }
 tempfile = "3.27.0"
+uuid = { version = "1", features = ["v5"] }
 
 [workspace]
 members = ["stockfish-analysis", "crates/opening-study", "crates/activity-wire"]

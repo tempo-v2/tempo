@@ -5626,6 +5626,13 @@ mod tests {
             receipt
         );
         crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        // Retirement blocks future issues, but the already accepted reveal still
+        // requires its original on-board correction before Next can advance.
+        let retained = review::next(&mut db, Next {
+            after: Some(view.attempt), dataset: Some(view.dataset.clone()),
+        })?.expect("pending correction must survive retirement");
+        assert_eq!(retained.attempt, view.attempt);
+        review::complete_test_correction(&mut db, &view.dataset, view.attempt)?;
         assert!(
             review::next(
                 &mut db,

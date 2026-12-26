@@ -1946,7 +1946,8 @@ mod tests {
             assert!(denied.load(Ordering::Relaxed) > 0, "the material reuse operation must reach its denied read");
             for game in [first_game, recent_game] {
                 assert!(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND mate=1 AND found=1)",
+                    "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND outcome='played')
+                     AND NOT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND mate=1)",
                     [game], |row| row.get::<_, bool>(0),
                 )?);
             }

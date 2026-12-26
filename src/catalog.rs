@@ -2679,6 +2679,16 @@ fn revise_game_line(
     Ok(())
 }
 
+/// Only automatically sourced game cards follow collection membership.
+/// Independent removals remain fenced by their own holds.
+pub(crate) fn set_game_training_active(db: &Connection, card: &str, active: bool) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE tactics SET retired=?2 WHERE id=?1 AND retired<>?2 AND game_id IS NOT NULL
+         AND EXISTS(SELECT 1 FROM cards WHERE id=?1 AND personal_editable=0 AND tactic_captured=0)",
+        (card, !active),
+    )? == 1)
+}
+
 pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.execute(
         "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0

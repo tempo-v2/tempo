@@ -484,7 +484,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
               showVariation(example.motif ? "tactic" : "fork", example.ply, example.movement, example.continuation)}>{example.motif ? "Show tactic" : "Correct fork"} · {exampleSan}</button>
             {example.exercise && onPracticeTactic && <button onClick={() => onPracticeTactic({
               ...example.exercise, dataset: game.dataset, game: game.id, ply: example.ply,
-              motif: example.motif, found: false,
+              motif: example.motif,
             })}>Practice tactic</button>}
           </div>
         </section>}

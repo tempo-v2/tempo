@@ -1,5 +1,5 @@
 //! Stopped, restartable reconciliation of accepted exercise versions.
-use crate::{catalog, chess, full_line::PublishedExercise, full_line_store, game_puzzles, games};
+use crate::{catalog, chess, full_line::PublishedExercise, full_line_store, game_puzzles, game_tactic_publication, games};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{
@@ -94,7 +94,9 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     ).optional()?;
     let shared_mate: Option<String> = tx.query_row(
         "SELECT g.card FROM game_mate_findings g JOIN tactics t ON t.id=g.card
-         JOIN cards c ON c.id=t.id WHERE g.game_id=?1 AND g.ply=?2 AND t.retired=0 AND c.quarantined=0",
+         JOIN cards c ON c.id=t.id WHERE g.game_id=?1 AND g.ply=?2 AND c.quarantined=0
+           AND (t.retired=0 OR (g.outcome='duplicate' AND EXISTS(
+                SELECT 1 FROM game_mate_cards m WHERE m.position_id=g.position_id AND m.card=g.card)))",
         params![game, ply], |r| r.get(0),
     ).optional()?;
     let mut linked = false;
@@ -124,6 +126,9 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         && let Some(saved) = full_line_store::game_exercise(tx, puzzle, version)?
         && let Some(played) = archived_move(tx, game, ply, &saved.route().fen)?
     {
+        if !game_puzzles::missed(&saved, &played) || !games::missed_tactics::eligible_mate(tx, game, ply)? {
+            return game_tactic_publication::exclude_training(tx, game, ply);
+        }
         let key = full_line_store::current_game_exercise_key(tx, card)?;
         let (namespace, local) = key.split_once(':').context("Invalid game exercise key")?;
         let exercise = PublishedExercise::from_source(
@@ -191,6 +196,11 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         && let Some(exercise) = full_line_store::game_exercise(tx, puzzle, version)?
         && let Some(played) = archived_move(tx, game, ply, &exercise.route().fen)?
     {
+        if !game_puzzles::missed(&exercise, &played)
+            || (*mate && !games::missed_tactics::eligible_mate(tx, game, ply)?)
+        {
+            return game_tactic_publication::exclude_training(tx, game, ply);
+        }
         let board = chess::position(&exercise.route().fen)?;
         let position = chess::position_id(&board);
         let duplicate: Option<String> = if *mate {
@@ -227,16 +237,12 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         linked = true;
     }
     if !linked {
-        tx.execute("INSERT INTO archived_game_puzzle_membership SELECT * FROM game_puzzle_collection WHERE game=?1 AND ply=?2", params![game, ply])?;
-        tx.execute(
-            "DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2",
-            params![game, ply],
-        )?;
-        tx.execute("INSERT INTO archived_review_only_game_tactics SELECT * FROM missed_game_tactics WHERE game_id=?1 AND ply=?2", params![game, ply])?;
-        tx.execute(
-            "DELETE FROM missed_game_tactics WHERE game_id=?1 AND ply=?2",
-            params![game, ply],
-        )?;
+        tx.execute("INSERT INTO archived_game_puzzle_membership
+            SELECT game,ply,puzzle,version,played_day,0,motif,mate,first_piece,verified_motif
+            FROM game_puzzle_collection WHERE game=?1 AND ply=?2", params![game, ply])?;
+        // A retained review without a usable training address is still a valid
+        // Games observation. Detach only the optional exercise reference.
+        game_tactic_publication::exclude_training(tx, game, ply)?;
     }
     Ok(())
 }
@@ -298,18 +304,28 @@ fn link(
     mate: bool,
     material_theme: Option<chess::PuzzleTheme>,
 ) -> Result<()> {
-    let day = games::archived_source_day(tx, game)?;
-    let card: Option<String> = tx
-        .query_row(
-            "SELECT card FROM lichess_cards WHERE puzzle=?1 AND version=?2",
-            params![exercise.key(), exercise.version()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(card) = card {
-        if mate {
-            crate::game_mates::record_reconciled_mate(tx, game, ply, played, &card, exercise)?;
+    let card = full_line_store::game_study_card(tx, exercise.key())?
+        .filter(|(_, version)| version == exercise.version())
+        .map(|(card, _)| card);
+    let missed = game_puzzles::missed(exercise, played);
+    let eligible = missed && (!mate || crate::game_mates::claim_mate_source(tx, game, ply)?);
+    if mate && let Some(card) = &card {
+        crate::game_mates::record_reconciled_mate(tx, game, ply, missed, eligible, card, exercise)?;
+    }
+    if !eligible {
+        if !mate {
+            return game_tactic_publication::exclude_material(tx, game, ply);
         }
+        game_tactic_publication::exclude_training(tx, game, ply)?;
+        // Schema 95 could enroll a Study exercise without a collection row.
+        // Its exact version may still be supported by another game's miss.
+        if let Some(card) = game_puzzles::exclude_unlisted(tx, exercise.key(), exercise.version())? {
+            crate::queue_store::cancel(tx, &card)?;
+        }
+        return Ok(());
+    }
+    let day = games::archived_source_day(tx, game)?;
+    if let Some(card) = card {
         catalog::extend_game_puzzle_recency(tx, &card, day)?;
     }
     let theme = mate.then(|| if exercise.route().moves.len() == 1 {
@@ -345,6 +361,9 @@ pub(crate) fn link_accepted_study(
         None => legacy_capture(tx, game, ply, &card, fen, played)?.map(|(exercise, _)| exercise),
     };
     if let Some(exercise) = exercise {
+        if !game_puzzles::missed(&exercise, played) {
+            return game_tactic_publication::exclude_material(tx, game, ply);
+        }
         let theme = (!matches!(theme, chess::PuzzleTheme::Unclassified)).then_some(theme);
         let day = games::archived_source_day(tx, game)?;
         catalog::extend_game_puzzle_recency(tx, &card, day)?;
@@ -358,6 +377,130 @@ pub(crate) fn link_accepted_study(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FIRST: &str = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+    const LATER: &str = "4k3/8/5K2/2Q5/8/8/8/8 w - - 0 1";
+
+    fn archive_mates(db: &Connection, fen: &str, moves: &str) -> Result<(String, Vec<crate::scanner::MateFinding>)> {
+        use crate::scanner::{Detector, Observation};
+        let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[UTCDate \"2026.12.01\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{moves} 1/2-1/2");
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(db, &game)? else {
+            anyhow::bail!("Expected distinct game");
+        };
+        let bytes = crate::game_pipeline::prepare_tactics(
+            db, &game, Detector::Mate, Detector::Mate.current_version(), Instant::now() + Duration::from_secs(5),
+        )?;
+        let mut mates = Vec::new();
+        for observation in serde_json::Deserializer::from_slice(&bytes).into_iter::<Observation>() {
+            if let Observation::Mate(mate) = observation? {
+                mates.push(mate);
+            }
+        }
+        Ok((game, mates))
+    }
+
+    #[test]
+    fn stopped_mate_reconciliation_retires_only_unbacked_sources_and_promotes_earliest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (schema, shared) in [(95, false), (95, true), (97, false)] {
+            let path = dir.path().join(format!("mate-{schema}-{shared}"));
+            let mut db = crate::db::Database::predecessor(&path, schema)?;
+            // The king escapes the first mate, then walks into a new mate at ply 4.
+            let (game, mates) = archive_mates(&db, FIRST, "1. Ke5 Kd7 2. Kf6 Ke8 3. Kg5")?;
+            assert_eq!(mates.iter().map(|m| m.ply).collect::<Vec<_>>(), [0, 4]);
+            let tx = db.transaction()?;
+            for mate in &mates {
+                crate::game_mates::publish(&tx, &game, mate)?;
+            }
+            let later: String = tx.query_row(
+                "SELECT card FROM game_mate_findings WHERE game_id=?1 AND ply=4",
+                [&game], |r| r.get(0),
+            )?;
+            assert!(catalog::study_available(&tx, &later)?);
+            if schema == 97 {
+                // The later lesson is listed. An earlier Study-only miss must
+                // replace it before inserting into the unique game index.
+                assert_eq!(tx.execute(
+                    "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
+                     SELECT ?1,4,puzzle,version,'2026-12-01',0,'Mate in 1',1 FROM lichess_cards WHERE card=?2",
+                    params![game, later],
+                )?, 1);
+            }
+            if shared {
+                let (other, findings) = archive_mates(&tx, LATER, "1. Kg5")?;
+                crate::game_mates::publish(&tx, &other, &findings[0])?;
+            }
+            tx.commit()?;
+            drop(db);
+            crate::db::Database::migrate_games(&path)?;
+            crate::db::Database::migrate_games(&path)?;
+            let mut db = crate::db::Database::init(&path)?;
+            assert_eq!(game_puzzles::mate_source(&db, &game)?, Some(0));
+            assert_eq!(catalog::study_available(&db, &later)?, shared);
+            assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics WHERE game_id=?1 AND mate=1",
+                [&game], |r| r.get::<_, usize>(0))?, 2);
+            let tx = db.transaction()?;
+            assert_eq!(crate::game_mates::publish_shared(&tx, &game, &mates[1])?, 0);
+            assert_eq!(catalog::study_available(&tx, &later)?, shared);
+            if !shared {
+                let (other, findings) = archive_mates(&tx, LATER, "1. Kg5")?;
+                assert_eq!(crate::game_mates::publish_shared(&tx, &other, &findings[0])?, 1);
+                assert!(catalog::study_available(&tx, &later)?);
+                assert_eq!(game_puzzles::mate_source(&tx, &other)?, Some(0));
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_mate_reconciliation_retires_unlisted_found_study_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("found-mate");
+        let mut db = crate::db::Database::predecessor(&path, 95)?;
+        let (game, mates) = archive_mates(&db, FIRST, "1. Qf5")?;
+        let mate = &mates[0];
+        assert!(mate.proof.accepts(&mate.played));
+        let card = chess::id(&["game-puzzle-v1", &game, "0"]);
+        let exercise = PublishedExercise::from_source("exercise", &card, "retained".to_owned(),
+            chess::Route { fen: mate.fen.clone(), moves: mate.proof.routes[0].clone() })?
+            .with_branches(mate.proof.routes.iter().map(|moves| crate::full_line::Branch {
+                moves: moves.clone(), endings: vec![], checkmate_finish: true,
+            }).collect())?;
+        let answers = mate.proof.routes.iter().map(|line| line[0].clone()).collect::<Vec<_>>();
+        let tx = db.transaction()?;
+        catalog::publish_game_discovery(&tx, &game, 0, &mate.played, &exercise, &answers, "Mate in 2")?;
+        tx.execute("INSERT INTO game_mate_cards VALUES(?1,?2,2)", params![mate.position, card])?;
+        assert!(catalog::study_available(&tx, &card)?);
+        tx.commit()?;
+        drop(db);
+        crate::db::Database::migrate_games(&path)?;
+        let db = crate::db::Database::init(&path)?;
+        assert!(!catalog::study_available(&db, &card)?);
+        assert_eq!(game_puzzles::mate_source(&db, &game)?, None);
+        assert!(full_line_store::game_exercise_for_card(&db, &card)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_reconciliation_preserves_analysis_without_a_training_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&dir.path().join("analysis-only.sqlite3"))?;
+        let tx = db.transaction()?;
+        let game = "later-miss";
+        games::test_puzzle_game(&tx, game, None)?;
+        games::missed_tactics::publish(&tx, games::missed_tactics::Finding {
+            game, ply: 2, played: "d6c6", motif: "Mate in 2",
+            continuation: &["c5f5".into(), "e8d8".into(), "f5f8".into()],
+        }, games::missed_tactics::Verdict::Mate)?;
+        reconcile(&tx, game, 2)?;
+        assert!(!game_puzzles::has_occurrence(&tx, game, 2)?);
+        assert_eq!(tx.query_row("SELECT movement FROM missed_game_tactics WHERE game_id=?1 AND ply=2",
+            [game], |r| r.get::<_, String>(0))?, "c5f5");
+        tx.commit()?;
+        Ok(())
+    }
 
     #[test]
     fn stopped_and_retained_capture_linking_preserve_catalog_theme() -> Result<()> {

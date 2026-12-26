@@ -590,6 +590,7 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     const panel = document.querySelector('[aria-label="Review missed tactic"]');
     assert.match(panel.textContent, /Re1 Kf7 Rxe5/);
     await click("Practice tactic");
+    assert.ok(!Object.hasOwn(launched[0], "found"));
     assert.deepEqual(launched.map(({ puzzle, revision }) => [puzzle, revision]), [["fixture:tactic", "v2"]]);
     await click("Show tactic · Re1");
     assert.equal(button("Show tactic · Re1").getAttribute("aria-pressed"), "true");

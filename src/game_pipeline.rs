@@ -1034,6 +1034,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn earlier_missed_mate_displaces_later_even_when_discovered_last() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&dir.path().join("reversed.sqlite3"))?;
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2";
+        let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            anyhow::bail!("expected new game");
+        };
+        let bytes = prepare_tactics(&db, &game, Detector::Mate, Detector::Mate.current_version(),
+            crate::capture_publication::test_support::test_deadline())?;
+        let observations = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Observation>().collect::<std::result::Result<Vec<_>, _>>()?;
+        let [Observation::Mate(earlier), Observation::Mate(later)] = observations.as_slice() else {
+            anyhow::bail!("expected two mate misses");
+        };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let probes = Arc::new(AtomicUsize::new(0));
+        let observed = probes.clone();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read { table_name: "game_mate_findings", column_name: "outcome", .. } = context.action {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+        let tx = db.transaction()?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, later)?, 1);
+        assert!(crate::game_puzzles::has_mate_occurrence(&tx, &game, later.ply)?);
+        tx.commit()?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(probes.load(Ordering::Relaxed), 1, "one prior-miss lookup per published mate");
+        // A retained collection winner can predate the Games finding ledger.
+        // Exercise both delivery directions, then roll back to the normal ledger.
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM game_mate_findings WHERE game_id=?1", [&game])?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, earlier)?, 1);
+        assert!(crate::game_puzzles::has_mate_occurrence(&tx, &game, earlier.ply)?);
+        tx.execute("DELETE FROM game_mate_findings WHERE game_id=?1", [&game])?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, later)?, 1);
+        assert!(!crate::game_puzzles::has_mate_occurrence(&tx, &game, later.ply)?);
+        assert_eq!(tx.query_row("SELECT outcome FROM game_mate_findings WHERE game_id=?1 AND ply=?2",
+            params![game, later.ply], |row| row.get::<_,String>(0))?, "covered");
+        tx.rollback()?;
+        // Losing an eligible occurrence and replacing it is one indivisible change.
+        let tx = db.transaction()?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, earlier)?, 1);
+        tx.rollback()?;
+        assert!(crate::game_puzzles::has_mate_occurrence(&db, &game, later.ply)?);
+        let tx = db.transaction()?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, earlier)?, 1);
+        let writes = tx.total_changes();
+        assert_eq!(game_mates::publish_shared(&tx, &game, later)?, 0);
+        assert_eq!(tx.total_changes(), writes);
+        assert!(crate::game_puzzles::has_mate_occurrence(&tx, &game, earlier.ply)?);
+        assert!(!crate::game_puzzles::has_mate_occurrence(&tx, &game, later.ply)?);
+        assert_eq!(tx.query_row("SELECT count(*) FROM missed_game_tactics WHERE game_id=?1 AND mate=1",
+            [&game], |r| r.get::<_, i64>(0))?, 2);
+        assert_eq!(tx.query_row("SELECT count(*) FROM game_review_exercise WHERE game=?1 AND puzzle IS NOT NULL",
+            [&game], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(tx.query_row("SELECT game_ply FROM tactics WHERE game_id=?1 AND retired=0",
+            [&game], |r| r.get::<_, usize>(0))?, earlier.ply);
+        assert!(tx.query_row("SELECT retired FROM tactics WHERE game_id=?1 AND game_ply=?2",
+            params![game, later.ply], |r| r.get::<_, bool>(0))?);
+        // The same position is now a first miss in another game. Reuse its identity.
+        games::test_puzzle_game(&tx, "another-game", None)?;
+        assert_eq!(game_mates::publish_shared(&tx, "another-game", later)?, 1);
+        assert!(crate::game_puzzles::has_mate_occurrence(&tx, "another-game", later.ply)?);
+        assert!(!tx.query_row("SELECT retired FROM tactics WHERE game_id=?1 AND game_ply=?2",
+            params![game, later.ply], |r| r.get::<_, bool>(0))?);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
     fn mates_from_real_import_deduplicate_and_issue_every_shortest_branch() -> Result<()> {
         use crate::{db::Database, full_line::Move, full_line_store, review, study_store};
         let directory = tempfile::tempdir()?;
@@ -1065,6 +1140,10 @@ pub(crate) mod tests {
         };
         assert_eq!(outcome(&db, &miss, 0)?, ("published".into(), 2));
         assert_eq!(outcome(&db, &miss, 2)?, ("covered".into(), 1));
+        assert!(crate::game_puzzles::has_mate_occurrence(&db, &miss, 0)?);
+        assert!(!crate::game_puzzles::has_mate_occurrence(&db, &miss, 2)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics WHERE game_id=?1 AND mate=1",
+            [&miss], |r| r.get::<_, i64>(0))?, 2);
         run_mate_scan(&mut db, &miss, scan)?;
         let card: String = db.query_row(
             "SELECT card FROM game_mate_cards WHERE distance=2",
@@ -1130,6 +1209,8 @@ pub(crate) mod tests {
         let (played, _) = import(&mut db, start, "1. Qf5 Kd8 2. Qe6")?;
         let (repeat, _) = import(&mut db, finish, "2. Qf6+")?;
         assert_eq!(outcome(&db, &played, 0)?, ("played".into(), 2));
+        assert!(!crate::game_puzzles::has_mate_occurrence(&db, &played, 0)?);
+        assert!(crate::game_puzzles::has_mate_occurrence(&db, &played, 2)?);
         assert_eq!(outcome(&db, &played, 2)?, ("published".into(), 1));
         assert_eq!(outcome(&db, &repeat, 0)?, ("duplicate".into(), 1));
         assert_eq!(
@@ -1898,13 +1979,19 @@ pub(crate) mod tests {
     #[test]
     fn retry_publication_uses_saved_capture_and_leaves_archive_and_scan_complete() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&directory.path().join("tempo.sqlite3"))?;
+        // Capture v1 is a retained detector. Let the last admitting release
+        // assign the game, then recover and apply the sealed job on the current schema.
+        let path = directory.path().join("tempo.sqlite3");
+        let mut db = crate::db::Database::predecessor(&path, crate::db::OPENING_CORRECTION_SCHEMA)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
         let text = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &game, 1, 10)?;
         archive_upload(&mut db, &game, 1, 20)?;
         let scan = stage(&db, 1, job_store::scan_operation(Detector::Capture, false))?;
+        drop(db);
+        crate::db::Database::migrate_games(&path)?;
+        let mut db = crate::db::Database::init(&path)?;
         assert_eq!(
             job_store::pending_game(&db, scan)?.as_deref(),
             Some(game.game.id.as_str())
