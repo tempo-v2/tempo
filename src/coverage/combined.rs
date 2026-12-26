@@ -1212,7 +1212,7 @@ mod tests {
         let played =
             crate::game_ir::Mainline::validate(&chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main)?;
         let mut daily = crate::opening_book::Cache::default();
-        let verifier = daily.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        let verifier = daily.current(&db, crate::opening_book::game_revision(&db)?, &|| false)?;
         assert!(matches!(
             verifier.evaluate(&played, Color::Black, &|| false)?,
             crate::opening_book::Decision::NoMiss { .. }
