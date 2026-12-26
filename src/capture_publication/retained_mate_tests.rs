@@ -510,6 +510,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
         let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
             anyhow::bail!("fixture must archive a new game");
         };
+        game_ids.push(game.clone());
         let bytes = crate::game_pipeline::prepare_tactics(
             &db, &game, crate::scanner::Detector::Simple, 2, test_deadline(),
         )?;
@@ -623,7 +624,6 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
                 assert_eq!(serde_json::to_value(reply)?["result"]["rating"], "Good");
             }
         }
-        game_ids.push(game);
     }
     assert_ne!(game_ids[0], game_ids[1]);
     Ok(())
