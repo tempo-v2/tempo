@@ -439,6 +439,15 @@ mod name_deadline_witness {
     }
 }
 
+pub(crate) fn save_mistake(
+    writer: Writer,
+) -> Command<crate::opening_line::SaveMistake, serde_json::Value> {
+    Command {
+        writer,
+        apply: crate::opening_line::save_mistake,
+    }
+}
+
 pub(crate) fn card_action(
     writer: Writer,
 ) -> Command<crate::study_card_actions::Command, crate::study_card_actions::Receipt> {
@@ -501,4 +510,12 @@ pub(crate) fn tactic_editor(
         slot: optional_read::Reader::TacticForEdit,
         read: crate::study_card_actions::tactic_editor,
     }
+}
+
+pub(crate) fn mistake(database: PathBuf) -> Query<crate::opening_line::StepQuery, serde_json::Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::opening_line::mistake }
+}
+
+pub(crate) fn browse_mistake(database: PathBuf) -> Query<crate::opening_line::BrowseMistake, serde_json::Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::opening_line::browse_mistake }
 }

@@ -42,7 +42,7 @@ const SPAR_SCHEMA: i32 = 105;
 const SPAR_REVIEW_SCHEMA: i32 = 106;
 const CAPTURE_RECALL_SCHEMA: i32 = 107;
 const RETENTION_SCHEMA: i32 = 108;
-pub(crate) const SCHEMA: i32 = 109;
+pub(crate) const SCHEMA: i32 = 110;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
 const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
@@ -900,13 +900,14 @@ impl Database {
             db.execute_batch(include_str!("learning_assessment_revision.sql"))?;
             db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
         }
-        if version >= SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
+        if version >= SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
+        if version >= 109 { db.execute_batch(include_str!("tactic_correction.sql"))?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         // Current test consumers can seed real historical files without adding
         // new persisted schema to those predecessors.
         #[cfg(test)]
-        if version < SCHEMA {
+        if version < 109 {
             db.execute_batch(&include_str!("tactic_correction.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         }
         #[cfg(test)]
@@ -976,8 +977,15 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == 109 {
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == RETENTION_SCHEMA {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -991,6 +999,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1006,6 +1015,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1022,6 +1032,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1039,6 +1050,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1066,6 +1078,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1117,6 +1130,7 @@ impl Database {
             tx.execute_batch(include_str!("review_schedule_rebase.sql"))?;
             crate::queue_store::review_schedule_changed(&tx)?;
         tx.execute_batch(include_str!("tactic_correction.sql"))?;
+            tx.execute_batch(include_str!("mistake_notes.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

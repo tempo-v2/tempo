@@ -1,3 +1,4 @@
+import { MistakeNote } from "./mistake_note.jsx";
 import { arrowBrush } from "./arrow_presentation.js";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -426,6 +427,8 @@ export function OpeningLineBoard({
   const context = <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>;
   return <>
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
+      {missed && !moving && <MistakeNote key={JSON.stringify([card.dataset, line.run, line.revision])}
+        dataset={card.dataset} run={line.run} revision={line.revision} color={card.color} />}
       {correction && !moving ? <p role="status">Correct the move: {shownNotation}{missed ? " · Marked for review" : ""}</p>
         : !moving && line.repertoire_nudge ? <p role="status">That move belongs to another repertoire. You're studying {label || "this repertoire"}. Try again.</p>
         : complete && !moving && resultCue.waiting ? <p role="status">{feedback?.correct ? "Line complete" : "Correction complete"}</p> : null}

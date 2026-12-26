@@ -1498,3 +1498,25 @@ async fn authoring_disclosure_reads_only_addressed_opening_facts() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn mistake_note_requires_accepted_play() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.db.execute_batch(include_str!("../mistake_notes.sql"))?;
+    let cards = f.route(&GP)?;
+    let prompt = f.start(&cards[3])?;
+    let query = |v: &Value| StepQuery { dataset:"opening-test".into(),run:v["opening"]["run"].as_i64().unwrap(),revision:v["opening"]["revision"].as_i64().unwrap() };
+    assert!(mistake(&mut f.db,query(&prompt))?.is_null());
+    let correction = f.play(&prompt,"d2d4")?;
+    let save = || SaveMistake { browse:None,step:Some(query(&correction)),expected:0,note:MistakeNote { text:"Wait".into(),shapes:vec![("d4".into(),None)] } };
+    save_mistake(&mut f.db,save())?;
+    save_mistake(&mut f.db,save())?;
+    let result = mistake(&mut f.db,query(&correction))?;
+    assert_eq!(result["movement"],"d2d4");
+    assert_eq!(result["note"]["text"],"Wait");
+    assert_eq!(result["revision"],1);
+    f.play(&correction,"e2e4")?;
+    assert!(mistake(&mut f.db,query(&correction))?.is_null());
+    assert_eq!(f.assessments()?,1);
+    Ok(())
+}

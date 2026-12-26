@@ -1425,6 +1425,13 @@ async fn opening_handoff(
         api.read(step).await.into_response(),
     )
 }
+async fn save_mistake(
+    State(api): State<application::SaveMistake>,
+    Json(input): Json<crate::opening_line::SaveMistake>,
+) -> ApiResult {
+    api.apply(input).await
+}
+
 async fn study_card_action(
     State(api): State<application::StudyCardAction>,
     Json(input): Json<study_card_actions::Command>,
@@ -2465,6 +2472,8 @@ fn browser_routes(app: &App) -> Router<App> {
             get(preview_opening_removal),
         )
         .route("/api/study/marked/card", get(marked_card_detail))
+        .route("/api/openings/mistake", get(browse_mistake))
+        .route("/api/study/mistake", get(mistake).post(save_mistake))
         .route("/api/study/card-notes", get(study_card_notes))
         .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))
@@ -7798,4 +7807,12 @@ mod preview_tests {
             io::ErrorKind::TimedOut
         );
     }
+}
+
+async fn mistake(State(api): State<application::Mistake>, Query(query): Query<opening_line::StepQuery>) -> ViewResult {
+    api.read(query).await
+}
+
+async fn browse_mistake(State(api): State<application::BrowseMistake>, Query(query): Query<opening_line::BrowseMistake>) -> ViewResult {
+    api.read(query).await
 }

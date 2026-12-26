@@ -2,6 +2,7 @@ import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
+import { MistakeNote } from "./mistake_note.jsx";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
@@ -158,6 +159,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
 }
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+  const [noteKey, setNoteKey] = useState(null);
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -630,6 +632,19 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {next.length > 0 && selected?.color?.[0] === game.turn() && <details>
+          <summary>Mistake notes</summary>
+          {legalMoves.filter(move => !next.includes(move)).map(move => {
+            const browse = { dataset, repertoire: selected.id, color: selected.color, fen: game.fen(), movement: move };
+            const key = JSON.stringify(browse);
+            return <details key={key} open={noteKey === key} onToggle={event => {
+              if (event.currentTarget.open) setNoteKey(key);
+              else setNoteKey(old => old === key ? null : old);
+            }}><summary>{play(position(route), move).san}</summary>
+              {noteKey === key && <MistakeNote browse={browse} color={selected.color} reply={next[0]} />}
+            </details>;
+          })}
+        </details>}
         {chosen && <>
             {chosen.lines.length > 0 && <h2>{departed ? "Lines at the departure" : "Matching lines"}</h2>}
             <ul>{chosen.lines.map(line => <li key={line.id} className="controls">
