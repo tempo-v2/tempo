@@ -17,20 +17,29 @@ export function RepertoireNotes({ dataset, selected, active = true }) {
   return <Transfer key={key} journal={key} scope={scope} active={active} />;
 }
 
+function pendingImport(storage, journal, scope) {
+  try {
+    const stored = storage.getItem(journal);
+    if (stored === null) return null;
+    const command = JSON.parse(stored);
+    if (command?.dataset === scope.dataset && command.repertoire === scope.repertoire &&
+        command.color === scope.color && /^[a-f0-9]{32}$/.test(command.request) &&
+        Array.isArray(command.notes) && command.notes.length > 0) return command;
+  } catch {
+    // A damaged journal blocks new imports until recovery is available.
+  }
+  return undefined;
+}
+
 function Transfer({ journal, scope, active }) {
   const [storage] = useState(() => {
     try { return sessionStorage; } catch { return null; }
   });
-  const [pending, setPending] = useState(() => {
-    try {
-      return JSON.parse(storage.getItem(journal));
-    } catch {
-      return undefined;
-    }
-  });
+  const [pending, setPending] = useState(() => pendingImport(storage, journal, scope));
   const [preview, setPreview] = useState([]);
   const [replacement, setReplacement] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState("");
   const request = useRef(null);
   useEffect(() => {
@@ -44,12 +53,12 @@ function Transfer({ journal, scope, active }) {
   }, [active]);
 
   async function prepare(file, annotate = false) {
-    if (!active || document.hidden || request.current || pending) return;
+    if (!active || document.hidden || request.current || (file && !annotate && pending !== null)) return;
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
     setStatus("");
-    setPreview([]);
+    if (file && !annotate) setPreview([]);
     setReplacement(null);
     try {
       if (file?.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
@@ -104,7 +113,7 @@ function Transfer({ journal, scope, active }) {
   }
 
   async function save() {
-    if (busy) return;
+    if (busy || saving || pending === undefined) return;
     const command = pending ?? {
       ...scope,
       request: crypto.randomUUID().replaceAll("-", ""),
@@ -117,8 +126,8 @@ function Transfer({ journal, scope, active }) {
     }
     try {
       const saved = storage.getItem(journal);
-      if (saved && saved !== payload) {
-        setPending(JSON.parse(saved));
+      if (saved !== null && saved !== payload) {
+        setPending(pendingImport(storage, journal, scope));
         setStatus("Retry the pending import first.");
         return;
       }
@@ -128,7 +137,7 @@ function Transfer({ journal, scope, active }) {
       return;
     }
     setPending(command);
-    setBusy(true);
+    setSaving(true);
     try {
       const receipt = await commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS);
       if (receipt?.request !== command.request || receipt.saved !== command.notes.length) {
@@ -148,7 +157,7 @@ function Transfer({ journal, scope, active }) {
         setStatus("Import unconfirmed. Retry the same request.");
       }
     } finally {
-      setBusy(false);
+      setSaving(false);
     }
   }
 
@@ -156,31 +165,33 @@ function Transfer({ journal, scope, active }) {
   return <details onToggle={event => { if (!event.currentTarget.open) request.current?.abort(); }}>
     <summary>Repertoire PGN and mistake notes</summary>
     <fieldset disabled={busy}>
-      {pending === undefined ? <p>Import recovery is unavailable. Check browser storage.</p> : pending ? <button type="button" onClick={save}>Retry note import</button> : <>
-        <button type="button" onClick={() => prepare()}>Export repertoire PGN</button>
-        <label>Download annotated PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
-          const file = event.target.files?.[0];
-          event.target.value = "";
-          if (file) prepare(file, true);
-        }} /></label>
+      {pending === undefined && <p>Import recovery is unavailable. Check browser storage.</p>}
+      {pending && <button type="button" disabled={saving} onClick={save}>Retry note import</button>}
+      <button type="button" onClick={() => prepare()}>Export repertoire PGN</button>
+      <label>Download annotated PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (file) prepare(file, true);
+      }} /></label>
+      {replacement && <>
+        <p>These notes differ from the saved notes. Replace them in the downloaded PGN?</p>
+        <ul>{replacement.conflicts.map(row => <li key={mistakeKey(row)}>
+          <strong>{row.movement}</strong> {row.fen}
+          <p>PGN {describe(row.previous)}</p>
+          <p>Saved {describe(row.note)}</p>
+        </li>)}</ul>
+        <button type="button" onClick={() => {
+          download(replacement.pgn, "annotated.pgn");
+          setReplacement(null);
+        }}>Replace notes and download</button>
+        <button type="button" onClick={() => setReplacement(null)}>Cancel</button>
+      </>}
+      {pending === null && <>
         <label>Preview notes from PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
           const file = event.target.files?.[0];
           event.target.value = "";
           if (file) prepare(file);
         }} /></label>
-        {replacement && <>
-          <p>These notes differ from the saved notes. Replace them in the downloaded PGN?</p>
-          <ul>{replacement.conflicts.map(row => <li key={mistakeKey(row)}>
-            <strong>{row.movement}</strong> {row.fen}
-            <p>PGN {describe(row.previous)}</p>
-            <p>Saved {describe(row.note)}</p>
-          </li>)}</ul>
-          <button type="button" onClick={() => {
-            download(replacement.pgn, "annotated.pgn");
-            setReplacement(null);
-          }}>Replace notes and download</button>
-          <button type="button" onClick={() => setReplacement(null)}>Cancel</button>
-        </>}
         {preview.length > 0 && <>
           <p>{preview.length - conflicts.length} new notes. {conflicts.length} replacements.</p>
           <ul>{preview.map(row => <li key={mistakeKey(row)}>
