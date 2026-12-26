@@ -285,10 +285,10 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         <textarea id="capture-paste" ref={editor} required rows={5} value={input} spellCheck={false}
           onChange={(event) => changeInput(event.target.value)} />
         <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
-        <details ref={optionsPanel}>
+        <label>Puzzle name (optional)<input value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
+        <details ref={optionsPanel} hidden={isId}>
           <summary>Import options</summary>
           <div className="puzzle-import-fields">
-            <label>Puzzle name (optional)<input value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
             {!isId && <>
               <label>Puzzle URL (optional)<input value={url} inputMode="url" maxLength={2048} onChange={(event) => {
                 setUrl(event.target.value); setVerification(null); setError("");
