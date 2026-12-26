@@ -257,6 +257,8 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   const snapshot = { notes: [{ fen: start, movement: "a2a3", note: { shapes: [], text: "Old" }, revision: 3 }] };
   const previews = [];
   let resolveFirst;
+  let otherProfile = false;
+  const stale = [];
   t.mock.method(globalThis, "fetch", async (path, init) => {
     const command = JSON.parse(init.body);
     if (path === "/api/openings/mistake-notes/preview") {
@@ -264,6 +266,10 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
       return Response.json(snapshot);
     }
     assert.equal(path, "/api/openings/mistake-notes");
+    if (otherProfile) {
+      stale.push(command);
+      return Response.json({ code: "stale_dataset", error: "The Study dataset changed." }, { status: 409 });
+    }
     posts.push(command);
     if (posts.length === 1) throw new Error("Lost response");
     if (posts.length === 2) return new Promise(resolve => {
@@ -321,6 +327,11 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   assert.equal(storage.size, 1);
   await render(false);
   await render(true);
+  otherProfile = true;
+  await click("Retry note import");
+  assert.deepEqual(stale[0], posts[0]);
+  assert.equal(storage.size, 1);
+  otherProfile = false;
   await click("Retry note import");
   assert.deepEqual(posts[1], posts[0]);
   const otherStorage = new Map();
@@ -339,6 +350,11 @@ test("mounted transfer previews conflicts, retries the same import and verifies 
   assert.equal(storage.size, 0);
   assert.equal(otherStorage.size, 1);
   assert.match(document.body.textContent, /Imported 1 notes/);
+  otherProfile = true;
+  await act(async () => otherContainer.querySelector("button").click());
+  assert.deepEqual(stale[1], posts[2]);
+  assert.equal(otherStorage.size, 1);
+  otherProfile = false;
   await act(async () => otherContainer.querySelector("button").click());
   assert.deepEqual(posts[3], posts[2]);
   assert.equal(otherStorage.size, 0);

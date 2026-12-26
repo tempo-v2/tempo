@@ -57,9 +57,10 @@ struct Change {
 
 impl Scope {
     fn validate(&self, db: &Connection) -> Result<()> {
+        // A different profile cannot resolve the original import receipt.
+        db::check_dataset(db, &self.dataset)?;
         ensure!(
-            self.dataset == db::dataset(db)?
-                && (1..=128).contains(&self.repertoire.len())
+            (1..=128).contains(&self.repertoire.len())
                 && matches!(self.color.as_str(), "white" | "black"),
             Rejected("Invalid repertoire or profile")
         );
