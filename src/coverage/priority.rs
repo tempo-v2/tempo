@@ -209,13 +209,12 @@ async fn prepare(
                 1000,
                 Some(move || Instant::now() >= deadline || *sql_stop.borrow()),
             );
-            let mut cache = crate::opening_book::Cache::default();
             let tx = db.transaction()?;
             ensure!(
                 crate::opening_book::revision(&tx)? == openings,
                 catalog::Stale
             );
-            let book = cache.current(&tx, openings, &stopped)?;
+            let book = crate::opening_book::Book::capture_for_coverage(&tx, &stopped)?;
             tx.commit()?;
             combined::archive(
                 &mut db,
@@ -223,7 +222,7 @@ async fn prepare(
                 &day,
                 through,
                 archive_revision,
-                book,
+                &book,
                 &stopped,
             )
         };

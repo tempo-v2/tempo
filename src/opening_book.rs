@@ -3,7 +3,7 @@ use crate::{catalog::MissTarget, chess, game_ir::Mainline, opening_catalog::Miss
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The retained Catalog revision paired with the published replies and routes
 /// in `Book::capture`. Queue projection changes do not advance it.
@@ -36,6 +36,12 @@ type Key = (String, String);
 pub struct Book {
     roots: HashMap<Key, usize>,
     nodes: Vec<HashMap<String, Edge>>,
+    setup: HashMap<usize, HashSet<String>>,
+}
+
+pub(crate) struct OpponentDeparture<'a> {
+    pub ply: usize,
+    pub setup: HashMap<usize, &'a HashSet<String>>,
 }
 
 struct Edge {
@@ -82,6 +88,14 @@ impl Book {
     }
 
     fn capture(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
+        Self::capture_lines(db, stopping, false)
+    }
+
+    pub(crate) fn capture_for_coverage(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
+        Self::capture_lines(db, stopping, true)
+    }
+
+    fn capture_lines(db: &Connection, stopping: &dyn Fn() -> bool, include_setup: bool) -> Result<Self> {
         let mut bytes = 0;
         let mut replies = HashMap::new();
         let mut stmt = db.prepare(
@@ -120,9 +134,11 @@ impl Book {
         drop(stmt);
 
         let mut book = Self::default();
-        let mut stmt = db.prepare(
-            "SELECT repertoire_id,color,id,octet_length(route) FROM active_opening_routes ORDER BY id",
-        )?;
+        let mut stmt = db.prepare(if include_setup {
+            "SELECT repertoire_id,color,id,octet_length(route),start_at FROM active_opening_routes ORDER BY id"
+        } else {
+            "SELECT repertoire_id,color,id,octet_length(route) FROM active_opening_routes ORDER BY id"
+        })?;
         let mut payload = db.prepare_cached(
             "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
              FROM active_opening_routes WHERE id=?1",
@@ -138,7 +154,8 @@ impl Book {
             let mut addressed = payload.query((&id, size))?;
             let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
             let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
-            book.add_line(&repertoire, &color, &id, route, &replies, &mut bytes, stopping)?;
+            let start_at = if include_setup { row.get(4)? } else { 0 };
+            book.add_line(&repertoire, &color, &id, route, start_at, &replies, &mut bytes, stopping)?;
         }
         Ok(book)
     }
@@ -149,6 +166,7 @@ impl Book {
         color: &str,
         line: &str,
         route: chess::Route,
+        start_at: usize,
         replies: &HashMap<Key, MissTarget>,
         bytes: &mut usize,
         stopping: &dyn Fn() -> bool,
@@ -163,7 +181,7 @@ impl Book {
                 id
             }
         };
-        for notation in route.moves {
+        for (ply, notation) in route.moves.into_iter().enumerate() {
             budget(*bytes, stopping)?;
             let movement = chess::parse_move(&board, &notation)?;
             let uci = chess::uci(movement);
@@ -181,6 +199,12 @@ impl Book {
             let edge = self.nodes[node]
                 .get_mut(&uci)
                 .expect("registered book edge");
+            if ply < start_at && chess::color_name(board.turn()) == color
+                && self.setup.entry(edge.next).or_default().insert(repertoire.to_owned())
+            {
+                *bytes += 128 + repertoire.len();
+                budget(*bytes, stopping)?;
+            }
             if chess::color_name(board.turn()) == color
                 && let Some(target) =
                     replies.get(&(repertoire.to_owned(), chess::position_id(&board)))
@@ -198,29 +222,29 @@ impl Book {
         budget(*bytes, stopping)
     }
 
-    /// Does this validated prefix first depart on the opponent's turn?
-    /// The first move past a leaf also counts. A lead-in still in the book
-    /// cannot be a departure, even when it has no published learner card.
-    pub(crate) fn opponent_first(
+    /// First missing edge in this validated game, including a move past
+    /// the end of a line. Only the exact path supplies setup contributors.
+    pub(crate) fn opponent_departure(
         &self,
         start: &Chess,
         learner: Color,
-        moves: &[String],
-    ) -> bool {
+        moves: impl Iterator<Item = String>,
+    ) -> Option<OpponentDeparture<'_>> {
         let key = (chess::color_name(learner).to_owned(), chess::position_id(start));
-        let Some(&root) = self.roots.get(&key) else {
-            return false;
-        };
-        let mut node = root;
+        let mut node = *self.roots.get(&key)?;
         let mut turn = start.turn();
-        for movement in moves {
-            let Some(edge) = self.nodes[node].get(movement) else {
-                return turn != learner;
+        let mut setup = HashMap::new();
+        for (ply, movement) in moves.enumerate() {
+            let Some(edge) = self.nodes[node].get(&movement) else {
+                return (turn != learner).then_some(OpponentDeparture { ply, setup });
             };
             node = edge.next;
+            if let Some(owners) = self.setup.get(&node) {
+                setup.insert(ply, owners);
+            }
             turn = !turn;
         }
-        false
+        None
     }
 
     pub fn evaluate(

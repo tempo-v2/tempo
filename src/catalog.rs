@@ -1021,6 +1021,10 @@ impl PrefixWitness {
     /// A settled proof is true or false. A full page without a witness
     /// leaves the result unsettled and advances the exact path cursor.
     fn page(&mut self, db: &Connection) -> Result<Option<bool>> {
+        self.match_page(db, true)
+    }
+
+    fn match_page(&mut self, db: &Connection, authored: bool) -> Result<Option<bool>> {
         const WITNESSES: usize = 128;
         let mut stmt = db.prepare_cached(
             "SELECT m.drill_path,m.line,o.start_at<=?6
@@ -1041,7 +1045,7 @@ impl PrefixWitness {
             let Some(row) = rows.next()? else {
                 return Ok(Some(false));
             };
-            if row.get(2)? {
+            if row.get::<_, bool>(2)? == authored {
                 return Ok(Some(true));
             }
             if index == WITNESSES - 1 {
@@ -1078,6 +1082,21 @@ pub(crate) fn published_authorizes_prefix(
         return Ok(false);
     };
     witness.page(db)?.ok_or_else(|| RouteUnavailable.into())
+}
+
+/// Verify that the final edge of this exact published path is setup history,
+/// before the saved start. This does not authorize a learner answer.
+pub(crate) fn published_setup_prefix(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    root: &str,
+    prefix: &[String],
+) -> Result<bool> {
+    let Some(mut witness) = PrefixWitness::new(repertoire, color, root, prefix)? else {
+        return Ok(false);
+    };
+    witness.match_page(db, false)?.ok_or_else(|| RouteUnavailable.into())
 }
 
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {

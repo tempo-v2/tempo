@@ -228,6 +228,8 @@ pub(super) struct VariantWitness {
 }
 
 struct DecisionProbe {
+    ply: usize,
+    has_reply: bool,
     position: String,
     played: Option<String>,
     marked: BTreeSet<String>,
@@ -247,6 +249,7 @@ impl DecisionProbe {
             return Ok(());
         }
         if let Some(played) = &self.played {
+            self.has_reply = true;
             self.covered |= reply == Some(played);
         } else {
             ensure!(!held, catalog::Stale);
@@ -274,7 +277,7 @@ pub(super) fn revalidate(
 ) -> Result<()> {
     let mut marked = BTreeSet::new();
     let mut probes = Vec::new();
-    chess::visit_route(route, |_, board, movement| {
+    chess::visit_route(route, |ply, board, movement| {
         ensure!(!stopped(), optional_read::Unavailable);
         let position = chess::position_id(board);
         let played = chess::uci(movement);
@@ -282,6 +285,8 @@ pub(super) fn revalidate(
         ensure!(!marked.contains(""), catalog::Stale);
         if chess::color_name(board.turn()) == color {
             probes.push(DecisionProbe {
+                ply,
+                has_reply: false,
                 position,
                 played: Some(played),
                 marked: marked.clone(),
@@ -296,6 +301,8 @@ pub(super) fn revalidate(
         previous.marked.clone_from(&marked);
     }
     probes.push(DecisionProbe {
+        ply: route.moves.len(),
+        has_reply: false,
         position: position.into(),
         played: None,
         marked,
@@ -305,6 +312,7 @@ pub(super) fn revalidate(
     let mut after = String::new();
     let mut scopes = 0;
     let mut roster = Vec::new();
+    let mut bases = Vec::new();
     while let Some(base) = catalog::next_repertoire(db, color, &after)? {
         let variants = opening_variants::list(db, &base, color)?;
         scopes += 1 + variants.len();
@@ -329,6 +337,7 @@ pub(super) fn revalidate(
             }
             probe.observe(db, color, &base, reply_move.as_deref(), reply.quarantined)?;
         }
+        bases.push(base.clone());
         after.clone_from(&base);
         if !variants.is_empty() {
             roster.push((base, variants, inherited_terminal));
@@ -387,6 +396,28 @@ pub(super) fn revalidate(
                 ),
             };
             if *current == witness.basis {
+                probe.covered = true;
+                break;
+            }
+        }
+    }
+    // A move before an authored start may be legal setup history even
+    // without an answer card. Recheck its exact path and remaining owners.
+    for probe in probes
+        .iter_mut()
+        .filter(|p| p.played.is_some() && !p.covered && !p.has_reply)
+    {
+        for base in &bases {
+            ensure!(!stopped(), optional_read::Unavailable);
+            if !probe.marked.contains(base)
+                && catalog::published_setup_prefix(
+                    db,
+                    base,
+                    color,
+                    &route.fen,
+                    &route.moves[..=probe.ply],
+                )?
+            {
                 probe.covered = true;
                 break;
             }
@@ -723,15 +754,24 @@ impl Archive {
         let mut proof = Vec::new();
         let mut previous = Contributors::new();
         let mut declined = false;
-        for movement in game.moves().take(20) {
+        let departure = book.opponent_departure(&board, learner, game.moves().take(20));
+        for next in game.moves().map(Some).chain(std::iter::once(None)).take(20) {
+            let opponent_first = departure.as_ref().is_some_and(|d| d.ply < route.len());
+            // The game can stop immediately after the opponent creates a gap.
+            if next.is_none()
+                && (!opponent_first || board.turn() != learner || board.is_game_over())
+            {
+                break;
+            }
             let fen = chess::fen(&board);
             let position = chess::position_id(&board);
             let rule = side.rules.get(chess::position_key(&fen));
-            let marked = rule.and_then(|rule| rule.excluded.get(&movement));
+            let marked = next.as_ref().and_then(|m| rule?.excluded.get(m));
             if marked.is_some_and(|marked| marked.cuts(&active)) {
                 count.totals.outside += 1;
                 return Ok(());
             }
+            let mut setup = Contributors::new();
             if board.turn() == learner {
                 if rule.is_none_or(|rule| {
                     !rule
@@ -741,19 +781,32 @@ impl Archive {
                 }) {
                     if rule.is_some_and(|rule| !rule.held.is_disjoint(&active)) {
                         count.totals.unresolved += 1;
-                    } else if declined {
+                        return Ok(());
+                    }
+                    if declined {
                         count.totals.outside += 1;
-                    } else if matches!(
-                        book.evaluate(game, learner, stopped)?,
-                        crate::opening_book::Decision::Miss { .. }
-                    ) {
-                        // A lead-in or variant can expose a gap before a verified
-                        // learner departure on the authored line. Correction wins.
+                        return Ok(());
+                    }
+                    if let Some(owners) = departure.as_ref().and_then(|d| d.setup.get(&route.len()))
+                    {
+                        setup.extend(active.iter().copied().filter(|&id| {
+                            owners.contains(&side.targets[id].id)
+                                && marked.is_none_or(|mark| !mark.targets.contains(&id))
+                        }));
+                        if setup.is_empty() {
+                            count.totals.outside += 1;
+                            return Ok(());
+                        }
+                    } else if departure.is_none()
+                        && matches!(
+                            book.evaluate(game, learner, stopped)?,
+                            crate::opening_book::Decision::Miss { .. }
+                        )
+                    {
                         count.deviated += 1;
+                        return Ok(());
                     } else {
                         count.totals.open += 1;
-                        let opponent_first =
-                            book.opponent_first(&Chess::default(), learner, &route);
                         self.evidence.contributes(
                             &side.color,
                             position,
@@ -761,10 +814,12 @@ impl Archive {
                             Contribution::Game(encounter, opponent_first),
                             proof,
                         )?;
+                        return Ok(());
                     }
-                    return Ok(());
                 }
-                if !rule.is_some_and(|rule| rule.live_reply(&movement, &active)) {
+                let Some(movement) = &next else { break };
+                if setup.is_empty() && !rule.is_some_and(|rule| rule.live_reply(movement, &active))
+                {
                     count.deviated += 1;
                     return Ok(());
                 }
@@ -773,6 +828,7 @@ impl Archive {
                     return Ok(());
                 }
             }
+            let Some(movement) = next else { break };
             if let Some(marked) = marked {
                 active.retain(|target| !marked.targets.contains(target));
             }
@@ -781,7 +837,7 @@ impl Archive {
                 previous = rule
                     .and_then(|rule| rule.authored.get(&movement))
                     .map(|owners| owners.intersection(&active).copied().collect())
-                    .unwrap_or_default();
+                    .unwrap_or(setup);
             } else {
                 declined = marked.is_some_and(|mark| mark.cuts(&previous));
             }
@@ -1052,8 +1108,7 @@ mod tests {
         let through = games::pattern_high_water(&db)?;
         let revision = games::coverage_archive_revision(&db)?;
         save(&db, "Unrelated White", "1. Nf3", "white", 0, None)?;
-        let mut cache = crate::opening_book::Cache::default();
-        let book = cache.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        let book = &crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
         let mut archive_db = crate::Database::open(&path)?;
         archive_db.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
             use rusqlite::hooks::{AuthAction, Authorization};
@@ -1147,14 +1202,14 @@ mod tests {
         save(&db, "Sicilian", "1. e4 c5", "black", 1, None)?;
         save(&db, "Slav", "1. d4 d5 2. c4 c6", "black", 3, None)?;
         let old = games::coverage_archive_revision(&db)?;
-        archive_game(&db, "1. e4 c5 2. Nc3 Nc6", "2026-12-10", "Today")?;
+        archive_game(&db, "1. e4 c5 2. Nc3", "2026-12-10", "Today")?;
+        archive_game(&db, "1. d4 d5 2. Nf3 Nf6", "2026-11-26", "Setup")?;
         archive_game(&db, "1. e4 c5 2. Nf3 d6", "2026-12-03", "Last week")?;
         archive_game(&db, "1. d4 d5 2. c4 e6", "2026-12-10", "Correction")?;
         let revision = games::coverage_archive_revision(&db)?;
-        assert_eq!(revision, old + 3);
+        assert_eq!(revision, old + 4);
         let side = black(&db)?;
-        let mut cache = crate::opening_book::Cache::default();
-        let book = cache.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        let book = &crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
         let correction = chess::parse_gap_pgn("1. d4 d5 2. c4 e6")?.main;
         assert!(matches!(
             book.evaluate(
@@ -1177,11 +1232,24 @@ mod tests {
         assert_eq!(observed.totals["black"].deviated, 1);
         let (mut gaps, _) = projection(vec![side], None, Some(observed), &|| false)?;
         gaps.sort_by_key(|g| g.last_played);
-        assert_eq!(gaps.len(), 2);
-        assert_eq!(gaps[0].weighted, 0.5);
-        assert_eq!(gaps[1].weighted, 1.);
-        assert_eq!(gaps[1].exposure, 2.5);
-        assert_eq!(gaps[1].last_played, Some(today().day));
+        assert_eq!(gaps.len(), 3);
+        assert_eq!(gaps[0].weighted, 0.25);
+        assert_eq!(
+            gaps[0].route.moves,
+            chess::parse_gap_pgn("1. d4 d5 2. Nf3")?.main.moves
+        );
+        revalidate(
+            &db,
+            "black",
+            &gaps[0].route,
+            &gaps[0].position,
+            &[],
+            &|| false,
+        )?;
+        assert_eq!(gaps[1].weighted, 0.5);
+        assert_eq!(gaps[2].weighted, 1.);
+        assert_eq!(gaps[2].exposure, 2.75);
+        assert_eq!(gaps[2].last_played, Some(today().day));
         Ok(())
     }
 
