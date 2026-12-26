@@ -87,6 +87,11 @@ mod repertoire_consistency;
 mod repertoire_similarity;
 mod review;
 mod scanner;
+mod contrast;
+mod contrast_content;
+mod contrast_queue;
+mod contrast_learning;
+mod contrast_discovery;
 mod study;
 mod study_card_actions;
 mod study_disclosure;
@@ -304,6 +309,9 @@ impl IntoResponse for ApiError {
             return (status, Json(json!({"code":error,"error":message}))).into_response();
         }
 
+        if self.0.is::<contrast::Conflict>() {
+            return (StatusCode::CONFLICT, Json(json!({"code":"stale_contrast","error":self.0.to_string()}))).into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<repertoire_consistency::Rejected>() {
             use repertoire_consistency::Rejected::*;
             let (status, code) = match error {
@@ -533,7 +541,7 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<study_disclosure::OpeningAnswerWithheld>() {
+        if self.0.is::<study_disclosure::OpeningAnswerWithheld>() || self.0.is::<contrast::Withheld>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"opening_answer_withheld","error":self.0.to_string()})),
@@ -1552,6 +1560,18 @@ struct NextScope {
     source: Option<queue_store::TacticSource>,
 }
 
+async fn contrast_command(
+    State(api): State<application::Contrast>,
+    Json(input): Json<Value>,
+) -> ApiResult {
+    api.apply(input, false).await
+}
+async fn contrast_practice(
+    State(api): State<application::Contrast>,
+    Json(input): Json<Value>,
+) -> ApiResult {
+    api.apply(input, true).await
+}
 async fn next_review(
     State(api): State<application::NextReview>,
     Query(scope): Query<NextScope>,
@@ -2072,6 +2092,10 @@ async fn serve_on(
             }
         }
     };
+    let comparisons = if without_worker { None } else {
+        contrast_discovery::start(db.clone(), writer.clone(), contrast_queue::stage, contrast_queue::prepare, shutdown.subscribe())
+            .map_err(|error| eprintln!("Contrast preparation unavailable: {error}")).ok()
+    };
     let (patterns_wake, patterns_worker) =
         match opening_patterns::start(db.clone(), writer.clone(), shutdown.subscribe()) {
             Ok((wake, worker)) => (Some(wake), Some(worker)),
@@ -2163,6 +2187,7 @@ async fn serve_on(
             edit_worker,
             forecast,
             patterns_worker,
+            comparisons,
             opening_branches,
         ]
         .into_iter()
@@ -2346,7 +2371,7 @@ async fn observe_browser_request(request: axum::extract::Request, next: axum::mi
     use tempo_activity_wire::{timing, Operation, Outcome};
     let operation = match request.uri().path() {
         "/api/study/next" => Some(Operation::StudyNext),
-        "/api/study/answer" | "/api/study/opening-line" | "/api/study/puzzle-move" => {
+        "/api/study/contrast" | "/api/study/contrast/practice" | "/api/study/answer" | "/api/study/opening-line" | "/api/study/puzzle-move" => {
             Some(Operation::StudyDecision)
         }
         "/api/study/add-new" => Some(Operation::StudyAddition),
@@ -2512,6 +2537,8 @@ fn browser_routes(app: &App) -> Router<App> {
             "/api/study/opening-focus/availability",
             get(opening_focus_unseen),
         )
+        .route("/api/study/contrast", post(contrast_command).layer(axum::extract::DefaultBodyLimit::max(1024)))
+        .route("/api/study/contrast/practice", post(contrast_practice).layer(axum::extract::DefaultBodyLimit::max(8192)))
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))

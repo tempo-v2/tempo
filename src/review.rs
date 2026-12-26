@@ -435,6 +435,36 @@ pub fn opening_command_at(
     Ok(reply)
 }
 
+pub(crate) fn contrast_command(
+    db:&mut Connection, (input,practice):(serde_json::Value,bool)
+) -> Result<serde_json::Value> {
+    use crate::{contrast,contrast_queue,study_disclosure};
+    let tx=db.transaction_with_behavior(Immediate)?;
+    let reply = if practice {
+        match contrast::practice(&tx,input,study_disclosure::withheld_opening_positions(&tx))? {
+            contrast::Practice::Resume(value)=>value,
+            contrast::Practice::Start(start)=>{
+                let pair=crate::repertoire_consistency::practice(&tx,&start.address)?;
+                contrast::start(&tx,start,&pair)?
+            }
+        }
+    } else {
+        let withheld=if contrast::is_practice(&input) {
+            study_disclosure::withheld_opening_positions(&tx)
+        } else {Ok(vec![])};
+        let (reply,assessment)=contrast::command(&tx,input,withheld)?;
+        if let Some((id,passed))=assessment {
+            let evidence=contrast_queue::accept(&tx,&id)?;
+            let day=learning::day_at(Utc::now().timestamp())?;
+            crate::contrast_learning::assess(&tx,&id,&evidence,passed,&day,opening_retry::completion_basis(&tx)?)?;
+            contrast_queue::refresh(&tx,&id)?;
+        }
+        reply
+    };
+    tx.commit()?;
+    Ok(reply)
+}
+
 pub fn next_requested(
     db: &mut Connection,
     (input, source): (Next, Option<queue_store::TacticSource>),
@@ -460,6 +490,12 @@ fn next_with_source(
     source: Option<queue_store::TacticSource>,
 ) -> Result<Option<Review>> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    if let Some(view) = crate::contrast::current(&tx)? {
+        if input.after.is_some() || input.dataset.is_some() {
+            crate::study::check_dataset(input.dataset.as_deref(), &db::dataset(&tx)?)?;
+        }
+        return study_store::comparison(&tx,view,now).map(Some);
+    }
     if opening_line::has_current(&tx)? {
         if input.after.is_some() || input.dataset.is_some() {
             crate::study::check_dataset(input.dataset.as_deref(), &db::dataset(&tx)?)?;
@@ -469,6 +505,28 @@ fn next_with_source(
     let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
+    // Only unscoped Next can consume a prepared comparison. Optional
+    // publication failure leaves the ordinary prepared head untouched.
+    if source.is_none()
+        && let Ok(Some(offer)) = crate::contrast_queue::prepared(&tx,now)
+        && let Ok(Some(pair)) = crate::contrast_discovery::load(&tx,&offer.id)
+    {
+        tx.execute_batch("SAVEPOINT contrast_issue")?;
+        let issued = (|| -> Result<Review> {
+            study_store::issue(&tx,None)?;
+            crate::contrast_queue::lease(&tx,offer)?;
+            let view=crate::contrast::issue(&tx,&pair)?;
+            study_store::comparison(&tx,view,now)
+        })();
+        match issued {
+            Ok(view) => {
+                tx.execute_batch("RELEASE contrast_issue")?;
+                tx.commit()?;
+                return Ok(Some(view));
+            }
+            Err(_) => tx.execute_batch("ROLLBACK TO contrast_issue; RELEASE contrast_issue")?,
+        }
+    }
     let mut singleton = None::<String>;
     loop {
         tx.execute_batch("SAVEPOINT hydrate_selection")?;
@@ -2682,12 +2740,14 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let path = fixture.path().join("grouped-study-route.sqlite3");
         let mut db = db::Database::predecessor(&path, 76)?;
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         let now = Utc::now().timestamp();
         prepare_evans(&mut db, now, EvansPrefix::Exact)?;
         let first = evans_next(&mut db, now)?;
         let action = json!({"kind":"play","movement":"e7e5"});
         let receipt = opening_command_at(&mut db, evans_command(&first, action.clone())?, now)?;
         let retained = evans_next(&mut db, now)?;
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
@@ -2733,6 +2793,7 @@ mod tests {
             let fixture = tempfile::tempdir()?;
             let path = fixture.path().join("unhydratable-schema-80.sqlite3");
             let mut db = db::Database::predecessor(&path, 80)?;
+            db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
             let now = Utc::now().timestamp();
             let valid_fen = chess::fen(&chess::position("")?);
             crate::catalog::save_opening(
@@ -2776,6 +2837,7 @@ mod tests {
                 None
             };
             db.execute("UPDATE cards SET fen=?1 WHERE id=?2", (fen, &card))?;
+            db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
             drop(db);
 
             db::Database::migrate_games(&path)?;

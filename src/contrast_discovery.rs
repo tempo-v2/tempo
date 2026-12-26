@@ -1,0 +1,930 @@
+//! Optional preparation of same-colour comparisons. No Study command runs
+//! the builder. An exercise depends on published replies, never on its rank.
+use crate::{
+    catalog, chess, db,
+    game_opening_review::{BookOutcome, PatternBook},
+    games, opening_catalog, opening_learning_store, opening_line,
+    repertoire_similarity::{self, Fingerprint, MAX_DISTANCE},
+    writer,
+};
+use anyhow::{Result, ensure};
+use chrono::{Days, Local};
+use pgn_reader::shakmaty::{Chess, Position};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::contrast_content::{Board, Pair};
+
+impl Board {
+    fn identity(&self) -> String {
+        chess::id(&[
+            &self.repertoire,
+            &self.position,
+            &self.answer,
+            &self.version,
+            &self.epoch.to_string(),
+            &self.reset.to_string(),
+        ])
+    }
+}
+impl Pair {
+    fn new(color: &str, mut boards: [Board; 2]) -> Self {
+        boards.sort_by(|a, b| a.position.cmp(&b.position));
+        Self {
+            id: chess::id(&[
+                "contrast-v1",
+                color,
+                &boards[0].identity(),
+                &boards[1].identity(),
+            ]),
+            color: color.into(),
+            boards,
+        }
+    }
+}
+
+// Include every authored answer in the ambiguity check, even where only
+// one repertoire has been introduced. No arbitrary first-page fallback.
+fn repertoires(db: &Connection, color: &str) -> Result<Vec<catalog::Repertoire>> {
+    let result = catalog::repertoires_for_color(db, color, "")?;
+    ensure!(
+        result.len() <= catalog::REPERTOIRE_PAGE,
+        "Too many comparison repertoires"
+    );
+    Ok(result)
+}
+
+#[derive(Default)]
+struct Choice {
+    answers: BTreeSet<String>,
+    introduced: Option<Board>,
+}
+
+impl Choice {
+    fn offer(
+        &mut self,
+        db: &Connection,
+        rep: &str,
+        position: &str,
+        fen: String,
+        answer: String,
+        version: String,
+    ) -> Result<()> {
+        self.answers.insert(answer.clone());
+        if self.introduced.is_some() || self.answers.len() != 1 {
+            return Ok(());
+        }
+        let card = catalog::opening_card_id(rep, position, &version);
+        if opening_learning_store::basis(db, &card)?.0 && catalog::study_available(db, &card)? {
+            if let Some(epoch) = opening_catalog::reply_epoch(db, &card)? {
+                self.introduced = Some(Board {
+                    position: position.into(),
+                    fen,
+                    answer,
+                    version,
+                    repertoire: rep.into(),
+                    confused: false,
+                    epoch,
+                    reset: opening_learning_store::reset_revision(db, rep)?,
+                });
+            }
+        }
+        Ok(())
+    }
+    fn finish(self) -> Option<Board> {
+        self.introduced.filter(|_| self.answers.len() == 1)
+    }
+}
+
+/// Explicit practice can address a pair without waiting for a report.
+pub(crate) fn manual(db: &Connection, color: &str, a: &str, b: &str) -> Result<Option<Pair>> {
+    if a == b || !matches!(color, "white" | "black") {
+        return Ok(None);
+    }
+    let reps = repertoires(db, color)?;
+    let resolve = |position: &str| -> Result<Option<Board>> {
+        let mut choice = Choice::default();
+        for rep in &reps {
+            if let Some(reply) = catalog::authored_reply_position(db, &rep.id, color, position)? {
+                choice.offer(
+                    db,
+                    &rep.id,
+                    position,
+                    reply.fen,
+                    reply.movement,
+                    reply.version,
+                )?;
+            }
+        }
+        Ok(choice.finish())
+    };
+    let (Some(left), Some(right)) = (resolve(a)?, resolve(b)?) else {
+        return Ok(None);
+    };
+    if left.answer == right.answer || !repertoire_similarity::close_enough(&left.fen, &right.fen)? {
+        return Ok(None);
+    }
+    Ok(Some(Pair::new(color, [left, right])))
+}
+
+pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
+    let Some(content) = db
+        .query_row(
+            "SELECT p.content FROM contrast_head h CROSS JOIN contrast_pair p
+         ON p.generation=h.generation AND p.id=?1 WHERE h.singleton=1 AND h.authored=?2",
+            (id, crate::opening_study_branches::authored_revision(db)?),
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let pair: Pair = serde_json::from_str(&content)?;
+    if pair.id != id || Pair::new(&pair.color, pair.boards.clone()).id != id {
+        return Ok(None);
+    }
+    for board in &pair.boards {
+        let card = catalog::opening_card_id(&board.repertoire, &board.position, &board.version);
+        if opening_catalog::reply_epoch(db, &card)? != Some(board.epoch)
+            || !catalog::study_available(db, &card)?
+            || !opening_learning_store::basis(db, &card)?.0
+            || opening_learning_store::reset_revision(db, &board.repertoire)? != board.reset
+        {
+            return Ok(None);
+        }
+    }
+    Ok(Some(pair))
+}
+
+#[derive(Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
+struct Event {
+    day: String,
+    source: u8,
+    occurrence: i64,
+}
+
+#[derive(Default)]
+struct Stats {
+    total: u32,
+    misses: u32,
+    last: String,
+    wrong: BTreeMap<String, (u32, Event)>,
+}
+
+impl Stats {
+    fn observe(&mut self, expected: &str, played: &str, event: Event) {
+        self.total += 1;
+        if expected == played {
+            return;
+        }
+        self.misses += 1;
+        if self.last < event.day {
+            self.last = event.day.clone();
+        }
+        let (count, latest) = self.wrong.entry(played.to_owned()).or_default();
+        *count += 1;
+        if *latest < event {
+            *latest = event;
+        }
+    }
+}
+
+struct Candidate {
+    board: Board,
+    chess: Chess,
+    features: Fingerprint,
+    stats: Stats,
+}
+
+impl Candidate {
+    fn new(board: Board) -> Result<Self> {
+        let chess = chess::strict_position(&board.fen)?;
+        ensure!(
+            chess::position_id(&chess) == board.position
+                && chess::uci(chess::parse_move(&chess, &board.answer)?) == board.answer
+        );
+        Ok(Self {
+            features: Fingerprint::of(&chess),
+            board,
+            chess,
+            stats: Stats::default(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    tier: u8,
+    instances: Reverse<u32>,
+    last: Reverse<String>,
+    miss_rate: Reverse<u64>,
+    distance: u32,
+}
+struct Ranked {
+    rank: Rank,
+    pair: Pair,
+    evidence: String,
+}
+
+fn compare(a: &Candidate, b: &Candidate) -> Option<Ranked> {
+    if a.board.answer == b.board.answer
+        || a.board.position == b.board.position
+        || a.chess.turn() != b.chess.turn()
+    {
+        return None;
+    }
+    let distance = a.features.distance(&b.features);
+    if distance > MAX_DISTANCE {
+        return None;
+    }
+    let ab = a.stats.wrong.get(&b.board.answer);
+    let ba = b.stats.wrong.get(&a.board.answer);
+    let tier = match (ab, ba) {
+        (Some(_), Some(_)) => 1,
+        (Some(_), _) | (_, Some(_)) => 2,
+        _ if a.stats.misses.max(b.stats.misses) >= 2
+            && chess::parse_move(&a.chess, &b.board.answer).is_ok()
+            && chess::parse_move(&b.chess, &a.board.answer).is_ok() =>
+        {
+            3
+        }
+        _ => 4,
+    };
+    let mut boards = [a.board.clone(), b.board.clone()];
+    boards[0].confused = ab.is_some();
+    boards[1].confused = ba.is_some();
+    let pair = Pair::new(chess::color_name(a.chess.turn()), boards);
+    let events = [ab, ba].into_iter().flatten();
+    let instances = events.clone().map(|(count, _)| *count).sum();
+    let latest = events.map(|(_, event)| event).max();
+    let evidence = latest
+        .map(|e| chess::id(&[&e.day, &e.source.to_string(), &e.occurrence.to_string()]))
+        .unwrap_or_default();
+    let last = latest.map_or_else(
+        || std::cmp::max(&a.stats.last, &b.stats.last).clone(),
+        |e| e.day.clone(),
+    );
+    let miss_rate = u64::from(a.stats.misses + b.stats.misses) * 1_000_000
+        / u64::from((a.stats.total + b.stats.total).max(1));
+    Some(Ranked {
+        rank: Rank {
+            tier,
+            instances: Reverse(instances),
+            last: Reverse(last),
+            miss_rate: Reverse(miss_rate),
+            distance,
+        },
+        pair,
+        evidence,
+    })
+}
+
+#[derive(Clone, Serialize, PartialEq)]
+struct Scope {
+    rep: String,
+    color: String,
+    lines: i64,
+    replies: i64,
+    reset: i64,
+}
+
+#[derive(Clone, Serialize, PartialEq)]
+struct Basis {
+    authored: i64,
+    dataset: String,
+    day: String,
+    archive: String,
+    games: i64,
+    study: i64,
+    scopes: Vec<Scope>,
+}
+
+fn basis(db: &Connection) -> Result<Basis> {
+    let mut scopes = Vec::new();
+    for color in ["white", "black"] {
+        for rep in repertoires(db, color)? {
+            scopes.push(Scope {
+                lines: catalog::game_review_revision(db, &rep.id, color)?,
+                replies: catalog::authored_reply_revision(db, &rep.id)?,
+                reset: opening_learning_store::reset_revision(db, &rep.id)?,
+                rep: rep.id,
+                color: color.into(),
+            });
+        }
+    }
+    Ok(Basis {
+        authored: crate::opening_study_branches::authored_revision(db)?,
+        dataset: db::dataset(db)?,
+        day: Local::now().date_naive().to_string(),
+        archive: games::pattern_revision(db)?,
+        games: games::pattern_high_water(db)?,
+        study: opening_line::guess_high_water(db)?,
+        scopes,
+    })
+}
+
+impl Basis {
+    fn key(&self) -> Result<String> {
+        Ok(chess::id(&[&serde_json::to_string(self)?]))
+    }
+}
+
+// Resumable, process-local observation pages. A restart reconstructs these
+// from the immutable plays. Never replace the published generation mid-scan.
+#[derive(Default)]
+struct History {
+    dataset: String,
+    through: i64,
+    study: Vec<opening_line::FirstGuess>,
+    game_basis: String,
+    ordinal: i64,
+    games: Vec<(String, String, String, Event)>,
+}
+
+impl History {
+    fn capture(&mut self, db: &Connection, input: &Basis, stop: &dyn Fn() -> bool) -> Result<()> {
+        let floor = (input.day.parse::<chrono::NaiveDate>()? - Days::new(89)).to_string();
+        if self.dataset != input.dataset || self.through > input.study {
+            *self = Self {
+                dataset: input.dataset.clone(),
+                ..Self::default()
+            };
+        }
+        self.study
+            .retain(|guess| guess.day >= floor && guess.day <= input.day);
+        while self.through < input.study {
+            ensure!(!stop(), crate::optional_read::Unavailable);
+            let (next, guesses) =
+                opening_line::first_guesses(db, self.through, input.study, &floor)?;
+            ensure!(next > self.through && self.study.len() + guesses.len() <= 65_536);
+            self.study
+                .extend(guesses.into_iter().filter(|g| g.day <= input.day));
+            self.through = next;
+        }
+        let key = chess::id(&[
+            &input.archive,
+            &input.day,
+            &serde_json::to_string(&input.scopes)?,
+        ]);
+        if self.game_basis != key || self.ordinal > input.games {
+            self.games.clear();
+            self.ordinal = 0;
+            self.game_basis = key;
+        }
+        if self.ordinal == input.games {
+            return Ok(());
+        }
+        let mut books = Vec::new();
+        for scope in &input.scopes {
+            ensure!(!stop(), crate::optional_read::Unavailable);
+            books.push((
+                &scope.color,
+                PatternBook::capture_for_patterns(db, &scope.rep, &scope.color, stop)?,
+            ));
+        }
+        while self.ordinal < input.games {
+            let page = games::pattern_page(db, self.ordinal, input.games, 32)?;
+            ensure!(!page.is_empty());
+            for game in page {
+                ensure!(!stop(), crate::optional_read::Unavailable);
+                if let Some(day) =
+                    games::pattern_day(db, &game.id)?.filter(|d| d >= &floor && d <= &input.day)
+                {
+                    let (mainline, learner) = games::book_game(db, &game.id)?;
+                    let mut seen = BTreeSet::new();
+                    for (color, book) in &books {
+                        if **color == game.color
+                            && let BookOutcome::Observed(found) =
+                                book.observe(&mainline, learner, stop)?
+                            && found.kind == "miss"
+                            && found.actionable
+                            && let [expected] = found.expected.as_slice()
+                        {
+                            seen.insert((found.position, expected.clone(), found.played_uci));
+                        }
+                    }
+                    ensure!(self.games.len() + seen.len() <= 65_536);
+                    for (position, expected, played) in seen {
+                        self.games.push((
+                            position,
+                            expected,
+                            played,
+                            Event {
+                                day: day.clone(),
+                                source: 1,
+                                occurrence: game.ordinal,
+                            },
+                        ));
+                    }
+                }
+                self.ordinal = game.ordinal;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn capture(
+    db: &Connection,
+    input: &Basis,
+    history: &History,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Candidate>> {
+    let mut choices = BTreeMap::<String, Choice>::new();
+    let mut issued = BTreeSet::new();
+    for scope in &input.scopes {
+        let snapshot = repertoire_similarity::snapshot(db, &scope.rep, &scope.color)?;
+        for (fen, answer, version) in snapshot.authored_moves() {
+            ensure!(
+                !stop() && issued.len() < 16_384,
+                crate::optional_read::Unavailable
+            );
+            let board = chess::strict_position(&fen)?;
+            ensure!(chess::color_name(board.turn()) == scope.color);
+            let position = chess::position_id(&board);
+            let id = catalog::opening_card_id(&scope.rep, &position, &version);
+            if let Some(epoch) = opening_catalog::reply_epoch(db, &id)? {
+                issued.insert((id, epoch));
+            }
+            choices
+                .entry(position.clone())
+                .or_default()
+                .offer(db, &scope.rep, &position, fen, answer, version)?;
+        }
+    }
+    let mut positions = BTreeMap::new();
+    for (key, choice) in choices {
+        if let Some(board) = choice.finish() {
+            positions.insert(key, Candidate::new(board)?);
+        }
+    }
+    for g in &history.study {
+        if let Some(c) = positions.get_mut(&g.position)
+            && c.board.answer == g.expected
+            && issued.contains(&(
+                catalog::opening_card_id(&g.repertoire, &g.position, &g.version),
+                g.epoch,
+            ))
+        {
+            c.stats.observe(
+                &g.expected,
+                &g.played,
+                Event {
+                    day: g.day.clone(),
+                    source: 2,
+                    occurrence: g.occurrence,
+                },
+            );
+        }
+    }
+    for (position, expected, played, event) in &history.games {
+        if let Some(c) = positions.get_mut(position)
+            && &c.board.answer == expected
+        {
+            c.stats.observe(expected, played, event.clone());
+        }
+    }
+    Ok(positions.into_values().collect())
+}
+
+fn rank(positions: &[Candidate], stop: &dyn Fn() -> bool) -> Result<Vec<Ranked>> {
+    let mut ranked = Vec::new();
+    for (i, a) in positions.iter().enumerate() {
+        ensure!(!stop(), crate::optional_read::Unavailable);
+        for b in &positions[..i] {
+            if let Some(pair) = compare(a, b) {
+                ensure!(
+                    ranked.len() < 16_384,
+                    "Contrast publication capacity exceeded"
+                );
+                ranked.push(pair);
+            }
+        }
+    }
+    ranked.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.pair.id.cmp(&b.pair.id)));
+    Ok(ranked)
+}
+
+type Stage = fn(&Connection, i64, &str, i64, i64, &str) -> Result<()>;
+fn write<T: Send + 'static>(
+    writer: &writer::Writer,
+    deadline: Instant,
+    work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(500));
+    writer.background_until(deadline, move |db| {
+        writer::bounded_transaction(
+            db,
+            deadline.min(Instant::now() + Duration::from_millis(50)),
+            |tx| work(tx),
+        )
+    })
+}
+
+fn turn(
+    db: &Connection,
+    writer: &writer::Writer,
+    history: &mut History,
+    stage: Stage,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<()> {
+    let stop = || *shutdown.borrow() || Instant::now() >= deadline;
+    let tx = db.unchecked_transaction()?;
+    let input = basis(&tx)?;
+    let key = input.key()?;
+    let (current, prior): (i64, String) = tx.query_row(
+        "SELECT generation,basis FROM contrast_head WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if prior == key {
+        return Ok(());
+    }
+    history.capture(&tx, &input, &stop)?;
+    let positions = capture(&tx, &input, history, &stop)?;
+    drop(tx);
+    let pairs = rank(&positions, &stop)?;
+    let expected = pairs.len();
+    let generation = current + 1;
+    let mut ordinal = 0i64;
+    let mut pairs = pairs.into_iter().peekable();
+    while pairs.peek().is_some() {
+        ensure!(!stop(), crate::optional_read::Unavailable);
+        let mut page = Vec::new();
+        for row in pairs.by_ref().take(32) {
+            ordinal += 1;
+            let content = serde_json::to_string(&row.pair)?;
+            page.push((ordinal, row, content));
+        }
+        write(writer, deadline, move |db| {
+            let mut insert = db.prepare_cached(
+                "INSERT INTO contrast_pair(generation,id,rank,tier,color,a,b,content,evidence)
+              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            )?;
+            for (rank, row, content) in page {
+                let pair = row.pair;
+                insert.execute(params![
+                    generation,
+                    pair.id,
+                    rank,
+                    row.rank.tier,
+                    pair.color,
+                    pair.boards[0].position,
+                    pair.boards[1].position,
+                    content,
+                    row.evidence
+                ])?;
+                stage(
+                    db,
+                    generation,
+                    &pair.id,
+                    rank,
+                    row.rank.tier.into(),
+                    &row.evidence,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    write(writer, deadline, move |db| {
+        ensure!(basis(db)? == input, "Comparison basis changed");
+        ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5 WHERE singleton=1 AND generation=?3
+            AND (SELECT coalesce(max(rank),0) FROM contrast_pair WHERE generation=?1)=?4",
+            params![generation,key,current,expected,input.authored])?==1);
+        Ok(())
+    })
+}
+
+fn reclaim(
+    db: &Connection,
+    writer: &writer::Writer,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<()> {
+    for op in ["<", ">"] {
+        let sql = format!(
+            "SELECT generation,id FROM contrast_pair WHERE generation {op}
+                    (SELECT generation FROM contrast_head WHERE singleton=1) LIMIT 32"
+        );
+        while db.query_row(&format!("SELECT EXISTS({sql})"), [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            ensure!(!*shutdown.borrow(), crate::optional_read::Unavailable);
+            let delete = format!("DELETE FROM contrast_pair WHERE (generation,id) IN ({sql})");
+            write(writer, deadline, move |tx| Ok(tx.execute(&delete, [])?))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn start(
+    path: PathBuf,
+    writer: writer::Writer,
+    stage: Stage,
+    prepare: fn(&Connection, i64) -> Result<()>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let runtime = tokio::runtime::Handle::current();
+    thread::Builder::new()
+        .name("tempo-contrast".into())
+        .spawn(move || {
+            let _runtime = runtime.enter();
+            let Ok(db) = db::Database::read_with_busy_timeout(&path, Duration::ZERO) else {
+                return;
+            };
+            let mut history = History::default();
+            while !*shutdown.borrow() {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                let cancelled = shutdown.clone();
+                db.progress_handler(
+                    1000,
+                    Some(move || *cancelled.borrow() || Instant::now() >= deadline),
+                );
+                let work = reclaim(&db, &writer, &shutdown, deadline)
+                    .and_then(|_| turn(&db, &writer, &mut history, stage, &shutdown, deadline))
+                    .and_then(|_| reclaim(&db, &writer, &shutdown, deadline));
+                // An incomplete discovery turn leaves the previous publication
+                // usable. Prepare an addressed priority update independently.
+                if !*shutdown.borrow() && Instant::now() < deadline {
+                    if let Err(error) = write(&writer, deadline, move |db| {
+                        prepare(db, chrono::Utc::now().timestamp())
+                    }) {
+                        eprintln!("Contrast priority unavailable: {error:#}");
+                    }
+                }
+                db.progress_handler(0, None::<fn() -> bool>);
+                if let Err(error) = work
+                    && !*shutdown.borrow()
+                {
+                    eprintln!("Contrast preparation: {error:#}");
+                }
+                if runtime.block_on(async {
+                    tokio::select! {
+                        result=shutdown.changed()=>result.is_err(),
+                        _=tokio::time::sleep(Duration::from_secs(30))=>false,
+                    }
+                }) {
+                    break;
+                }
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    fn save(db: &Connection, reply: &str, answer: &str) -> Result<()> {
+        catalog::save_opening(
+            db,
+            &catalog::OpeningInput {
+                name: reply.into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: ["e2e4", reply, answer].map(str::to_owned).to_vec(),
+                },
+            },
+            None,
+        )?;
+        Ok(())
+    }
+
+    fn game(db: &Connection, moves: &str) -> Result<()> {
+        let day = Local::now().format("%Y.%m.%d");
+        let text = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"{day}\"]\n[Result \"1-0\"]\n\n{moves} 1-0"
+        );
+        let game = games::archive_game(chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(id) = games::accept_game(db, &game)? else {
+            anyhow::bail!("duplicate game");
+        };
+        games::record_import(db, &id, &game, games::ImportSource::Lichess)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contrast_discovery_ranks_cross_repertoire_games_and_fences_ambiguity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        let mut history = History::default();
+        let input = basis(&db)?;
+        history.capture(&db, &input, &|| false)?;
+        assert!(capture(&db, &input, &history, &|| false)?.is_empty());
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let positions = capture(&db, &input, &history, &|| false)?;
+        let ranked = rank(&positions, &|| false)?;
+        assert_eq!(ranked[0].rank.tier, 2);
+        assert!(!ranked[0].evidence.is_empty());
+        let pair = &ranked[0].pair;
+        let [a, b] = &pair.boards;
+        assert_ne!(a.repertoire, b.repertoire);
+        assert_eq!(
+            manual(&db, "white", &b.position, &a.position)?.unwrap().id,
+            pair.id
+        );
+        assert!(manual(&db, "white", &a.position, &a.position)?.is_none());
+        game(&db, "1. e4 e6 2. Nf3")?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        let read = db::Database::read(&path)?;
+        tokio::task::spawn_blocking(move || {
+            let result = turn(
+                &read,
+                &writer,
+                &mut history,
+                crate::contrast_queue::stage,
+                &writer.stopping(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            writer.close();
+            result
+        })
+        .await??;
+        assert_eq!(
+            db.query_row(
+                "SELECT tier FROM contrast_pair WHERE id=?1",
+                [&pair.id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        let fresh = db::Database::read(&path)?;
+        fresh.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name:
+                    "contrast_head"
+                    | "contrast_pair"
+                    | "opening_study_branch_basis"
+                    | "cards"
+                    | "opening_catalog_head"
+                    | "opening_catalog_reply"
+                    | "learning"
+                    | "opening_learning_revision"
+                    | "opening_introduction_resets",
+                ..
+            } => Authorization::Allow,
+            AuthAction::Read { .. }
+            | AuthAction::Insert { .. }
+            | AuthAction::Update { .. }
+            | AuthAction::Delete { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(
+            load(&fresh, &pair.id)?
+                .unwrap()
+                .boards
+                .iter()
+                .all(|board| board.confused)
+        );
+        // Negative probe: the same consumer's read capability rejects an
+        // attempt to consult archive history in the interactive operation.
+        assert!(games::pattern_high_water(&fresh).is_err());
+        assert!(load(&fresh, &pair.id)?.is_some());
+        exercise_daily(&path, pair)?;
+        save(&db, "e7e5", "d2d4")?;
+        assert!(load(&fresh, &pair.id)?.is_none());
+        assert!(manual(&db, "white", &a.position, &b.position)?.is_none());
+        Ok(())
+    }
+
+    fn exercise_daily(path: &std::path::Path, pair: &Pair) -> Result<()> {
+        use crate::{daily_store, opening_retry, queue_store, review, study::Next};
+        use serde_json::json;
+        let now = chrono::Utc::now().timestamp();
+        let mut db = db::Database::open(path)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        for i in 0..9 {
+            opening_retry::completed(&db, &format!("other-{i}"))?;
+        }
+        crate::contrast_queue::prepare(&db, now)?;
+        assert!(crate::contrast_queue::prepared(&db, now)?.is_none());
+        opening_retry::completed(&db, "other-9")?;
+        crate::contrast_queue::prepare(&db, now)?;
+        drop(db);
+        let mut db = db::Database::open(path)?;
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name:
+                    "games"
+                    | "opening_session_receipt"
+                    | "opening_pattern_evidence"
+                    | "openings"
+                    | "opening_catalog_line",
+                ..
+            }
+            | AuthAction::Update {
+                table_name: "learning" | "attempts" | "queue_issued",
+                ..
+            }
+            | AuthAction::Insert {
+                table_name: "learning" | "attempts" | "queue_issued",
+            }
+            | AuthAction::Delete {
+                table_name: "learning" | "attempts" | "queue_issued",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let next = || Next {
+            after: None,
+            dataset: None,
+        };
+        let first = serde_json::to_value(review::next_at(&mut db, next(), now)?)?;
+        assert_eq!(first["activity_mode"], "contrast", "{first}");
+        let command = |side: usize| {
+            let board = &first["contrast"]["boards"][side];
+            assert!(board.get("answer").is_none());
+            let answer = &pair
+                .boards
+                .iter()
+                .find(|target| board["fen"] == target.fen)
+                .unwrap()
+                .answer;
+            json!({"dataset":first["dataset"],"id":first["contrast"]["id"],"revision":side,"side":side,"movement":answer})
+        };
+        let locked = review::contrast_command(&mut db, (command(0), false))?;
+        assert!(locked["contrast"].get("passed").is_none());
+        assert!(crate::contrast_learning::read(&db, &pair.id)?.is_none());
+        let resumed = serde_json::to_value(review::next_at(&mut db, next(), now)?)?;
+        assert_eq!(resumed["contrast"], locked["contrast"]);
+        let grade = review::contrast_command(&mut db, (command(1), false))?;
+        assert_eq!(grade["contrast"]["passed"], true);
+        assert!(crate::contrast_learning::read(&db, &pair.id)?.is_some());
+        let writes = db.total_changes();
+        assert_eq!(
+            review::contrast_command(&mut db, (command(1), false))?,
+            grade
+        );
+        assert_eq!(db.total_changes(), writes);
+        let finish = json!({"dataset":first["dataset"],"id":first["contrast"]["id"],"revision":2,"finish":true});
+        review::contrast_command(&mut db, (finish, false))?;
+        assert!(crate::contrast::current(&db)?.is_none());
+        assert_eq!(opening_retry::completion_basis(&db)?, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn frequent_misses_require_mutual_legality_and_exact_versions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = db::Database::init(&dir.path().join("test.sqlite"))?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let input = basis(&db)?;
+        let mut history = History::default();
+        let initial = capture(&db, &input, &history, &|| false)?;
+        let pair = rank(&initial, &|| false)?.remove(0);
+        assert_eq!(pair.rank.tier, 4);
+        let a = &pair.pair.boards[0];
+        for occurrence in 1..=2 {
+            history.study.push(opening_line::FirstGuess {
+                occurrence,
+                day: input.day.clone(),
+                repertoire: a.repertoire.clone(),
+                position: a.position.clone(),
+                version: "old".into(),
+                epoch: a.epoch,
+                expected: a.answer.clone(),
+                played: "d2d4".into(),
+            });
+        }
+        assert_eq!(
+            rank(&capture(&db, &input, &history, &|| false)?, &|| false)?[0]
+                .rank
+                .tier,
+            4
+        );
+        for g in &mut history.study {
+            g.version = a.version.clone();
+        }
+        let mut positions = capture(&db, &input, &history, &|| false)?;
+        assert_eq!(rank(&positions, &|| false)?[0].rank.tier, 3);
+        let b = positions
+            .iter_mut()
+            .find(|p| p.board.position != a.position && p.board.answer != "e2e4")
+            .unwrap();
+        b.board.answer = "e4e6".into();
+        assert_eq!(rank(&positions, &|| false)?[0].rank.tier, 4);
+        Ok(())
+    }
+}

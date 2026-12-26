@@ -113,6 +113,7 @@ fn valid_address(address: &Address) -> Result<()> {
 
 #[derive(Serialize)]
 struct Pair {
+    practice_available: bool,
     address: Address,
     distance: u32,
     replies: [Reply; 2],
@@ -200,7 +201,11 @@ fn scan_repertoire(
             basis: basis.clone(),
             positions: replies.map(|reply| reply.position.clone()),
         };
+        let [a,b] = &address.positions;
+        let practice_available = crate::contrast_discovery::manual(db, &basis.selection.color,a,b)
+            .is_ok_and(|pair| pair.is_some());
         pairs.push(Pair {
+            practice_available,
             address,
             distance: pair.distance,
             replies: [
@@ -240,6 +245,14 @@ fn disclosed_route_positions(route: &chess::Route, positions: &mut Vec<String>, 
         Ok(())
     })?;
     Ok(())
+}
+
+pub(crate) fn practice(db: &Connection, input: &Value) -> Result<crate::contrast_content::Pair> {
+    let address: Address = serde_json::from_value(input.clone()).map_err(|_| Rejected::Invalid)?;
+    load_pair(db, &address)?;
+    let [a,b] = &address.positions;
+    crate::contrast_discovery::manual(db, &address.basis.selection.color,a,b)?
+        .ok_or_else(|| Rejected::Stale.into())
 }
 
 fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredReplyPosition; 2]> {

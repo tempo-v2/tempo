@@ -1,3 +1,4 @@
+import { PracticePair, savedPractice } from "./contrast.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, commandAttempt, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
@@ -91,7 +92,7 @@ function PositionEvaluations({ board, reply, color, index }) {
   </>;
 }
 
-function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
+function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
   const { color, dataset, repertoire } = pair.address.basis.selection;
   const [activePosition, setActivePosition] = useState(null);
   const [routes, setRoutes] = useState(null);
@@ -206,6 +207,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
     </p>}
     <div className="repertoire-review-actions">
+      {pair.practice_available && <button onClick={practise} disabled={saveDisabled}>Practise this pair</button>}
       <button onClick={keepBoth} disabled={saveDisabled}>Keep both replies</button>
       {canCompare(pair) && evidence?.status !== "compared" &&
         <button onClick={analyze} disabled={analyzing}>Check this pair with Stockfish</button>}
@@ -242,6 +244,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
   const [verificationError, setVerificationError] = useState("");
   const [verificationAttempt, retryVerification] = useState(0);
   const [selection, setSelection] = useState("");
+  const [practice, setPractice] = useState(null);
   const [report, setReport] = useState(null);
   const [authorEditor, setAuthorEditor] = useState(null);
   const [selected, setSelected] = useState("");
@@ -270,6 +273,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
       if (!context?.dataset) throw new Error("Repertoire review context is unavailable.");
       if (signal.aborted) return;
       if (activeDataset.current && activeDataset.current !== context.dataset) { clearReport(); setSelection(""); }
+      setPractice(savedPractice(context.dataset));
       setDataset(context.dataset);
       setContextFresh(true);
     } catch (failure) {
@@ -318,7 +322,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
   const authorized = contextFresh && !document.hidden && (!resuming || verified?.pair === current);
   useEffect(() => {
-    if (!resuming || !contextFresh || document.hidden) return;
+    if (practice || !resuming || !contextFresh || document.hidden) return;
     if (!current) { clearReport(); return; }
     const request = new AbortController();
     const cancel = () => { if (document.hidden) request.abort(); };
@@ -337,7 +341,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
       }
     })();
     return () => { request.abort(); document.removeEventListener("visibilitychange", cancel); };
-  }, [resuming, contextFresh, current, verificationAttempt]);
+  }, [practice, resuming, contextFresh, current, verificationAttempt]);
 
   function clearReport() {
     setResuming(false); setVerified(null); setVerificationError("");
@@ -436,6 +440,9 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     }
   }
 
+  if (practice && practice.dataset === dataset && contextFresh) {
+    return <PracticePair start={practice} onClose={() => { setPractice(null); setVerified(null); setResuming(true); }} />;
+  }
   if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) {
     const targetChanged = verified?.pair === current && !sameTarget(verified.routes.targets[authorEditor.index], authorEditor.target);
     const editorAuthorized = authorized && !targetChanged;
@@ -506,7 +513,10 @@ export function RepertoireConsistency({ renderEditor } = {}) {
             distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
           }} />}
-        <ReviewPair key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
+        <ReviewPair practise={() => {
+          engineRequest.current?.abort();
+          setPractice({ dataset, request: crypto.randomUUID(), address: current.address });
+        }} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
           authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
           onDisclosureLost={() => { setVerified(null); setResuming(true); }}
           analyzing={analyzing} analyze={() => compare([current])} save={save}

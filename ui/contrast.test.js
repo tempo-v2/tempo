@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { Chess } from "chess.js";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
+
+test("mounted Study and manual comparisons lock guesses, recover and correct on each board", async t => {
+  const { outputFiles: [bundle] } = await build({
+    stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx"; export { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; export { decodeContrast } from "./src/contrast.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
+    loader: { ".svg": "dataurl" }, write: false,
+  });
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  const saved = new Map();
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value),
+      removeItem: key => saved.delete(key) },
+  };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, globals);
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { Study, RepertoireConsistency, Notifications, decodeContrast } = module.exports;
+  const dataset = "1234567890abcdef1234567890abcdef";
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => { await act(async () => root.unmount()); Object.assign(globalThis, previous); });
+  const board = i => document.querySelectorAll('[aria-label="Interactive chessboard"]')[i];
+  async function until(predicate, reason) {
+    for (let i = 0; i < 160 && !predicate(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+    assert.ok(predicate(), reason + ": " + document.body.textContent);
+  }
+  async function move(side, uci) {
+    await until(() => board(side)?.getAttribute("aria-disabled") === "false", "playable");
+    await act(async () => playBoardMove(window, board(side), uci));
+  }
+
+  const answers = ["c2c3", "d2d4"];
+  for (const mask of [0, 1, 2, 3]) {
+    const manual = mask === 2;
+    const id = manual ? -42 : mask + 1;
+    const boards = ["Bc5", "Nf6"].map(reply => {
+      const game = new Chess();
+      for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", reply]) game.move(move);
+      return { fen: game.fen(), legal: game.moves({ verbose: true }).map(m => m.lan) };
+    });
+    const pair = { id, revision: 0, boards, phase: "prompt", color: "white" };
+    const repertoire = { id: "italian", color: "white", example_line: "Italian" };
+    const address = { basis: { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, replies: 1, lines: 1 },
+      positions: ["a", "b"] };
+    let start;
+    const view = { dataset, title: mask ? "Old title" : undefined, activity_mode: "contrast", contrast: pair };
+    assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, boards: [{ ...boards[0], answer: answers[0] }, boards[1]] } },
+      dataset, manual), /incomplete/);
+    let finished = false, withhold = manual, lost = mask === 0, next = 0;
+    const calls = [], unexpected = [];
+    const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+      switch (new URL(path, "http://tempo.test").pathname) {
+        case "/api/context": return Response.json({ dataset });
+        case "/api/study": return Response.json(view);
+        case "/api/study/next": next++; return Response.json(null);
+        case "/api/study/opening-focus": return Response.json({ focus: null });
+        case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
+        case "/api/study/counts": return Response.json({ dataset, day: "2026-12-16", reviews: 2, new: 1, captured: 0, games: 0, immediate: 0 });
+        case "/api/openings/repertoires": return Response.json([repertoire]);
+        case "/api/openings/consistency/scan": return Response.json({ positions: 2, matches: 1, pairs: [
+          { address, distance: 4, practice_available: true, replies: boards.map(({ fen }, i) => ({ fen, san: i ? "d4" : "c3" })) },
+        ] });
+        case "/api/openings/consistency/routes": return Response.json({ lines: ["Italian", "Two Knights"],
+          targets: [{ card: "a", version: "v1" }, { card: "b", version: "v2" }], limited: false });
+        case "/api/study/contrast/practice":
+          start ??= JSON.parse(options.body);
+          assert.deepEqual(start.address, address);
+          assert.equal(start.dataset, dataset);
+          assert.ok(start.request);
+          assert.deepEqual(JSON.parse(options.body), start);
+          return Response.json(view);
+        case "/api/study/contrast": {
+          const command = JSON.parse(options.body);
+          calls.push(command);
+          if (lost) { lost = false; throw new TypeError("lost delivery"); }
+          assert.equal(command.id, id);
+          assert.equal(command.dataset, dataset);
+          assert.equal(command.revision, pair.revision);
+          if (command.finish) {
+            assert.equal(pair.phase, "complete");
+            finished = true;
+            return Response.json({ dataset, contrast: null });
+          }
+          if (withhold && command.revision === 1) {
+            withhold = false;
+            return Response.json({ code: "opening_answer_withheld", error: "Finish active Study." }, { status: 409 });
+          }
+          const side = boards[command.side];
+          if (pair.phase === "prompt") {
+            side.played = command.movement;
+            side.legal = [];
+            if (boards.every(b => b.played)) {
+              boards.forEach((b, i) => Object.assign(b, { answer: answers[i], correct: b.played === answers[i], corrected: false, confused: true }));
+              pair.passed = boards.every(b => b.correct);
+              pair.phase = pair.passed ? "complete" : "correction";
+            }
+          } else {
+            assert.equal(command.movement, side.answer);
+            side.corrected = true;
+            if (boards.every(b => b.correct || b.corrected)) pair.phase = "complete";
+          }
+          pair.revision++;
+          return Response.json(view);
+        }
+        default: unexpected.push(path); return Response.json(null);
+      }
+    });
+    const render = key => act(async () => root.render(createElement(Notifications, null,
+      manual ? createElement(RepertoireConsistency, { key }) :
+        createElement(Study, { key, sounds: { play() {}, cancel() {} }, playbackDelayMs: 0 }))));
+    await render("initial" + mask);
+    if (manual) {
+      const option = document.querySelector('#repertoire-review-choice option[value="italian/white"]');
+      const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
+      await act(async () => {
+        option.selected = true;
+        option.closest("select").dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await act(async () => button("Scan repertoire").click());
+      await act(async () => button("Practise this pair").click());
+      assert.doesNotMatch(document.body.textContent, /Saved reply|Italian|Two Knights/);
+    }
+    const first = mask % 2, second = 1 - first;
+    const guess = side => answers[mask & (1 << side) ? side : 1 - side];
+    await move(first, guess(first));
+    if (mask === 0) {
+      await until(() => document.body.textContent.includes("Retry comparison"), "lost response");
+      await render("retry");
+      await until(() => calls.length === 2, "replayed");
+      assert.deepEqual(calls[0], calls[1]);
+    }
+    await until(() => document.body.textContent.includes("Locked"), "first move accepted");
+    assert.doesNotMatch(document.body.textContent, /Old title|Changed title/);
+    assert.equal(board(first).getAttribute("aria-disabled"), "true");
+    assert.doesNotMatch(document.body.textContent, /Correct|Incorrect|Answer:|previously/);
+    assert.equal(document.querySelectorAll(".learning-feedback").length, 0);
+    view.title = "Changed title";
+    await render("resume" + mask);
+    await until(() => document.body.textContent.includes("Locked"), "first move restored");
+    await move(second, guess(second));
+    if (manual) {
+      await until(() => document.querySelector('[aria-label="Comparison paused"]'), "withheld");
+      assert.equal(board(0), undefined);
+      assert.doesNotMatch(document.body.textContent, /Answer:|Correct|previously|Saved reply/);
+      await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent === "Refresh comparison").click());
+      await until(() => calls.length === 3, "same decision resumed after withheld");
+      assert.deepEqual(calls[1], calls[2]);
+    }
+    await until(() => document.querySelectorAll(".learning-feedback").length === 2, "joint result");
+    if (mask !== 3) assert.match(document.body.textContent, /your reply in position/);
+    for (const i of [0, 1]) if (!(mask & (1 << i))) {
+      await move(i, answers[i]);
+      await until(() => boards[i].corrected, "corrected");
+    }
+    await until(() => manual ? finished && !document.querySelector(".contrast") : next === 1, "auto advance");
+    assert.ok(finished);
+    assert.equal(next, manual ? 0 : 1);
+    assert.deepEqual(unexpected, []);
+    assert.equal(calls.filter(command => command.finish).length, 1);
+    http.mock.restore();
+  }
+});

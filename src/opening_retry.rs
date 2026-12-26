@@ -246,9 +246,8 @@ pub(crate) fn has_pending(db: &Connection) -> Result<bool> {
 
 pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
     let capture_pending = crate::capture_recall::has_waiting(db)?;
-    if !capture_pending && !has_pending(db)? {
-        return Ok(false);
-    }
+    // The shared completion clock also spaces comparative exercises. Its
+    // bounded history must survive gaps between ordinary retry obligations.
     let before = recent(db)?;
     let clock: i64 = db.query_row(
         "UPDATE study_completion_clock SET value=value+1 WHERE singleton=1 RETURNING value",
@@ -263,6 +262,7 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
     if let Some((oldest, _)) = before.get(RECENT_LIMIT - 1).filter(|_| !before.iter().any(|(prior, _)| prior == card)) {
         db.execute("DELETE FROM study_recent_completion WHERE card=?1", [oldest])?;
     }
+    if !capture_pending && !has_pending(db)? { return Ok(false); }
     let after = recent(db)?;
     if capture_pending && crate::capture_recall::readiness_changed(db, &before, &after)? {
         return Ok(true);

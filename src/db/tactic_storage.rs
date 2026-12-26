@@ -53,7 +53,7 @@ impl Database {
             version <= SCHEMA || version == missed_only::INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version != SCHEMA {
+        if !matches!(version, super::TACTIC_STORAGE_SCHEMA | SCHEMA) {
             for table in [SIMPLE, LINE] {
                 if db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
@@ -97,8 +97,15 @@ impl Database {
     pub(crate) fn migrate_games(path: &Path) -> Result<()> {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
-        if Self::version(&db)? == SCHEMA {
+        if Self::version(&db)? == super::TACTIC_STORAGE_SCHEMA {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            super::install_contrast(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
             return Ok(());
+        }
+        if Self::version(&db)? == SCHEMA {
+            return super::check_contrast(&db);
         }
         ensure!(
             Self::version(&db)? == MISSED_ONLY_SCHEMA,
@@ -264,6 +271,7 @@ fn build(db: &mut Connection, path: &Path) -> Result<()> {
         }
     }
     db.execute_batch(INSTALL)?;
+    super::install_contrast(db)?;
     db.pragma_update(None, "user_version", SCHEMA)?;
     db.execute_batch("DETACH DATABASE prior;")?;
     Ok(())

@@ -91,6 +91,16 @@ struct Witness {
     movement: String,
 }
 
+/// Catalog authority shared by prepared opening consumers. Branch readiness
+/// and branch payloads are unrelated to other publication lifetimes.
+pub(crate) fn authored_revision(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT source FROM opening_study_branch_basis WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 fn basis(db: &Connection) -> Result<(i64, Option<i64>)> {
     Ok(db.query_row(
         "SELECT source,ready FROM opening_study_branch_basis WHERE singleton=1",
@@ -683,6 +693,18 @@ mod tests {
                     grade["view"]["opening"]["feedback"]["rating"],
                     if retry == target { "Good" } else { "Again" }
                 );
+                // Accepted first guesses survive successful retries and
+                // receipt replay without counting the second Play.
+                let bound = opening_line::guess_high_water(&db)?;
+                let (_, guesses) = opening_line::first_guesses(&db, 0, bound, "2000-01-01")?;
+                let target_plays: Vec<_> = guesses.iter()
+                    .filter(|g| g.expected == target)
+                    .map(|g| g.played.as_str())
+                    .collect();
+                assert_eq!(target_plays, [alternate]);
+                if alternate == "e2e3" {
+                    assert_eq!(guesses[0].played, "d2d4");
+                }
             } else {
                 assert_eq!(
                     after["opening"]["feedback"]["rating"], "Again",

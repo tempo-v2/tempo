@@ -1,3 +1,4 @@
+import { ContrastExercise, decodeContrast } from "./contrast.jsx";
 import { MistakeSaveJournal } from "./mistake_note.jsx";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
@@ -48,6 +49,7 @@ function positionIdentity(fen) {
 
 function studyDecision(card) {
   if (!card) return null;
+  if (card.contrast) return [card.dataset, "contrast", card.contrast.id, card.contrast.revision].join("/");
   if (card.opening) return [card.dataset, "opening", card.opening.run, card.opening.revision].join("/");
   if (card.puzzle) return [card.dataset, "puzzle", card.puzzle.play, card.puzzle.step, card.puzzle.result?.rating].join("/");
   return [card.dataset, "answer", card.attempt, card.result?.rating].join("/");
@@ -226,6 +228,7 @@ function TacticHeading({ dataset, attempt, receiptTitle, visible }) {
 
 function decodeStudyReply(body, dataset) {
   if (body === null) return null;
+  if (body?.activity_mode === "contrast") return decodeContrast(body, dataset);
   if (body?.activity_mode === "opening_line") return decodeOpeningLine(body, dataset);
   const incomplete = "The Study reply was incomplete. Retry.";
   if (!Number.isSafeInteger(body?.attempt) || body.attempt <= 0 ||
@@ -1515,6 +1518,19 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     </div>}>
     {focusControls}
   </ExerciseLayout>);
+  if (card?.contrast) return withNote(<>
+    {heading}
+    {continuationError}
+    {focusControls}
+    <ContrastExercise key={card.dataset + "/" + card.contrast.id + "/" + epoch} view={card}
+      held={studyCovered || actionMenuOpen || pending || Boolean(staleDataset || error || queuedNext)}
+      onView={result => { if (hasCurrentDataset(card.dataset)) showCard({ ...result, activity_mode: "contrast" }); }}
+      onRefresh={() => { setEpoch(n => n + 1); void run(resumeStudy); }}
+      onFinish={() => {
+        showCard(null);
+        setQueuedNext({ after: null, dataset: card.dataset });
+      }} />
+  </>);
   if (opening) return withNote(<>
     <OpeningLineBoard key={`${card.dataset}/${opening.run}`} card={card} heading={heading} sounds={sounds}
       blocked={openingBlocked} overlay={studyCovered} nextButton={nextButton}

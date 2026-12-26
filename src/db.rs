@@ -53,7 +53,26 @@ const MISTAKE_NOTES_SCHEMA: i32 = 111;
 const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
 const MISSED_ONLY_SCHEMA: i32 = 113;
 pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
-pub(crate) const SCHEMA: i32 = TACTIC_STORAGE_SCHEMA;
+pub(crate) const SCHEMA: i32 = 115;
+
+fn install_contrast(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("contrast_discovery.sql"))?;
+    db.execute_batch(include_str!("contrast.sql"))?;
+    db.execute_batch(include_str!("contrast_queue.sql"))?;
+    check_contrast(db)
+}
+
+fn check_contrast(db: &Connection) -> Result<()> {
+    db.prepare("SELECT comparison FROM main.study")?;
+    db.prepare("SELECT generation,id,is_new,day,evidence FROM main.contrast_offer")?;
+    db.prepare("SELECT generation,id,kind,rank,due FROM main.contrast_slot INDEXED BY contrast_ready")?;
+    db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
+    db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
+    db.prepare("SELECT attempt,revision,command,reply,practice_disclosure FROM main.contrast_receipt")?;
+    db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
+    ensure!(db.query_row("SELECT count(*) FROM main.contrast_head CROSS JOIN main.contrast_pace", [], |r|r.get::<_,i64>(0))? == 1, "Incomplete comparison state");
+    Ok(())
+}
 mod tactic_storage;
 mod cutoff_schema;
 const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");
@@ -271,7 +290,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
-            if version == SCHEMA { tactic_storage::check_layout(&db)?; }
+            if version == SCHEMA { tactic_storage::check_layout(&db)?; check_contrast(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -670,6 +689,7 @@ impl Database {
     /// Borrow the current Queue's focus shapes only while seeding an old database.
     #[cfg(test)]
     pub(crate) fn add_opening_focus_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         db.execute_batch(include_str!("opening_study_focus.sql"))?;
         Ok(())
     }
@@ -677,7 +697,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_opening_focus_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
-            "DROP TABLE opening_study_focus;
+            "ALTER TABLE study DROP COLUMN comparison; DROP TABLE opening_study_focus;
              DROP INDEX queue_opening_focus_pending;
              DROP TRIGGER queue_pending_replaced_focus;
              ALTER TABLE queue_issued DROP COLUMN opening_focus;
@@ -1038,6 +1058,7 @@ impl Database {
         if version >= TACTIC_STORAGE_SCHEMA {
             db.execute_batch(tactic_storage::INSTALL)?;
         }
+        if version >= SCHEMA { install_contrast(&db)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         // Current test consumers can seed real historical files without adding
@@ -1130,13 +1151,13 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
-        if version == SCHEMA { tactic_storage::check_layout(&db)?; }
+        if matches!(version, TACTIC_STORAGE_SCHEMA | SCHEMA) { tactic_storage::check_layout(&db)?; }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
             missed_only::migrate(&mut db)?;
         }

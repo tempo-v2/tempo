@@ -2073,6 +2073,14 @@ impl NextReview {
     }
 }
 
+store_capability!(Contrast, study_storage::StudyCommand<(serde_json::Value,bool), serde_json::Value>, study_storage::contrast, writer);
+
+impl Contrast {
+    pub(super) async fn apply(&self, input: serde_json::Value, practice: bool) -> ApiResult {
+        command_json(self.0.execute((input,practice)).await.map_err(ApiError)?)
+    }
+}
+
 store_capability!(Answer, study_storage::StudyCommand<study::AnswerIntentV1, study::AcceptedView>, study_storage::answer, writer);
 
 impl Answer {

@@ -260,6 +260,7 @@ fn confirm_authoring(
 
 fn close(db: &Connection, issued: &IssuedCard, now: i64) -> Result<()> {
     match issued.address {
+        ActivityAddress::Contrast { .. } => return Err(Conflict::Attempt.into()),
         ActivityAddress::Opening { run, .. } => opening_line::close_card_controls(db, run)?,
         ActivityAddress::Tactic { attempt, .. } => study_store::close_card_controls(db, attempt)?,
     }
@@ -419,6 +420,7 @@ fn apply_at(db: &mut Connection, command: Command, now: i64) -> Result<Receipt> 
     let reply = match &command.action {
         Action::Mark { activity } => {
             let target = match activity {
+                ActivityAddress::Contrast { .. } => None,
                 ActivityAddress::Opening { run, revision } => {
                     opening_line::mark_address(&tx, *run, *revision)?
                 }
@@ -729,6 +731,7 @@ pub(crate) fn feedback(db: &mut Connection, query: FeedbackQuery) -> Result<Opti
         return Ok(None);
     };
     let addressed = match issued.address {
+        ActivityAddress::Contrast { .. } => false,
         ActivityAddress::Opening { run, revision } => {
             query.run == Some(run) && query.revision == Some(revision)
         }

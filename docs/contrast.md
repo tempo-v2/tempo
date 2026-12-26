@@ -1,0 +1,63 @@
+# Comparative opening questions
+
+## Preparation
+
+Openings publishes pairs of introduced positions of the same learner colour,
+across repertoires. All current replies at each position must agree. Distinct
+positions and replies, and the existing similarity distance at most eight,
+are required. A canonical move includes origin, destination and promotion.
+Pair identity includes both reply versions, epochs and reset revisions.
+
+Opening Study supplies the first accepted blind Play per decision, including
+the guess preceding an ungraded retry. The cursor pages immutable receipts,
+ignores unverifiable history, and binds to issued content. Games supplies
+dated archive lines. Opening review checks actionable learner misses against
+the current book, deduplicating the same observation across repertoires.
+Only the latest 90 local days contribute. Comparisons never feed discovery.
+
+Preparation ranks reciprocal substitutions first, then one-way substitutions,
+then positions with at least two misses and mutually legal replies. Ties use
+substitution count, recency, pooled miss rate, structural distance and pair
+identity. A move matching another answer is evidence of a possible mix-up.
+Feedback describes the move and avoids attributing motive. Remaining eligible
+pairs support practice and retained schedules.
+
+One optional worker has no request backlog and a 15-second turn followed by
+30 seconds of idle time. It retains in-memory cursors between turns. Bounds
+are one repertoire page per colour, 16,384 replies and pairs, 65,536
+observations per source, 16 Study receipts or 32 games per page, 32 rows per
+stage or reclaim transaction, 8 KiB per published pair. Writer admission and
+work share 500 ms within the turn, with 50 ms for each transaction. Publication
+checks dataset, local day, repertoire, archive, reset and Study watermarks
+before switching generations. Interrupted staging is reclaimed before reuse.
+Existing published work survives unavailable inputs. Fresh issuance checks
+authored revision, both memberships, Learning and reset versions.
+
+## Scheduling and commands
+
+Queue stages its indexed priority rows with each generation, updating the
+addressed rows on first assessment. The worker prepares at most one addition
+to the daily order, considering at most eight rows in each of three lanes
+(retries, due reviews, new pairs). Next resumes first, consumes only an
+addressed prepared offer, and continues ordinary work on stale or missing
+optional content. No search, game lookup or history reconstruction runs in Next.
+
+POST `/api/study/contrast` accepts dataset, id, revision and either side
+(0 or 1) with movement (UCI), or finish=true. POST
+`/api/study/contrast/practice` takes dataset, request UUID and the Review
+similar positions address. Request limits are 1 KiB and 8 KiB respectively.
+The Study writer transaction records issued content, progress and command
+receipts. Daily attempts use the Study singleton. Manual attempts use a
+separate request identity and cannot reveal an overlapping blind daily move.
+Replay returns the saved command result without additional writes. Stale or
+conflicting commands return HTTP 409. Current restores unfinished daily play.
+
+Learning advances only the pair, with successive intervals of 1, 3, 7 and
+21 days, then graduation. A new verified substitution reactivates it.
+A miss resets the interval and saves a random 3–15 distinct other-card
+requirement. The ten-card frequency limit still applies. Corrections are
+ungraded. Manual practice changes no schedules.
+
+Schema 115 adds comparison storage and a nullable Study cursor during stopped
+migration from 114. The existing receipt history supplies the backfill.
+No comparison attempt or assessment is synthesized by migration.

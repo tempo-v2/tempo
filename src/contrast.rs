@@ -1,0 +1,669 @@
+//! Issued comparisons. The application applies the returned first assessment in
+//! the same writer transaction as the attempt and immutable command receipt.
+//! No discovery, repertoire, Queue or Learning access during play or resume.
+use crate::{chess, contrast_content::Pair, db};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug)]
+pub(crate) struct Conflict;
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("This comparison or move is no longer available.")
+    }
+}
+impl std::error::Error for Conflict {}
+
+#[derive(Debug)]
+pub(crate) struct Withheld;
+impl std::fmt::Display for Withheld {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Finish the active Study exercise before revealing these replies.")
+    }
+}
+impl std::error::Error for Withheld {}
+
+fn check_disclosure(positions: &[String; 2], withheld: Result<Vec<String>>) -> Result<()> {
+    let blocked = withheld?;
+    ensure!(!positions.iter().any(|p| blocked.contains(p)), Withheld);
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Board {
+    fen: String,
+    answer: String,
+    position: String,
+    version: String,
+    confused: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Issued {
+    key: String,
+    color: String,
+    boards: [Board; 2],
+}
+
+impl Issued {
+    fn new(pair: &Pair) -> Self {
+        let mut boards = pair.boards.each_ref().map(|b| Board {
+            fen: b.fen.clone(),
+            answer: b.answer.clone(),
+            position: b.position.clone(),
+            version: b.version.clone(),
+            confused: b.confused,
+        });
+        if rand::random() {
+            boards.swap(0, 1);
+        }
+        Self {
+            key: pair.id.clone(),
+            color: pair.color.clone(),
+            boards,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let [a, b] = &self.boards;
+        ensure!(
+            !self.key.is_empty() && a.position != b.position && a.answer != b.answer,
+            Conflict
+        );
+        for board in &self.boards {
+            let position = chess::strict_position(&board.fen)?;
+            ensure!(
+                !board.version.is_empty()
+                    && chess::position_id(&position) == board.position
+                    && chess::color_name(position.turn()) == self.color
+                    && chess::uci(chess::parse_move(&position, &board.answer)?) == board.answer,
+                Conflict
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Progress {
+    played: [Option<String>; 2],
+    corrected: [bool; 2],
+}
+
+struct Attempt {
+    practice: bool,
+    id: i64,
+    revision: u8,
+    issued: Issued,
+    progress: Progress,
+}
+
+impl Attempt {
+    fn positions(&self) -> [String; 2] {
+        self.issued
+            .boards
+            .each_ref()
+            .map(|board| board.position.clone())
+    }
+
+    fn graded(&self) -> bool {
+        self.progress.played.iter().all(Option::is_some)
+    }
+
+    fn correct(&self, side: usize) -> bool {
+        chess::answer_matches(
+            std::slice::from_ref(&self.issued.boards[side].answer),
+            self.progress.played[side].as_deref(),
+        )
+    }
+
+    fn passed(&self) -> bool {
+        self.correct(0) && self.correct(1)
+    }
+
+    fn complete(&self) -> bool {
+        self.graded() && (0..2).all(|i| self.correct(i) || self.progress.corrected[i])
+    }
+
+    fn play(&mut self, side: usize, movement: &str) -> Result<Option<bool>> {
+        ensure!(side < 2 && matches!(movement.len(), 4 | 5), Conflict);
+        let board = &self.issued.boards[side];
+        let position = chess::strict_position(&board.fen)?;
+        let canonical = chess::uci(chess::parse_move(&position, movement).map_err(|_| Conflict)?);
+        ensure!(canonical == movement, Conflict);
+        if self.graded() {
+            ensure!(
+                !self.correct(side) && !self.progress.corrected[side] && movement == board.answer,
+                Conflict
+            );
+            self.progress.corrected[side] = true;
+            return Ok(None);
+        }
+        ensure!(self.progress.played[side].is_none(), Conflict);
+        self.progress.played[side] = Some(canonical);
+        Ok(self.graded().then(|| self.passed()))
+    }
+
+    fn view(&self) -> Result<Value> {
+        let mut boards = Vec::with_capacity(2);
+        for (i, board) in self.issued.boards.iter().enumerate() {
+            let mut visible = json!({"fen":board.fen,"legal":[]});
+            if let Some(played) = &self.progress.played[i] {
+                visible["played"] = json!(played);
+            } else {
+                visible["legal"] = json!(chess::legal(&chess::strict_position(&board.fen)?));
+            }
+            if self.graded() {
+                visible["answer"] = json!(board.answer);
+                visible["correct"] = json!(self.correct(i));
+                visible["corrected"] = json!(self.progress.corrected[i]);
+                visible["confused"] = json!(board.confused);
+                if !self.correct(i) && !self.progress.corrected[i] {
+                    visible["legal"] = json!([board.answer]);
+                }
+            }
+            boards.push(visible);
+        }
+        let mut view = json!({"id":self.id,"revision":self.revision,"color":self.issued.color,
+                              "boards":boards,"phase":"prompt"});
+        if self.graded() {
+            view["passed"] = json!(self.passed());
+            view["phase"] = json!(if self.complete() {
+                "complete"
+            } else {
+                "correction"
+            });
+        }
+        Ok(view)
+    }
+}
+
+fn insert(db: &Connection, issued: Issued, manual: Option<(&str, &str)>) -> Result<Value> {
+    issued.validate()?;
+    let progress = Progress::default();
+    let (request, address) = manual.unzip();
+    let id = db.query_row(
+        "INSERT INTO contrast_attempt(request,address,issued,progress) VALUES(?1,?2,?3,?4) RETURNING id",
+        (request,address,serde_json::to_string(&issued)?,serde_json::to_string(&progress)?),
+        |r| r.get::<_,i64>(0),
+    )?;
+    if manual.is_none() {
+        ensure!(db.execute("UPDATE study SET comparison=?1 WHERE singleton=1 AND comparison IS NULL AND active IS NULL", [id])?==1, Conflict);
+    }
+    Attempt {
+        practice: manual.is_some(),
+        id: if manual.is_some() { -id } else { id },
+        revision: 0,
+        issued,
+        progress,
+    }
+    .view()
+}
+
+pub(crate) fn issue(db: &Connection, pair: &Pair) -> Result<Value> {
+    insert(db, Issued::new(pair), None)
+}
+
+fn read(db: &Connection, id: i64) -> Result<Attempt> {
+    let (revision, issued, progress, practice) = db
+        .query_row(
+            "SELECT revision,issued,progress,request IS NOT NULL FROM contrast_attempt
+         WHERE id=?1 AND closed=0",
+            [id.abs()],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(Conflict)?;
+    ensure!(practice == (id < 0), Conflict);
+    Ok(Attempt {
+        practice,
+        id,
+        revision,
+        issued: serde_json::from_str(&issued)?,
+        progress: serde_json::from_str(&progress)?,
+    })
+}
+
+fn active(db: &Connection) -> Result<Option<Attempt>> {
+    db.query_row(
+        "SELECT comparison FROM study WHERE singleton=1 AND comparison IS NOT NULL",
+        [],
+        |r| r.get(0),
+    )
+    .optional()?
+    .map(|id| read(db, id))
+    .transpose()
+}
+
+pub(crate) fn current(db: &Connection) -> Result<Option<Value>> {
+    active(db)?.map(|a| a.view()).transpose()
+}
+
+pub(crate) fn blind_positions(db: &Connection) -> Result<Option<(i64, Vec<String>)>> {
+    Ok(active(db)?.filter(|a| !a.graded()).map(|a| {
+        (
+            a.id,
+            a.issued.boards.into_iter().map(|b| b.position).collect(),
+        )
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Start {
+    dataset: String,
+    request: String,
+    pub(crate) address: Value,
+}
+
+pub(crate) enum Practice {
+    Resume(Value),
+    Start(Start),
+}
+
+pub(crate) fn is_practice(input: &Value) -> bool {
+    input
+        .get("id")
+        .and_then(Value::as_i64)
+        .is_some_and(|id| id < 0)
+}
+
+/// The request is also the resume address. A retained attempt never consults
+/// fresh authoring, and a closed request cannot create another attempt.
+pub(crate) fn practice(
+    db: &Connection,
+    input: Value,
+    withheld: Result<Vec<String>>,
+) -> Result<Practice> {
+    let input: Start = serde_json::from_value(input).map_err(|_| Conflict)?;
+    db::check_dataset(db, &input.dataset)?;
+    ensure!(
+        uuid::Uuid::parse_str(&input.request).is_ok() && input.request.len() == 36,
+        Conflict
+    );
+    let address = serde_json::to_string(&input.address)?;
+    ensure!(address.len() <= 4096, Conflict);
+    let saved = db
+        .query_row(
+            "SELECT id,address,closed FROM contrast_attempt WHERE request=?1",
+            [&input.request],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let view = if let Some((id, original, closed)) = saved {
+        ensure!(address == original, Conflict);
+        if closed {
+            Value::Null
+        } else {
+            let attempt = read(db, -id)?;
+            if attempt.graded() {
+                check_disclosure(&attempt.positions(), withheld)?;
+            }
+            attempt.view()?
+        }
+    } else {
+        return Ok(Practice::Start(input));
+    };
+    Ok(Practice::Resume(
+        json!({"dataset":input.dataset,"contrast":view}),
+    ))
+}
+
+pub(crate) fn start(db: &Connection, input: Start, pair: &Pair) -> Result<Value> {
+    let address = serde_json::to_string(&input.address)?;
+    let view = insert(db, Issued::new(pair), Some((&input.request, &address)))?;
+    Ok(json!({"dataset":input.dataset,"contrast":view}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Command {
+    dataset: String,
+    id: i64,
+    revision: u8,
+    side: Option<usize>,
+    movement: Option<String>,
+    finish: Option<bool>,
+}
+
+type Outcome = (Value, Option<(String, bool)>);
+
+pub(crate) fn command(
+    db: &Connection,
+    input: Value,
+    withheld: Result<Vec<String>>,
+) -> Result<Outcome> {
+    let payload = serde_json::to_string(&input)?;
+    ensure!(payload.len() <= 1024, Conflict);
+    let input: Command = serde_json::from_value(input).map_err(|_| Conflict)?;
+    db::check_dataset(db, &input.dataset)?;
+    let id = input.id.checked_abs().ok_or(Conflict)?;
+    let saved = db
+        .query_row(
+            "SELECT command,reply,practice_disclosure FROM contrast_receipt WHERE attempt=?1 AND revision=?2",
+            (id, input.revision),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,r.get::<_,Option<String>>(2)?)),
+        )
+        .optional()?;
+    if let Some((saved, reply, disclosure)) = saved {
+        ensure!(saved == payload, Conflict);
+        if let Some(positions) = disclosure {
+            check_disclosure(&serde_json::from_str(&positions)?, withheld)?;
+        }
+        return Ok((serde_json::from_str(&reply)?, None));
+    }
+    let mut attempt = read(db, input.id)?;
+    ensure!(attempt.revision == input.revision, Conflict);
+    let (view, assessment) = match (input.finish, input.side, input.movement) {
+        (Some(true), None, None) if attempt.complete() => (Value::Null, None),
+        (None, Some(side), Some(movement)) => {
+            let result = attempt.play(side, &movement)?;
+            attempt.revision += 1;
+            (
+                attempt.view()?,
+                result
+                    .filter(|_| !attempt.practice)
+                    .map(|passed| (attempt.issued.key.clone(), passed)),
+            )
+        }
+        _ => return Err(Conflict.into()),
+    };
+    let disclosure = if attempt.practice && attempt.graded() && input.finish.is_none() {
+        let positions = attempt.positions();
+        check_disclosure(&positions, withheld)?;
+        Some(serde_json::to_string(&positions)?)
+    } else {
+        None
+    };
+    ensure!(
+        db.execute(
+            "UPDATE contrast_attempt SET progress=?1,revision=revision+1,closed=?2
+         WHERE id=?3 AND revision=?4 AND closed=0",
+            (
+                serde_json::to_string(&attempt.progress)?,
+                view.is_null(),
+                id,
+                input.revision
+            ),
+        )? == 1,
+        Conflict
+    );
+    if !attempt.practice && view.is_null() {
+        ensure!(
+            db.execute(
+                "UPDATE study SET comparison=NULL WHERE singleton=1 AND comparison=?1",
+                [id]
+            )? == 1,
+            Conflict
+        );
+    }
+    let reply = json!({"dataset":input.dataset,"contrast":view});
+    db.execute(
+        "INSERT INTO contrast_receipt(attempt,revision,command,reply,practice_disclosure) VALUES(?1,?2,?3,?4,?5)",
+        (id, input.revision, payload, serde_json::to_string(&reply)?,disclosure),
+    )?;
+    Ok((reply, assessment))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE study(singleton INTEGER PRIMARY KEY,active INTEGER); INSERT INTO study VALUES(1,NULL); CREATE TABLE metadata(dataset TEXT); INSERT INTO metadata VALUES ('test');",
+        )?;
+        db.execute_batch(include_str!("contrast.sql"))?;
+        Ok(db)
+    }
+
+    fn pair() -> Issued {
+        let board = |fen: &str, answer: &str| Board {
+            position: chess::position_id(&chess::position(fen).unwrap()),
+            version: "v1".into(),
+            fen: fen.into(),
+            answer: answer.into(),
+            confused: true,
+        };
+        Issued {
+            key: "pair-v1".into(),
+            color: "white".into(),
+            boards: [
+                board(
+                    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                    "g1f3",
+                ),
+                board(
+                    "rnbqkb1r/pppppppp/5n2/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 2",
+                    "b1c3",
+                ),
+            ],
+        }
+    }
+
+    fn play(id: i64, revision: u8, side: usize, movement: &str) -> Value {
+        json!({"id":id,"revision":revision,"side":side,"movement":movement,"dataset":"test"})
+    }
+
+    fn no_visibility_read() -> Result<Vec<String>> {
+        anyhow::bail!("Unavailable visibility")
+    }
+    fn resume(db: &Connection, input: Value, withheld: Result<Vec<String>>) -> Result<Value> {
+        let Practice::Resume(reply) = practice(db, input, withheld)? else {
+            panic!("lost attempt")
+        };
+        Ok(reply)
+    }
+
+    fn assert_blind(view: &Value) {
+        assert_eq!(view["phase"], "prompt");
+        assert!(view.get("passed").is_none());
+        for board in view["boards"].as_array().unwrap() {
+            for key in [
+                "answer",
+                "version",
+                "correct",
+                "corrected",
+                "confused",
+                "position",
+                "repertoire",
+            ] {
+                assert!(board.get(key).is_none(), "{key} present before grading");
+            }
+        }
+    }
+
+    #[test]
+    fn both_orders_grade_once_and_replay_blind_receipts() -> Result<()> {
+        let db = database()?;
+        let moves = ["g1f3", "b1c3"];
+        for first in 0..2 {
+            for mask in 0..4 {
+                let view = insert(&db, pair(), None)?;
+                let id = view["id"].as_i64().unwrap();
+                assert_blind(&view);
+                let choice = |i: usize| moves[if mask & (1 << i) == 0 { i } else { 1 - i }];
+                assert!(command(&db, play(id, 0, first, "a1a8"), no_visibility_read()).is_err());
+                let one = play(id, 0, first, choice(first));
+                let (locked, grade) = command(&db, one.clone(), no_visibility_read())?;
+                assert_eq!(grade, None);
+                assert_blind(&locked["contrast"]);
+                assert_eq!(current(&db)?.unwrap(), locked["contrast"]);
+                assert_eq!(blind_positions(&db)?.unwrap().1.len(), 2);
+                assert!(
+                    command(&db, play(id, 1, first, choice(first)), no_visibility_read()).is_err()
+                );
+                assert!(
+                    command(
+                        &db,
+                        play(id, 0, 1 - first, choice(1 - first)),
+                        no_visibility_read()
+                    )
+                    .is_err()
+                );
+
+                let two = play(id, 1, 1 - first, choice(1 - first));
+                let (graded, result) = command(&db, two.clone(), no_visibility_read())?;
+                assert_eq!(result, Some(("pair-v1".into(), mask == 0)));
+                assert_eq!(graded["contrast"]["passed"], mask == 0);
+                assert!(blind_positions(&db)?.is_none());
+                let mut revision = 2;
+                let finish = |revision: u8| json!({"dataset":"test","id":id,"revision":revision,"finish":true});
+                for side in 0..2 {
+                    let board = &graded["contrast"]["boards"][side];
+                    assert_eq!(board["answer"], moves[side]);
+                    let missed = choice(side) != moves[side];
+                    assert_eq!(board["correct"], !missed);
+                    if missed {
+                        assert!(command(&db, finish(revision), no_visibility_read()).is_err());
+                        assert!(
+                            command(
+                                &db,
+                                play(id, revision, side, choice(side)),
+                                no_visibility_read()
+                            )
+                            .is_err()
+                        );
+                        let correct = play(id, revision, side, moves[side]);
+                        let (reply, grade) = command(&db, correct.clone(), no_visibility_read())?;
+                        assert_eq!(grade, None);
+                        assert_eq!(current(&db)?.unwrap(), reply["contrast"]);
+                        assert_eq!(reply["contrast"]["boards"][side]["corrected"], true);
+                        assert_eq!(reply["contrast"]["passed"], false);
+                        assert_eq!(command(&db, correct, no_visibility_read())?, (reply, None));
+                        revision += 1;
+                    }
+                }
+                assert_eq!(current(&db)?.unwrap()["phase"], "complete");
+                let end = command(&db, finish(revision), no_visibility_read())?;
+                assert_eq!(end, (json!({"dataset":"test","contrast":null}), None));
+                assert!(current(&db)?.is_none());
+                let writes = db.total_changes();
+                assert_eq!(command(&db, one, no_visibility_read())?, (locked, None));
+                assert_eq!(command(&db, two, no_visibility_read())?, (graded, None));
+                assert_eq!(command(&db, finish(revision), no_visibility_read())?, end);
+                assert_eq!(db.total_changes(), writes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn practice_is_isolated() -> Result<()> {
+        let db = database()?;
+        let daily = insert(&db, pair(), None)?;
+        let request = "070eb76e-cf82-42c0-8831-5225ef8de451";
+        let address = json!({"positions":["a","b"]});
+        let start = json!({"dataset":"test","request":request,"address":address});
+        let Practice::Start(token) = practice(&db, start.clone(), no_visibility_read())? else {
+            panic!("unexpected resume")
+        };
+        let data = pair();
+        let published = Pair {
+            id: data.key,
+            color: data.color,
+            boards: data.boards.map(|board| crate::contrast_content::Board {
+                answer: board.answer,
+                version: board.version,
+                fen: board.fen,
+                position: board.position,
+                confused: true,
+                epoch: 1,
+                reset: 1,
+                repertoire: "book".into(),
+            }),
+        };
+        let manual = super::start(&db, token, &published)?["contrast"].clone();
+        let first = if manual["boards"][0]["fen"] == published.boards[0].fen {
+            0
+        } else {
+            1
+        };
+        let id = manual["id"].as_i64().unwrap();
+        assert!(id < 0);
+        assert!(command(&db, play(-id, 0, first, "g1f3"), no_visibility_read()).is_err());
+        let (locked, _) = command(&db, play(id, 0, first, "g1f3"), no_visibility_read())?;
+        assert_eq!(resume(&db, start.clone(), no_visibility_read())?, locked);
+        let mut conflicting = start.clone();
+        conflicting["address"] = Value::Null;
+        assert!(resume(&db, conflicting, no_visibility_read()).is_err());
+        let two = play(id, 1, 1 - first, "b1c3");
+        let blocked = command(&db, two.clone(), Ok(blind_positions(&db)?.unwrap().1));
+        assert!(blocked.unwrap_err().is::<Withheld>());
+        assert_eq!(current(&db)?.unwrap(), daily);
+        assert_eq!(resume(&db, start.clone(), no_visibility_read())?, locked);
+        command(
+            &db,
+            play(daily["id"].as_i64().unwrap(), 0, 0, "g1f3"),
+            no_visibility_read(),
+        )?;
+        command(
+            &db,
+            play(daily["id"].as_i64().unwrap(), 1, 1, "b1c3"),
+            no_visibility_read(),
+        )?;
+        let before = current(&db)?;
+        let (graded, result) = command(&db, two.clone(), Ok(vec![]))?;
+        assert_eq!(result, None);
+        let withheld = || Ok(vec![pair().boards[0].position.clone()]);
+        assert!(
+            command(&db, two.clone(), withheld())
+                .unwrap_err()
+                .is::<Withheld>()
+        );
+        assert!(
+            resume(&db, start.clone(), withheld())
+                .unwrap_err()
+                .is::<Withheld>()
+        );
+        assert_eq!(command(&db, two, Ok(vec![]))?, (graded, None));
+        let finish = json!({"dataset":"test","id":id,"revision":2,"finish":true});
+        let (closed, _) = command(&db, finish, no_visibility_read())?;
+        assert_eq!(resume(&db, start, no_visibility_read())?, closed);
+        assert_eq!(current(&db)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_receipt_rolls_back_grade_and_preserves_issued_answers() -> Result<()> {
+        let mut db = database()?;
+        let view = insert(&db, pair(), None)?;
+        let id = view["id"].as_i64().unwrap();
+        let (locked, _) = command(&db, play(id, 0, 0, "g1f3"), no_visibility_read())?;
+        let answer = play(id, 1, 1, "b1c3");
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TEMP TRIGGER refuse BEFORE INSERT ON contrast_receipt BEGIN SELECT RAISE(ABORT,'refuse'); END;")?;
+        assert!(command(&tx, answer.clone(), no_visibility_read()).is_err());
+        tx.rollback()?;
+        assert_eq!(current(&db)?.unwrap(), locked["contrast"]);
+        assert_eq!(
+            command(&db, answer.clone(), no_visibility_read())?.1,
+            Some(("pair-v1".into(), true))
+        );
+        db.execute("UPDATE metadata SET dataset='other'", [])?;
+        assert!(
+            command(&db, answer, no_visibility_read())
+                .unwrap_err()
+                .is::<db::DatasetMismatch>()
+        );
+        Ok(())
+    }
+}

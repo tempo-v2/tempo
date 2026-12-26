@@ -277,6 +277,7 @@ pub(crate) struct OpeningObservation {
     move_number: u32,
     played_color: &'static str,
     pub(crate) played_san: String,
+    pub(crate) played_uci: String,
     pub(crate) ply: usize,
 }
 
@@ -402,6 +403,7 @@ impl PatternBook {
                 expected,
                 expected_san,
                 played_san,
+                played_uci: chess::uci(movement),
                 observed_ply: ply,
                 move_number,
                 played_color,

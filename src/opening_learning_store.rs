@@ -49,3 +49,10 @@ pub(crate) fn memory(db: &Connection, card: &str) -> Result<Memory> {
         },
     )?)
 }
+
+/// The lifetime of a repertoire's introduced moves, independent of grades.
+pub(crate) fn reset_revision(db: &Connection, repertoire: &str) -> Result<i64> {
+    Ok(db.prepare_cached(
+        "SELECT coalesce((SELECT revision FROM opening_introduction_resets WHERE repertoire=?1),0)",
+    )?.query_row([repertoire], |row| row.get(0))?)
+}

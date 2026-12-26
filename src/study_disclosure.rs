@@ -7,6 +7,9 @@ pub(crate) fn blind_positions(
     db: &Connection,
     now: i64,
 ) -> Result<Option<(ActivityAddress, Vec<String>)>> {
+    if let Some((id, positions)) = crate::contrast::blind_positions(db)? {
+        return Ok(Some((ActivityAddress::Contrast { id }, positions)));
+    }
     if opening_line::has_current(db)? {
         return opening_line::blind_positions(db, now);
     }

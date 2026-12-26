@@ -94,7 +94,7 @@ pub struct Example {
     pub answer_version: String,
 }
 
-struct Fingerprint {
+pub(crate) struct Fingerprint {
     pawns: [u64; 2],
     pieces: [u64; 10],
     castles: u64,
@@ -102,7 +102,7 @@ struct Fingerprint {
 }
 
 impl Fingerprint {
-    fn of(board: &Chess) -> Self {
+    pub(crate) fn of(board: &Chess) -> Self {
         let pieces = ByColor::new_with(|color| {
             ByRole::new_with(|role| board.board().by_piece(role.of(color)).0)
         });
@@ -140,7 +140,7 @@ impl Fingerprint {
         distance
     }
 
-    fn distance(&self, other: &Self) -> u32 {
+    pub(crate) fn distance(&self, other: &Self) -> u32 {
         self.pawn_distance(other) + self.other_distance(other, u32::MAX)
     }
 }
@@ -153,7 +153,7 @@ pub fn close_enough(first: &str, second: &str) -> Result<bool, Error> {
 
 const SCAN_REPLIES: usize = 8192;
 const SCAN_PAIRS: usize = 24;
-const MAX_DISTANCE: u32 = 8;
+pub(crate) const MAX_DISTANCE: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,6 +421,14 @@ fn analyze_all(
         ranking_version: 1,
         outcome,
     })
+}
+
+impl RepertoireIr {
+    pub(crate) fn authored_moves(self) -> impl Iterator<Item = (String, String, String)> {
+        self.replies
+            .into_iter()
+            .map(|reply| (reply.fen, reply.movement, reply.answer_version))
+    }
 }
 
 pub fn snapshot(db: &Connection, repertoire_id: &str, color: &str) -> anyhow::Result<RepertoireIr> {

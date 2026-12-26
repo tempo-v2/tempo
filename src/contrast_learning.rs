@@ -1,0 +1,149 @@
+//! Learning's independent schedule. No ordinary card or daily allowance writes.
+use anyhow::Result;
+use chrono::{Days, NaiveDate};
+use rusqlite::{Connection, OptionalExtension};
+
+pub(crate) struct Schedule {
+    stage: usize,
+    pub due: String,
+    after: i64,
+    spacing: usize,
+    evidence: String,
+}
+impl Schedule {
+    pub fn graduated(&self) -> bool {
+        self.stage == 5
+    }
+    pub fn retry(&self) -> bool {
+        self.spacing > 0
+    }
+    pub fn spaced(&self, recent: &[(String, i64)]) -> bool {
+        recent
+            .iter()
+            .take_while(|(_, seq)| *seq > self.after)
+            .count()
+            >= self.spacing
+    }
+}
+
+pub(crate) fn read(db: &Connection, key: &str) -> Result<Option<Schedule>> {
+    Ok(db
+        .query_row(
+            "SELECT stage,due,after_completion,spacing,evidence FROM contrast_learning WHERE id=?1",
+            [key],
+            |r| {
+                Ok(Schedule {
+                    stage: r.get(0)?,
+                    due: r.get(1)?,
+                    after: r.get(2)?,
+                    spacing: r.get(3)?,
+                    evidence: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(crate) fn active(db: &Connection, key: &str, evidence: &str) -> Result<Option<Schedule>> {
+    Ok(read(db, key)?.filter(|s| !s.graduated() || evidence.is_empty() || s.evidence == evidence))
+}
+
+pub(crate) fn assess(
+    db: &Connection,
+    key: &str,
+    evidence: &str,
+    passed: bool,
+    day: &str,
+    clock: i64,
+) -> Result<()> {
+    let prior = active(db, key, evidence)?.map_or(0, |s| s.stage);
+    let (stage, due, spacing) = if passed {
+        let due = [1, 3, 7, 21]
+            .get(prior)
+            .map(|&days| -> Result<String> {
+                Ok((day.parse::<NaiveDate>()? + Days::new(days)).to_string())
+            })
+            .transpose()?
+            .unwrap_or_default();
+        ((prior + 1).min(5), due, 0)
+    } else {
+        (0, String::new(), rand::random_range(3..=15))
+    };
+    db.execute("INSERT INTO contrast_learning VALUES(?1,?2,?3,?4,?5,?6)
+        ON CONFLICT(id) DO UPDATE SET stage=excluded.stage,due=excluded.due,
+        after_completion=excluded.after_completion,spacing=excluded.spacing,evidence=excluded.evidence",
+        (key,stage,due,clock,spacing,evidence))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Database, opening_retry};
+
+    #[test]
+    fn comparison_spacing_graduation_and_reactivation() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("pair.sqlite");
+        let db = Database::init(&path)?;
+        let today = "2026-12-26";
+        assess(&db, "pair", "guess-1", false, today, 0)?;
+        let spacing = read(&db, "pair")?.unwrap().spacing;
+        assert!((3..=15).contains(&spacing));
+        for _ in 0..18 {
+            opening_retry::completed(&db, "same")?;
+        }
+        drop(db);
+        let db = Database::init(&path)?;
+        let s = read(&db, "pair")?.unwrap();
+        assert_eq!(s.spacing, spacing);
+        for i in 1..spacing {
+            assert!(!s.spaced(&opening_retry::recent(&db)?));
+            opening_retry::completed(&db, &i.to_string())?;
+        }
+        assert!(s.spaced(&opening_retry::recent(&db)?));
+        let mut day = today.to_string();
+        for days in [1, 3, 7, 21] {
+            assess(&db, "pair", "guess-1", true, &day, 30)?;
+            let s = read(&db, "pair")?.unwrap();
+            day = (day.parse::<NaiveDate>()? + Days::new(days)).to_string();
+            assert_eq!(s.due, day);
+            assert!(!s.retry() && !s.graduated());
+        }
+        assess(&db, "pair", "guess-1", true, &day, 40)?;
+        assert!(active(&db, "pair", "guess-1")?.unwrap().graduated());
+        assert!(active(&db, "pair", "")?.unwrap().graduated());
+        assert!(active(&db, "pair", "guess-2")?.is_none());
+        assess(&db, "pair", "guess-2", true, &day, 50)?;
+        assert_eq!(read(&db, "pair")?.unwrap().stage, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn contrast_upgrade_preserves_114_and_is_atomic() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("predecessor.sqlite");
+        let prior = Database::predecessor(&path, 114)?;
+        let dataset = crate::db::dataset(&prior)?;
+        prior.execute_batch("CREATE TABLE contrast_receipt(conflict INTEGER)")?;
+        drop(prior);
+        assert!(Database::migrate_empty_or_current(&path).is_err());
+        let prior = Database::open(&path)?;
+        assert_eq!(Database::version(&prior)?, 114);
+        assert!(prior.prepare("SELECT comparison FROM study").is_err());
+        prior.execute_batch("DROP TABLE contrast_receipt")?;
+        drop(prior);
+        Database::migrate_empty_or_current(&path)?;
+        Database::migrate_empty_or_current(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(crate::db::dataset(&db)?, dataset);
+        assert_eq!(Database::version(&db)?, 115);
+        assert!(crate::contrast::current(&db)?.is_none());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM contrast_learning", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+}

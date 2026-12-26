@@ -7,6 +7,10 @@ use crate::{daily_store, full_line, opening_line, optional_read, review, writer:
 use serde_json::Value;
 use std::path::PathBuf;
 
+pub(crate) fn contrast(writer: Writer) -> StudyCommand<(Value,bool), Value> {
+    StudyCommand { writer, apply: review::contrast_command }
+}
+
 pub(crate) fn next(
     writer: Writer,
 ) -> StudyCommand<(Next, Option<crate::queue_store::TacticSource>), Option<Review>> {

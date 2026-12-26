@@ -1,0 +1,203 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Chess, SQUARES } from "chess.js";
+import { commandAttempt } from "./api.js";
+import { arrowBrush } from "./arrow_presentation.js";
+import { ChessBoard, moveSquares, play } from "./board.jsx";
+import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
+import { useLearningFeedback } from "./learning_feedback.jsx";
+import { useSuccessContinuation } from "./success_continuation.js";
+
+const incomplete = "The comparison reply was incomplete. Retry.";
+const label = side => side === 0 ? "A" : "B";
+
+export function decodeContrast(body, dataset, practice = false) {
+  const pair = body?.contrast;
+  if (typeof body?.dataset !== "string" || !body.dataset || (dataset && dataset !== body.dataset) ||
+      !Number.isSafeInteger(pair?.id) || !pair.id || (pair.id < 0) !== practice ||
+      !Number.isSafeInteger(pair.revision) || pair.revision < 0 ||
+      !["white", "black"].includes(pair.color) || !["prompt", "correction", "complete"].includes(pair.phase) ||
+      !Array.isArray(pair.boards) || pair.boards.length !== 2) throw new Error(incomplete);
+  const blind = pair.phase === "prompt";
+  for (const [side, board] of pair.boards.entries()) {
+    const game = new Chess(board.fen);
+    const moves = new Set(game.moves({ verbose: true }).map(move => move.lan));
+    if (game.turn() !== pair.color[0] || (board.played != null && !moves.has(board.played))) throw new Error(incomplete);
+    if (blind) {
+      if (board.answer != null || board.correct != null || board.corrected != null || board.confused != null || pair.passed != null ||
+          (!board.played && (!Array.isArray(board.legal) || !board.legal.length ||
+            !board.legal.every(move => moves.has(move))))) throw new Error(incomplete);
+    } else if (!board.played || !moves.has(board.answer) || typeof board.correct !== "boolean" ||
+        typeof pair.passed !== "boolean" || typeof board.corrected !== "boolean" ||
+        (board.confused && !moves.has(pair.boards[1 - side].answer))) {
+      throw new Error(incomplete);
+    }
+  }
+  if (blind ? pair.boards.every(board => board.played) :
+    (pair.phase === "complete") !== pair.boards.every(board => board.correct || board.corrected)) throw new Error(incomplete);
+  return body;
+}
+
+function differences(boards) {
+  const [left, right] = boards.map(board => new Chess(board.fen));
+  const piece = (game, square) => {
+    const occupant = game.get(square);
+    return occupant && occupant.color + occupant.type;
+  };
+  return SQUARES.filter(square => piece(left, square) !== piece(right, square))
+    .map(orig => ({ orig, brush: arrowBrush.teaching }));
+}
+
+function Position({ pair, side, held, locked, submit, highlights }) {
+  const board = pair.boards[side];
+  const other = pair.boards[1 - side];
+  const blind = pair.phase === "prompt";
+  const correcting = !blind && !board.correct && !board.corrected;
+  const identity = pair.id + "/" + side;
+  const outcome = blind ? null : board.correct ? "correct" : board.corrected ? "corrected" : "wrong";
+  const cue = useLearningFeedback(outcome && identity + "/" + outcome, outcome, held);
+  const game = new Chess(board.fen);
+  const pendingMove = blind && board.played;
+  if (pendingMove) play(game, pendingMove);
+  const played = board.played && play(new Chess(board.fen), board.played).san;
+  const borrowed = !blind && !board.correct && board.played === other.answer;
+  return <article aria-label={"Position " + label(side)}>
+    <h3>Position {label(side)} <span>{blind ? played ? played + " · Locked" : "Your move" : "You played " + played}</span></h3>
+    <ChessBoard game={game} identity={identity} orientation={pair.color} learnerColor={pair.color}
+      legal={correcting ? [board.answer] : blind && !pendingMove ? board.legal : []}
+      locked={held || locked || cue.waiting || (blind ? Boolean(pendingMove) : !correcting)}
+      onMove={move => submit({ side, movement: move })} lastMove={moveSquares(pendingMove)}
+      feedbackOverlay={cue.overlay} shapes={blind ? [] : [...highlights, ...moveShapes(board.answer)]} />
+    {!blind && <>
+      <ExerciseFeedback fen={board.fen} answers={[board.answer]} guide={correcting}
+        rating={board.correct ? "Correct" : board.corrected ? "Corrected" : "Incorrect"} />
+      {borrowed ? <p>{played} is your reply in position {label(1 - side)}.</p> :
+        board.confused && <p>You previously played {play(new Chess(board.fen), other.answer).san} here,
+          the reply in position {label(1 - side)}.</p>}
+    </>}
+  </article>;
+}
+
+// One immutable, unresolved decision per activity in this tab. On reload,
+// Current (or practice replay) settles revisions that already advanced.
+export function ContrastExercise({ view, held = false, onView, onFinish, onRefresh, onLeave }) {
+  const { dataset, contrast: pair } = view;
+  const key = "tempo.contrast." + dataset + (pair.id < 0 ? ".practice" : ".study");
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState(null);
+  const active = useRef(false);
+  const sending = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+
+  async function send(command) {
+    if (sending.current || held) return;
+    sending.current = true;
+    setPending(true);
+    setFailure(null);
+    try {
+      sessionStorage.setItem(key, JSON.stringify(command));
+      const result = await commandAttempt("study/contrast", command);
+      if (result?.dataset !== dataset || (command.finish ? result.contrast !== null :
+        result.contrast?.id !== pair.id || result.contrast.revision !== command.revision + 1)) throw new Error(incomplete);
+      if (!command.finish) decodeContrast(result, dataset, pair.id < 0);
+      if (!active.current) return;
+      try { sessionStorage.removeItem(key); } catch { /* A newer Current also settles it. */ }
+      if (command.finish) onFinish();
+      else onView(result);
+    } catch (error) {
+      if (active.current) setFailure({ command, error });
+    } finally {
+      sending.current = false;
+      if (active.current) setPending(false);
+    }
+  }
+  useEffect(() => {
+    if (held || sending.current || failure) return;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(key));
+      if (!saved) return;
+      if (saved.dataset === dataset && saved.id === pair.id && saved.revision === pair.revision) void send(saved);
+      else sessionStorage.removeItem(key);
+    } catch (error) { setFailure({ error }); }
+  }, [key, pair.id, pair.revision, held]);
+
+  function submit(action) {
+    if (!failure && !pending) void send({ dataset, id: pair.id, revision: pair.revision, ...action });
+  }
+  const blind = pair.phase === "prompt";
+  const highlights = blind ? [] : differences(pair.boards);
+  useSuccessContinuation(pair.phase === "complete" ? pair.id : null, held || pending || Boolean(failure),
+    () => submit({ finish: true }));
+  if (failure?.error.code === "opening_answer_withheld") {
+    return <section aria-label="Comparison paused">
+      <p role="alert">{failure.error.message}</p>
+      <button disabled={held} onClick={onRefresh}>Refresh comparison</button>
+      {onLeave && <button onClick={onLeave}>Back to comparison</button>}
+    </section>;
+  }
+  return <section className="contrast" aria-label="Contrast training">
+    <h2>{blind ? "What would you play in each position?" :
+      pair.passed ? "Both moves correct" : pair.phase === "correction" ? "Play the corrections" : "Corrections complete"}</h2>
+    <p>{blind ? (pair.color === "white" ? "White" : "Black") + " to move. Answer in either order." :
+      "Gold marks different squares. Green shows your repertoire replies."}</p>
+    {failure && <p role="alert">{failure.error.message}{" "}
+      {failure.command && ![400, 404, 409, 422].includes(failure.error.status)
+        ? <button disabled={held} onClick={() => send(failure.command)}>Retry comparison</button>
+        : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
+    <div className="contrast-positions">
+      {[0, 1].map(side => <Position key={side} pair={pair} side={side} held={held}
+        locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
+    </div>
+    {onLeave && <button disabled={pending || Boolean(failure && !failure.error.code)} onClick={onLeave}>Back to comparison</button>}
+  </section>;
+}
+
+const practiceKey = dataset => "tempo.contrast.start." + dataset;
+
+export function savedPractice(dataset) {
+  try {
+    const entry = JSON.parse(sessionStorage.getItem(practiceKey(dataset)));
+    return entry?.dataset === dataset && entry.request && entry.address ? entry : null;
+  } catch { return null; }
+}
+
+export function PracticePair({ start, onClose }) {
+  const [view, setView] = useState(null);
+  const [error, setError] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  function leave() {
+    try { sessionStorage.removeItem(practiceKey(start.dataset)); } catch { /* Already unavailable. */ }
+    onClose();
+  }
+  function refresh() {
+    setView(null);
+    setError(null);
+    setAttempt(n => n + 1);
+  }
+  useEffect(() => {
+    let active = true;
+    async function open() {
+      try {
+        sessionStorage.setItem(practiceKey(start.dataset), JSON.stringify(start));
+        const result = await commandAttempt("study/contrast/practice", start);
+        if (!active) return;
+        if (result?.dataset === start.dataset && result.contrast === null) return leave();
+        setView(decodeContrast(result, start.dataset, true));
+      } catch (failure) {
+        if (active) setError(failure);
+      }
+    }
+    void open();
+    return () => { active = false; };
+  }, [start, attempt]);
+  return <section aria-label="Practise this pair">
+    <h1>Contrast training</h1>
+    <p>Practice only · Your review schedule stays the same.</p>
+    {view ? <ContrastExercise view={view} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
+      error ? <p role="alert">{error.message} <button onClick={refresh}>Retry practice</button></p>
+      : <p role="status">Opening comparison…</p>}
+    {error && <button onClick={leave}>Back to comparison</button>}
+  </section>;
+}
