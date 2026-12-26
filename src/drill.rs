@@ -943,12 +943,16 @@ mod tests {
             "name":"Recall", "color":"white", "route":{"fen":"", "moves":["e2e4"]}
         }))?, None)?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
-        let router = Router::new()
+        // This registration cannot supply a Drill session registry.
+        let ranking = Router::new()
             .route("/position", post(position::resolve))
+            .with_state(position::Source(path.clone()));
+        let router = Router::new()
             .route("/start", post(start))
             .route("/move", post(play))
             .route("/resume", post(resume))
-            .with_state(Service::new(path));
+            .with_state(Service::new(path))
+            .merge(ranking);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -1003,9 +1007,11 @@ mod tests {
         }))?, None)?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
         let dataset = crate::db::dataset(&db)?;
-        let service = Service::new(path);
-        let router = Router::new()
+        let service = Service::new(path.clone());
+        let ranking = Router::new()
             .route("/position", post(position::resolve))
+            .with_state(position::Source(path));
+        let router = Router::new()
             .route("/start", post(start))
             .route("/move", post(play))
             .route("/reveal", post(reveal))
@@ -1013,7 +1019,8 @@ mod tests {
             .route("/restart", post(restart))
             .route("/stop-cursor", post(stop_cursor))
             .route("/stop", post(stop))
-            .with_state(service.clone());
+            .with_state(service.clone())
+            .merge(ranking);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move { axum::serve(listener, router).await });

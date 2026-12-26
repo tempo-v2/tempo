@@ -1,7 +1,7 @@
 //! Resolve one browser position to an existing exact Recall or Learn target.
 //! The read owns neither a session nor any durable effects. A result is a
 //! suggestion: exact Recall and daily Focus recheck publication at start.
-use super::{Command, Service};
+use super::Command;
 use crate::{
     ApiError, catalog, chess,
     daily_store::focus,
@@ -327,6 +327,15 @@ fn rank(
 
 // Position ranking never acquires an active Drill command permit. The
 // optional route owns its ingress and worker until physical completion.
+#[derive(Clone)]
+pub(super) struct Source(pub(super) std::path::PathBuf);
+
+impl axum::extract::FromRef<crate::application::App> for Source {
+    fn from_ref(app: &crate::application::App) -> Self {
+        Self(app.drill.database.clone())
+    }
+}
+
 pub(super) struct Ranking(Command<Request>);
 
 impl<S: Send + Sync> axum::extract::FromRequest<S> for Ranking {
@@ -339,7 +348,7 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for Ranking {
 }
 
 pub(super) async fn resolve(
-    State(service): State<Service>,
+    State(Source(database)): State<Source>,
     Ranking(Command {
         input,
         admission,
@@ -348,7 +357,7 @@ pub(super) async fn resolve(
 ) -> Result<Response, ApiError> {
     admission
         .project(
-            service.database,
+            database,
             optional_read::VM_BUDGET,
             move |db, stopped| {
                 let page = {
