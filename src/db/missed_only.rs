@@ -42,9 +42,9 @@ pub(super) fn require_layout(db: &Connection) -> Result<()> {
 // dataset, request, target and version) in request order with LF terminators.
 const COHORT: &str = "f0a8a470f767159021e9e3b8ee143aeea7b246aee7dda175e39672c49869e4f5";
 
-fn cleanup_holds(db: &Connection) -> Result<Vec<(String, String)>> {
+fn cleanup_holds(db: &Connection, deadline: Instant) -> Result<Vec<(String, String)>> {
     let dataset = super::dataset(db)?;
-    verified_holds(db, &dataset, 5842, COHORT)
+    verified_holds(db, &dataset, 5842, COHORT, deadline)
 }
 
 fn cleanup_request(dataset: &str, card: &str, version: &str) -> String {
@@ -57,16 +57,22 @@ fn verified_holds(
     dataset: &str,
     expected: usize,
     digest: &str,
+    deadline: Instant,
 ) -> Result<Vec<(String, String)>> {
     let mut hash = Sha256::new();
     let mut candidates = Vec::new();
     let mut counts = BTreeMap::new();
     let mut query = db.prepare(
-        "SELECT request,command FROM study_card_action_receipts
+        "SELECT request,command,octet_length(command) FROM study_card_action_receipts
          WHERE json_extract(receipt,'$.kind')='removed' ORDER BY request",
     )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
+        check(deadline)?;
+        ensure!(
+            row.get::<_, usize>(2)? <= 65536,
+            "Oversized removal command"
+        );
         let request = row.get::<_, String>(0)?;
         let raw = row.get::<_, String>(1)?;
         let command: crate::study_card_actions::Command = serde_json::from_str(&raw)?;
@@ -86,9 +92,14 @@ fn verified_holds(
         {
             hash.update(raw.as_bytes());
             hash.update(b"\n");
+            ensure!(
+                candidates.len() < expected,
+                "Too many bulk removal receipts"
+            );
             candidates.push((target.card, target.version));
         }
     }
+    check(deadline)?;
     if candidates.is_empty() {
         return Ok(candidates);
     }
@@ -100,7 +111,7 @@ fn verified_holds(
     Ok(candidates)
 }
 
-fn batch(db: &mut Connection) -> Result<bool> {
+fn batch(db: &mut Connection, deadline: Instant) -> Result<bool> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let (game, ply): (String, i64) = tx.query_row(
         "SELECT game,ply FROM puzzle_cleanup_progress WHERE singleton=1",
@@ -123,6 +134,7 @@ fn batch(db: &mut Connection) -> Result<bool> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (game, ply, exclude) in &rows {
+        check(deadline)?;
         if *exclude {
             tx.execute(
                 "INSERT INTO archived_game_puzzle_membership
@@ -139,14 +151,16 @@ fn batch(db: &mut Connection) -> Result<bool> {
             (game, ply),
         )?;
     }
+    check(deadline)?;
     tx.commit()?;
     Ok(rows.len() == PAGE)
 }
 
-fn release_holds(db: &mut Connection, holds: &[(String, String)]) -> Result<()> {
+fn release_holds(db: &mut Connection, holds: &[(String, String)], deadline: Instant) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let mut changed = 0;
     for (card, version) in holds {
+        check(deadline)?;
         // Never clear an unrelated capture, a changed answer, a temporary
         // burial or an unbacked active card. A newly qualifying occurrence
         // authorizes its own training publication, independent of this hold.
@@ -168,12 +182,48 @@ fn release_holds(db: &mut Connection, holds: &[(String, String)]) -> Result<()> 
         )?;
         crate::queue_store::invalidate_saved_order(&tx)?;
     }
+    check(deadline)?;
     tx.commit()?;
     Ok(())
 }
 
 pub(super) fn migrate(db: &mut Connection) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    guarded(db, Instant::now() + Duration::from_secs(120), migrate_until)
+}
+
+fn check(deadline: Instant) -> Result<()> {
+    ensure!(
+        Instant::now() < deadline,
+        "Resume game puzzle migration with migrate-games"
+    );
+    Ok(())
+}
+
+// The managed migrator owns exclusive access. Never wait for a competing
+// writer. SQLite also checks the same deadline inside long queries and DDL.
+fn guarded(
+    db: &mut Connection,
+    deadline: Instant,
+    work: impl FnOnce(&mut Connection, Instant) -> Result<()>,
+) -> Result<()> {
+    ensure!(db.is_autocommit(), "Migration requires an idle connection");
+    let previous: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    let result = work(db, deadline);
+    db.progress_handler(0, None::<fn() -> bool>);
+    let rollback = if !db.is_autocommit() {
+        db.execute_batch("ROLLBACK")
+    } else {
+        Ok(())
+    };
+    db.busy_timeout(Duration::from_millis(previous))?;
+    rollback?;
+    result
+}
+
+fn migrate_until(db: &mut Connection, deadline: Instant) -> Result<()> {
+    check(deadline)?;
     // Historical schemas can lack Games findings. When both sources exist,
     // refuse to promote a later mate over an earlier Games-proven miss.
     let contradictory: bool = db.query_row(
@@ -190,7 +240,9 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
         !contradictory,
         "An earlier missed mate is missing from the retained game collection"
     );
-    let holds = cleanup_holds(db)?;
+    check(deadline)?;
+    let holds = cleanup_holds(db, deadline)?;
+    check(deadline)?;
     if Database::version(db)? != INCOMPLETE {
         let tx = db.transaction_with_behavior(Immediate)?;
         tx.execute_batch(
@@ -199,17 +251,20 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
              ) STRICT;
              INSERT INTO puzzle_cleanup_progress VALUES(1,'',-1);")?;
         tx.pragma_update(None, "user_version", INCOMPLETE)?;
+        check(deadline)?;
         tx.commit()?;
     }
-    while batch(db)? {
-        ensure!(
-            Instant::now() < deadline,
-            "Resume game puzzle migration with migrate-games"
-        );
+    while batch(db, deadline)? {
+        check(deadline)?;
     }
+    // A completed hold deletion is its own durable checkpoint. On retry
+    // repeat the signed ledger check and skip already-absent holds, without
+    // advancing daily clocks a second time.
     for page in holds.chunks(PAGE) {
-        release_holds(db, page)?;
+        check(deadline)?;
+        release_holds(db, page, deadline)?;
     }
+    check(deadline)?;
     let tx = db.transaction_with_behavior(Immediate)?;
     ensure!(
         !tx.query_row(
@@ -219,10 +274,13 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
         )?,
         "A found game puzzle survived migration"
     );
+    check(deadline)?;
     tx.execute_batch(LAYOUT)?;
+    check(deadline)?;
     tx.execute_batch("DROP TABLE puzzle_cleanup_progress")?;
     require_layout(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
+    check(deadline)?;
     tx.commit()?;
     Ok(())
 }
@@ -231,6 +289,36 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::CAPTURE_EXPIRY_SCHEMA;
+
+    fn budget() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
+    #[test]
+    fn preflight_deadline_restores_connection_and_allows_resume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preflight.sqlite");
+        let mut db = Database::create(&path, CAPTURE_EXPIRY_SCHEMA)?;
+        db.busy_timeout(Duration::from_millis(750))?;
+        assert!(guarded(&mut db, Instant::now(), migrate_until).is_err());
+        assert_eq!(Database::version(&db)?, CAPTURE_EXPIRY_SCHEMA);
+        assert_eq!(
+            db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, usize>(0))?,
+            750
+        );
+        let interrupted = guarded(&mut db, Instant::now(), |db, _| {
+            db.query_row("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) SELECT sum(i) FROM n", [],|r|r.get::<_,i64>(0))?;
+            Ok(())
+        });
+        assert!(interrupted.unwrap_err().to_string().contains("interrupt"));
+        let blocker = Database::open_for_migration(&path, Duration::ZERO)?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(migrate(&mut db).is_err());
+        assert_eq!(Database::version(&db)?, CAPTURE_EXPIRY_SCHEMA);
+        blocker.execute_batch("ROLLBACK")?;
+        migrate(&mut db)?;
+        require_layout(&db)
+    }
 
     #[test]
     fn interrupted_upgrade_archives_once_and_keeps_earliest_miss_across_pages() -> Result<()> {
@@ -266,7 +354,7 @@ mod tests {
             [],
         )?;
         // A predecessor without the signed-off commands has no holds to convert.
-        assert!(cleanup_holds(&db)?.is_empty());
+        assert!(cleanup_holds(&db, budget())?.is_empty());
         drop(db);
         assert!(
             Database::migrate_games(&path)
@@ -361,11 +449,26 @@ mod tests {
             .map(|command| format!("{command}\n"))
             .collect::<String>();
         let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
-        assert!(verified_holds(&db, &dataset, cohort.len(), "invalid").is_err());
-        assert!(verified_holds(&db, &dataset, cohort.len() + 1, &digest).is_err());
-        let holds = verified_holds(&db, &dataset, cohort.len(), &digest)?;
-        release_holds(&mut db, &holds)?;
-        release_holds(&mut db, &holds)?;
+        assert!(verified_holds(&db, &dataset, cohort.len(), "invalid", budget()).is_err());
+        assert!(verified_holds(&db, &dataset, cohort.len() + 1, &digest, budget()).is_err());
+        let holds = verified_holds(&db, &dataset, cohort.len(), &digest, budget())?;
+        assert!(verified_holds(&db, &dataset, cohort.len(), &digest, Instant::now()).is_err());
+        assert!(release_holds(&mut db, &holds, Instant::now()).is_err());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM study_card_holds", [], |r| r
+                .get::<_, usize>(0))?,
+            5
+        );
+        release_holds(&mut db, &holds, budget())?;
+        let coverage = db.query_row("SELECT coverage FROM daily_clock", [], |r| {
+            r.get::<_, i64>(0)
+        })?;
+        release_holds(&mut db, &holds, budget())?;
+        assert_eq!(
+            db.query_row("SELECT coverage FROM daily_clock", [], |r| r
+                .get::<_, i64>(0))?,
+            coverage
+        );
         assert_eq!(db.query_row("SELECT group_concat(card,',') FROM (SELECT card FROM study_card_holds ORDER BY card)",[],|r|r.get::<_,String>(0))?,
             "captured,corrected,individual,temporary");
         assert_eq!(
