@@ -14,6 +14,12 @@ pub(crate) fn introduced(db: &Connection, cards: &[&str]) -> Result<HashSet<Stri
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) fn is_introduced(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)")?
+        .query_row([card], |row| row.get(0))?)
+}
+
 pub(crate) fn basis(db: &Connection, card: &str) -> Result<(bool, i64)> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1),
@@ -47,5 +53,23 @@ pub(crate) fn memory(db: &Connection, card: &str) -> Result<Memory> {
                 schedule_version: row.get(4)?,
             })
         },
+    )?)
+}
+
+/// The lifetime of a repertoire's introduced moves, independent of grades.
+pub(crate) fn reset_revision(db: &Connection, repertoire: &str) -> Result<i64> {
+    Ok(db.prepare_cached(
+        "SELECT coalesce((SELECT revision FROM opening_introduction_resets WHERE repertoire=?1),0)",
+    )?.query_row([repertoire], |row| row.get(0))?)
+}
+
+/// New opening introductions have distinct, increasing sequence numbers.
+/// Routine grades update learning in place. The scoped reset revision
+/// separately fences deletions below this high water.
+pub(crate) fn introduction_frontier(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(sequence),0) FROM opening_introduction_order",
+        [],
+        |row| row.get(0),
     )?)
 }

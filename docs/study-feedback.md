@@ -544,3 +544,17 @@ protected position or missing published answer rejects the batch. The command
 writes only notes and the receipt. Import admission allows one 1 MiB delivery
 with a ten-second deadline, using the existing foreground writer. Optional reads
 use the shared 250 ms and two-million-step read budget.
+
+## Contrast training
+
+A comparison is its own exercise. Daily Study may include one after ten
+ordinary completed cards, up to five new pairs per local day. Focus, active
+attempts, opening passes and immediate work take precedence. Review similar
+positions offers ungraded practice for eligible pairs. Both boards face the
+learner. The issued left/right order survives navigation and reload.
+
+Play either board first. The first legal move locks without grading feedback.
+After both moves, gold marks differences and green marks the repertoire moves.
+Passing requires both. Play every missed move correctly before continuing.
+A comparison changes only its pair schedule. Ordinary openings still use their
+contextual route and keep their own retries. See [operation details](contrast.md).

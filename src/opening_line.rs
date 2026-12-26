@@ -1520,3 +1520,119 @@ pub(crate) fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Optio
     if issued.answers.contains(&movement) { return Ok(None) }
     Ok(Some(([run.exercise.repertoire, run.exercise.color, chess::position_id(&board), movement], issued.fen.clone())))
 }
+
+/// The first accepted blind Play for a decision, including the ungraded
+/// repertoire nudge. Read only the immutable issued content and receipts.
+/// A second Play after nudge, Reveal, or guided correction never qualifies.
+pub(crate) struct FirstGuess {
+    pub occurrence: i64,
+    pub day: String,
+    pub repertoire: String,
+    pub position: String,
+    pub version: String,
+    pub epoch: i64,
+    pub expected: String,
+    pub played: String,
+}
+
+pub(crate) fn guess_high_water(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(rowid),0) FROM opening_session_receipt",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn first_guesses(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    floor: &str,
+) -> Result<(i64, Vec<FirstGuess>)> {
+    // A Play command can be receipted as Changed without ever being
+    // validated or applied. Only the resulting nudge or settled feedback
+    // proves that this first blind decision was actually played. Correct
+    // contextual recalls settle without an assessment.
+    let mut query = db.prepare_cached(
+        "WITH page AS MATERIALIZED (
+             SELECT rowid AS occurrence,run,revision,action,
+                    CASE WHEN json_valid(reply) THEN reply END AS reply
+             FROM opening_session_receipt
+             WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 16
+         )
+         SELECT q.occurrence,q.action,s.day,
+            CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.repertoire') END,
+            CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.content[' || q.idx || ']') END,
+            CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.steps[' || q.idx || '].fen') END
+         FROM (SELECT occurrence,run,revision,action,reply,
+                   CASE WHEN typeof(json_extract(reply,'$.view.opening.index'))='integer'
+                       AND json_extract(reply,'$.view.opening.index') BETWEEN 0 AND ?4
+                     THEN json_extract(reply,'$.view.opening.index') END AS idx
+               FROM page) q
+         LEFT JOIN opening_session_receipt p ON p.run=q.run AND p.revision=q.revision-1
+         LEFT JOIN opening_session_run s ON s.id=q.run AND s.day>=?3
+           AND json_extract(CASE WHEN json_valid(q.action) THEN q.action END,'$.kind')='play'
+           AND json_extract(q.reply,'$.view.opening.run')=q.run
+           AND json_extract(q.reply,'$.view.opening.revision')=q.revision+1
+           AND ((json_extract(q.reply,'$.view.opening.phase')='prompt'
+             AND json_extract(q.reply,'$.view.opening.role') IN ('scheduled','recall')
+             AND json_type(q.reply,'$.view.opening.repertoire_nudge')='true')
+             OR (json_extract(q.reply,'$.view.opening.phase') IN ('accepted','complete','correction')
+             AND json_type(q.reply,'$.view.opening.feedback.correct') IN ('true','false')
+             AND json_extract(q.reply,'$.view.opening.feedback.before')=
+                CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.steps[' || q.idx || '].fen') END))
+           AND ((q.revision=0 AND q.idx=0)
+              OR (json_extract(CASE WHEN json_valid(p.action) THEN p.action END,'$.kind')='advance'
+              AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.phase')='prompt'
+              AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.index')=q.idx
+              AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.role') IN ('scheduled','recall')))
+         ORDER BY q.occurrence")?;
+    let mut rows = query.query((after, through, floor, chess::MAX_PLIES))?;
+    let mut end = through;
+    let mut guesses = Vec::new();
+    while let Some(row) = rows.next()? {
+        end = row.get(0)?;
+        let (Ok(action), Ok(day), Ok(repertoire), Ok(content), Ok(fen)) = (
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+            row.get::<_, String>(3),
+            row.get::<_, String>(4),
+            row.get::<_, String>(5),
+        ) else {
+            continue;
+        };
+        let Ok(issued) = serde_json::from_str::<Content>(&content) else {
+            continue;
+        };
+        let [expected] = issued.answers.as_slice() else {
+            continue;
+        };
+        let Ok(Action::Play { movement, .. }) = serde_json::from_str(&action)
+        else {
+            continue;
+        };
+        let Ok(board) = chess::strict_position(&fen) else {
+            continue;
+        };
+        let Ok(played) = chess::parse_move(&board, &movement) else {
+            continue;
+        };
+        if !issued.introduced
+            || issued.position != chess::position_id(&board)
+            || issued.version.is_empty()
+        {
+            continue;
+        }
+        guesses.push(FirstGuess {
+            occurrence: end,
+            day,
+            repertoire,
+            position: issued.position,
+            version: issued.version,
+            epoch: issued.epoch,
+            expected: expected.clone(),
+            played: chess::uci(played),
+        });
+    }
+    Ok((end, guesses))
+}

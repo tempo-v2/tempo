@@ -1234,7 +1234,10 @@ mod tests {
         recover_forward(&path)?;
         let receipts = db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?;
         daily_store::prepare_test_day(&mut db, now)?;
+        // Seed via current Study, then restore the exact predecessor schema before migration.
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         let retained = next_opening(&mut db, now)?;
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         assert_eq!(retained["opening"]["guide"], "e2e4");
         drop(db);
         db::Database::migrate_games(&path)?;

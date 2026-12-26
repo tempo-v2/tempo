@@ -1,3 +1,4 @@
+import { ContrastExercise, decodeContrast } from "./contrast.jsx";
 import { MistakeSaveJournal } from "./mistake_note.jsx";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
@@ -46,8 +47,18 @@ function positionIdentity(fen) {
   return fen?.split(" ", 4).join(" ");
 }
 
+function hidesTacticNote(card, note) {
+  if (!card || !note) return false;
+  if (card.contrast) {
+    return card.contrast.phase === "prompt" &&
+      card.contrast.boards.some(board => positionIdentity(board.fen) === note.position);
+  }
+  return !card.result && !card.puzzle?.result && positionIdentity(card.fen) === note.position;
+}
+
 function studyDecision(card) {
   if (!card) return null;
+  if (card.contrast) return [card.dataset, "contrast", card.contrast.id, card.contrast.revision].join("/");
   if (card.opening) return [card.dataset, "opening", card.opening.run, card.opening.revision].join("/");
   if (card.puzzle) return [card.dataset, "puzzle", card.puzzle.play, card.puzzle.step, card.puzzle.result?.rating].join("/");
   return [card.dataset, "answer", card.attempt, card.result?.rating].join("/");
@@ -226,6 +237,7 @@ function TacticHeading({ dataset, attempt, receiptTitle, visible }) {
 
 function decodeStudyReply(body, dataset) {
   if (body === null) return null;
+  if (body?.activity_mode === "contrast") return decodeContrast(body, dataset);
   if (body?.activity_mode === "opening_line") return decodeOpeningLine(body, dataset);
   const incomplete = "The Study reply was incomplete. Retry.";
   if (!Number.isSafeInteger(body?.attempt) || body.attempt <= 0 ||
@@ -377,7 +389,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [lastTactic, setLastTactic] = useState(null);
   const [lastTacticNote, setLastTacticNote] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
-  const studyCovered = overlayOpen || Boolean(noteAddress);
+  const hideOpenNote = card?.contrast && hidesTacticNote(card, noteAddress);
+  useLayoutEffect(() => {
+    if (hideOpenNote) setNoteAddress(null);
+  }, [hideOpenNote]);
+  const studyCovered = overlayOpen || Boolean(noteAddress && !hideOpenNote);
   const pendingEditNotice = useRef(openingEdited);
   const noticeId = useRef(null);
   useLayoutEffect(() => () => {
@@ -1403,7 +1419,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }, [lastTactic]);
 
   const atResult = Boolean(card?.result || card?.puzzle?.result);
-  const hidesPreviousNote = card && !atResult && lastTacticNote?.position === positionIdentity(card.fen);
+  const hidesPreviousNote = hidesTacticNote(card, lastTacticNote);
   const activeNote = lastTacticNote?.dataset === recoveryDataset && !staleDataset && !hidesPreviousNote && lastTacticNote;
   const showingTacticResult = atResult && activeNote && card.attempt === activeNote.attempt;
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
@@ -1421,7 +1437,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}
     side={opening && desktop ? "right" : undefined}>
     {exercise}
-  </FloatingActionMenu>{noteAddress &&
+  </FloatingActionMenu>{noteAddress && !hideOpenNote &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}
   </MistakeSaveJournal>;
@@ -1515,6 +1531,19 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     </div>}>
     {focusControls}
   </ExerciseLayout>);
+  if (card?.contrast) return withNote(<>
+    {heading}
+    {continuationError}
+    {focusControls}
+    <ContrastExercise key={card.dataset + "/" + card.contrast.id + "/" + epoch} view={card}
+      held={studyCovered || actionMenuOpen || pending || Boolean(staleDataset || error || queuedNext)}
+      onView={result => { if (hasCurrentDataset(card.dataset)) showCard({ ...result, activity_mode: "contrast" }); }}
+      onRefresh={() => { setEpoch(n => n + 1); void run(resumeStudy); }}
+      onFinish={() => {
+        showCard(null);
+        setQueuedNext({ after: null, dataset: card.dataset });
+      }} />
+  </>);
   if (opening) return withNote(<>
     <OpeningLineBoard key={`${card.dataset}/${opening.run}`} card={card} heading={heading} sounds={sounds}
       blocked={openingBlocked} overlay={studyCovered} nextButton={nextButton}

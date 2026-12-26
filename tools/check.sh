@@ -34,6 +34,33 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary db::tactic_storage::contrast_upgrade::schema_114_pending_answers_survive_contrast_upgrade
+    check_boundary db::tactic_storage::contrast_upgrade::schema_115_pending_answers_survive_contrast_upgrade
+    check_boundary contrast_discovery::tests::contrast_regression_timeout_still_prepares_existing_pair
+    check_boundary contrast_discovery::tests::contrast_regression_graduated_pair_reopens_for_same_day_game
+    check_boundary contrast::tests::both_orders_grade_once_and_replay_blind_receipts
+    check_boundary contrast_discovery::tests::same_day_membership_rebuilds_without_new_plays
+    check_boundary repertoire_consistency::tests::same_book_practice_requires_both_selected_introductions
+    check_boundary repertoire_consistency::tests::comparison_offers_start_from_both_repertoires_and_respect_blind_study
+    check_boundary review::tests::opening_handoff_requires_the_exact_leave_and_reports_only_a_successor
+    check_boundary contrast::tests::practice_is_isolated
+    check_boundary contrast::tests::failed_receipt_rolls_back_grade_and_preserves_issued_answers
+    check_boundary contrast_learning::tests::comparison_spacing_graduation_and_reactivation
+    check_boundary contrast_learning::tests::contrast_upgrade_preserves_114_and_is_atomic
+    check_boundary contrast_discovery::tests::contrast_discovery_ranks_cross_repertoire_games_and_fences_ambiguity
+    check_boundary contrast_discovery::tests::unreadable_opening_history_preserves_ranked_later_guess
+    check_boundary opening_study_branches::tests::expired_plays_never_count_as_first_guesses
+    check_boundary contrast_discovery::tests::redundant_membership_preserves_graduated_comparison
+    check_boundary contrast_learning::tests::missing_comparison_head_keeps_startup_and_next_available
+    check_boundary contrast_discovery::tests::worker_recovers_missing_head_without_learning_changes
+    check_boundary contrast_queue::tests::projection_resumes_and_repairs_missing_slots
+    check_boundary contrast_discovery::tests::linked_reply_invalidates_published_comparison_miss
+    check_boundary contrast_discovery::tests::game_labels_do_not_invalidate_comparisons
+    check_boundary contrast_discovery::tests::missing_pace_retires_prepared_comparison
+    check_boundary contrast_discovery::tests::manual_publication_survives_rejected_queue_projection
+    check_boundary contrast_discovery::tests::expired_substitution_blocks_only_new_comparisons
+    check_boundary contrast_discovery::tests::contrast_aggregate_reply_budget_stops_before_overflow_decode
+    check_boundary contrast_discovery::tests::frequent_misses_require_mutual_legality_and_exact_versions
     check_boundary daily_store::tests::mature_held_capture_recovers_on_expiry_and_upgrade
     check_boundary db::tests::capture_expiry_upgrade_preserves_reservations_and_rejects_invalid_layout
     check_boundary daily_store::tests::daily_preparation_does_not_depend_on_selection
@@ -654,6 +681,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary opening_browser::tests::position_projection_unites_transpositions_without_payloads
     check_boundary db::opening_edge_upgrade::tests::upgrade_indexes_existing_publications
+    check_boundary db::opening_edge_upgrade::tests::contrast_install_preserves_released_and_fresh_edges
     check_boundary drill::tests::blind_positions_fence_live_and_replayed_recall
     check_boundary drill::tests::position_ingress_does_not_block_recall
     check_boundary drill::position::tests::exact_review_plays_terminal_opponent_moves_for_both_colors
@@ -704,7 +732,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

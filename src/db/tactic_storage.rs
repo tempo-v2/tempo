@@ -2,7 +2,9 @@
 //! rowids (including opening receipt watermarks), then install by SQLite backup.
 //! A failed stage never advances the source. SQLite rolls back an interrupted
 //! backup on the registered inode. The managed installer owns archive readback.
-use super::{Database, MISSED_ONLY_SCHEMA, SCHEMA, TACTIC_STORAGE_SCHEMA, missed_only};
+use super::{
+    Database, MISSED_ONLY_SCHEMA, OPENING_EDGE_SCHEMA, SCHEMA, TACTIC_STORAGE_SCHEMA, missed_only,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
     Connection,
@@ -43,6 +45,23 @@ pub(super) fn check_layout(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Keep the 114 edge backfill and comparison install atomic. A released
+// schema 115 already has its edge generations and must not rebuild them.
+fn upgrade_study_storage(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if Database::version(&tx)? == TACTIC_STORAGE_SCHEMA {
+        super::opening_edge_upgrade::upgrade(&tx)?;
+    }
+    ensure!(
+        Database::version(&tx)? == OPENING_EDGE_SCHEMA,
+        "Expected schema 115"
+    );
+    super::install_contrast(&tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA)?;
+    tx.commit()?;
+    Ok(())
+}
+
 impl Database {
     pub fn migrate_empty_or_current(path: &Path) -> Result<()> {
         // Resume stopped payload and missed-only conversions without allowing
@@ -74,13 +93,17 @@ impl Database {
 
     pub fn migrate_tactic_storage(path: &Path, backup: &Path) -> Result<()> {
         let db = Self::open(path)?;
-        if Self::version(&db)? == TACTIC_STORAGE_SCHEMA {
+        if matches!(
+            Self::version(&db)?,
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA
+        ) {
             drop(db);
             return Self::migrate_games(path);
         }
         if Self::version(&db)? == SCHEMA {
             missed_only::require_layout(&db)?;
-            return check_layout(&db);
+            check_layout(&db)?;
+            return super::check_contrast(&db);
         }
         ensure!(
             Self::version(&db)? == MISSED_ONLY_SCHEMA,
@@ -101,11 +124,14 @@ impl Database {
     pub(crate) fn migrate_games(path: &Path) -> Result<()> {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
-        if Self::version(&db)? == TACTIC_STORAGE_SCHEMA {
-            return super::opening_edge_upgrade::upgrade(&mut db);
+        if matches!(
+            Self::version(&db)?,
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA
+        ) {
+            return upgrade_study_storage(&mut db);
         }
         if Self::version(&db)? == SCHEMA {
-            return Ok(());
+            return super::check_contrast(&db);
         }
         ensure!(
             Self::version(&db)? == MISSED_ONLY_SCHEMA,
@@ -164,7 +190,7 @@ impl Database {
             "Busy after publication"
         );
         check_layout(&db)?;
-        super::opening_edge_upgrade::upgrade(&mut db)
+        upgrade_study_storage(&mut db)
     }
 }
 
@@ -449,3 +475,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "contrast_upgrade.rs"]
+mod contrast_upgrade;

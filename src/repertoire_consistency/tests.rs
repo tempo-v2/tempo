@@ -185,19 +185,12 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let repertoire = opening(&db, "First", "1. Nf3 Nc6 2. e4 e5 *", None)?;
     let scan = request(&db, repertoire.clone())?;
     let second = request(&db, repertoire.clone())?;
+    let withheld=crate::study_disclosure::withheld_opening_positions(&db)?;
     let mut read = Database::read(&path)?;
-    read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+    let authored = |context: AuthContext<'_>| match context.action {
         AuthAction::Read {
             table_name: "metadata",
             column_name: "dataset",
-        }
-        | AuthAction::Read {
-            table_name: "opening_session_current",
-            column_name: "",
-        }
-        | AuthAction::Read {
-            table_name: "study",
-            column_name: "active",
         }
         | AuthAction::Read {
             table_name: "repertoire_choices",
@@ -227,7 +220,8 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         | AuthAction::Transaction { .. }
         | AuthAction::Function { .. } => Authorization::Allow,
         _ => Authorization::Deny,
-    }));
+    };
+    read.authorizer(Some(authored));
     let wanted = |pair: &&Pair| {
         pair.replies
             .iter()
@@ -236,7 +230,7 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
             == ["d4", "e4"].into_iter().collect()
     };
     assert!(
-        scan_repertoire(&mut read, scan, &|| false)?
+        scan_authored(&mut read, scan, &withheld, &|| false)?
             .pairs
             .iter()
             .all(|pair| !wanted(&pair))
@@ -253,18 +247,38 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         "1. Nf3 Nf6 2. d4 g6 3. c4 *",
         Some(&repertoire),
     )?;
-    let expected = scan_repertoire(&mut read, second, &|| false)?;
+    let expected = scan_authored(&mut read, second, &withheld, &|| false)?;
     assert_eq!(expected.pairs.iter().filter(wanted).count(), 1);
     assert_eq!(expected.pairs.iter().find(wanted).unwrap().distance, 4);
 
     let other = opening(&db, "Other book", "1. e4 e5 2. Nf3 Nc6 3. Bc4 *", None)?;
     db.execute("INSERT INTO learning SELECT id,1,2,3,4 FROM cards WHERE repertoire_id=?1 AND kind='opening'", [other])?;
-    let after = scan_repertoire(&mut read, request(&db, repertoire)?, &|| false)?;
+    let after = scan_authored(&mut read, request(&db, repertoire.clone())?, &withheld, &|| false)?;
     assert_eq!(
         serde_json::to_value(expected)?,
-        serde_json::to_value(after)?
+        serde_json::to_value(&after)?
     );
     assert_eq!(read.total_changes(), 0);
+    // Count even a denied read whose error was swallowed by optional work.
+    let mut full = Database::read(&path)?;
+    let forbidden = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = forbidden.clone();
+    full.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+        AuthAction::Read { table_name: "study", column_name: "comparison" | "active" | "singleton" }
+        | AuthAction::Read { table_name: "opening_session_current", column_name: "" } => Authorization::Allow,
+        _ => match authored(context) {
+            Authorization::Allow => Authorization::Allow,
+            _ => {
+                eprintln!("unauthorized scan access: {:?}", context.action);
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Authorization::Deny
+            }
+        },
+    }));
+    let report = scan_repertoire(&mut full, request(&db, repertoire)?, &|| false)?;
+    assert_eq!(forbidden.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(serde_json::to_value(report)?, serde_json::to_value(&after)?);
+    assert_eq!(full.total_changes(), 0);
     Ok(())
 }
 
@@ -519,5 +533,210 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     assert_eq!(db.total_changes(), changes);
     assert_eq!(crate::study_store::blind_position(&db)?.map(|(_, value)| value),
         Some(chess::position_id(&chess::position(hidden_fen)?)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Result<()> {
+    for cross in [true, false] {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("compare.sqlite");
+        let mut db = Database::init(&path)?;
+        let first = opening(&db, "First", "1. e4 e5 2. Nf3 *", None)?;
+        let second = opening(
+            &db,
+            "Second",
+            "1. e4 e6 2. Nc3 *",
+            (!cross).then_some(first.as_str()),
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        crate::contrast_discovery::publish_without_labels(&path).await?;
+        let published = |db: &Connection| -> Result<String> {
+            let (count, id) = db.query_row(
+                "SELECT count(*), min(id) FROM contrast_pair
+                 WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)",
+                [], |r| Ok((r.get::<_, usize>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            assert_eq!(count, 1);
+            Ok(id)
+        };
+        let id = published(&db)?;
+        let duplicate = if cross {
+            let duplicate = opening(&db, "Duplicate", "1. e4 e5 2. Nf3 *", None)?;
+            assert_ne!(duplicate, first);
+            db.execute(
+                "INSERT INTO learning SELECT id,1,1,1,2 FROM cards
+                 WHERE kind='opening' AND repertoire_id=?1",
+                [&duplicate],
+            )?;
+            crate::contrast_discovery::publish_without_labels(&path).await?;
+            assert_eq!(published(&db)?, id);
+            duplicate
+        } else {
+            first.clone()
+        };
+        let pair = crate::contrast_discovery::load(&db, &id)?.context("introduced pair")?;
+        let [a, _] = &pair.boards;
+        let mut addresses = Vec::new();
+        for repertoire in [&first, &second, &duplicate]
+            .into_iter()
+            .take(if cross { 3 } else { 1 })
+        {
+            let input = request(&db, repertoire.clone())?;
+            let selection = input.selection.clone();
+            let scan = scan_repertoire(&mut db, input, &|| false)?;
+            if !cross {
+                let address = &scan.pairs[0].address;
+                let reject = |db: &mut Connection, addresses| practice_offers(db, OffersRequest {
+                    selection: selection.clone(), addresses,
+                }, &|| false).err().context("expected rejection");
+                assert!(matches!(reject(&mut db, vec![address.clone();25])?.downcast_ref(), Some(Rejected::Invalid)));
+                let mut wrong = address.clone();
+                wrong.basis.selection.repertoire.push('x');
+                assert!(matches!(reject(&mut db, vec![wrong])?.downcast_ref(), Some(Rejected::Invalid)));
+                let mut stale = address.clone();
+                stale.basis.replies += 1;
+                assert!(matches!(reject(&mut db, vec![stale])?.downcast_ref(), Some(Rejected::Stale)));
+            }
+            let result = practice_offers(&mut db, OffersRequest {
+                selection,
+                addresses: scan.pairs.iter().map(|pair| pair.address.clone()).collect(),
+            }, &|| false)?;
+            let offers = result.cross_pairs;
+            let address = if cross {
+                assert_eq!(offers.len(), 1);
+                serde_json::to_value(&offers[0].address)?
+            } else {
+                assert!(offers.is_empty());
+                let index = *result.available.first().context("same repertoire")?;
+                let offer = &scan.pairs[index];
+                serde_json::to_value(&offer.address)?
+            };
+            assert_eq!(practice(&db, &address)?.id, pair.id);
+            addresses.push(address);
+        }
+        if cross {
+            // The pair is still published. Removing just this address must
+            // revoke its Start without affecting a different repertoire.
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM contrast_cross WHERE repertoire=?1", [&duplicate])?;
+            assert!(matches!(practice(&tx, &addresses[2]).unwrap_err().downcast_ref(),
+                Some(Rejected::Stale)));
+            assert_eq!(practice(&tx, &addresses[0])?.id, id);
+            tx.rollback()?;
+        }
+        let route = chess::Route {
+            fen: a.fen.clone(),
+            moves: vec![a.answer.clone()],
+        };
+        let tx = db.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(
+            &tx,
+            &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Blind comparison",
+                route: &route,
+                answers: &route.moves,
+                source: None,
+            })?,
+            None,
+        )?;
+        crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+        crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+        tx.commit()?;
+        for address in addresses {
+            if !cross {
+                let address: Address = serde_json::from_value(address.clone())?;
+                let stale = OffersRequest {
+                    selection: address.basis.selection.clone(),
+                    addresses: vec![address],
+                };
+                let hidden = practice_offers(&mut db, stale, &|| false).err().context("withheld offer")?;
+                assert!(matches!(hidden.downcast_ref(), Some(Rejected::Withheld)));
+            }
+            let error = practice(&db, &address).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Rejected>(),
+                Some(Rejected::Withheld)
+            ));
+        }
+        let input = request(&db, first)?;
+        let selection = input.selection.clone();
+        let scan = scan_repertoire(&mut db, input, &|| false)?;
+        let filtered = practice_offers(&mut db, OffersRequest {
+            selection, addresses: scan.pairs.into_iter().map(|pair| pair.address).collect(),
+        }, &|| false)?;
+        assert!(filtered.cross_pairs.is_empty());
+        assert!(filtered.available.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_book_practice_requires_both_selected_introductions() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("same-book.sqlite");
+    let mut db = Database::init(&path)?;
+    let book = |name: &str| -> Result<String> {
+        let id = opening(&db, name, "1. e4 e5 2. Nf3 *", None)?;
+        opening(&db, name, "1. e4 e6 2. Nc3 *", Some(&id))?;
+        Ok(id)
+    };
+    let mut books = [book("First")?, book("Second")?];
+    books.sort();
+    let [original, duplicate] = books;
+    assert_ne!(original, duplicate);
+    db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
+    crate::contrast_discovery::publish_without_labels(&path).await?;
+    let addresses = |db: &mut Connection, rep: &str| -> Result<Address> {
+        let input = request(db, rep.into())?;
+        let mut scan = scan_repertoire(db, input, &|| false)?;
+        assert_eq!(scan.pairs.len(), 1);
+        Ok(scan.pairs.pop().unwrap().address)
+    };
+    let a = addresses(&mut db, &original)?;
+    let b = addresses(&mut db, &duplicate)?;
+    let offers = |db: &mut Connection, address: &Address| -> Result<Vec<usize>> {
+        let result = practice_offers(db, OffersRequest {
+            selection: address.basis.selection.clone(),
+            addresses: vec![address.clone()],
+        }, &|| false)?;
+        assert!(result.cross_pairs.is_empty());
+        Ok(result.available)
+    };
+    let start = |db: &mut Connection, address: &Address, request: u8| {
+        let input = json!({"dataset":address.basis.selection.dataset,
+            "request":format!("00000000-0000-4000-8000-{request:012}"),"address":address});
+        crate::review::contrast_command(db, (input, true))
+    };
+    let pair = practice(&db, &serde_json::to_value(&a)?)?;
+    crate::contrast_learning::assess(&db, &pair.id, &pair.evidence, true, "2026-12-26", 1)?;
+    let schedule = |db: &Connection| db.query_row(
+        "SELECT stage,due,after_completion,spacing,evidence FROM contrast_learning WHERE id=?1",
+        [&pair.id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?,
+                           r.get::<_,i64>(3)?, r.get::<_,String>(4)?)),
+    );
+    let before = schedule(&db)?;
+    assert_eq!(offers(&mut db, &b)?, [0]);
+    let started = start(&mut db, &b, 1)?;
+    assert!(started["contrast"]["id"].as_i64().unwrap() > 0);
+    assert_eq!(started["contrast"]["practice"], true);
+    let reset = crate::opening_learning_store::reset_revision(&db, &duplicate)?;
+    db.execute("DELETE FROM learning WHERE card_id IN
+                (SELECT id FROM cards WHERE repertoire_id=?1)", [&duplicate])?;
+    assert!(crate::opening_learning_store::reset_revision(&db, &duplicate)? > reset);
+    crate::contrast_discovery::publish_without_labels(&path).await?;
+    let available = offers(&mut db, &b)?;
+    let denied = start(&mut db, &b, 2);
+    assert!(available.is_empty() && denied.is_err(), "offered {available:?}, Start {denied:?}");
+    assert!(matches!(denied.unwrap_err().downcast_ref(), Some(Rejected::Stale)));
+    assert_eq!(offers(&mut db, &a)?, [0]);
+    let started = start(&mut db, &a, 3)?;
+    assert!(started["contrast"]["id"].as_i64().unwrap() > 0);
+    assert_eq!(started["contrast"]["practice"], true);
+    assert_eq!(practice(&db, &serde_json::to_value(&a)?)?.id, pair.id);
+    assert_eq!(schedule(&db)?, before);
     Ok(())
 }

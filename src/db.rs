@@ -54,7 +54,59 @@ const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
 const MISSED_ONLY_SCHEMA: i32 = 113;
 pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
-pub(crate) const SCHEMA: i32 = OPENING_EDGE_SCHEMA;
+pub(crate) const SCHEMA: i32 = 116;
+
+fn install_contrast(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("contrast_discovery.sql"))?;
+    db.execute_batch(include_str!("contrast.sql"))?;
+    db.execute_batch(include_str!("contrast_queue.sql"))?;
+    check_contrast(db)
+}
+
+// Serving requires the storage contract. A missing disposable generation is
+// rebuilt by the comparison preparer, never by startup or a Study read.
+fn check_contrast_layout(db: &Connection) -> Result<()> {
+    db.prepare("SELECT singleton,generation,authored,introduced,basis,day FROM main.contrast_head")?;
+    db.prepare("SELECT position,answer,repertoire FROM main.contrast_binding")?;
+    db.prepare("SELECT comparison FROM main.study")?;
+    db.prepare("SELECT generation,id,is_new,day FROM main.contrast_offer")?;
+    db.prepare(
+        "SELECT generation,id,kind,rank,due FROM main.contrast_slot INDEXED BY contrast_ready",
+    )?;
+    db.prepare("SELECT generation,rank FROM main.contrast_slot INDEXED BY contrast_slot_rank")?;
+    db.prepare("SELECT rank FROM main.contrast_slot INDEXED BY contrast_slot_gap WHERE gap_before=1")?;
+    ensure!(
+        db.query_row(
+            "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger'
+             AND tbl_name='contrast_slot' AND name IN ('contrast_slot_missing','contrast_slot_restored')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? == 2,
+        "Incomplete comparison projection layout"
+    );
+    db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
+    db.prepare("SELECT generation,repertoire,rank,id,other FROM main.contrast_cross")?;
+    db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
+    db.prepare("SELECT attempt,revision,command,reply,disclosure FROM main.contrast_receipt")?;
+    db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
+    db.prepare("SELECT id FROM main.contrast_dirty")?;
+    db.prepare("SELECT introduced,last_offer,day FROM main.contrast_pace")?;
+    Ok(())
+}
+
+// Fresh installs and stopped migration verification must prove that the
+// migration created its initial head before advancing the schema version.
+fn check_contrast(db: &Connection) -> Result<()> {
+    check_contrast_layout(db)?;
+    ensure!(
+        db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
+            .get::<_, i64>(0))?
+            == 1,
+        "Incomplete comparison state"
+    );
+    Ok(())
+}
+
 mod tactic_storage;
 mod opening_edge_upgrade;
 mod cutoff_schema;
@@ -274,6 +326,7 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             tactic_storage::check_layout(&db)?;
+            check_contrast_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -475,6 +528,22 @@ impl Database {
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
         Self::remove_cutoff_fixture(db)?;
         let tx = db.unchecked_transaction()?;
+        // These fixtures start at the current schema. Rewind comparison storage
+        // too, so the real upgrade must install it on the predecessor image.
+        tx.execute_batch(
+            "DROP TABLE contrast_offer;
+             DROP TABLE contrast_slot;
+             DROP TABLE contrast_dirty;
+             DROP TABLE contrast_pace;
+             DROP TABLE contrast_learning;
+             DROP TABLE contrast_receipt;
+             DROP TABLE contrast_attempt;
+             DROP TABLE contrast_cross;
+             DROP TABLE contrast_pair;
+             DROP TABLE contrast_head;
+             DROP TABLE contrast_binding;
+             ALTER TABLE study DROP COLUMN comparison;",
+        )?;
         tx.execute_batch(
             "DROP TRIGGER new_opening_settings_revision;
              DROP TRIGGER study_order_pause;
@@ -681,6 +750,7 @@ impl Database {
     /// Borrow the current Queue's focus shapes only while seeding an old database.
     #[cfg(test)]
     pub(crate) fn add_opening_focus_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         db.execute_batch(include_str!("opening_study_focus.sql"))?;
         Ok(())
     }
@@ -688,7 +758,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_opening_focus_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
-            "DROP TABLE opening_study_focus;
+            "ALTER TABLE study DROP COLUMN comparison; DROP TABLE opening_study_focus;
              DROP INDEX queue_opening_focus_pending;
              DROP TRIGGER queue_pending_replaced_focus;
              ALTER TABLE queue_issued DROP COLUMN opening_focus;
@@ -1052,6 +1122,7 @@ impl Database {
         if version >= OPENING_EDGE_SCHEMA {
             db.execute_batch(crate::opening_edges::INSTALL)?;
         }
+        if version >= SCHEMA { install_contrast(&db)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         #[cfg(test)]
@@ -1151,14 +1222,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -2479,6 +2550,8 @@ mod tests {
         )?;
         while !crate::queue_store::seed_batch(&mut db)? {}
         crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        // Current Study reads this nullable column while seeding the predecessor.
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         let issued = crate::review::next(
             &mut db,
             crate::study::Next {
@@ -2494,6 +2567,7 @@ mod tests {
         };
         let receipt = serde_json::to_value(crate::review::answer(&mut db, intent())?)?;
         assert_eq!(receipt["rating"], "Good");
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         let pgn = crate::chess::parse_pgn("[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1",false,1)?.remove(0);
         let candidate = crate::games::archive_game(pgn?, "Learner")?;
         ensure!(
@@ -2661,6 +2735,8 @@ mod tests {
         db.execute_batch(&CAPTURE_RECALL.replace("CREATE TABLE", "CREATE TEMP TABLE").replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         db.execute_batch(&CAPTURE_RECALL_READY.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
         daily_store::prepare_required_test_day(&mut db, now)?;
+        // Current Study reads this nullable column while seeding the predecessor.
+        db.execute_batch("ALTER TABLE study ADD COLUMN comparison INTEGER")?;
         let first = review::next_at(
             &mut db,
             Next {
@@ -2688,6 +2764,7 @@ mod tests {
         .context("missing second prepared review")?;
         assert_ne!(active.attempt, first.attempt);
         let active = serde_json::to_value(study_store::current(&db)?)?;
+        db.execute_batch("ALTER TABLE study DROP COLUMN comparison")?;
         let order_basis = |db: &Connection| -> Result<(i64, i64, Option<i64>, Option<i64>)> {
             Ok(db.query_row(
                 "SELECT head,revision,basis,captured_revision FROM study_order_state WHERE singleton=1",

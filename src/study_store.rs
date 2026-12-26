@@ -2,7 +2,28 @@ use crate::{chess, learning::Rating, study::*};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
+pub(crate) fn comparison(db: &Connection, contrast: serde_json::Value, now: i64) -> Result<Review> {
+    Ok(Review {
+        attempt: contrast["id"].as_i64().ok_or(Conflict::Attempt)?,
+        dataset: crate::db::dataset(db)?,
+        kind: "contrast".into(),
+        title: "Compare positions".into(),
+        color: contrast["color"]
+            .as_str()
+            .ok_or(Conflict::Attempt)?
+            .to_owned(),
+        fen: String::new(),
+        legal: vec![],
+        editable: false,
+        study_day: crate::learning::day_at(now)?,
+        activity: Activity::Contrast { contrast },
+    })
+}
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
+    if let Some(view) = crate::contrast::current(db)? {
+        return comparison(db, view, chrono::Utc::now().timestamp()).map(Some);
+    }
     if let Some(opening) = crate::opening_line::current(db)? {
         return Ok(Some(opening));
     }
@@ -128,6 +149,16 @@ pub(crate) fn test_attempt_card(db: &Connection, attempt: i64) -> Result<String>
     Ok(db.query_row(
         "SELECT card_id FROM attempts WHERE id=?1",
         [attempt],
+        |row| row.get(0),
+    )?)
+}
+
+/// Only a Daily successor occupies the singleton. Independent practice
+/// requests never acknowledge a pending opening handoff.
+pub(crate) fn has_successor(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT active IS NOT NULL OR comparison IS NOT NULL FROM study WHERE singleton=1",
+        [],
         |row| row.get(0),
     )?)
 }

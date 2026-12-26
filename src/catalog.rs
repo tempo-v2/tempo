@@ -391,6 +391,18 @@ pub(crate) fn tactic_title(db: &Connection, card: &str) -> Result<Option<String>
 
 pub const REPERTOIRE_PAGE: usize = 50;
 
+/// One indexed page of authored repertoire addresses plus a lookahead.
+/// Fail on oversized addresses rather than omitting an ambiguity witness.
+pub(crate) fn repertoire_ids_for_color(db: &Connection, color: &str) -> Result<Vec<String>> {
+    let mut query = db.prepare_cached(
+        "SELECT CASE WHEN octet_length(repertoire_id)<=256 THEN repertoire_id END
+         FROM repertoire_choices INDEXED BY repertoire_choices_color
+         WHERE color=?1 AND repertoire_id>'' ORDER BY repertoire_id LIMIT ?2",
+    )?;
+    Ok(query.query_map((color, REPERTOIRE_PAGE + 1), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// One bounded, color-filtered page, with a lookahead for availability.
 pub fn repertoires_for_color(db: &Connection, color: &str, after: &str) -> Result<Vec<Repertoire>> {
     let mut q = db.prepare_cached(

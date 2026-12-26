@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ActivityAddress {
+    Contrast { id: i64 },
     Opening {
         run: i64,
         revision: i64,
@@ -226,6 +227,7 @@ pub struct Review {
 #[derive(Serialize)]
 #[serde(tag = "activity_mode", rename_all = "snake_case")]
 pub enum Activity {
+    Contrast { contrast: serde_json::Value },
     SingleAnswer {
         result: Option<AcceptedView>,
     },

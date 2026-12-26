@@ -1,3 +1,4 @@
+import { PracticePair, savedPractice } from "./contrast.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, commandAttempt, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
@@ -91,7 +92,7 @@ function PositionEvaluations({ board, reply, color, index }) {
   </>;
 }
 
-function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
+function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
   const { color, dataset, repertoire } = pair.address.basis.selection;
   const [activePosition, setActivePosition] = useState(null);
   const [routes, setRoutes] = useState(null);
@@ -206,6 +207,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
     </p>}
     <div className="repertoire-review-actions">
+      {practise && <button onClick={practise} disabled={saveDisabled}>Practise this pair</button>}
       <button onClick={keepBoth} disabled={saveDisabled}>Keep both replies</button>
       {canCompare(pair) && evidence?.status !== "compared" &&
         <button onClick={analyze} disabled={analyzing}>Check this pair with Stockfish</button>}
@@ -230,6 +232,37 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
   </section>;
 }
 
+// Offers belong to one visible scan page in its original address order.
+// Sorting, selecting and keeping pairs do not start another lookup.
+function usePracticeOffers(report) {
+  const [offers, setOffers] = useState(null);
+  useEffect(() => {
+    setOffers(null);
+    if (!report) return;
+    return visibleRead(async signal => {
+      const { selection, pairs } = report;
+      try {
+        const result = await api(endpoint + "offers", {
+          selection, addresses: pairs.map(pair => pair.address),
+        }, timed(signal, 3000), { requireJson: true });
+        if (signal.aborted || document.hidden || !Array.isArray(result?.available) ||
+            !Array.isArray(result.cross_pairs) || result.cross_pairs.length > 24) return;
+        const cross = result.cross_pairs.filter(offer => {
+          const scope = offer?.address?.selection;
+          return scope?.dataset === selection.dataset && scope.repertoire === selection.repertoire &&
+            scope.color === selection.color && typeof offer.address.contrast_id === "string" &&
+            (offer.other_label == null || typeof offer.other_label === "string");
+        });
+        const eligible = new Set(result.available.filter(Number.isInteger).map(index => pairs[index]));
+        setOffers({ report, eligible, cross });
+      } catch {
+        // Missing practice never withholds the authored comparison or its actions.
+      }
+    });
+  }, [report]);
+  return offers?.report === report ? offers : null;
+}
+
 export function RepertoireConsistency({ renderEditor } = {}) {
   const { notify } = useNotifications();
   const repertoires = useRepertoirePages();
@@ -242,6 +275,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
   const [verificationError, setVerificationError] = useState("");
   const [verificationAttempt, retryVerification] = useState(0);
   const [selection, setSelection] = useState("");
+  const [practice, setPractice] = useState(null);
   const [report, setReport] = useState(null);
   const [authorEditor, setAuthorEditor] = useState(null);
   const [selected, setSelected] = useState("");
@@ -270,6 +304,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
       if (!context?.dataset) throw new Error("Repertoire review context is unavailable.");
       if (signal.aborted) return;
       if (activeDataset.current && activeDataset.current !== context.dataset) { clearReport(); setSelection(""); }
+      setPractice(savedPractice(context.dataset));
       setDataset(context.dataset);
       setContextFresh(true);
     } catch (failure) {
@@ -317,8 +352,10 @@ export function RepertoireConsistency({ renderEditor } = {}) {
   const current = currentCandidate?.address.basis.selection.dataset === dataset ? currentCandidate : null;
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
   const authorized = contextFresh && !document.hidden && (!resuming || verified?.pair === current);
+  const offers = usePracticeOffers(authorized && !practice && !authorEditor &&
+    report?.selection.dataset === dataset ? report : null);
   useEffect(() => {
-    if (!resuming || !contextFresh || document.hidden) return;
+    if (practice || !resuming || !contextFresh || document.hidden) return;
     if (!current) { clearReport(); return; }
     const request = new AbortController();
     const cancel = () => { if (document.hidden) request.abort(); };
@@ -337,7 +374,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
       }
     })();
     return () => { request.abort(); document.removeEventListener("visibilitychange", cancel); };
-  }, [resuming, contextFresh, current, verificationAttempt]);
+  }, [practice, resuming, contextFresh, current, verificationAttempt]);
 
   function clearReport() {
     setResuming(false); setVerified(null); setVerificationError("");
@@ -358,11 +395,12 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     setError("");
     setScanning(true);
     try {
+      const scope = { dataset, repertoire: repertoire.id, color: repertoire.color };
       const result = await api(endpoint + "scan",
-        { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, after },
+        { selection: scope, after },
         timed(request.signal, 3000), { requireJson: true });
       if (request.signal.aborted || document.hidden) return;
-      setReport(result);
+      setReport({ ...result, selection: scope });
       setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");
     } catch (failure) {
       if (!request.signal.aborted) {
@@ -436,6 +474,14 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     }
   }
 
+  function practise(address) {
+    engineRequest.current?.abort();
+    setPractice({ dataset, request: crypto.randomUUID(), address });
+  }
+
+  if (practice && practice.dataset === dataset && contextFresh) {
+    return <PracticePair start={practice} onClose={() => { setPractice(null); setVerified(null); setResuming(true); }} />;
+  }
   if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) {
     const targetChanged = verified?.pair === current && !sameTarget(verified.routes.targets[authorEditor.index], authorEditor.target);
     const editorAuthorized = authorized && !targetChanged;
@@ -486,7 +532,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     </p>}
     {report && <>
       {authorized && !resuming && <div className="repertoire-review-actions">
-        <p>{report.matches === 0 ? `No similar positions with different replies across ${report.positions} saved positions.`
+        <p>{report.matches === 0 ? `No different replies among similar positions within this repertoire (${report.positions} saved positions).`
           : `${report.matches} ${report.matches === 1 ? "pair uses" : "pairs use"} different replies across ${report.positions} saved positions.`}
         </p>
         {report.next && <button disabled={saving || Boolean(pending)}
@@ -495,6 +541,16 @@ export function RepertoireConsistency({ renderEditor } = {}) {
           {analyzing ? "Checking with Stockfish…" : `Check ${Math.min(engineBatch, unchecked.length)} ${Math.min(engineBatch, unchecked.length) === 1 ? "pair" : "pairs"} with Stockfish`}
         </button>}
       </div>}
+      {authorized && !resuming && offers?.cross.length > 0 && <section aria-label="Across repertoires">
+        <h2>Across repertoires</h2>
+        <p>Compare this repertoire with another one for the same color. Both moves stay hidden until you answer.</p>
+        <div className="repertoire-review-actions">
+          {offers.cross.map(({ address, other_label }, index) =>
+            <button key={address.contrast_id} disabled={saving || Boolean(pending)} onClick={() => practise(address)}>
+              Practise pair {index + 1}{other_label && " · " + other_label}
+            </button>)}
+        </div>
+      </section>}
       {current ? <div className="repertoire-review-layout">
         {authorized && !resuming && <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
           maxRows={24} sortBy={pairSort} onSortChange={setPairSort}
@@ -506,7 +562,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
             distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
           }} />}
-        <ReviewPair key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
+        <ReviewPair practise={offers?.eligible.has(current) ? () => practise(current.address) : null} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
           authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
           onDisclosureLost={() => { setVerified(null); setResuming(true); }}
           analyzing={analyzing} analyze={() => compare([current])} save={save}

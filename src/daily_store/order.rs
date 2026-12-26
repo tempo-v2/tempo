@@ -2193,6 +2193,12 @@ mod tests {
             "SELECT required_completions FROM opening_route_miss", [], |r| r.get(0),
         )?;
         assert!((3..=15).contains(&drawn));
+        // The missed assessment advances the shared clock before recording
+        // the retry. Only subsequent distinct cards count toward its spacing.
+        let basis = crate::opening_retry::completion_basis(&db)?;
+        assert_eq!(basis, 1);
+        assert_eq!(db.query_row("SELECT after_completion FROM opening_route_miss", [],
+            |r| r.get::<_, i64>(0))?, basis);
         let writes = db.total_changes();
         assert_eq!(command(&mut db, &view, miss_command)?, missed);
         assert_eq!(db.total_changes(), writes);
@@ -2247,9 +2253,12 @@ mod tests {
                 action: study::AnswerAction::Play("e2e4".to_owned()),
             };
             review::answer(&mut db, answer())?;
+            assert_eq!(crate::opening_retry::completion_basis(&db)?, basis + completed + 1);
+            let writes = db.total_changes();
             review::answer(&mut db, answer())?;
-            assert_eq!(db.query_row("SELECT value FROM study_completion_clock", [], |r| r.get::<_, i64>(0))?,
-                completed + 1, "accepted retries do not duplicate completion evidence");
+            assert_eq!(db.total_changes(), writes);
+            assert_eq!(crate::opening_retry::completion_basis(&db)?, basis + completed + 1,
+                "accepted retries do not duplicate completion evidence");
             after = Some(next.attempt);
         }
         {

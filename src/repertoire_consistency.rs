@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use axum::{Json, response::IntoResponse};
 use pgn_reader::shakmaty::{Chess, Position, san::SanPlus};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -166,6 +166,83 @@ fn scan_repertoire(
     request: ScanRequest,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Scan> {
+    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    let report = scan_authored(db, request, &withheld, stopped)?;
+    ensure!(
+        crate::opening_disclosure::basis(&withheld)
+            == crate::opening_disclosure::basis(
+                &crate::study_disclosure::withheld_opening_positions(db)?
+            ),
+        Rejected::Withheld
+    );
+    Ok(report)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OffersRequest {
+    selection: Selection,
+    addresses: Vec<Address>,
+}
+
+#[derive(Serialize)]
+struct Offers {
+    available: Vec<usize>,
+    cross_pairs: Vec<CrossPractice>,
+}
+
+pub async fn offers(database: PathBuf, request: OffersRequest) -> ViewResult {
+    let bytes = optional_read::project_before(
+        optional_read::Reader::RepertoireReviewOffers,
+        database,
+        Instant::now() + READ_TIME,
+        READ_STEPS,
+        move |db, stopped| practice_offers(db, request, stopped),
+        optional_read::encode,
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
+}
+
+// The authoring report has no dependency on this separately admitted read.
+// Every address is checked against the selected book and the same snapshot.
+fn practice_offers(
+    db: &mut Connection,
+    request: OffersRequest,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Offers> {
+    ensure!(request.addresses.len() <= 24, Rejected::Invalid);
+    let tx = db.transaction()?;
+    request.selection.validate(&tx)?;
+    let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+    let mut available = Vec::new();
+    for (index, address) in request.addresses.iter().enumerate() {
+        ensure!(!stopped(), optional_read::Unavailable);
+        ensure!(address.basis.selection == request.selection, Rejected::Invalid);
+        load_disclosed_pair(&tx, address, &withheld)?;
+        if published_pair(&tx, address)?.is_some() {
+            available.push(index);
+        }
+    }
+    let cross_pairs = cross_practice(&tx, &request.selection, &withheld, stopped)?;
+    tx.commit()?;
+    ensure!(
+        crate::opening_disclosure::basis(&withheld)
+            == crate::opening_disclosure::basis(
+                &crate::study_disclosure::withheld_opening_positions(db)?
+            ),
+        Rejected::Withheld
+    );
+    Ok(Offers { available, cross_pairs })
+}
+
+fn scan_authored(
+    db: &mut Connection,
+    request: ScanRequest,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Scan> {
     let tx = db.transaction()?;
     let basis = Basis::read(&tx, request.selection)?;
     let cursor = request
@@ -180,18 +257,13 @@ fn scan_repertoire(
             Ok(after.cursor)
         })
         .transpose()?;
-    let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
     if let Some(cursor) = &cursor {
-        check_positions(&cursor.positions, &withheld)?;
+        check_positions(&cursor.positions, withheld)?;
     }
     let input =
         similarity::scan_snapshot(&tx, &basis.selection.repertoire, &basis.selection.color)?;
     tx.commit()?;
-    let result = similarity::close_pairs(input, cursor, &withheld, stopped)?;
-    // The scan is disposable. A new protected position cannot authorize the
-    // projection of a snapshot that was captured before the exercise began.
-    ensure!(crate::opening_disclosure::basis(&withheld) == crate::opening_disclosure::basis(
-        &crate::study_disclosure::withheld_opening_positions(db)?), Rejected::Withheld);
+    let result = similarity::close_pairs(input, cursor, withheld, stopped)?;
     let mut pairs = Vec::with_capacity(result.pairs.len());
     for pair in result.pairs {
         ensure!(!stopped(), optional_read::Unavailable);
@@ -242,10 +314,140 @@ fn disclosed_route_positions(route: &chess::Route, positions: &mut Vec<String>, 
     Ok(())
 }
 
+fn published_pair(
+    db: &Connection,
+    address: &Address,
+) -> Result<Option<crate::contrast_content::Pair>> {
+    let [a, b] = &address.positions;
+    let id = db.query_row(
+        "SELECT id FROM contrast_pair INDEXED BY contrast_positions
+         WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1) AND a=?1 AND b=?2",
+        (a, b), |r| r.get::<_, String>(0),
+    ).optional()?;
+    let Some(id) = id else { return Ok(None) };
+    let Some(pair) = crate::contrast_discovery::load(db, &id)? else {
+        return Ok(None);
+    };
+    let selected = &address.basis.selection;
+    if pair.color != selected.color
+        || pair.boards[0].position != *a
+        || pair.boards[1].position != *b
+        || crate::contrast_discovery::selected_membership(db, &pair, &selected.repertoire)?
+            != [true, true]
+    {
+        return Ok(None);
+    }
+    Ok(Some(pair))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossAddress {
+    contrast_id: String,
+    selection: Selection,
+}
+
+#[derive(Serialize)]
+struct CrossPractice {
+    address: CrossAddress,
+    other_label: Option<String>,
+}
+
+// Membership is published separately from pair identity. Both a primary
+// occurrence and any equivalent, introduced occurrences can offer the pair.
+fn cross_practice(
+    db: &Connection,
+    selection: &Selection,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<CrossPractice>> {
+    let mut query = db.prepare(
+        "SELECT id,other FROM contrast_cross
+         WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)
+           AND repertoire=?1 ORDER BY rank LIMIT 24",
+    )?;
+    let mut rows = query.query([&selection.repertoire])?;
+    let mut offers = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(!stopped(), optional_read::Unavailable);
+        let id: String = row.get(0)?;
+        let other: String = row.get(1)?;
+        let Some(pair) = crate::contrast_discovery::load(db, &id)? else {
+            continue;
+        };
+        if pair.color != selection.color
+            || !crate::contrast_discovery::cross_available(db, &pair, &selection.repertoire, &other)?
+        {
+            continue;
+        }
+        if pair
+            .boards
+            .iter()
+            .any(|board| withheld.contains(&board.position))
+        {
+            continue;
+        }
+        offers.push(CrossPractice {
+            address: CrossAddress {
+                contrast_id: id,
+                selection: selection.clone(),
+            },
+            other_label: catalog::repertoire_label(db, &other, &selection.color)
+                .ok()
+                .flatten(),
+        });
+    }
+    Ok(offers)
+}
+
+pub(crate) fn practice(db: &Connection, input: &Value) -> Result<crate::contrast_content::Pair> {
+    if input.get("contrast_id").is_some() {
+        let address: CrossAddress =
+            serde_json::from_value(input.clone()).map_err(|_| Rejected::Invalid)?;
+        address.selection.validate(db)?;
+        let pair =
+            crate::contrast_discovery::load(db, &address.contrast_id)?.ok_or(Rejected::Stale)?;
+        let other = db.query_row(
+            "SELECT other FROM contrast_cross
+             WHERE generation=(SELECT generation FROM contrast_head WHERE singleton=1)
+               AND repertoire=?1 AND id=?2",
+            (&address.selection.repertoire, &address.contrast_id),
+            |row| row.get::<_, String>(0),
+        ).optional()?.ok_or(Rejected::Stale)?;
+        ensure!(
+            pair.color == address.selection.color
+                && crate::contrast_discovery::cross_available(
+                    db, &pair, &address.selection.repertoire, &other,
+                )?,
+            Rejected::Stale
+        );
+        let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+        ensure!(
+            !pair
+                .boards
+                .iter()
+                .any(|board| withheld.contains(&board.position)),
+            Rejected::Withheld
+        );
+        return Ok(pair);
+    }
+    let address: Address = serde_json::from_value(input.clone()).map_err(|_| Rejected::Invalid)?;
+    load_pair(db, &address)?;
+    published_pair(db, &address)?.ok_or_else(|| Rejected::Stale.into())
+}
+
 fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredReplyPosition; 2]> {
+    load_disclosed_pair(db, address, &crate::study_disclosure::withheld_opening_positions(db)?)
+}
+
+fn load_disclosed_pair(
+    db: &Connection,
+    address: &Address,
+    withheld: &[String],
+) -> Result<[catalog::AuthoredReplyPosition; 2]> {
     valid_address(address)?;
     address.basis.check(db)?;
-    check_positions(&address.positions, &crate::study_disclosure::withheld_opening_positions(db)?)?;
+    check_positions(&address.positions, withheld)?;
     let selection = &address.basis.selection;
     let load = |position: &str| {
         catalog::authored_reply_position(db, &selection.repertoire, &selection.color, position)?

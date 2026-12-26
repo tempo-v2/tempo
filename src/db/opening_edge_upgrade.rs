@@ -4,15 +4,14 @@ use crate::{
     opening_edges::{INSTALL, prepare, write_generation},
 };
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::Transaction;
 use std::time::{Duration, Instant};
 
 // The stopped upgrade is atomic. Stream at most one bounded route at a
 // time, including staged generations which can be published after restart.
-pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+pub(super) fn upgrade(tx: &Transaction<'_>) -> Result<()> {
     ensure!(
-        Database::version(&tx)? == db::TACTIC_STORAGE_SCHEMA,
+        Database::version(tx)? == db::TACTIC_STORAGE_SCHEMA,
         "Expected schema 114"
     );
     tx.execute_batch(INSTALL)?;
@@ -35,7 +34,7 @@ pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
                 &|| Instant::now() >= deadline,
             )?;
             write_generation(
-                &tx,
+                tx,
                 row.get_ref(0)?.as_str()?,
                 row.get_ref(1)?.as_str()?,
                 row.get(4)?,
@@ -46,7 +45,6 @@ pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
         }
     }
     tx.pragma_update(None, "user_version", db::OPENING_EDGE_SCHEMA)?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -59,9 +57,24 @@ mod tests {
     };
     #[test]
     fn upgrade_indexes_existing_publications() -> Result<()> {
+        verify_publication(db::TACTIC_STORAGE_SCHEMA)
+    }
+
+    #[test]
+    fn contrast_install_preserves_released_and_fresh_edges() -> Result<()> {
+        verify_publication(db::OPENING_EDGE_SCHEMA)?;
+        verify_publication(db::SCHEMA)
+    }
+
+    fn verify_publication(version: i32) -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("old");
-        let conn = Database::predecessor(&path, db::TACTIC_STORAGE_SCHEMA)?;
+        let conn = if version == db::SCHEMA {
+            Database::init(&path)?
+        } else {
+            Database::predecessor(&path, version)?
+        };
+        assert_eq!(Database::version(&conn)?, version);
         let line = catalog::save_opening(
             &conn,
             &catalog::OpeningInput {
@@ -75,10 +88,18 @@ mod tests {
             },
             None,
         )?;
+        if version >= db::OPENING_EDGE_SCHEMA {
+            assert_eq!(count(&conn, &line, "white", &line)?, 2);
+        }
         drop(conn);
+        if version == db::OPENING_EDGE_SCHEMA {
+            Database::migrate_tactic_storage(&path, &root.path().join("unused"))?;
+        }
         Database::migrate_empty_or_current(&path)?;
         Database::migrate_empty_or_current(&path)?;
         let conn = Database::init(&path)?;
+        assert_eq!(Database::version(&conn)?, 116);
+        assert!(crate::contrast::current(&conn)?.is_none());
         let start = chess::position_id(&chess::position("")?);
         assert_eq!(
             support(&conn, &line, "white", &start, Some("e2e4"), 1)?,
