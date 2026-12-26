@@ -64,7 +64,10 @@ intentionally outside outcome.
 In **Priority gaps**, choose **Review marking … outside repertoire**, select
 one repertoire under **Apply to**, and check the name before confirming.
 When the opponent replies, Coverage remembers which unmarked repertoires
-supplied your immediately preceding move. If all of those exclude that reply,
+supplied your immediately preceding move. For an opponent departure, an
+exact setup prefix and a matching authored reply can both supply that move.
+A setup cannot override a different live learner reply.
+If all contributors exclude the opponent reply,
 a missing response counts as outside in both the forecast and game replay.
 An unmarked published response at the resulting position still counts,
 including a transposition. Held responses remain unresolved. At the first

@@ -797,12 +797,24 @@ impl Archive {
             }
             let mut setup = Contributors::new();
             if board.turn() == learner {
-                if rule.is_none_or(|rule| {
-                    !rule
+                let follows_setup = if let Some(CoverageDeparture::Opponent { setup: history, .. }) = &departure
+                    && let Some(owners) = history.get(&route.len())
+                {
+                    setup.extend(active.iter().copied().filter(|&id| {
+                        owners.contains(&side.targets[id].id)
+                            && marked.is_none_or(|mark| !mark.targets.contains(&id))
+                    }));
+                    true
+                } else {
+                    false
+                };
+                let has_reply = rule.is_some_and(|rule| {
+                    rule
                         .authored
                         .keys()
                         .any(|reply| rule.live_reply(reply, &active))
-                }) {
+                });
+                if !has_reply {
                     if rule.is_some_and(|rule| !rule.held.is_disjoint(&active)) {
                         count.totals.unresolved += 1;
                         return Ok(());
@@ -811,13 +823,7 @@ impl Archive {
                         count.totals.outside += 1;
                         return Ok(());
                     }
-                    if let Some(CoverageDeparture::Opponent { setup: history, .. }) = &departure
-                        && let Some(owners) = history.get(&route.len())
-                    {
-                        setup.extend(active.iter().copied().filter(|&id| {
-                            owners.contains(&side.targets[id].id)
-                                && marked.is_none_or(|mark| !mark.targets.contains(&id))
-                        }));
+                    if follows_setup {
                         if setup.is_empty() {
                             count.totals.outside += 1;
                             return Ok(());
@@ -838,7 +844,7 @@ impl Archive {
                     }
                 }
                 let Some(movement) = &next else { break };
-                if setup.is_empty() && !rule.is_some_and(|rule| rule.live_reply(movement, &active))
+                if has_reply && !rule.is_some_and(|rule| rule.live_reply(movement, &active))
                 {
                     count.deviated += 1;
                     return Ok(());
@@ -1524,6 +1530,35 @@ mod tests {
         let route = chess::parse_gap_pgn("1. Nf3 c5")?.main;
         let game = crate::game_ir::Mainline::validate(&route)?;
         let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        // Both the authored reply and the exact setup supply Nf3. Declining
+        // c5 for just the authored reply leaves the setup eligible.
+        let mut lead = route.clone();
+        lead.moves.pop();
+        db.execute(
+            "INSERT INTO coverage_exclusion VALUES('white',?1,'c7c5',?2,?3,1,1)",
+            (
+                chess::position_id(&chess::board_at(&lead, 1)?),
+                &knight,
+                serde_json::to_string(&lead)?,
+            ),
+        )?;
+        let mut observed = Archive::default();
+        let side = capture(&db, &|| false)?.remove(0);
+        observed.observe(&side, &game, today(), &book, &|| false)?;
+        let gap = observed.evidence.gaps.values().next().unwrap();
+        assert_eq!(gap.weighted, 1.);
+        let position = chess::position_id(&chess::board_at(&route, 2)?);
+        revalidate(&db, "white", &route, &position, &[], &|| false)?;
+        db.execute(
+            "INSERT INTO coverage_exclusion SELECT color,position,movement,?1,route,1,1 FROM coverage_exclusion WHERE target=?2",
+            (&setup, &knight),
+        )?;
+        let side = capture(&db, &|| false)?.remove(0);
+        let mut excluded = Archive::default();
+        excluded.observe(&side, &game, today(), &book, &|| false)?;
+        assert!(excluded.evidence.gaps.is_empty());
+        assert!(revalidate(&db, "white", &route, &position, &[], &|| false).is_err());
+        db.execute("DELETE FROM coverage_exclusion", [])?;
         for (ply, target) in [knight, setup].iter().enumerate() {
             let mut prefix = route.clone();
             prefix.moves.truncate(ply);
