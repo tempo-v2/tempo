@@ -2,7 +2,7 @@ import React, { createContext, useContext, useEffect, useRef, useState } from "r
 import { Chess } from "chess.js";
 import { play } from "./board.jsx";
 import { AnnotationBoard } from "./marked_cards.jsx";
-import { commandAttempt, readView } from "./api.js";
+import { commandAttempt, readView, visibleRead } from "./api.js";
 
 const Journal = createContext(null);
 
@@ -34,6 +34,7 @@ export function MistakeSaveJournal({ dataset, children }) {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
   const delivering = useRef(false);
+  const parkedDraft = useRef(null);
 
   async function save(input) {
     if (!dataset || delivering.current || pending === undefined) return;
@@ -69,7 +70,7 @@ export function MistakeSaveJournal({ dataset, children }) {
     }
   }
 
-  return <Journal.Provider value={{ pending, busy, result, save }}>
+  return <Journal.Provider value={{ pending, busy, result, save, parkedDraft }}>
     {children}
     {dataset && pending === undefined && <p role="alert">Mistake note recovery is unavailable.</p>}
     {dataset && pending && <div role="status">
@@ -81,10 +82,10 @@ export function MistakeSaveJournal({ dataset, children }) {
   </Journal.Provider>;
 }
 
-export function MistakeNote({ dataset, run, revision, color, browse }) {
+export function MistakeNote({ dataset, run, revision, color, browse, active }) {
   const [saved, setSaved] = useState(null);
   const [draft, setDraft] = useState(null);
-  const { busy, pending, save, result } = useContext(Journal);
+  const { busy, pending, save, result, parkedDraft } = useContext(Journal);
   const [conflict, setConflict] = useState(false);
   const [error, setError] = useState("");
   const step = browse ? undefined : { dataset, run, revision };
@@ -108,18 +109,33 @@ export function MistakeNote({ dataset, run, revision, color, browse }) {
       setDraft(null);
     }
   }, [result, address]);
+  // Browse discards its public book on hide. Keep only the last draft and
+  // compare its base revision after the addressed note is authorized again.
   useEffect(() => {
-    const controller = new AbortController();
-    readView((browse ? "openings/mistake?" : "study/mistake?") + new URLSearchParams(browse ?? step), controller.signal)
-      .then(value => {
-        if (controller.signal.aborted) return;
+    if (draft && saved) parkedDraft.current = { address, draft, revision: saved.revision, conflict };
+    else if (saved && parkedDraft.current?.address === address) parkedDraft.current = null;
+  }, [address, draft, saved, conflict, parkedDraft]);
+
+  useEffect(() => {
+    if (!active || saved) return;
+    const path = (browse ? "openings/mistake?" : "study/mistake?") + new URLSearchParams(browse ?? step);
+    return visibleRead(async signal => {
+      try {
+        const value = await readView(path, signal);
+        if (signal.aborted || !value) return;
         setSaved(value);
+        setError("");
         if (matches(pending)) setDraft(pending.note);
-      }).catch(() => {
-        if (!controller.signal.aborted) setError("Mistake note unavailable");
-      });
-    return () => controller.abort();
-  }, [address]);
+        else if (parkedDraft.current?.address === address) {
+          const retained = parkedDraft.current;
+          setDraft(retained.draft);
+          setConflict(retained.conflict || retained.revision !== value.revision);
+        }
+      } catch {
+        if (!signal.aborted) setError("Mistake note unavailable");
+      }
+    });
+  }, [address, active, saved]);
   if (!saved) return error && <p role="status">{error}</p>;
   const { movement, fen, note } = saved;
   const san = play(new Chess(fen), movement).san;
@@ -141,7 +157,7 @@ export function MistakeNote({ dataset, run, revision, color, browse }) {
       <button onClick={() => { setConflict(false); setDraft(null); }}>Use saved note</button>
     </div>}
     {draft ? <fieldset disabled={locked || conflict}>
-      <label>Why is {san} wrong?<textarea value={draft.text} onChange={event => setDraft({ ...draft, text: event.target.value })} /></label>
+      <label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>
       {board}
       <button disabled={new TextEncoder().encode(draft.text).length > 4096} onClick={() => submit(draft)}>Save</button>
       <button onClick={() => setDraft(null)}>Cancel</button>

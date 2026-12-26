@@ -938,9 +938,14 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   const deferred = Promise.withResolvers();
   let deferFeedback = false;
   const signals = [];
+  const noteReads = [];
   t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const url = new URL(path, "http://tempo.test");
     requests.push(url.pathname + url.search);
+    if (url.pathname === "/api/study/mistake") {
+      noteReads.push(signal);
+      return new Promise(resolve => signal.addEventListener("abort", resolve));
+    }
     if (deferFeedback) {
       signals.push(signal);
       await deferred.promise;
@@ -1059,11 +1064,27 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
 
     const root = createRoot(document.querySelector("main"));
     const handoff = [];
-    const render = (blocked, actionsOpen = true) => act(async () => root.render(board({
-      card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen,
+    const render = (blocked, actionsOpen = true, overlay = false) => act(async () => root.render(board({
+      card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen, overlay,
     })));
     try {
+      document.hidden = true;
+      await render(false, false);
+      assert.equal(noteReads.length, 0, "a hidden correction starts no note read");
+      document.hidden = false;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(noteReads.length, 1);
+      await render(false, false, true);
+      assert.ok(noteReads[0].aborted, "covering Study cancels the pending note read");
+      await render(false, false);
+      assert.equal(noteReads.length, 2);
+      document.hidden = true;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.ok(noteReads[1].aborted);
       await render(false);
+      document.hidden = false;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(noteReads.length, 2, "the actions menu still covers the note");
       assert.equal(document.querySelector(".ui-toast-message"), null, "the modal holds the page toast");
       await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
       assert.equal(document.querySelectorAll(".cg-shapes g path[filter]").length, 2,

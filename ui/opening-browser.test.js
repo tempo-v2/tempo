@@ -189,6 +189,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
       }
       const requests = [];
+      const noteReads = [];
+      let holdNote = true;
       let confirmProfile;
       let finishTrim;
       let trimAccepted = externalTrim === "mount";
@@ -205,12 +207,15 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (path.startsWith("/api/openings/mistake?")) {
+          noteReads.push(request.signal);
+          if (holdNote) return new Promise(resolve => request.signal.addEventListener("abort", resolve));
           const query = Object.fromEntries(new URL(path, "https://tempo.test").searchParams);
           return Response.json({ ...query, revision: 0, note: { text: "", shapes: [] } });
         }
         if (path === "/api/study/mistake") {
           const command = JSON.parse(request.body);
           assert.equal(command.browse.movement, "g1f3");
+          assert.equal(command.note.text, "My draft", "the matching note restores the draft after disclosure");
           assert.match(command.request, /^[a-f0-9]{32}$/);
           return Response.json({request: command.request, status: "conflict", revision: 1,
             note: {text: "Another note", shapes: [["f3", null]]}});
@@ -275,7 +280,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const drafts = [];
       const coverageStarts = [];
       try {
-        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onSparLine: start => sparStarts.push(start), onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start) })));
+        const render = (overlayOpen = false) => root.render(createElement(OpeningBrowser, {
+          sounds: { cancel() {}, play() {} }, overlayOpen, onSparLine: start => sparStarts.push(start),
+          onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start),
+        }));
+        await act(async () => render());
         assert.equal(board()?.getAttribute("aria-disabled"), "false", "board can play before profile confirmation");
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
@@ -320,12 +329,40 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           const summaries = [...document.querySelectorAll("summary")];
           assert.ok(summaries.some(node => node.textContent === "Mistake notes"));
           assert.ok(summaries.some(node => node.textContent === "Repertoire PGN and mistake notes"));
+          const outer = summaries.find(node => node.textContent === "Mistake notes").parentNode;
           const details = summaries.find(node => node.textContent === "Nf3").parentNode;
-          await act(async () => {
-            details.open = true;
-            details.dispatchEvent(new window.Event("toggle"));
+          const toggle = (node, open) => act(async () => {
+            node.open = open;
+            node.dispatchEvent(new window.Event("toggle"));
           });
+          await toggle(outer, true);
+          await toggle(details, true);
+          assert.equal(noteReads.length, 1);
+          await toggle(outer, false);
+          assert.ok(noteReads[0].aborted, "collapsing the picker cancels the selected read");
+          await act(async () => render(true));
+          await toggle(outer, true);
+          assert.equal(noteReads.length, 1, "the overlay prevents a new note read");
+          await act(async () => render(false));
+          assert.equal(noteReads.length, 2);
+          await act(async () => render(true));
+          assert.ok(noteReads[1].aborted, "covering the page cancels the current read");
+          holdNote = false;
+          await act(async () => render(false));
           await act(async () => click("Add note for Nf3"));
+          const draft = () => document.querySelector('[aria-label="Mistake note"] textarea');
+          await act(async () => {
+            draft().value = "My draft";
+            draft().dispatchEvent(new window.Event("input", { bubbles: true }));
+          });
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(draft(), null, "a hidden tab drops the public book");
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          await act(async () => confirmProfile(Response.json({ dataset })));
+          await waitForBook(2);
+          assert.ok(draft(), "the editor returns after disclosure");
           await act(async () => click("Save"));
           assert.match(document.body.textContent, /Another note/);
           assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
@@ -334,7 +371,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           return;
         }
         if (repliesWithheld) {
-          assert.doesNotMatch(document.body.textContent, /mistake notes/i);
+          assert.ok([...document.querySelectorAll("summary")].some(node => node.textContent === "Repertoire PGN and mistake notes"));
+          assert.ok([...document.querySelectorAll("summary")].every(node => node.textContent !== "Mistake notes"));
           await act(async () => click("Save as Spar line"));
           assert.deepEqual(sparStarts, [{dataset,repertoire:savedBook.id,color:savedBook.color,moves}]);
           assert.equal(persisted.analysis, null, "a previously viewed server example needs a fresh disclosed read");

@@ -159,7 +159,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   }, setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+export function OpeningBrowser({ overlayOpen = false, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -173,7 +173,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
     }
   }, undefined, { refreshOnReturn: true }), [retry]);
   return <MistakeSaveJournal dataset={context?.dataset}>
-    <OpeningBoard dataset={context?.dataset}
+    <OpeningBoard dataset={context?.dataset} overlayOpen={overlayOpen}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
     onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />
@@ -251,9 +251,10 @@ function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
   </section>;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [noteKey, setNoteKey] = useState(null);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [parkedTape, setParkedTape] = useState(null);
   const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
   const externalTape = useRef(null);
@@ -635,9 +636,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
-        {dataset && selected && chosen && !current?.error && !replyWithheld &&
-          <RepertoireNotes dataset={dataset} selected={selected} />}
-        {next.length > 0 && selected?.color?.[0] === game.turn() && <details>
+        {dataset && selected && current && !current.error &&
+          <RepertoireNotes dataset={dataset} selected={selected} active={!overlayOpen} />}
+        {next.length > 0 && selected?.color?.[0] === game.turn() && <details open={notesOpen}
+          onToggle={event => setNotesOpen(event.currentTarget.open)}>
           <summary>Mistake notes</summary>
           {legalMoves.filter(move => !next.includes(move)).map(move => {
             const browse = { dataset, repertoire: selected.id, color: selected.color, fen: game.fen(), movement: move };
@@ -646,7 +648,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               if (event.currentTarget.open) setNoteKey(key);
               else setNoteKey(old => old === key ? null : old);
             }}><summary>{play(position(route), move).san}</summary>
-              {noteKey === key && <MistakeNote browse={browse} color={selected.color} />}
+              {noteKey === key && <MistakeNote browse={browse} color={selected.color}
+                active={notesOpen && !overlayOpen} />}
             </details>;
           })}
         </details>}

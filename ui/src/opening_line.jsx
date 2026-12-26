@@ -429,7 +429,8 @@ export function OpeningLineBoard({
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
       {!moving && (correction ? <>
         {missed && <MistakeNote key={JSON.stringify([card.dataset, line.run, line.revision])}
-          dataset={card.dataset} run={line.run} revision={line.revision} color={card.color} />}
+          dataset={card.dataset} run={line.run} revision={line.revision} color={card.color}
+          active={!overlay && !actionsOpen && !blocked} />}
         <p role="status">Correct the move: {shownNotation}{missed ? " · Marked for review" : ""}</p>
       </> : line.repertoire_nudge ? <p role="status">That move belongs to another repertoire. You're studying {label || "this repertoire"}. Try again.</p>
         : complete && resultCue.waiting ? <p role="status">{feedback?.correct ? "Line complete" : "Correction complete"}</p> : null)}
