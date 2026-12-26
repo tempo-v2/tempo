@@ -360,6 +360,15 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
+        // A rewound pre-100 fixture must run the real 114 → 115 backfill,
+        // with neither the newer tables nor their membership trigger present.
+        if Self::version(db)? >= OPENING_EDGE_SCHEMA {
+            db.execute_batch(
+                "DROP TRIGGER main.opening_edge_archive;
+                 DROP TABLE main.opening_edge_pending;
+                 DROP TABLE main.opening_line_edge;",
+            )?;
+        }
         if Self::version(db)? >= MISSED_ONLY_SCHEMA {
             db.execute_batch(
                 "DROP INDEX game_mate_first_miss;
