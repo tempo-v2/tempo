@@ -39,6 +39,7 @@ case "${1:-develop}" in
     check_boundary contrast_discovery::tests::contrast_regression_graduated_pair_reopens_for_same_day_game
     check_boundary contrast::tests::both_orders_grade_once_and_replay_blind_receipts
     check_boundary contrast_discovery::tests::same_day_membership_rebuilds_without_new_plays
+    check_boundary repertoire_consistency::tests::same_book_practice_requires_both_selected_introductions
     check_boundary repertoire_consistency::tests::comparison_offers_start_from_both_repertoires_and_respect_blind_study
     check_boundary contrast::tests::practice_is_isolated
     check_boundary contrast::tests::failed_receipt_rolls_back_grade_and_preserves_issued_answers
