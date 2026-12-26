@@ -679,24 +679,6 @@ impl Drop for CancelRead {
     }
 }
 
-#[cfg(test)]
-async fn run<T: Send + 'static>(
-    slot: &'static Semaphore,
-    timeout: Duration,
-    work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let permit = slot.try_acquire().map_err(|_| Unavailable)?;
-    run_before(
-        &tokio::runtime::Handle::current(),
-        Instant::now() + timeout,
-        move |deadline, cancelled| {
-            let _permit = permit;
-            work(deadline, cancelled)
-        },
-    )
-    .await
-}
-
 async fn run_before<T: Send + 'static>(
     runtime: &tokio::runtime::Handle,
     deadline: Instant,
@@ -723,29 +705,55 @@ async fn run_before<T: Send + 'static>(
 }
 
 #[cfg(test)]
+async fn optional_read_fixture() -> Result<tokio::sync::MutexGuard<'static, ()>> {
+    let guard = crate::db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+    // Dropping a fixture signals its workers. Wait for both physical permits
+    // before the next fixture makes assertions about immediate admission.
+    let workers = OPTIONAL_READS.running.acquire_many(2);
+    drop(tokio::time::timeout(Duration::from_secs(1), workers).await??);
+    Ok(guard)
+}
+
+#[cfg(test)]
 pub(crate) async fn hold_optional_projections(
     database: &std::path::Path,
 ) -> Result<Vec<tokio::sync::oneshot::Sender<()>>> {
+    let guard = Arc::new(optional_read_fixture().await?);
     let mut releases = Vec::new();
     for reader in [Reader::OpeningLabel, Reader::CoverageStudied] {
-        let (started, running) = tokio::sync::oneshot::channel();
-        let (release, held) = tokio::sync::oneshot::channel();
-        tokio::spawn(project_before(
-            reader,
-            database.to_owned(),
-            Instant::now() + Duration::from_secs(6),
-            VM_BUDGET,
-            move |_, _| {
-                let _ = started.send(());
-                let _ = held.blocking_recv();
-                Ok(())
-            },
-            |value, _, _| Ok(value),
-        ));
-        tokio::time::timeout(Duration::from_secs(1), running).await??;
+        let (release, _) = hold_projection(database, reader, guard.clone(), Duration::from_secs(6)).await?;
         releases.push(release);
     }
     Ok(releases)
+}
+
+#[cfg(test)]
+async fn hold_projection(
+    database: &std::path::Path,
+    reader: Reader,
+    ownership: impl Send + 'static,
+    timeout: Duration,
+) -> Result<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<()>>)> {
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(project_before(
+        reader,
+        database.to_owned(),
+        Instant::now() + timeout,
+        VM_BUDGET,
+        move |_, _| {
+            let _ = started.send(());
+            let _ = held.blocking_recv();
+            Ok(())
+        },
+        // The physical worker owns this closure even after delivery times out.
+        move |value, _, _| {
+            let _ownership = ownership;
+            Ok(value)
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(1), running).await??;
+    Ok((release, task))
 }
 
 fn observe_read(trace: Option<&ReadTrace>, wait: Duration, run: Duration, mut outcome: tempo_activity_wire::Outcome) {
@@ -798,6 +806,27 @@ fn limit_query_traced(
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn timed_out_fixture_keeps_ownership_until_physical_release() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fixture.sqlite3");
+        let _db = Database::init(&path)?;
+        let _suite = optional_read_fixture().await?;
+        let ownership = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = ownership.clone().lock_owned().await;
+        let (release, task) = hold_projection(
+            &path, Reader::OpeningLabel, guard, Duration::from_millis(250),
+        ).await?;
+        let result = tokio::time::timeout(Duration::from_secs(1), task).await??;
+        assert!(result.unwrap_err().is::<Unavailable>());
+        assert!(ownership.try_lock().is_err());
+        assert!(Reader::OpeningLabel.slot().try_acquire().is_err());
+        release.send(()).unwrap();
+        let _guard = tokio::time::timeout(Duration::from_secs(1), ownership.lock()).await?;
+        drop(tokio::time::timeout(Duration::from_secs(1), Reader::OpeningLabel.slot().acquire()).await??);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cold_setup_is_budgeted_before_opening_patterns() -> Result<()> {
@@ -917,30 +946,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_work_keeps_slot_until_worker_exits() {
-        static TEST_SLOT: Semaphore = Semaphore::const_new(1);
+    async fn timed_out_work_keeps_slot_until_worker_exits() -> Result<()> {
+        check_cancelled_delivery(false).await
+    }
+
+    #[tokio::test]
+    async fn dropped_caller_does_not_release_a_running_read() -> Result<()> {
+        check_cancelled_delivery(true).await
+    }
+
+    async fn check_cancelled_delivery(drop_caller: bool) -> Result<()> {
+        use crate::db::interactive::{queries, study};
+        use futures_util::FutureExt;
+
+        let _admission = optional_read_fixture().await?;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("delivery.sqlite3");
+        let dataset = crate::db::dataset(&Database::init(&path)?)?;
+        let reader = Reader::OpeningLabel;
         let (started, running) = oneshot::channel();
         let (release, held) = oneshot::channel();
-        let task = tokio::spawn(run(&TEST_SLOT, DEADLINE, move |_, _| {
-            started.send(()).unwrap();
-            held.blocking_recv().unwrap();
-            Ok(())
-        }));
-        running.await.unwrap();
-        assert!(task.await.unwrap().unwrap_err().is::<Unavailable>());
-        assert!(
-            run(&TEST_SLOT, DEADLINE, |_, _| Ok(()))
-                .await
-                .unwrap_err()
-                .is::<Unavailable>()
+        let (observed, cancelled_by_caller) = oneshot::channel();
+        // Block the physical projection after the real reader opens and queries SQLite.
+        let call = tokio::spawn(project_before(
+            reader,
+            path.clone(),
+            reader.deadline(),
+            VM_BUDGET,
+            |db, _| crate::db::dataset(db),
+            move |value, _, cancelled| {
+                let _ = started.send(value);
+                held.blocking_recv()?;
+                let _ = observed.send(cancelled.load(Ordering::Relaxed));
+                Ok(())
+            },
+        ));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), running).await??,
+            dataset
         );
+        if drop_caller {
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), call)
+                    .await??
+                    .unwrap_err()
+                    .is::<Unavailable>()
+            );
+        }
+
+        assert!(reader.slot().try_acquire().is_err());
+        assert!(OPTIONAL_READS.running.try_acquire_many(2).is_err());
+        let label = study::opening_label(path.clone());
+        let request = || {
+            label.execute(crate::opening_line::RunQuery {
+                dataset: dataset.clone(),
+                run: 1,
+            })
+        };
+        let refused = request()
+            .now_or_never()
+            .expect("optional reads cannot queue");
+        assert!(refused.unwrap_err().is::<Unavailable>());
+        assert_eq!(
+            queries::application_context(path).read().await?.dataset,
+            dataset
+        );
+
         release.send(()).unwrap();
-        let available = tokio::time::timeout(Duration::from_secs(1), TEST_SLOT.acquire())
-            .await
-            .unwrap()
-            .unwrap();
-        drop(available);
-        run(&TEST_SLOT, DEADLINE, |_, _| Ok(())).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), cancelled_by_caller).await??);
+        drop(tokio::time::timeout(Duration::from_secs(1), reader.slot().acquire()).await??);
+        assert_eq!(request().await?, b"null");
+        Ok(())
     }
 
     #[test]
@@ -954,33 +1033,5 @@ mod tests {
         assert!(body.write_all(b"extra").is_err());
         assert_eq!(body.bytes.len(), MAX_JSON);
         Ok(())
-    }
-
-    #[tokio::test]
-    async fn dropped_caller_does_not_release_a_running_read() {
-        let slot = Reader::GamesArchive.slot();
-        let (started, running) = oneshot::channel();
-        let (release, held) = oneshot::channel();
-        let call = tokio::spawn(run(slot, DEADLINE, move |_, cancelled| {
-            started.send(()).unwrap();
-            held.blocking_recv().unwrap();
-            assert!(cancelled.load(Ordering::Relaxed));
-            Ok(())
-        }));
-        running.await.unwrap();
-        call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
-        assert!(slot.try_acquire().is_err());
-        // The integration test exercises real Study admission. Use a test
-        // lane here so the parallel runner cannot contend with that route.
-        static OTHER_TEST_LANE: Semaphore = Semaphore::const_new(1);
-        run(&OTHER_TEST_LANE, DEADLINE, |_, _| Ok(()))
-            .await
-            .unwrap();
-        release.send(()).unwrap();
-        let _available = tokio::time::timeout(Duration::from_secs(1), slot.acquire())
-            .await
-            .unwrap()
-            .unwrap();
     }
 }
