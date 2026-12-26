@@ -59,7 +59,7 @@ function decode(comment, fen) {
 // move. Keep byte-for-byte source slices for all unrelated PGN material.
 function visit(pgn, onNote) {
   if (bytes(pgn) > MAX_PGN_BYTES) throw new Error("PGN exceeds 2 MiB.");
-  const tokens = /\s+|;[^\r\n]*|\{[^}]*\}|\[\w+\s+"(?:\\.|[^"\\])*"\s*\]|\d+\.{1,3}|\$\d+|[!?]+|[()]|[^\s{}()[\]$;!?]+/gy;
+  const tokens = /\s+|;[^\r\n]*|\{[^}]*\}|\[\w+\s+"(?:\\.|[^"\\])*"\s*\]|\d+\.{1,3}|\$\d+|[!?]+|[()*]|[^\s{}()[\]$;!?*]+/gy;
   let board = new Chess();
   let parent;
   let plies = 0;
@@ -219,7 +219,7 @@ export function annotateMistakes(pgn, notes) {
     output += pgn.slice(cursor, start) + value;
     // A standalone comment can be the only separator between two SAN tokens.
     if (!value && pgn[start] === "{" && /[a-zA-Z0-9+#-]/.test(output.at(-1) ?? "") &&
-        /[a-zA-Z0-9]/.test(pgn[end] ?? "")) output += " ";
+        /[a-zA-Z0-9*]/.test(pgn[end] ?? "")) output += " ";
     cursor = end;
   }
   output += pgn.slice(cursor);

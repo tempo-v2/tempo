@@ -11,6 +11,21 @@ import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn
 const start = new Chess().fen();
 const row = (fen, movement, text = "Watch the fork", shapes = []) => ({ fen, movement, note: { text, shapes } });
 
+test("compact game results remain readable when a repeated note moves", () => {
+  const marker = "{[%tempo_mistake d2d4] why [%tempo_end]}";
+  for (const result of ["*", "1-0", "0-1", "1/2-1/2"]) {
+    const source = "1.e4 *\n\n1.e4" + marker + result;
+    const notes = readMistakes(source);
+    const output = annotateMistakes(source, notes);
+    assert.equal(output, "1.e4 " + marker + " *\n\n1.e4 " + result);
+    assert.deepEqual(pgnPositions(output), pgnPositions(source));
+    assert.deepEqual(readMistakes(output), notes);
+    assert.equal(annotateMistakes(output, notes), output);
+    assert.equal(annotateMistakes("1.e4" + marker + result, []), "1.e4 " + result);
+  }
+  assert.deepEqual(pgnPositions("1.e4*"), [{ fen: start }]);
+});
+
 test("moving or combining compact note comments keeps adjacent moves separate", () => {
   const marker = "{[%tempo_mistake d2d4] why [%tempo_end]}";
   const note = row(start, "d2d4", "why");
