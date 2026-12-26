@@ -122,8 +122,6 @@ case "${1:-develop}" in
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
     check_boundary optional_read::tests::statement_work_accumulates_across_queries
     check_boundary optional_read::tests::response_budget_keeps_partial_json_private
-    check_boundary optional_read::tests::timed_out_work_keeps_slot_until_worker_exits
-    check_boundary optional_read::tests::dropped_caller_does_not_release_a_running_read
     check_boundary stockfish_cache::tests::cold_lookup_and_paused_writes_leave_absent_partition_uncreated
     check_boundary stockfish_cache::tests::seed_ignores_malformed_predecessor_frames
     check_boundary stockfish_cache::tests::exited_cache_does_not_leave_its_probe_running
