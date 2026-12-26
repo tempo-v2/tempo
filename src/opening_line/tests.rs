@@ -34,6 +34,8 @@ impl Fixture {
         db.execute_batch("PRAGMA foreign_keys=ON;
             CREATE TABLE metadata(dataset TEXT PRIMARY KEY) STRICT;
             INSERT INTO metadata VALUES('opening-test');
+            CREATE TABLE study(singleton INTEGER PRIMARY KEY,comparison INTEGER) STRICT;
+            INSERT INTO study VALUES(1,NULL);
             CREATE TABLE cards(id TEXT PRIMARY KEY,kind TEXT NOT NULL,title TEXT NOT NULL,color TEXT NOT NULL,
                 fen TEXT NOT NULL,position_id TEXT NOT NULL,repertoire_id TEXT NOT NULL,
                 answer_version TEXT NOT NULL,answers TEXT NOT NULL,context TEXT,active INTEGER NOT NULL DEFAULT 1,
