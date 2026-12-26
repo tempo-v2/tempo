@@ -89,7 +89,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/opening_browser.jsx"],
-    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom", "chess.js"], write: false,
   });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -190,6 +190,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       }
       const requests = [];
       const noteReads = [];
+      const alternatives = [];
+      if (label.startsWith("mistake notes")) {
+        const play = Chess.prototype.move;
+        t.mock.method(Chess.prototype, "move", function (move, ...options) {
+          if (this.history().length === 2) alternatives.push(move);
+          return play.call(this, move, ...options);
+        });
+      }
       let holdNote = true;
       let confirmProfile;
       let finishTrim;
@@ -330,19 +338,24 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.ok(summaries.some(node => node.textContent === "Mistake notes"));
           assert.ok(summaries.some(node => node.textContent === "Repertoire PGN and mistake notes"));
           const outer = summaries.find(node => node.textContent === "Mistake notes").parentNode;
-          const details = summaries.find(node => node.textContent === "Nf3").parentNode;
+          assert.deepEqual(alternatives, [], "a closed picker plays no alternative moves");
+          assert.equal(outer.querySelector("details"), null);
           const toggle = (node, open) => act(async () => {
             node.open = open;
             node.dispatchEvent(new window.Event("toggle"));
           });
           await toggle(outer, true);
+          assert.deepEqual(alternatives, [], "the open picker reuses legal SAN");
+          const details = [...outer.querySelectorAll("summary")].find(node => node.textContent === "Nf3").parentNode;
           await toggle(details, true);
           assert.equal(noteReads.length, 1);
           await toggle(outer, false);
           assert.ok(noteReads[0].aborted, "collapsing the picker cancels the selected read");
+          assert.equal(outer.querySelector("details"), null);
           await act(async () => render(true));
           await toggle(outer, true);
           assert.equal(noteReads.length, 1, "the overlay prevents a new note read");
+          assert.equal(outer.querySelector("details"), null);
           await act(async () => render(false));
           assert.equal(noteReads.length, 2);
           await act(async () => render(true));

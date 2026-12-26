@@ -531,6 +531,8 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   }
 
   const next = !replyWithheld && matched === shown.length ? chosen.next : [];
+  const noteFen = notesOpen && !overlayOpen && !document.hidden &&
+    next.length > 0 && selected?.color?.[0] === game.turn() ? game.fen() : null;
   const savedNext = replyWithheld ? undefined : chosen?.next;
   const savedMoves = useMemo(() => {
     if (!savedNext?.length) return "";
@@ -641,15 +643,14 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
         {next.length > 0 && selected?.color?.[0] === game.turn() && <details open={notesOpen}
           onToggle={event => setNotesOpen(event.currentTarget.open)}>
           <summary>Mistake notes</summary>
-          {legalMoves.filter(move => !next.includes(move)).map(move => {
-            const browse = { dataset, repertoire: selected.id, color: selected.color, fen: game.fen(), movement: move };
+          {noteFen && legalMoves.filter(move => !next.includes(move)).map(move => {
+            const browse = { dataset, repertoire: selected.id, color: selected.color, fen: noteFen, movement: move };
             const key = JSON.stringify(browse);
             return <details key={key} open={noteKey === key} onToggle={event => {
               if (event.currentTarget.open) setNoteKey(key);
               else setNoteKey(old => old === key ? null : old);
-            }}><summary>{play(position(route), move).san}</summary>
-              {noteKey === key && <MistakeNote browse={browse} color={selected.color}
-                active={notesOpen && !overlayOpen} />}
+            }}><summary>{workspace.data.legal.get(move).san}</summary>
+              {noteKey === key && <MistakeNote browse={browse} color={selected.color} active />}
             </details>;
           })}
         </details>}
