@@ -449,3 +449,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "contrast_upgrade.rs"]
+mod contrast_upgrade;
