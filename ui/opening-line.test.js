@@ -252,6 +252,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
         const noteSaves = [];
+        const delayedConflict = Promise.withResolvers();
+        const conflictCase = miss === "wrong" && title(6) === "Italian opening";
         const probeMenu = !preparingAdvance && !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
@@ -328,6 +330,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               if (noteSaves.length === 1) return new Response(null, {status: 413});
               assert.equal(command.note.text, "\0".repeat(4096));
               if (noteSaves.length === 2) return loseDelivery(5000)();
+              if (conflictCase) return delayedConflict.promise;
               return Response.json({request: command.request, revision: 1});
             }
             case "/api/study/game-departure": return Response.json(null);
@@ -556,7 +559,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.equal(button("Add note for h3"), undefined);
               await act(async () => click("Retry mistake note save"));
               assert.deepEqual(noteSaves.slice(1), [noteSaves[1], noteSaves[1]]);
-              assert.equal(noteJournal.size, 0);
+              if (!conflictCase) assert.equal(noteJournal.size, 0);
             }
           } else {
             if (nudge) {
@@ -678,7 +681,33 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
           assertNoActiveCount();
           if (baseline) assert.deepEqual(trace, baseline);
-          else baseline = trace;
+          else baseline = structuredClone(trace);
+          if (conflictCase) {
+            await act(async () => delayedConflict.resolve(Response.json({
+              request: noteSaves[1].request, status: "conflict", revision: 3,
+              note: {text: "Saved explanation", shapes: [["c3", "d4"]]},
+            })));
+            assert.equal(noteJournal.size, 1, "the rejected draft survives the exercise");
+            assert.equal(button("Retry mistake note save"), undefined);
+            current = { ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 } };
+            mountKey += 1;
+            await act(async () => render());
+            await until(() => button("Reveal answer"), "the next blind exercise is visible");
+            assert.equal(button("Review note conflict"), undefined);
+            assert.doesNotMatch(document.body.textContent, /Saved explanation/);
+            assert.equal(noteJournal.size, 1);
+            current = null;
+            mountKey += 1;
+            await act(async () => render());
+            await until(() => button("Review note conflict"), "the reloaded Study offers comparison");
+            await act(async () => click("Review note conflict"));
+            const comparison = document.querySelector('[aria-label="Mistake note conflict"]');
+            assert.match(comparison.textContent, /Saved explanation/);
+            assert.match(comparison.textContent, /c3 → d4/);
+            assert.ok(comparison.textContent.includes(noteSaves[1].note.text));
+            await act(async () => click("Dismiss note conflict"));
+            assert.equal(noteJournal.size, 0);
+          }
         } finally {
           if (retained) delete document.hidden;
           focusAdvanceReply?.resolve();

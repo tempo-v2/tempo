@@ -1414,7 +1414,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     : opening.phase === "changed" ? "Next card available"
     : opening.phase === "correction" ? "Correction available"
     : opening.repertoire_nudge ? "Repertoire reminder available" : undefined);
-  const withNote = exercise => <MistakeSaveJournal dataset={staleDataset ? null : recoveryDataset}>
+  const withNote = exercise => <MistakeSaveJournal dataset={staleDataset ? null : recoveryDataset}
+    reviewAvailable={loaded && card === null && !queuedNext && !pending && !error && !studyCovered && !actionMenuOpen && !returningToStudy}>
     <FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"
     identity={actionIdentity} covered={studyCovered || !opening && Boolean(staleDataset)} groups={studyActionGroups}
     open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}

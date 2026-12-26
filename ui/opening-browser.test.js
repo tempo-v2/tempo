@@ -409,7 +409,10 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Save"));
           assert.match(document.body.textContent, /Another note/);
           assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset').hasAttribute("disabled"));
+          const recovery = "tempo.mistake-note:" + JSON.stringify(dataset);
+          assert.equal(JSON.parse(values.get(recovery)).command.note.text, "My draft");
           await act(async () => click("Use saved note"));
+          assert.equal(values.has(recovery), false);
           assert.ok(button("Edit note"));
           return;
         }

@@ -9,26 +9,33 @@ const bytes = text => new TextEncoder().encode(text).length;
 const tooLarge = command => bytes(command.note.text) > 4096 || bytes(JSON.stringify(command)) > 32 * 1024;
 
 function pendingSave(key, dataset) {
-  const command = JSON.parse(sessionStorage.getItem(key));
-  if (command === null) return null;
+  const stored = JSON.parse(sessionStorage.getItem(key));
+  if (stored === null) return null;
+  const command = stored.command ?? stored;
   if ((command.step ?? command.browse)?.dataset !== dataset ||
       !/^[a-f0-9]{32}$/.test(command.request) || !Number.isSafeInteger(command.expected) ||
       command.expected < 0 || typeof command.note?.text !== "string" || !Array.isArray(command.note.shapes)) {
     throw new Error("Invalid stored mistake request");
   }
-  return command;
+  if (stored.command && (stored.reply?.status !== "conflict" || stored.reply.request !== command.request ||
+      !Number.isSafeInteger(stored.reply.revision) || typeof stored.reply.note?.text !== "string" ||
+      !Array.isArray(stored.reply.note.shapes))) throw new Error("Invalid stored mistake comparison");
+  return stored;
 }
 
 // One optional, dataset-scoped save survives closing the editor or advancing Study.
-export function MistakeSaveJournal({ dataset, children }) {
+export function MistakeSaveJournal({ dataset, children, reviewAvailable = false }) {
   const key = "tempo.mistake-note:" + JSON.stringify(dataset);
   const [pending, setPending] = useState(null);
+  const [reviewing, setReviewing] = useState(false);
   useEffect(() => {
     delivering.current = false;
     setBusy(false);
     setResult(null);
     try {
-      setPending(dataset ? pendingSave(key, dataset) : null);
+      const stored = dataset ? pendingSave(key, dataset) : null;
+      if (stored?.command) setResult(stored);
+      setPending(stored?.command ? null : stored);
     } catch {
       setPending(undefined);
     }
@@ -38,8 +45,26 @@ export function MistakeSaveJournal({ dataset, children }) {
   const delivering = useRef(false);
   const parkedDraft = useRef(null);
 
+  const retained = result?.reply?.status === "conflict" ? result : null;
+  useEffect(() => {
+    if (!reviewAvailable) setReviewing(false);
+  }, [reviewAvailable, dataset]);
+
+  function dismiss() {
+    if (!retained) return true;
+    try {
+      if (pendingSave(key, dataset)?.command?.request === retained.command.request) sessionStorage.removeItem(key);
+      setResult(null);
+      setReviewing(false);
+      parkedDraft.current = null;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function save(input) {
-    if (!dataset || delivering.current || pending === undefined) return;
+    if (!dataset || delivering.current || pending === undefined || retained) return;
     delivering.current = key;
     setBusy(true);
     setResult(null);
@@ -65,7 +90,10 @@ export function MistakeSaveJournal({ dataset, children }) {
           (reply.status !== undefined || reply.revision !== command.expected + 1))) {
         throw new Error("Unconfirmed note save");
       }
-      if (pendingSave(key, dataset)?.request === command.request) sessionStorage.removeItem(key);
+      if (pendingSave(key, dataset)?.request === command.request) {
+        if (conflict) sessionStorage.setItem(key, JSON.stringify({ command, reply }));
+        else sessionStorage.removeItem(key);
+      }
       if (delivering.current === key) {
         setPending(null);
         setResult(reply.status === "too_large" ? { tooLarge: true } : { command, reply });
@@ -80,7 +108,7 @@ export function MistakeSaveJournal({ dataset, children }) {
     }
   }
 
-  return <Journal.Provider value={{ pending, busy, result, save, parkedDraft }}>
+  return <Journal.Provider value={{ pending, busy, result, save, parkedDraft, retained, dismiss }}>
     {children}
     {dataset && pending === undefined && <p role="alert">Mistake note recovery is unavailable.</p>}
     {dataset && pending && <div role="status">
@@ -89,20 +117,34 @@ export function MistakeSaveJournal({ dataset, children }) {
     {result?.tooLarge && <p role="alert">The note was too large to save. Shorten it and try again.</p>}
     {result?.error && !pending && <p role="alert">Couldn’t store the note request. Try again.</p>}
     {result?.reply?.status === "unavailable" && <p role="alert">The mistake is no longer available. The note was not saved.</p>}
-    {result?.reply?.status === "conflict" && <p role="alert">The saved note changed. Compare it with your draft before saving.</p>}
+    {retained && dataset && <section aria-label="Mistake note conflict">
+      <p role="status">A mistake note changed before your draft was saved.</p>
+      {reviewAvailable && (reviewing ? <>
+        <NoteComparison label="Your draft" note={retained.command.note} />
+        <NoteComparison label="Saved note" note={retained.reply.note} />
+      </> : <button onClick={() => setReviewing(true)}>Review note conflict</button>)}
+      <button onClick={dismiss}>Dismiss note conflict</button>
+    </section>}
   </Journal.Provider>;
+}
+
+function NoteComparison({ label, note }) {
+  return <>
+    <strong>{label}</strong><p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p>
+    <p>{note.shapes.map(([from, to]) => to ? from + " → " + to : from).join(", ")}</p>
+  </>;
 }
 
 export function MistakeNote({ dataset, run, revision, color, browse, active }) {
   const [saved, setSaved] = useState(null);
   const [draft, setDraft] = useState(null);
-  const { busy, pending, save, result, parkedDraft } = useContext(Journal);
+  const { busy, pending, save, result, parkedDraft, retained, dismiss } = useContext(Journal);
   const [conflict, setConflict] = useState(false);
   const [error, setError] = useState("");
   const step = browse ? undefined : { dataset, run, revision };
   const address = JSON.stringify(browse ?? step);
   const matches = command => command && JSON.stringify(command.browse ?? command.step) === address;
-  const locked = busy || pending !== null;
+  const locked = busy || pending !== null || retained !== null;
   useEffect(() => {
     if (!matches(result?.command)) return;
     const { reply, command } = result;
@@ -136,7 +178,10 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
         if (signal.aborted || !value) return;
         setSaved(value);
         setError("");
-        if (matches(pending)) setDraft(pending.note);
+        if (matches(retained?.command)) {
+          setDraft(retained.command.note);
+          setConflict(true);
+        } else if (matches(pending)) setDraft(pending.note);
         else if (parkedDraft.current?.address === address) {
           const retained = parkedDraft.current;
           setDraft(retained.draft);
@@ -162,10 +207,9 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
     {hasNote && !draft && <><strong>Why {san} is wrong</strong><p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p>
       {note.shapes.length > 0 && <details><summary>Show arrows</summary>{board}</details>}</>}
     {conflict && <div role="alert">
-      <strong>Saved note</strong><p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p>
-      <p>{note.shapes.map(([from, to]) => to ? from + " → " + to : from).join(", ")}</p>
-      <button onClick={() => setConflict(false)}>Keep my draft</button>
-      <button onClick={() => { setConflict(false); setDraft(null); }}>Use saved note</button>
+      <NoteComparison label="Saved note" note={note} />
+      <button onClick={() => { if (dismiss()) setConflict(false); }}>Keep my draft</button>
+      <button onClick={() => { if (dismiss()) { setConflict(false); setDraft(null); } }}>Use saved note</button>
     </div>}
     {draft ? <fieldset disabled={locked || conflict}>
       <label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>
