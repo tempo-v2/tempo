@@ -12,13 +12,11 @@ pub(crate) fn exclude_training(tx: &rusqlite::Transaction<'_>, game: &str, ply: 
 /// A corrected material verdict can retire its own training membership. This operation
 /// never withdraws a Games review or a mate at the same address.
 pub(crate) fn exclude_material(tx: &rusqlite::Transaction<'_>, game: &str, ply: usize) -> Result<()> {
-    if catalog::active_game_material(tx, game, ply)? {
-        if crate::game_puzzles::has_occurrence(tx, game, ply)? {
-            exclude_training(tx, game, ply)?;
-        } else {
-            // A pre-collection card has no occurrence for exclude_training to retire.
-            catalog::withdraw_game_material_at(tx, game, ply)?;
-        }
+    if crate::game_puzzles::material_source(tx, game, ply)? {
+        exclude_training(tx, game, ply)?;
+    } else if catalog::active_game_material(tx, game, ply)? {
+        // A pre-collection card can exist without a corresponding occurrence.
+        catalog::withdraw_game_material_at(tx, game, ply)?;
     }
     Ok(())
 }

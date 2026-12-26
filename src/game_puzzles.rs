@@ -132,6 +132,13 @@ pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Re
     )?)
 }
 
+pub(crate) fn material_source(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0)",
+        params![game, ply], |row| row.get(0),
+    )?)
+}
+
 /// The surviving training occurrence can predate the Games finding ledger.
 pub(crate) fn mate_source(db: &Connection, game: &str) -> Result<Option<usize>> {
     Ok(db.query_row(
@@ -148,7 +155,7 @@ pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> 
         params![game, ply], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((puzzle, version)) = removed else { return Ok(()) };
-    refresh_study_publication(tx, &puzzle, &version)?;
+    let current = refresh_study_publication(tx, &puzzle, &version)?;
     drop_unlisted_study_candidate(tx, &puzzle)?;
     let surviving = exact_study_publication(tx, &puzzle, &version)?;
     if let Some(publication) = &surviving {
@@ -157,6 +164,9 @@ pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> 
             (&puzzle, &publication.day),
         )?;
     }
+    // The current binding has already applied the newest date across
+    // canonical and equivalent alias occurrences. Never narrow it to one key.
+    if current { return Ok(()) }
     if let Some((card, bound)) = full_line_store::game_study_card(tx, &puzzle)?
         && bound == version
     {
@@ -2059,7 +2069,12 @@ mod tests {
         assert_eq!(pending(&db)?, obligation);
 
         let tx = db.transaction()?;
-        withdraw_material(&tx, "later", 7)?;
+        // The canonical card was sourced from earlier. This occurrence
+        // therefore has no active tactic at the local game/ply.
+        assert!(!crate::catalog::active_game_material(&tx, "later", 7)?);
+        crate::game_tactic_publication::exclude_material(&tx, "later", 7)?;
+        assert!(!has_occurrence(&tx, "later", 7)?);
+        assert!(crate::catalog::study_available(&tx, &card)?);
         tx.commit()?;
         assert_eq!(played_day(&db)?, oldest.to_string());
         assert_eq!(pending(&db)?, obligation);
