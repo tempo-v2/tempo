@@ -645,7 +645,9 @@ case "${1:-develop}" in
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary opening_browser::tests::position_projection_unites_transpositions_without_payloads
-    check_boundary opening_edges::tests::upgrade_indexes_existing_publications
+    check_boundary db::opening_edge_upgrade::tests::upgrade_indexes_existing_publications
+    check_boundary drill::tests::blind_positions_fence_live_and_replayed_recall
+    check_boundary drill::tests::position_ingress_does_not_block_recall
     check_boundary drill::position::tests::published_position_selects_only_eligible_routes
     check_boundary opening_reply_job::tests::branch_deletion_trims_transpositions_and_preserves_shared_replies
     check_boundary opening_reply_job::tests::branch_preview_is_fenced_by_disclosure_and_publication

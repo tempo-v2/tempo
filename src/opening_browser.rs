@@ -207,14 +207,8 @@ fn position_book(
         Ok(!crate::opening_edges::support(tx,&address.id,&address.color,position,movement,1)?.is_empty())
     };
     let choices = |board: &pgn_reader::shakmaty::Chess| -> Result<Vec<String>> {
-        let position = chess::position_id(board);
-        let mut moves = Vec::new();
-        for movement in chess::legal(board) {
-            if contains(&position, Some(&movement))? {
-                moves.push(movement);
-            }
-        }
-        Ok(moves)
+        ensure!(!stopped(), Unavailable);
+        crate::opening_edges::choices(tx, &address.id, &address.color, &chess::position_id(board))
     };
     // Exact membership proves all earlier edges in one prefix lookup.
     // On transposition, test only the remaining played edges and the last
@@ -229,15 +223,16 @@ fn position_book(
                 if ply + 1 == end { facts.saved_last = saved; }
                 if ply == facts.covered {
                     if saved { facts.covered += 1; }
-                    else { facts.departure_next = choices(board)?; }
+                    else { facts.departure_next = choices(board)?; facts.departure_next.retain(|m| !m.is_empty()); }
                 }
             }
             Ok(())
         })?;
     }
     let board = chess::board_at(route, end)?;
-    facts.in_book = contains(&chess::position_id(&board), None)?;
-    let next = if facts.in_book { choices(&board)? } else { Vec::new() };
+    let mut next = choices(&board)?;
+    facts.in_book = !next.is_empty();
+    next.retain(|m| !m.is_empty());
     Ok((facts, next))
 }
 
@@ -593,6 +588,7 @@ mod tests {
                 AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
                 _ => Authorization::Deny,
             }));
+            reader.progress_handler(20_000, Some(|| true));
             let mut input: Input = serde_json::from_value(json!({
                 "dataset": dataset,"book": {"id":book,"color":"white"},"moves":moves,
             }))?;
@@ -606,6 +602,10 @@ mod tests {
         // Negative control: the former complete-lines consumer needs forbidden payloads.
         assert!(lookup(&path_a, &[], false).is_err());
         assert_eq!(lookup(&path_a, &[], true)?["books"][0]["next"], json!(["f8g7"]));
+        // Unpublished support must not consume the visible query's SQL budget.
+        writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<125000)
+          INSERT INTO opening_line_edge SELECT repertoire,color,position,movement,'!'||i,ply
+          FROM opening_line_edge,n WHERE line=?1 AND ply=5", [&book])?;
         let sibling = save(&[&path_b[..], &["d7d5"]].concat(), Some(&book))?;
         let result = lookup(&path_a, &[], true)?;
         let facts = &result["books"][0];

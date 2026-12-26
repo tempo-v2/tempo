@@ -1,10 +1,10 @@
 //! Indexed membership of published standard-start moves. The empty movement
 //! records a reached terminal board and can never be offered as a move.
-use crate::{chess, db};
+use crate::chess;
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
-use std::time::{Duration, Instant};
+
 
 pub(crate) const INSTALL: &str = include_str!("opening_edges.sql");
 pub(crate) type Edges = Vec<(String, String)>;
@@ -56,60 +56,29 @@ pub(crate) fn count(db: &Connection, line: &str) -> Result<usize> {
     )?)
 }
 
-// The stopped upgrade is atomic. Stream at most one bounded route at a
-// time, including staged generations which can be published after restart.
-pub(crate) fn upgrade(db: &mut Connection) -> Result<()> {
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure!(
-        db::Database::version(&tx)? == db::TACTIC_STORAGE_SCHEMA,
-        "Expected schema 114"
-    );
-    tx.execute_batch(INSTALL)?;
-    let deadline = Instant::now() + Duration::from_secs(900);
-    {
-        let mut scan=tx.prepare("SELECT repertoire,color,line,drill_path FROM opening_catalog_line WHERE drill_root=?1 AND drill_path IS NOT NULL")?;
-        let fen = chess::fen(&chess::position("")?);
-        let mut rows = scan.query([&fen])?;
-        while let Some(row) = rows.next()? {
-            let path = row.get_ref(3)?.as_str()?;
-            ensure!(
-                path.len() <= crate::catalog::MAX_PUBLISHED_ROUTE_BYTES,
-                "Invalid indexed path"
-            );
-            let edges = prepare(
-                &chess::Route {
-                    fen: fen.clone(),
-                    moves: serde_json::from_str(path)?,
-                },
-                &|| Instant::now() >= deadline,
-            )?;
-            write(
-                &tx,
-                row.get_ref(0)?.as_str()?,
-                row.get_ref(1)?.as_str()?,
-                row.get_ref(2)?.as_str()?,
-                &edges,
-                0,
-            )?;
-        }
-    }
-    tx.pragma_update(None, "user_version", db::OPENING_EDGE_SCHEMA)?;
-    tx.commit()?;
-    Ok(())
-}
-
-const LOOKUP:&str="SELECT e.line,min(e.ply) FROM opening_catalog_head h
+// Drive every lookup from current membership. Historical and abandoned
+// stage rows can share the exact same position and move without limit.
+const LOOKUP: &str = "SELECT m.line,min(e.ply) FROM opening_catalog_head h
+ CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
  CROSS JOIN opening_line_edge e INDEXED BY opening_edge_at
- ON (e.repertoire,e.color)=(h.repertoire,h.color)
- CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,e.line)
- WHERE (h.repertoire,h.color,e.position)=(?1,?2,?3) AND m.drill_path IS NOT NULL AND e.line>?4
- GROUP BY e.line ORDER BY e.line LIMIT ?5";
-const EDGE:&str="SELECT e.line,min(e.ply) FROM opening_catalog_head h
+ ON (e.repertoire,e.color,e.line)=(m.repertoire,m.color,m.line)
+ WHERE (h.repertoire,h.color,e.position)=(?1,?2,?3) AND m.drill_path IS NOT NULL AND m.line>?4
+ GROUP BY m.line ORDER BY m.line LIMIT ?5";
+const EDGE: &str = "SELECT m.line,min(e.ply) FROM opening_catalog_head h
+ CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
  CROSS JOIN opening_line_edge e INDEXED BY opening_edge_move
- ON (e.repertoire,e.color)=(h.repertoire,h.color)
- CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,e.line)
+ ON (e.repertoire,e.color,e.line)=(m.repertoire,m.color,m.line)
  WHERE (h.repertoire,h.color,e.position,e.movement)=(?1,?2,?3,?4) AND m.drill_path IS NOT NULL
- GROUP BY e.line ORDER BY e.line LIMIT ?5";
+ GROUP BY m.line ORDER BY m.line LIMIT ?5";
+
+pub(crate) fn choices(db: &Connection, repertoire: &str, color: &str, position: &str) -> Result<Vec<String>> {
+    let mut q = db.prepare_cached("SELECT DISTINCT e.movement FROM opening_catalog_head h
+        CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+        CROSS JOIN opening_line_edge e INDEXED BY opening_edge_at
+        ON (e.repertoire,e.color,e.line)=(m.repertoire,m.color,m.line)
+        WHERE (h.repertoire,h.color,e.position)=(?1,?2,?3) AND m.drill_path IS NOT NULL")?;
+    Ok(q.query_map((repertoire,color,position), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
 
 pub(crate) fn support_after(
     db: &Connection,
@@ -146,40 +115,4 @@ pub(crate) fn support(
         })?
         .collect::<rusqlite::Result<_>>()?,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{catalog, db::Database};
-    #[test]
-    fn upgrade_indexes_existing_publications() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("old");
-        let conn = Database::predecessor(&path, db::TACTIC_STORAGE_SCHEMA)?;
-        let line = catalog::save_opening(
-            &conn,
-            &catalog::OpeningInput {
-                name: "Historical".into(),
-                color: "white".into(),
-                route: chess::Route {
-                    fen: String::new(),
-                    moves: vec!["e2e4".into()],
-                },
-                start_at: 0,
-            },
-            None,
-        )?;
-        drop(conn);
-        Database::migrate_empty_or_current(&path)?;
-        Database::migrate_empty_or_current(&path)?;
-        let conn = Database::init(&path)?;
-        let start = chess::position_id(&chess::position("")?);
-        assert_eq!(
-            support(&conn, &line, "white", &start, Some("e2e4"), 1)?,
-            vec![(line.clone(), 0)]
-        );
-        assert_eq!(count(&conn, &line)?, 2);
-        Ok(())
-    }
 }

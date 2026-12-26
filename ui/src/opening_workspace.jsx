@@ -7,7 +7,7 @@ import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
 import { useArrowLimit } from "./arrow_limit.js";
 import { AUTHORING_ATTEMPT_MS, disposableAttempt, readViewWithRetry } from "./api.js";
-import { analysisPgnRoutes } from "./analysis_pgn.js";
+import { importAnalysisPgn } from "./analysis_pgn.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
@@ -99,7 +99,7 @@ export function WorkspacePgnImport(props) {
 
 // The authoring owner can retain this disposable draft while it rechecks
 // disclosure. Inactive imports expose no controls and admit no callbacks.
-export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport, compact = false, active = true, initialOpen = false, onExternal, retainedDraft }) {
+export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport, compact = false, allowContinuation = false, active = true, initialOpen = false, onExternal, retainedDraft }) {
   const routeKey = pgnRouteIdentity(route);
   const scopeKey = JSON.stringify([color, scope]);
   const saved = retainedDraft?.current?.routeKey === routeKey && retainedDraft.current.scopeKey === scopeKey
@@ -109,7 +109,7 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
   const [branches, setBranches] = useState(saved?.branches ?? []);
   const [error, setError] = useState(saved?.error ?? "");
   const request = useRef(null);
-  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport, active });
+  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport, active, allowContinuation });
   const anchor = useRef(saved?.anchor ?? route);
   const expectedRoute = useRef(saved?.expectedRoute ?? null);
 
@@ -120,8 +120,8 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
 
   useLayoutEffect(() => {
     const previous = current.current;
-    current.current = { routeKey, scopeKey, route, onChoose, onImport, active };
-    if (!active) cancel();
+    current.current = { routeKey, scopeKey, route, onChoose, onImport, active, allowContinuation };
+    if (!active || previous.allowContinuation !== allowContinuation) cancel();
     if (previous.scopeKey === scopeKey && previous.routeKey === routeKey) return;
     cancel();
     // An accepted import or branch choice intentionally moves the board. Its
@@ -171,15 +171,7 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
       current.current.routeKey === identity.routeKey && anchor.current === origin;
     try {
       const parse = text => disposableAttempt("openings/pgn", { pgn: text, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
-      let imported;
-      try {
-        imported = analysisPgnRoutes(await parse(pgn), origin);
-      } catch (failure) {
-        if (!compact || !stillCurrent() || !origin.moves.length || /\[\w+\s+"/.test(pgn) ||
-            (failure.status && ![400, 422].includes(failure.status)) || (!failure.status && !failure.message.startsWith("Every PGN"))) throw failure;
-        const fen = position(origin).fen();
-        imported = analysisPgnRoutes(await parse(`[SetUp "1"]\n[FEN "${fen}"]\n\n${pgn}`), origin);
-      }
+      const imported = await importAnalysisPgn({ parse, text: pgn, anchor: origin, allowContinuation, stillCurrent });
       if (!stillCurrent()) return;
 
       setBranches(imported);

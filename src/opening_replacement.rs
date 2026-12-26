@@ -57,6 +57,16 @@ pub struct Replacement {
     pub(crate) rewritten: Vec<catalog::OpeningPlan>,
 }
 
+impl Replacement {
+    /// Gap confirmation stages these immutable indexes before publication.
+    /// Ordinary inline authoring continues to pay their full cost at commit.
+    pub(crate) fn reserve_edge_staging(&mut self, incoming: &[catalog::OpeningPlan]) -> Result<()> {
+        let staged: usize = self.rewritten.iter().chain(incoming).map(|plan| plan.edges.len()).sum();
+        self.base_writes = self.base_writes.checked_sub(staged).ok_or(OverBudget)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum PreviewUnavailable {
     WorkLimit,

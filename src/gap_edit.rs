@@ -674,7 +674,7 @@ fn plan_replacement(
 ) -> Result<opening_replacement::Replacement> {
     ensure!(input.draft.priority_repertoire.is_none(), "A priority gap cannot replace saved replies.");
     let (scan, _, _) = coverage::selected(c, &input.draft.report, input.draft.gap)?;
-    opening_replacement::plan_until(
+    let mut replacement = opening_replacement::plan_until(
         c,
         &edit.repertoire,
         &scan.color,
@@ -684,7 +684,45 @@ fn plan_replacement(
             ensure!(!stopped(), writer::Unavailable);
             Ok(())
         },
-    )
+    )?;
+    // Position references for this operation have their own bounded turns.
+    // The atomic phase retains all authored, receipt and Learning costs.
+    replacement.reserve_edge_staging(&edit.plans)?;
+    Ok(replacement)
+}
+
+struct EdgeBatch {
+    line: String,
+    color: String,
+    offset: usize,
+    edges: crate::opening_edges::Edges,
+}
+
+fn replacement_edges(
+    db: &Connection,
+    edit: &mut Edit,
+    replacement: &mut opening_replacement::Replacement,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<EdgeBatch>> {
+    ensure!(
+        opening_authoring::replacement_fits(db, replacement, GAP_REPLACEMENT_WRITE_LIMIT)?,
+        opening_replacement::OverBudget
+    );
+    let mut batches = Vec::new();
+    for plan in replacement.rewritten.iter_mut().chain(&mut edit.plans) {
+        ensure!(!stopped(), writer::Unavailable);
+        let (line, _) = catalog::opening_destination(db, plan, Some(&edit.repertoire))?;
+        let mut offset = crate::opening_edges::count(db, &line)?;
+        let edges = std::mem::take(&mut plan.edges);
+        ensure!(offset <= edges.len(), "Invalid position index checkpoint");
+        for chunk in edges[offset..].chunks(catalog::ONLINE_WRITE_LIMIT) {
+            batches.push(EdgeBatch {
+                line: line.clone(), color: plan.color.clone(), offset, edges: chunk.to_vec(),
+            });
+            offset += chunk.len();
+        }
+    }
+    Ok(batches)
 }
 
 fn replacement_id(
@@ -764,20 +802,46 @@ pub async fn replace(
                 !edit.has_conflicts && staged.iter().all(|choice| choice.valid),
                 Conflicts
             );
-            let replacement = plan_replacement(tx, &preview, &edit, stopped)?;
+            let mut replacement = plan_replacement(tx, &preview, &edit, stopped)?;
             disclosure.replacement(&replacement, stopped)?;
-            Ok(Ok((edit, replacement, disclosure)))
+            let batches = replacement_edges(tx, &mut edit, &mut replacement, stopped)?;
+            Ok(Ok((edit, replacement, disclosure, batches)))
         },
     )
     .await?;
     match prepared {
-        Ok((edit, replacement, disclosure)) => writer
-            .foreground_until(deadline, move |c| {
+        Ok((edit, replacement, disclosure, batches)) => {
+            // No route is visible until the atomic head/membership change.
+            // An interrupted save can reuse only identical immutable references.
+            let disclosure = std::sync::Arc::new(disclosure);
+            for batch in batches {
+                let dataset = edit.dataset.clone();
+                let command = edit.command.clone();
+                let repertoire = edit.repertoire.clone();
+                let revision = edit.revision;
+                let line_revision = replacement.line_revision;
+                let disclosure = disclosure.clone();
+                let prior = writer.foreground_until(deadline, move |db| {
+                    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    crate::db::check_dataset(&tx, &dataset)?;
+                    if let Some(prior) = receipt(&tx, &command)? {
+                        return Ok(Some(prior));
+                    }
+                    disclosure.recheck(&withheld(&tx)?)?;
+                    ensure!(coverage::revision(&tx, &repertoire)? == revision
+                        && opening_replacement::revision(&tx, &repertoire)? == line_revision, Stale);
+                    let before = tx.total_changes();
+                    crate::opening_edges::write(&tx, &repertoire, &batch.color, &batch.line, &batch.edges, batch.offset)?;
+                    catalog::check_opening_write_budget(&tx, before)?;
+                    tx.commit()?;
+                    Ok(None)
+                }).await.map_err(ApiError)?;
+                if let Some(prior) = prior { return Ok(Json(prior)); }
+            }
+            writer.foreground_until(deadline, move |c| {
                 commit_replacement(c, edit, replacement, |tx| disclosure.recheck(&withheld(tx)?))
-            })
-            .await
-            .map(Json)
-            .map_err(ApiError),
+            }).await.map(Json).map_err(ApiError)
+        }
         Err(prior) => Ok(Json(prior)),
     }
 }
@@ -1243,7 +1307,10 @@ fn batch_turn(
     ensure!(!edit.has_conflicts, Conflicts);
     let before = tx.total_changes();
     let plan = &edit.plans[batch.line];
-    if batch.indexed < batch.card {
+    // The predecessor checkpoint counts reply references. Preserve that
+    // meaning, and spend residual capacity on immutable position references.
+    let indexing_prefix = batch.indexed < batch.card;
+    if indexing_prefix {
         let end = catalog::index_predecessor_prefix(
             &tx,
             plan,
@@ -1255,28 +1322,30 @@ fn batch_turn(
             "UPDATE gap_batch SET indexed=?2 WHERE command=?1",
             (&edit.command, end),
         )?;
-        catalog::check_opening_write_budget(&tx, before)?;
-        tx.commit()?;
-        return Ok(None);
     }
-    // Immutable references are invisible until publication. The line identity
-    // itself checkpoints this bounded preparation across interrupted batches.
     let (line, _) = catalog::opening_destination(&tx, plan, Some(&edit.repertoire))?;
     let indexed = crate::opening_edges::count(&tx, &line)?;
     if indexed < plan.edges.len() {
-        let end = plan.edges.len().min(indexed + catalog::ONLINE_WRITE_LIMIT);
+        // Reserve one write for gap_batch on the first admission, even if
+        // all this turn can do is prepare invisible position references.
+        let used = (tx.total_changes() - before) as usize;
+        let capacity = catalog::ONLINE_WRITE_LIMIT.saturating_sub(used + usize::from(!indexing_prefix));
+        let end = plan.edges.len().min(indexed + capacity);
         crate::opening_edges::write(&tx, &edit.repertoire, &plan.color, &line, &plan.edges[indexed..end], indexed)?;
+    } else if !indexing_prefix {
+        match opening_authoring::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card)? {
+            opening_authoring::OpeningBatch::More(next) => batch.card = next,
+            opening_authoring::OpeningBatch::Finished(id) => {
+                batch.resolved_lines.push(id);
+                batch.line += 1;
+                batch.card = 0;
+            }
+        }
+    }
+    if indexing_prefix {
         catalog::check_opening_write_budget(&tx, before)?;
         tx.commit()?;
         return Ok(None);
-    }
-    match opening_authoring::apply_opening_batch(&tx, plan, &edit.repertoire, batch.card)? {
-        opening_authoring::OpeningBatch::More(next) => batch.card = next,
-        opening_authoring::OpeningBatch::Finished(id) => {
-            batch.resolved_lines.push(id);
-            batch.line += 1;
-            batch.card = 0;
-        }
     }
     let result = if batch.line == edit.plans.len() {
         let reply = json!({"command": edit.command, "lines": batch.resolved_lines});
@@ -2477,8 +2546,8 @@ mod tests {
             }
             checkpoints.push(checkpoint(&db, &edit, &[])?.unwrap().card);
         };
-        assert_eq!(checkpoints, [13, 26, 39], "writes per turn: {turns:?}");
-        assert_eq!(turns, [118, 118, 118, 71]);
+        assert_eq!(checkpoints, [0, 13, 26, 39], "writes per turn: {turns:?}");
+        assert_eq!(turns, [94, 118, 118, 118, 71]);
         assert!(
             turns
                 .into_iter()

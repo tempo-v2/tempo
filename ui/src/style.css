@@ -1015,3 +1015,14 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .opening-browser .book-secondary { margin-block: .8rem; }
 .opening-browser .branch-delete { background: transparent; border-color: transparent; text-decoration: underline; }
 .opening-browser .opening-delete-preview dl { display: grid; grid-template-columns: 1fr auto; gap: .4rem; }
+.opening-browser .book-header { scroll-margin-top: .5rem; }
+.opening-browser .book-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.opening-browser .book-actions .controls { flex-basis: 100%; margin: 0; }
+.opening-browser .book-actions .analysis-pgn { flex-basis: auto; margin: 0; }
+.opening-browser .book-actions .analysis-pgn:has(textarea) { flex-basis: 100%; }
+.opening-browser .book-input { margin: .75rem 0; }
+.opening-browser .opening-workspace-controls { gap: .35rem; margin: .4rem 0; }
+.opening-browser .book-options { gap: .35rem; }
+@media (max-width: 540px) {
+  .opening-browser .book-options button { min-width: 3rem; padding-inline: .55rem; }
+}

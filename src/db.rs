@@ -56,6 +56,7 @@ pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
 pub(crate) const SCHEMA: i32 = OPENING_EDGE_SCHEMA;
 mod tactic_storage;
+mod opening_edge_upgrade;
 mod cutoff_schema;
 const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");

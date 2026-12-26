@@ -360,6 +360,20 @@ fn sample(branches: &[drill_signals::Signal], draw: f64) -> usize {
     branches.len() - 1
 }
 impl Session {
+    /// Reauthorize the entire response, including automatic replies,
+    /// retained reveals and a move's correctness, on every delivery.
+    fn check_disclosure(&self, withheld: &[String], stopped: &dyn Fn() -> bool) -> Result<()> {
+        if let Some(root) = &self.root
+            && !withheld.is_empty()
+        {
+            crate::study_disclosure::check_opening_positions(
+                &[chess::position_id(&self.board)], withheld,
+            )?;
+            root.check_disclosure(&self.prefix, withheld, stopped)?;
+        }
+        Ok(())
+    }
+
     fn new(read: &Read<'_>, source: Start, id: String) -> Result<Self> {
         let mut s = Self {
             board: Chess::default(),
@@ -608,8 +622,18 @@ struct Command<T> {
 impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for Command<T> {
     type Rejection = Response;
     async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        Self::receive(request, state, optional_read::Reader::Drill).await
+    }
+}
+
+impl<T: serde::de::DeserializeOwned + Send> Command<T> {
+    async fn receive<S: Send + Sync>(
+        request: Request,
+        state: &S,
+        reader: optional_read::Reader,
+    ) -> Result<Self, Response> {
         let deadline = Instant::now() + optional_read::DEADLINE;
-        let admission = optional_read::Admission::new(optional_read::Reader::Drill, deadline)
+        let admission = optional_read::Admission::new(reader, deadline)
             .map_err(|e| ApiError(e).into_response())?;
         let Json(input) =
             tokio::time::timeout_at(deadline.into(), Json::from_request(request, state))
@@ -624,7 +648,13 @@ impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for C
     }
 }
 
-fn publish(state: &mut Option<Session>, next: Session, stopped: &dyn Fn() -> bool) -> Result<View> {
+fn publish(
+    state: &mut Option<Session>,
+    next: Session,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<View> {
+    next.check_disclosure(withheld, stopped)?;
     let view = next.view.clone();
     ensure!(!stopped(), optional_read::Unavailable);
     *state = Some(next);
@@ -680,6 +710,7 @@ async fn start(
                     draw: rand::random,
                     db: &tx,
                 };
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 if let Some(existing) = saved.as_mut() {
                     ensure!(
                         existing.initial_scope == source.scope
@@ -694,13 +725,14 @@ async fn start(
                             next.reset(&read, Some(root.repertoire.clone()), false)?;
                             next.view.revision += 1;
                             next.last_action = None;
-                            return publish(&mut saved, next, stopped);
+                            return publish(&mut saved, next, &withheld, stopped);
                         }
                     }
+                    existing.check_disclosure(&withheld, stopped)?;
                     return Ok(existing.view.clone());
                 }
                 let id = source.session_id.clone();
-                publish(&mut saved, Session::new(&read, source, id)?, stopped)
+                publish(&mut saved, Session::new(&read, source, id)?, &withheld, stopped)
             },
             optional_read::encode,
         )
@@ -735,9 +767,13 @@ async fn run(
                     draw: rand::random,
                     db: &tx,
                 };
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                // Check before interpreting a guess so correct and incorrect
+                // guesses cannot be distinguished at a protected decision.
+                next.check_disclosure(&withheld, stopped)?;
                 next.execute(&read, cursor.revision, action)?;
 
-                publish(&mut state, next, stopped)
+                publish(&mut state, next, &withheld, stopped)
             },
             optional_read::encode,
         )
@@ -774,19 +810,30 @@ async fn continue_page(
 /// this cannot allocate a new session or reset its issued route.
 async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<Response, ApiError> {
     let slot = service.slot(&cmd.input.session_id, false).map_err(ApiError)?;
-    let state = slot.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
-    let session = state.as_ref().ok_or_else(|| ApiError(Conflict::Expired.into()))?;
-    if cmd.input.incarnation.as_ref().is_some_and(|id| id != &session.view.incarnation) {
-        return Err(ApiError(Conflict::Expired.into()));
-    }
-    if Instant::now() >= cmd.deadline {
-        return Err(ApiError(optional_read::Unavailable.into()));
-    }
-    let view = session.view.clone();
-    drop(state);
-    let body = optional_read::encode(view, cmd.deadline, Arc::new(std::sync::atomic::AtomicBool::new(false)))
-        .map_err(ApiError)?;
-    Ok(crate::json_view::json_view(body))
+    cmd.admission
+        .project(
+            service.database,
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+                let session = state.as_ref().ok_or(Conflict::Expired)?;
+                ensure!(
+                    cmd.input.incarnation.as_ref().is_none_or(|id| id == &session.view.incarnation),
+                    Conflict::Expired
+                );
+                let tx = db.transaction()?;
+                if let Some(expected) = &session.source.dataset {
+                    crate::db::check_dataset(&tx, expected)?;
+                }
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                session.check_disclosure(&withheld, stopped)?;
+                Ok(session.view.clone())
+            },
+            optional_read::encode,
+        )
+        .await
+        .map(crate::json_view::json_view)
+        .map_err(ApiError)
 }
 
 async fn stop(
@@ -839,6 +886,152 @@ mod tests {
         let value: serde_json::Value = response.json().await?;
         assert_eq!(value["code"], "drill_session_expired");
         assert!(service.sessions.lock().unwrap().is_empty());
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn position_ingress_does_not_block_recall() -> Result<()> {
+        use serde_json::{Value, json};
+        use tokio::io::AsyncWriteExt;
+        let _drill = HTTP_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("rank-admission.sqlite3");
+        let db = crate::db::Database::init(&path)?;
+        let book = catalog::save_opening(&db, &serde_json::from_value(json!({
+            "name":"Recall", "color":"white", "route":{"fen":"", "moves":["e2e4"]}
+        }))?, None)?;
+        db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
+        let router = Router::new()
+            .route("/position", post(position::resolve))
+            .route("/start", post(start))
+            .route("/move", post(play))
+            .route("/resume", post(resume))
+            .with_state(Service::new(path));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?;
+        let send = async |operation: &str, input: &Value| -> Result<Value> {
+            let response = client.post(format!("http://{address}/{operation}")).json(input).send().await?;
+            ensure!(response.status().is_success(), "{operation} blocked: {}", response.status());
+            Ok(response.json().await?)
+        };
+        let session = send("start", &json!({
+            "dataset": crate::db::dataset(&db)?, "session_id":"1".repeat(32),
+            "repertoire_ids":[book], "color":"white", "line":book
+        })).await?;
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        stream.write_all(format!(
+            "POST /position HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+        ).as_bytes()).await?;
+        let position = optional_read::Reader::DrillPosition.slot();
+        let drill = optional_read::Reader::Drill.slot();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while position.available_permits() != 0 && drill.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        let cursor = json!({"session_id":session["session_id"],"incarnation":session["incarnation"],
+            "revision":session["revision"],"uci":"e2e4"});
+        assert_eq!(send("resume", &cursor).await?, session);
+        assert_eq!(send("move", &cursor).await?["status"], "complete");
+        assert_eq!(position.available_permits(), 0, "position request is still receiving");
+        assert_eq!(drill.available_permits(), 1);
+        drop(stream);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blind_positions_fence_live_and_replayed_recall() -> Result<()> {
+        use serde_json::{Value, json};
+        let _drill = HTTP_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("blind-recall.sqlite3");
+        let mut db = crate::db::Database::init(&path)?;
+        let save = |moves: [&str; 3]| -> Result<String> {
+            catalog::save_opening(&db, &serde_json::from_value(json!({
+                "name":"Recall", "color":"white", "route":{"fen":"", "moves":moves}
+            }))?, None)
+        };
+        let book = save(["e2e4", "e7e5", "g1f3"])?;
+        let other = save(["d2d4", "d7d5", "c2c4"])?;
+        db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
+        let dataset = crate::db::dataset(&db)?;
+        let service = Service::new(path);
+        let router = Router::new()
+            .route("/position", post(position::resolve))
+            .route("/start", post(start))
+            .route("/move", post(play))
+            .route("/reveal", post(reveal))
+            .route("/resume", post(resume))
+            .route("/restart", post(restart))
+            .route("/stop", post(stop))
+            .with_state(service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+        let send = async |operation: &str, input: &Value| -> Result<(reqwest::StatusCode, Value)> {
+            let response = client.post(format!("{origin}/{operation}")).json(input).send().await?;
+            Ok((response.status(), response.json().await?))
+        };
+        let ok = async |operation: &str, input: &Value| -> Result<Value> {
+            let (status, value) = send(operation, input).await?;
+            ensure!(status.is_success(), "{operation}: {value}");
+            Ok(value)
+        };
+        let ranked = ok("position", &json!({
+            "dataset":dataset, "repertoire":book, "color":"white", "mode":"review",
+            "revision":catalog::game_review_revision(&db, &book, "white")?, "moves":["e2e4","e7e5"]
+        })).await?;
+        assert_eq!(ranked["best"]["line"], book);
+        let launch = |id: &str, rep: &str, line: Value| json!({
+            "dataset":dataset, "session_id":id.repeat(32), "color":"white",
+            "repertoire_ids":[rep], "line":line
+        });
+        let cursor = |view: &Value| json!({
+            "session_id":view["session_id"],"incarnation":view["incarnation"],"revision":view["revision"]
+        });
+        let play_move = |view:&Value, uci:&str| {
+            let mut input = cursor(view);
+            input["uci"] = json!(uci);
+            input
+        };
+        let selected = launch("1", &book, ranked["best"]["line"].clone());
+        let first = ok("start", &selected).await?;
+        let advance = play_move(&first, "e2e4");
+        let active = ok("move", &advance).await?;
+        assert_eq!(active["last_move"], "e7e5");
+        let revealed = ok("reveal", &cursor(&active)).await?;
+        assert_eq!(revealed["revealed_uci"], "g1f3");
+        let ongoing = ok("start", &launch("2", &book, json!(book))).await?;
+        let pending = ok("move", &play_move(&ongoing, "e2e4")).await?;
+        let general = ok("start", &launch("3", &book, Value::Null)).await?;
+        crate::opening_disclosure_tests::issue_blind_position(&mut db, &["e2e4", "e7e5"], "g1f3")?;
+        let protected = async |operation: &str, input: &Value| -> Result<()> {
+            let (status, value) = send(operation, input).await?;
+            assert_eq!((status, value["code"].as_str()),
+                (reqwest::StatusCode::CONFLICT, Some("opening_answer_withheld")), "{operation}: {value}");
+            assert!(!value.to_string().contains("g1f3"));
+            Ok(())
+        };
+        protected("reveal", &cursor(&pending)).await?;
+        protected("move", &play_move(&pending, "d2d4")).await?;
+        protected("move", &play_move(&pending, "g1f3")).await?;
+        protected("restart", &cursor(&pending)).await?;
+        protected("move", &play_move(&ongoing, "e2e4")).await?;
+        protected("move", &play_move(&general, "e2e4")).await?;
+        protected("reveal", &cursor(&active)).await?;
+        protected("resume", &cursor(&revealed)).await?;
+        protected("start", &selected).await?;
+        protected("start", &launch("4", &book, json!(book))).await?;
+        assert_eq!(ok("start", &launch("5", &other, json!(other))).await?["status"], "playing");
+        for view in [&pending, &revealed, &general] {
+            assert_eq!(ok("stop", &cursor(view)).await?["stopped"], true,
+                "withheld operations leave the original revision intact and stoppable");
+        }
         server.abort();
         Ok(())
     }
@@ -1297,7 +1490,7 @@ mod tests {
         let mut late = s.clone();
         late.execute(&read, 3, play.clone())?;
         let mut issued = Some(s.clone());
-        assert!(publish(&mut issued, late, &|| true).is_err());
+        assert!(publish(&mut issued, late, &[], &|| true).is_err());
         assert_eq!(issued.unwrap().view.revision, 3);
         s.execute(&read, 3, play.clone())?;
         let first = serde_json::to_value(&s.view)?;

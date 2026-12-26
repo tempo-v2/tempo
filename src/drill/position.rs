@@ -26,7 +26,7 @@ enum Mode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Request {
+struct Request {
     dataset: String,
     repertoire: String,
     color: String,
@@ -241,13 +241,26 @@ fn rank(
     })
 }
 
+// Position ranking never acquires an active Drill command permit. The
+// optional route owns its ingress and worker until physical completion.
+pub(super) struct Ranking(Command<Request>);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for Ranking {
+    type Rejection = Response;
+    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
+        Command::receive(request, state, optional_read::Reader::DrillPosition)
+            .await
+            .map(Self)
+    }
+}
+
 pub(super) async fn resolve(
     State(service): State<Service>,
-    Command {
+    Ranking(Command {
         input,
         admission,
         deadline,
-    }: Command<Request>,
+    }): Ranking,
 ) -> Result<Response, ApiError> {
     admission
         .project(

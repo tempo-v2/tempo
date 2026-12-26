@@ -9,7 +9,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry } from "./board-fixture.js";
 
-async function mount(t, entry) {
+async function mount(t, entry, transform = text => text) {
   const { outputFiles: [bundle] } = await build({ absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: { resolveDir: fileURLToPath(new URL(".", import.meta.url)), contents: entry }, bundle: true,
     platform: "node", format: "cjs", external: ["react", "react-dom"], write: false });
@@ -28,7 +28,7 @@ async function mount(t, entry) {
     sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } };
   const before = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
-  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  new Function("require", "module", "exports", transform(bundle.text))(createRequire(import.meta.url), module, module.exports);
   const root = createRoot(document.querySelector("main"));
   t.after(async () => {
     await act(async () => root.unmount());
@@ -608,3 +608,34 @@ for (const covered of [false, true]) test(`Browse hands off all imported leaves 
   assert.equal(handoff.start_at, 1);
   assert.deepEqual(handoff.destination, origin);
 });
+
+for (const compact of [false, true]) for (const allowContinuation of [true, false]) {
+  test(`PGN anchor capability controls bare legal moves independently of wording and layout (${allowContinuation}, ${compact})`, async t => {
+    const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";',
+      source => source.replaceAll("Every PGN branch must continue the original analysis position.", "Wrong starting board."));
+    const moves = ["e2e4", "e7e5"];
+    const imported = [];
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      assert.equal(path, "/api/openings/pgn");
+      const { pgn } = JSON.parse(request.body);
+      calls.push(pgn);
+      return reply({ main: { fen: pgn === "Nf3" ? "" : fen, moves: ["g1f3"] }, variations: [] });
+    });
+    await screen.render("WorkspacePgnImport", {
+      route: { fen: new Chess().fen(), moves }, color: "white", compact, allowContinuation,
+      onImport: branch => imported.push(branch),
+    });
+    await screen.click("Paste PGN");
+    await screen.paste("Nf3");
+    await screen.click("Import PGN branches");
+    if (allowContinuation) {
+      assert.deepEqual(calls, ["Nf3", `[SetUp "1"]\n[FEN "${fen}"]\n\nNf3`]);
+      assert.deepEqual(imported, [[...moves, "g1f3"]]);
+    } else {
+      assert.deepEqual(calls, ["Nf3"]);
+      assert.deepEqual(imported, []);
+      assert.equal(screen.document.querySelector('[role="alert"]').textContent, "Wrong starting board.");
+    }
+  });
+}

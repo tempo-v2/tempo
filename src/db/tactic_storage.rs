@@ -102,7 +102,7 @@ impl Database {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         if Self::version(&db)? == TACTIC_STORAGE_SCHEMA {
-            return crate::opening_edges::upgrade(&mut db);
+            return super::opening_edge_upgrade::upgrade(&mut db);
         }
         if Self::version(&db)? == SCHEMA {
             return Ok(());
@@ -164,7 +164,7 @@ impl Database {
             "Busy after publication"
         );
         check_layout(&db)?;
-        crate::opening_edges::upgrade(&mut db)
+        super::opening_edge_upgrade::upgrade(&mut db)
     }
 }
 

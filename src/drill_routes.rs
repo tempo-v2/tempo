@@ -14,6 +14,33 @@ pub(crate) struct Root {
     basis: Basis,
 }
 
+impl Root {
+    /// Exact recall commits to one published continuation at Start. Other
+    /// drills choose incrementally so only the path played so far is known.
+    pub(crate) fn check_disclosure(
+        &self,
+        prefix: &[String],
+        withheld: &[String],
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let route = chess::Route {
+            fen: self.fen.clone(),
+            moves: match &self.basis {
+                Basis::Exact { path, .. } => path.clone(),
+                Basis::Repertoire(_) => prefix.to_vec(),
+            },
+        };
+        ensure!(
+            !chess::route_crosses_positions(&route, withheld, &|| {
+                ensure!(!stopped(), crate::optional_read::Unavailable);
+                Ok(())
+            })?,
+            crate::study_disclosure::OpeningAnswerWithheld
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum Basis {
     Repertoire(RepertoireBasis),

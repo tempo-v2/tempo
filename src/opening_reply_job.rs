@@ -31,6 +31,7 @@ const IDLE_WAIT: Duration = Duration::from_secs(1);
 // A rewritten route stages one payload, membership, incarnation and label.
 // Twenty-four steps plus the job cursor fit the 128-write transaction limit.
 const STAGE_BATCH: usize = 24;
+const EDGES_PER_STEP: usize = 4;
 
 #[derive(Clone)]
 pub(crate) struct Wake {
@@ -448,7 +449,7 @@ fn staging(plan: &ReplyEditPlan) -> Vec<Stage> {
     work.extend((0..plan.retired_cards.len()).map(Stage::RetiredReply));
     // Append only: predecessor cursors count all earlier steps.
     for (line, (_, route)) in plan.rewritten.iter().enumerate() {
-        work.extend((0..route.edges.len()).map(|ply| Stage::PositionEdge(line, ply)));
+        work.extend((0..route.edges.len()).step_by(EDGES_PER_STEP).map(|ply| Stage::PositionEdge(line, ply)));
     }
     work
 }
@@ -683,7 +684,8 @@ fn stage(
         }
         Stage::PositionEdge(line, ply) => {
             let (id, route) = &plan.rewritten[line];
-            crate::opening_edges::write(db, rep, color, id, &route.edges[ply..=ply], ply)?;
+            let end = route.edges.len().min(ply + EDGES_PER_STEP);
+            crate::opening_edges::write(db, rep, color, id, &route.edges[ply..end], ply)?;
         }
         Stage::LineReply(line, card) => {
             let (id, route) = &plan.rewritten[line];

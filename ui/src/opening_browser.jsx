@@ -378,7 +378,9 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
     catch { /* The current session is still usable without browser storage. */ }
   }, [session, dataset]);
 
+  const boardPanel = useRef(null);
   function select(book) {
+    if (book) boardPanel.current?.scrollIntoView?.({ block: "start" });
     setSession(prior => ({ ...prior, selected: book, flipped: false,
       analysis: usesSavedTape(prior.analysis) && (book?.id !== prior.selected?.id || book?.color !== prior.selected?.color)
         ? null : prior.analysis }));
@@ -462,7 +464,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   const savedMoves = (departed ? position({ fen: rootFen, moves: shown.slice(0, matched) }).moves({ verbose: true })
     .filter(move => departureNext.includes(move.lan)) : options).map(move => move.san).join(", ");
   const arrows = [...new Set(options.map(({ uci }) => uci.slice(0, 4)))].map(path => ({
-    orig: path.slice(0, 2), dest: path.slice(2), brush: arrowBrush.highlight, modifiers: { lineWidth: 12 },
+    orig: path.slice(0, 2), dest: path.slice(2), brush: arrowBrush.highlight, modifiers: { lineWidth: options.length > 6 ? 6 : 10 },
   }));
   const replacementMove = possibleReplacement ? history[matched].san : null;
   const replacementLabel = replacementMove && (departureNext.length === 1
@@ -516,7 +518,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
     .sort((a, b) => b.matched - a.matched);
   return <section aria-label="Browse openings" className="opening-browser">
     <h1 className="analysis-result-accessible">Browse openings</h1>
-    <div className="book-header">
+    <div className="book-header" ref={boardPanel}>
         <label>Repertoire <select aria-label="Repertoire" value={dataset && selected ? repertoireKey(selected) : ""} onChange={event =>
           select(catalogChoices.get(event.target.value) ?? null)}>
           <option value="">All repertoires</option>
@@ -533,7 +535,8 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
-        {selected && !replyWithheld && chosen && <div className="book-actions">
+        <div className="book-actions">
+        {selected && !replyWithheld && chosen && <>
           {options.length > 0 && <div role="group" className="controls book-options" aria-label="Repertoire moves">
             {options.map(({ uci, san }) => <button key={uci} type="button" onClick={() => enter(uci)}>{san}</button>)}
           </div>}
@@ -547,11 +550,14 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           {onStudyOpening && dataset && inBook && <button type="button" className="primary" onClick={studyOpening}>
             Study this line
           </button>}
-        </div>}
+        </>}
         {!parkedTape && (analysis || selected) && <WorkspacePgnImport key={analysis ? "analysis" : "browse"} route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis?.savedReply, analysis?.disclosureBasis]}
           active={Boolean(dataset && dataset === activeDataset && !comparingEdit && !overlayOpen && !document.hidden && !replyWithheld)}
-          compact={!analysis} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
+          allowContinuation={!analysis} compact={!analysis} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
+        </div>
+        <details open={analysis || !selected ? true : undefined} className="book-input">
+          <summary>Type a move</summary>
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}
@@ -559,6 +565,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           <button type="submit" disabled={!notation.trim() || ply >= MAX_PLIES}>Play move</button>
         </form>
         {notationError && <p role="alert">{notationError}</p>}
+        </details>
         <div className="controls">
           {analysis
             ? <button type="button" onClick={() => { primaryPgn.current = null; setSession(prior => ({ ...prior, analysis: null })); }}>Back to game</button>
@@ -600,15 +607,10 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             </details>;
           })}
         </details>}
-        <details className="book-secondary"><summary>More actions</summary>
+        <details className="book-secondary" open={!selected || departed ? true : undefined}><summary>Analysis and more</summary>
         {onSparLine && dataset && selected && chosen?.spar_basis &&
-          shown.length > 0 && shown.length <= 64 && chosen.matched >= shown.length &&
-          shown.every((move,index)=>move===queryMoves[index]) &&
+          shown.length > 0 && shown.length <= 64 && chosen.matched === shown.length &&
           <button type="button" onClick={()=>onSparLine({dataset,repertoire:selected.id,color:selected.color,moves:shown})}>Save as Spar line</button>}
-        </details>
-        {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
-        {!current && dataset && !checkingHandoff && <p role="status">Checking moves…</p>}
-        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
         {onCoverage && dataset && selected && !replyWithheld && enteredRoute &&
             ply > 0 && ply <= (selected.color === "white" ? 19 : 20) && history[ply - 1] && <button type="button"
           onClick={() => onCoverage({ dataset, outside: {
@@ -616,10 +618,15 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             route: { fen: route.fen, moves: route.moves.slice(0, ply - 1) },
             movement: history[ply - 1].lan,
           } })}>Review marking {moveLabel(history[ply - 1])} outside repertoire</button>}
-        {!analysis && <>
+        {!analysis &&
           <div className="controls">
             <button type="button" onClick={analyze}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button>
-          </div>
+          </div>}
+        </details>
+        {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
+        {!current && dataset && !checkingHandoff && <p role="status">Checking moves…</p>}
+        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
+        {!analysis && <>
           {!selected && <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
             {!replyWithheld && !matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
