@@ -173,14 +173,13 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
     Ok(Some(pair))
 }
 
-/// Only a book covering exactly one introduced board is a cross-book
-/// selection. The caller has validated the pair against the current head.
-pub(crate) fn cross_available(
+/// A global pair may be represented by another repertoire. Check the two
+/// addressed positions in the selected book against its own Learning facts.
+pub(crate) fn selected_membership(
     db: &Connection,
     pair: &Pair,
     selected: &str,
-    other: &str,
-) -> Result<bool> {
+) -> Result<[bool; 2]> {
     let mut membership = [false; 2];
     for (i, board) in pair.boards.iter().enumerate() {
         if let Some(target) =
@@ -190,6 +189,18 @@ pub(crate) fn cross_available(
                 && opening_learning_store::basis(db, &target.card)?.0;
         }
     }
+    Ok(membership)
+}
+
+/// Only a book covering exactly one introduced board is a cross-book
+/// selection. The caller has validated the pair against the current head.
+pub(crate) fn cross_available(
+    db: &Connection,
+    pair: &Pair,
+    selected: &str,
+    other: &str,
+) -> Result<bool> {
+    let membership = selected_membership(db, pair, selected)?;
     Ok(match membership {
         [true, false] => other == pair.boards[1].repertoire,
         [false, true] => other == pair.boards[0].repertoire,

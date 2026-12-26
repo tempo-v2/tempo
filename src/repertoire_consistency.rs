@@ -325,11 +325,19 @@ fn published_pair(
         (a, b), |r| r.get::<_, String>(0),
     ).optional()?;
     let Some(id) = id else { return Ok(None) };
-    Ok(crate::contrast_discovery::load(db, &id)?.filter(|pair| {
-        pair.color == address.basis.selection.color
-            && pair.boards[0].position == *a
-            && pair.boards[1].position == *b
-    }))
+    let Some(pair) = crate::contrast_discovery::load(db, &id)? else {
+        return Ok(None);
+    };
+    let selected = &address.basis.selection;
+    if pair.color != selected.color
+        || pair.boards[0].position != *a
+        || pair.boards[1].position != *b
+        || crate::contrast_discovery::selected_membership(db, &pair, &selected.repertoire)?
+            != [true, true]
+    {
+        return Ok(None);
+    }
+    Ok(Some(pair))
 }
 
 #[derive(Serialize, Deserialize)]

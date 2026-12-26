@@ -673,3 +673,66 @@ async fn comparison_offers_start_from_both_repertoires_and_respect_blind_study()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn same_book_practice_requires_both_selected_introductions() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("same-book.sqlite");
+    let mut db = Database::init(&path)?;
+    let book = |name: &str| -> Result<String> {
+        let id = opening(&db, name, "1. e4 e5 2. Nf3 *", None)?;
+        opening(&db, name, "1. e4 e6 2. Nc3 *", Some(&id))?;
+        Ok(id)
+    };
+    let mut books = [book("First")?, book("Second")?];
+    books.sort();
+    let [original, duplicate] = books;
+    assert_ne!(original, duplicate);
+    db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
+    crate::contrast_discovery::publish_without_labels(&path).await?;
+    let addresses = |db: &mut Connection, rep: &str| -> Result<Address> {
+        let input = request(db, rep.into())?;
+        let mut scan = scan_repertoire(db, input, &|| false)?;
+        assert_eq!(scan.pairs.len(), 1);
+        Ok(scan.pairs.pop().unwrap().address)
+    };
+    let a = addresses(&mut db, &original)?;
+    let b = addresses(&mut db, &duplicate)?;
+    let offers = |db: &mut Connection, address: &Address| -> Result<Vec<usize>> {
+        let result = practice_offers(db, OffersRequest {
+            selection: address.basis.selection.clone(),
+            addresses: vec![address.clone()],
+        }, &|| false)?;
+        assert!(result.cross_pairs.is_empty());
+        Ok(result.available)
+    };
+    let start = |db: &mut Connection, address: &Address, request: u8| {
+        let input = json!({"dataset":address.basis.selection.dataset,
+            "request":format!("00000000-0000-4000-8000-{request:012}"),"address":address});
+        crate::review::contrast_command(db, (input, true))
+    };
+    let pair = practice(&db, &serde_json::to_value(&a)?)?;
+    crate::contrast_learning::assess(&db, &pair.id, &pair.evidence, true, "2026-12-26", 1)?;
+    let schedule = |db: &Connection| db.query_row(
+        "SELECT stage,due,after_completion,spacing,evidence FROM contrast_learning WHERE id=?1",
+        [&pair.id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,i64>(2)?,
+                           r.get::<_,i64>(3)?, r.get::<_,String>(4)?)),
+    );
+    let before = schedule(&db)?;
+    assert_eq!(offers(&mut db, &b)?, [0]);
+    assert!(start(&mut db, &b, 1)?["contrast"]["id"].as_i64().unwrap() < 0);
+    let reset = crate::opening_learning_store::reset_revision(&db, &duplicate)?;
+    db.execute("DELETE FROM learning WHERE card_id IN
+                (SELECT id FROM cards WHERE repertoire_id=?1)", [&duplicate])?;
+    assert!(crate::opening_learning_store::reset_revision(&db, &duplicate)? > reset);
+    crate::contrast_discovery::publish_without_labels(&path).await?;
+    let available = offers(&mut db, &b)?;
+    let denied = start(&mut db, &b, 2);
+    assert!(available.is_empty() && denied.is_err(), "offered {available:?}, Start {denied:?}");
+    assert!(matches!(denied.unwrap_err().downcast_ref(), Some(Rejected::Stale)));
+    assert_eq!(offers(&mut db, &a)?, [0]);
+    assert!(start(&mut db, &a, 3)?["contrast"]["id"].as_i64().unwrap() < 0);
+    assert_eq!(practice(&db, &serde_json::to_value(&a)?)?.id, pair.id);
+    assert_eq!(schedule(&db)?, before);
+    Ok(())
+}
