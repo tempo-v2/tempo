@@ -36,7 +36,7 @@ function encode({ movement, note }) {
     }
     group.values.push("R" + from + (to ?? ""));
   }
-  return parts.map(part => typeof part === "string" ? part : "[%" + part.tag + " " + part.values.join(",") + "]").join(" ");
+  return parts.map(part => typeof part === "string" ? part : "[%" + part.tag + " " + part.values.join(",") + "]").join(" ") + " [%tempo_end]";
 }
 
 function decode(comment, fen) {
@@ -72,19 +72,31 @@ function visit(pgn, onNote) {
     if (token.startsWith("{") || token.startsWith(";")) {
       const comment = token.slice(1, token.startsWith("{") ? -1 : undefined);
       const start = tokens.lastIndex - token.length;
-      const marker = comment.indexOf("[%tempo_mistake");
-      if (marker >= 0) {
-        for (const part of comment.slice(marker).split(/(?=\[%tempo_mistake)/)) {
-          onNote(decode(part, parent));
-        }
+      const ranges = [];
+      let marker;
+      function finish(end, closed = false) {
+        const part = comment.slice(marker, end).trimEnd();
+        const row = decode(part, parent);
+        onNote(row);
+        ranges.push({
+          start: start + 1 + marker,
+          end: start + 1 + (closed ? end + "[%tempo_end]".length : marker + part.length),
+          key: mistakeKey(row),
+        });
+        marker = undefined;
       }
-      if (current && (!current.comments.length || marker >= 0)) {
-        const prose = marker < 0 ? comment : comment.slice(0, marker);
+      for (const token of comment.matchAll(/\[%tempo_mistake\b|\[%tempo_end\]|\[%(?!cal |csl )/g)) {
+        if (marker !== undefined) finish(token.index, token[0] === "[%tempo_end]");
+        if (token[0] === "[%tempo_mistake") marker = token.index;
+      }
+      if (marker !== undefined) finish(comment.length);
+      if (current && (!current.comments.length || ranges.length)) {
         current.comments.push({
-          start: start + 1 + prose.length,
-          end: tokens.lastIndex - (token.startsWith("{") ? 1 : 0),
-          separator: prose && !/\s$/.test(prose) ? " " : "",
-          whole: marker === 0 ? { start, end: tokens.lastIndex } : null,
+          ranges,
+          end: start + 1 + comment.length,
+          separator: comment && !/\s$/.test(comment) ? " " : "",
+          whole: ranges.length === 1 && ranges[0].start === start + 1 &&
+            ranges[0].end === start + 1 + comment.length ? { start, end: tokens.lastIndex } : null,
         });
       }
     } else if (/^[$!?]/.test(token)) {
@@ -155,20 +167,36 @@ export function annotateMistakes(pgn, notes) {
   const edits = [];
   for (const { fen, offset, comments: existing } of visit(pgn, () => {})) {
     const position = mistakeKey({ fen, movement: "" });
-    const comments = [];
+    const replacements = new Map();
     for (const [key, row] of pending) {
       if (key.startsWith(position)) {
-        comments.push(encode(row));
+        replacements.set(key, encode(row));
         pending.delete(key);
       }
     }
-    const text = comments.join(" ");
-    if (existing.length) {
-      for (const [index, comment] of existing.entries()) {
-        const value = !index && text ? comment.separator + text : "";
-        const range = !value && comment.whole ? comment.whole : comment;
-        edits.push({ start: range.start, end: range.end, value });
+    // Fold adjacent standalone note comments into one for single-comment readers.
+    const combine = existing.length > 1 && existing.slice(1).every(comment => comment.whole);
+    let first;
+    for (const [index, comment] of existing.entries()) {
+      if (index && combine) {
+        edits.push({ ...comment.whole, value: "" });
+        continue;
       }
+      for (const range of comment.ranges) {
+        const value = replacements.get(range.key) ?? "";
+        replacements.delete(range.key);
+        const edit = { ...(!value && comment.whole ? comment.whole : range), value };
+        if (!index) first = edit;
+        edits.push(edit);
+      }
+    }
+    const text = [...replacements.values()].join(" ");
+    if (text && first) {
+      first.value += (first.value ? " " : "") + text;
+      if (!first.key) first.value = "{" + first.value + "}";
+    } else if (text && existing.length) {
+      const { end, separator } = existing[0];
+      edits.push({ start: end, end, value: separator + text });
     } else if (text) {
       edits.push({ start: offset, end: offset, value: " {" + text + "}" });
     }

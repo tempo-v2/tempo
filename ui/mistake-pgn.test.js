@@ -11,6 +11,20 @@ import { annotateMistakes, mistakeKey, readMistakes, repertoirePgn } from "./src
 const start = new Chess().fen();
 const row = (fen, movement, text = "Watch the fork", shapes = []) => ({ fen, movement, note: { text, shapes } });
 
+test("closed notes preserve surrounding directives and prose byte for byte", () => {
+  const source = "1.e4 {Main line [%tempo_mistake d2d4] Watch the fork [%cal Rd4e5] [%eval 0.20]} (1.c4) *";
+  assert.deepEqual(readMistakes(source), [row(start, "d2d4", "Watch the fork", [["d4", "e5"]])]);
+  const closed = source.replace(" [%eval", " [%tempo_end]  text [%eval")
+    .replace("0.20]", "0.20]  [%tempo_mistake a2a3] Old [%tempo_end] tail [%csl Gd5]");
+  const notes = [row(start, "d2d4", "New"), row(start, "a2a3", "Other")];
+  const output = annotateMistakes(closed, notes);
+  assert.equal(output, closed.replace("Watch the fork [%cal Rd4e5]", "New").replace("Old", "Other"));
+  assert.deepEqual(readMistakes(output), notes);
+  assert.equal(annotateMistakes(output, notes), output);
+  assert.equal(annotateMistakes(source, notes.slice(0, 1)),
+    "1.e4 {Main line [%tempo_mistake d2d4] New [%tempo_end] [%eval 0.20]} (1.c4) *");
+});
+
 test("ordinary annotations and nested alternatives survive conditional note transfer", () => {
   const pgn = '[Event "Study"]\n\n1.e4! $1 {main [%cal Gf2f4]} (1.d4 d5 {reply} (1...Nf6 2.c4)) 1...e5 ;keep\n2.Nf3 *';
   const board = new Chess();
@@ -84,7 +98,7 @@ test("PGN preserves all note text including Unicode boundary whitespace", () => 
 test("replace comments after variations without disturbing the intervening source", () => {
   const note = row(start, "d2d4", "new");
   const simple = "1. e4 (1. c4) {[%tempo_mistake d2d4] old} e5 *";
-  assert.equal(annotateMistakes(simple, [note]), simple.replace("old", "new"));
+  assert.equal(annotateMistakes(simple, [note]), simple.replace("old", "new [%tempo_end]"));
 
   const board = new Chess();
   board.move("c4");
@@ -92,8 +106,8 @@ test("replace comments after variations without disturbing the intervening sourc
   const source = "[Event \"Café\"]\r\n\r\n1. e4! {α} (1. c4 d5 (1... Nf6) " +
     "{β [%tempo_mistake e7e5] old child} 2. Nc3) {γ} " +
     "{[%tempo_mistake d2d4] old} 1... e5 *\r\n";
-  const expected = source.replace("{α}", "{α [%tempo_mistake d2d4] new}")
-    .replace("old child", "new child").replace("{[%tempo_mistake d2d4] old}", "");
+  const expected = source.replace("{α}", "{α [%tempo_mistake d2d4] new [%tempo_end]}")
+    .replace("old child", "new child [%tempo_end]").replace("{[%tempo_mistake d2d4] old}", "");
   const output = annotateMistakes(source, [note, child]);
   assert.equal(output, expected);
   assert.deepEqual(readMistakes(output), [note, child]);
