@@ -247,13 +247,16 @@ fn copy_table(db: &Connection, name: &str) -> Result<()> {
     let fields = cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",");
     let excluded =
         "EXISTS(SELECT 1 FROM prior.game_tactic_cutoff_exclusions e WHERE e.game_id=w.game_id)";
+    let checkpoint = "(w.cursor>0 OR w.exchange_step>0 OR w.generation>0 OR EXISTS(
+        SELECT 1 FROM prior.simple_tactic_previous_generation g WHERE g.work=w.id))";
     let terminal = format!(
-        "w.outcome IS NOT NULL AND ({excluded} OR NOT EXISTS(SELECT 1 FROM prior.game_puzzle_reuse_pending p WHERE p.work=w.id))"
+        "({excluded} OR (w.outcome IS NOT NULL AND NOT EXISTS(SELECT 1 FROM prior.game_puzzle_reuse_pending p WHERE p.work=w.id)))"
     );
     let values=cols.iter().map(|c| {
         let field=format!("w.{}",quote(c));
         match (name,c.as_str()) {
             (LINE,"evidence")=>format!("CASE WHEN w.outcome IS NULL THEN {field} END"),
+            (SIMPLE,"outcome")=>format!("CASE WHEN w.outcome IS NULL AND {excluded} THEN 'retired' ELSE w.outcome END"),
             (SIMPLE,"candidates")=>format!("CASE WHEN {terminal} THEN '{{}}' ELSE json_remove(w.candidates,'$.position','$.fen','$.played','$.ply','$.legal') END"),
             (SIMPLE,"legal"|"scores")=>format!("CASE WHEN {terminal} THEN '[]' ELSE {field} END"),
             (SIMPLE,"followups"|"engine"|"exchange_variations"|"exchange_progress")=>format!("CASE WHEN NOT ({terminal}) THEN {field} END"),
@@ -261,17 +264,11 @@ fn copy_table(db: &Connection, name: &str) -> Result<()> {
         }
     }).collect::<Vec<_>>().join(",");
     let predicate = match name {
-        SIMPLE | LINE => format!("WHERE w.outcome IS NOT NULL OR NOT {excluded}"),
-        "game_puzzle_reuse_pending" | "simple_tactic_previous_generation" => {
-            let keep = if name == "game_puzzle_reuse_pending" {
-                ""
-            } else {
-                "s.outcome IS NULL AND"
-            };
-            format!(
-                "WHERE NOT EXISTS(SELECT 1 FROM prior.simple_game_tactic_work s JOIN prior.game_tactic_cutoff_exclusions e ON e.game_id=s.game_id WHERE {keep} s.id=w.work)"
-            )
-        }
+        SIMPLE => format!("WHERE w.outcome IS NOT NULL OR NOT {excluded} OR {checkpoint}"),
+        LINE => format!("WHERE w.outcome IS NOT NULL OR NOT {excluded}"),
+        "game_puzzle_reuse_pending" => String::from(
+            "WHERE NOT EXISTS(SELECT 1 FROM prior.simple_game_tactic_work s JOIN prior.game_tactic_cutoff_exclusions e ON e.game_id=s.game_id WHERE s.id=w.work)",
+        ),
         _ => String::new(),
     };
     db.execute(&format!("INSERT INTO main.\"{name}\" ({fields}) SELECT {values} FROM prior.\"{name}\" w {predicate}"),[])?;
@@ -320,7 +317,7 @@ mod tests {
             ensure!(db.query_row(q, [], |r| r.get::<_, bool>(0))?, "{q}");
             Ok(())
         };
-        check("SELECT count(*)=3 FROM simple_game_tactic_work")?;
+        check("SELECT count(*)=4 FROM simple_game_tactic_work")?;
         check(
             "SELECT candidates=json_object('lines',json_array()) AND scores='[1]' AND cursor=1 FROM simple_game_tactic_work WHERE id=1",
         )?;
@@ -329,9 +326,14 @@ mod tests {
         )?;
         check("SELECT scores='[3]' FROM simple_game_tactic_work WHERE id=3")?;
         check("SELECT count(*)=1 AND min(work)=3 FROM game_puzzle_reuse_pending")?;
-        check("SELECT count(*)=1 AND min(work)=2 FROM simple_tactic_previous_generation")?;
+        check(
+            "SELECT count(*)=2 AND min(work)=2 AND max(work)=8 FROM simple_tactic_previous_generation",
+        )?;
         check(
             "SELECT count(*)=1 AND learner_mate=1 AND evidence IS NULL FROM line_tactic_findings",
+        )?;
+        check(
+            "SELECT scores='[]' AND cursor=1 AND outcome='retired' FROM simple_game_tactic_work WHERE id=8",
         )?;
         check("SELECT seq=8 FROM sqlite_sequence WHERE name='simple_game_tactic_work'")?;
         db.execute("INSERT INTO line_tactic_findings(game_id,ply,detector,detector_version,position_id,played_move,fen,roots)

@@ -2303,13 +2303,13 @@ mod tests {
         assert!(cutoff::excluded(&db, &old)?);
         assert!(!cutoff::excluded(&db, &inclusive)?);
         assert!(!cutoff::excluded(&db, &later)?);
-        assert_eq!(db.query_row("SELECT count(*) FROM simple_game_tactic_work WHERE game_id=?1",
-            [&old], |r| r.get::<_, i64>(0))?, 0);
+        assert!(db.query_row("SELECT outcome='retired' AND scores='[]' AND cursor=1
+            FROM simple_game_tactic_work WHERE game_id=?1", [&old], |r| r.get::<_, bool>(0))?);
         let deadline = test_deadline();
-        for stale in [&old_work, &unfinished] {
-            assert!(simplest::prepare(&db, stale, &Evidence::Terminal, &[], deadline)
-                .err().context("Retired offer must be stale")?.is::<StaleWork>());
-        }
+        assert!(matches!(simplest::prepare(&db, &old_work, &Evidence::Terminal, &[], deadline)?,
+            simplest::Prepared::Replay(outcome) if outcome == "kept"));
+        assert!(simplest::prepare(&db, &unfinished, &Evidence::Terminal, &[], deadline)
+            .err().context("Retired offer must be stale")?.is::<StaleWork>());
         assert_eq!(simplest::search_backlog(&db, 0, CollectionAdmission::RecentAndArchive, deadline)?.searches, 4);
         assert_eq!(offer(&db)?["work"]["game"], inclusive);
         let (_, older_job) = upload(&mut db, "Imported old", "2026.08.31")?;
