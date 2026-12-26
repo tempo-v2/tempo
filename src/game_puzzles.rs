@@ -149,41 +149,49 @@ pub(crate) fn mate_source(db: &Connection, game: &str) -> Result<Option<usize>> 
 
 /// Remove one training source. Keep the exact card and version for replay
 /// and for a later qualifying miss at the same position.
-pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<Option<String>> {
     let removed: Option<(String, String)> = tx.query_row(
         "DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 RETURNING puzzle,version",
         params![game, ply], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
-    let Some((puzzle, version)) = removed else { return Ok(()) };
+    let Some((puzzle, version)) = removed else { return Ok(None) };
+    exclude_unlisted(tx, &puzzle, &version)
+}
+
+/// Reconcile an addressed publication, including pre-collection cards.
+/// Return only the retired card identity for transaction composition.
+pub(crate) fn exclude_unlisted(
+    tx: &Transaction<'_>, puzzle: &str, version: &str,
+) -> Result<Option<String>> {
     // Capture an exact alias binding before the refresh fences the last source.
     let alias_card: Option<String> = tx.query_row(
         "SELECT s.card FROM game_puzzle_study s JOIN lichess_cards l ON l.card=s.card
          WHERE s.alias_puzzle=?1 AND s.alias_version=?2 AND s.publication_current=1
            AND (l.puzzle,l.version)=(s.bound_puzzle,s.bound_version)",
-        (&puzzle, &version), |row| row.get(0),
+        (puzzle, version), |row| row.get(0),
     ).optional()?;
-    let current = refresh_study_publication(tx, &puzzle, &version)?;
-    drop_unlisted_study_candidate(tx, &puzzle)?;
-    let surviving = exact_study_publication(tx, &puzzle, &version)?;
+    let current = refresh_study_publication(tx, puzzle, version)?;
+    drop_unlisted_study_candidate(tx, puzzle)?;
+    let surviving = exact_study_publication(tx, puzzle, version)?;
     if let Some(publication) = &surviving {
         tx.execute(
             "UPDATE game_puzzle_study_intake SET played_day=?2 WHERE puzzle=?1",
-            (&puzzle, &publication.day),
+            (puzzle, &publication.day),
         )?;
     }
     // The current binding has already applied the newest date across
     // canonical and equivalent alias occurrences. Never narrow it to one key.
-    if current { return Ok(()) }
-    let canonical = full_line_store::game_study_card(tx, &puzzle)?
-        .filter(|(_, bound)| bound == &version).map(|(card, _)| card);
+    if current { return Ok(None) }
+    let canonical = full_line_store::game_study_card(tx, puzzle)?
+        .filter(|(_, bound)| bound == version).map(|(card, _)| card);
     if let Some(card) = canonical.or(alias_card) {
         if let Some(publication) = surviving {
             crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
         } else if crate::catalog::set_game_training_active(tx, &card, false)? {
-            crate::queue_store::cancel(tx, &card)?;
+            return Ok(Some(card));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Withdraw a material collection entry without affecting a published mate
@@ -2087,6 +2095,21 @@ mod tests {
         assert_eq!(pending(&db)?, obligation);
         assert!(matches!(finish(&mut db, 6, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
         assert!(matches!(finish(&mut db, 7, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        let tx = db.transaction()?;
+        // The Catalog operation reports withdrawal to composition. It
+        // cannot itself dispatch Queue commands. Existing projection triggers
+        // still fence obsolete immediate work in the same transaction.
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        tx.flush_prepared_statement_cache();
+        tx.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Delete { table_name: "queue_pending" | "queue_issued" }
+                if ctx.accessor.is_none() => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert_eq!(exclude_training(&tx, "earlier", 7)?.as_deref(), Some(card.as_str()));
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        tx.rollback()?;
+        assert!(crate::catalog::study_available(&db, &card)?);
         let tx = db.transaction()?;
         crate::game_tactic_publication::exclude_material(&tx, "earlier", 7)?;
         assert!(!crate::catalog::study_available(&tx, &card)?);

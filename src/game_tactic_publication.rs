@@ -5,7 +5,9 @@ use anyhow::{Result, ensure};
 /// Drop an automatic training address and its optional practice link. Preserve
 /// the actual move, missed continuation, scores and Games review evidence.
 pub(crate) fn exclude_training(tx: &rusqlite::Transaction<'_>, game: &str, ply: usize) -> Result<()> {
-    crate::game_puzzles::exclude_training(tx, game, ply)?;
+    if let Some(card) = crate::game_puzzles::exclude_training(tx, game, ply)? {
+        crate::queue_store::cancel(tx, &card)?;
+    }
     missed_tactics::detach_exercise(tx, game, ply)
 }
 
