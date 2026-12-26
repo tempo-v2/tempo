@@ -67,6 +67,15 @@ function visit(pgn, onNote) {
   const moves = [];
   let current;
   while (tokens.lastIndex < pgn.length) {
+    const offset = tokens.lastIndex;
+    if (pgn[offset] === "%" && (offset === 0 || (offset === 1 && pgn[0] === "\uFEFF") ||
+        pgn[offset - 1] === "\n" || pgn[offset - 1] === "\r")) {
+      // PGN escape lines are opaque, including any apparent moves or comments.
+      while (tokens.lastIndex < pgn.length && !/[\r\n]/.test(pgn[tokens.lastIndex])) {
+        tokens.lastIndex++;
+      }
+      continue;
+    }
     const token = tokens.exec(pgn)?.[0];
     if (!token) invalid();
     if (token.startsWith("{") || token.startsWith(";")) {

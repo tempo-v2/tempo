@@ -6,10 +6,34 @@ import { createRequire } from "node:module";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { annotateMistakes, mistakeKey, readMistakes, repertoirePgn } from "./src/mistake_pgn.js";
+import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn } from "./src/mistake_pgn.js";
 
 const start = new Chess().fen();
 const row = (fen, movement, text = "Watch the fork", shapes = []) => ({ fen, movement, note: { text, shapes } });
+
+test("column-one escape lines survive annotation and never supply moves or notes", () => {
+  const note = row(start, "d2d4", "New");
+  for (const newline of ["\n", "\r\n", "\r"]) {
+    const source = [
+      "\uFEFF% exporter metadata [%tempo_mistake d2d4] ignore",
+      '[Event "Café"]',
+      "% {unclosed ( 1.c4",
+      "1.e4 ;ordinary % caption",
+      "% 1.d4 *",
+      "1...e5 *",
+      "% trailing",
+    ].join(newline);
+    assert.deepEqual(readMistakes(source), []);
+    assert.equal(pgnPositions(source).length, 2);
+    const edited = annotateMistakes(source, [note]);
+    assert.equal(edited, source.replace("caption", "caption [%tempo_mistake d2d4] New [%tempo_end]"));
+    assert.deepEqual(readMistakes(edited), [note]);
+    assert.equal(annotateMistakes(edited, [note]), edited);
+  }
+  const plain = "% exporter metadata\n1.e4 {ordinary} *";
+  assert.deepEqual(readMistakes(annotateMistakes(plain, [note])), [note]);
+  assert.throws(() => readMistakes(" % indented\n1.e4 *"));
+});
 
 test("closed notes preserve surrounding directives and prose byte for byte", () => {
   const source = "1.e4 {Main line [%tempo_mistake d2d4] Watch the fork [%cal Rd4e5] [%eval 0.20]} (1.c4) *";
