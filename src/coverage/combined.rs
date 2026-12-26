@@ -1376,6 +1376,43 @@ mod tests {
         assert_eq!(archive.totals["white"].deviated, 1);
         assert!(archive.evidence.gaps.is_empty());
 
+        // A hold before the shared position affects the canonical approach,
+        // not a linked move order that never reached that decision.
+        let canonical = chess::parse_gap_pgn(retained)?.main;
+        let held = chess::position_id(&chess::board_at(&canonical, 2)?);
+        let bypass = chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bg2 c5")?.main;
+        assert_ne!(held, chess::position_id(&chess::board_at(&bypass, 2)?));
+        let hold = |value: bool| -> Result<()> {
+            assert_eq!(db.execute(
+                "UPDATE opening_catalog_reply SET quarantined=?1 WHERE card IN
+                 (SELECT id FROM current_opening_cards WHERE repertoire_id=?2 AND position_id=?3)",
+                (value, &white, &held),
+            )?, 1);
+            Ok(())
+        };
+        hold(true)?;
+        let shared = opening_variants::resolve(&db, &white, "white", "rejoin", &|| false)?;
+        let entry = chess::position_id(&chess::board_at(&bypass, 4)?);
+        assert!(shared.shared_fen(&entry).is_some());
+        let mut fresh = crate::opening_book::Cache::default();
+        let verifier = fresh.current(&db, crate::opening_book::game_revision(&db)?, &|| false)?;
+        assert!(matches!(
+            verifier.evaluate(&game, Color::White, &|| false)?,
+            crate::opening_book::Decision::Miss { ply: 6, .. }
+        ));
+        let held_book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        let held_side = capture(&db, &|| false)?.remove(0);
+        let mut observed = Archive::default();
+        for path in [&canonical, &bypass] {
+            let played = crate::game_ir::Mainline::validate(path)?;
+            observed.observe(&held_side, &played, today(), &held_book, &|| false)?;
+        }
+        assert_eq!(observed.totals["white"].totals.unresolved, 1);
+        let gap = observed.evidence.gaps.values().next().unwrap();
+        assert_eq!(gap.route.as_ref().unwrap().moves, bypass.moves);
+        assert_eq!(gap.weighted, 1.);
+        hold(false)?;
+
         // The same reentry can reach another linked reply, saved via the
         // base move order. Neither the replacement nor its tail is a miss.
         opening_variants::insert_line(
