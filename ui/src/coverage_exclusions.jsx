@@ -29,7 +29,7 @@ function MarkWarning({ message, trigger, onCancel, onConfirm }) {
   </dialog>;
 }
 
-function MarkForm({ owner, targets, handoff, color, revision, disabled, onMark, onCancel }) {
+function MarkForm({ route, owner, targets, handoff, color, revision, disabled, onMark, onCancel }) {
   const [choice, setChoice] = useState(owner);
   const [confirmation, setConfirmation] = useState(null);
   const trigger = useRef(null);
@@ -43,12 +43,15 @@ function MarkForm({ owner, targets, handoff, color, revision, disabled, onMark, 
   const side = color === "white" ? "White" : "Black";
   const noReply = responses?.complete && !replies.length ? `No saved reply is available for ${label} in any ${side} repertoire.` : "";
   const incomplete = !responses?.complete;
+  const opponent = position(route).turn() !== color[0];
+  const scope = selected ? `Exclude ${label} from Priority gaps for ${names.get(selected)} only. Other ${side} repertoires can still cover it.` : "";
   const warning = selected == null ? "" : [
     noReply || (!remaining.length && (incomplete ? "Tempo could not verify that a saved reply would remain in coverage."
       : "No saved reply would remain in coverage at this position.")),
     selected === "" && `${label} will be outside coverage for all ${side} repertoires.`,
   ].filter(Boolean).join(" ");
-  const confirmationKey = warning && !disabled ? JSON.stringify([selected, revision, warning]) : null;
+  const message = [scope, warning].filter(Boolean).join(" ");
+  const confirmationKey = warning && !disabled ? JSON.stringify([selected, revision, message]) : null;
   useLayoutEffect(() => {
     if (choice != null && selected == null) setChoice(null);
   }, [choice, selected]);
@@ -63,6 +66,10 @@ function MarkForm({ owner, targets, handoff, color, revision, disabled, onMark, 
       {targets.map(target => <option key={target.id} value={target.id}>{target.name}</option>)}
       <option value="">All {side} repertoires</option>
     </select></label>
+    {scope && <p>{scope}</p>}
+    {selected !== "" && opponent && <p>{route.moves.length
+      ? "If no reply is saved, Priority gaps skips this branch once every repertoire that played your last move excludes it."
+      : "Other repertoires can still be asked for a reply to this first move."} Individual scans still show the full forecast.</p>}
     {!!remaining.length && <div>
       <p>{selected == null ? "Saved replies at this position" : "Saved replies remaining at this position"}</p>
       <ul>{remaining.map(reply => <li key={reply.target}>{names.get(reply.target)} · {reply.san}</li>)}</ul>
@@ -79,7 +86,7 @@ function MarkForm({ owner, targets, handoff, color, revision, disabled, onMark, 
       </button>
       <button type="button" onClick={onCancel}>Cancel</button>
     </div>
-    {confirmation && confirmation === confirmationKey && <MarkWarning message={warning} trigger={trigger}
+    {confirmation && confirmation === confirmationKey && <MarkWarning message={message} trigger={trigger}
       onCancel={() => setConfirmation(null)} onConfirm={() => { setConfirmation(null); onMark(selected); }} />}
   </fieldset>;
 }
@@ -129,7 +136,7 @@ function OutsideForm({ start, view, busy, onMark, onCancel }) {
     targets.unshift({ id: start.target, name: start.name ?? "Selected repertoire" });
   }
   const owner = hasStartTarget ? start.target ?? (targets.length === 1 ? targets[0].id : null) : null;
-  return <MarkForm owner={owner} targets={targets} handoff={handoff}
+  return <MarkForm route={start.route} owner={owner} targets={targets} handoff={handoff}
     color={start.color} revision={view.revision} disabled={busy} onCancel={onCancel}
     onMark={target => onMark({ color: start.color, route: start.route, movement: start.movement, target }, view.revision)} />;
 }

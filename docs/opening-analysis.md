@@ -25,7 +25,27 @@ all repertoires for that side. A scoped mark removes that contributor from the
 branch. Other repertoires still supply their published replies. A global mark
 stops the branch and contributes to the outside total. If no unmarked coverage
 remains at a learner decision, Coverage reports the missing reply or the
-intentionally outside outcome. **Restore to coverage** removes the exact mark.
+intentionally outside outcome.
+
+In **Priority gaps**, choose **Review marking … outside repertoire**, select
+one repertoire under **Apply to**, and check the name before confirming.
+When the opponent replies, Coverage remembers which unmarked repertoires
+supplied your immediately preceding move. If all of those exclude that reply,
+a missing response counts as outside in both the forecast and game replay.
+An unmarked published response at the resulting position still counts,
+including a transposition. Held responses remain unresolved. At the first
+move there is no preceding contributor, so the ordinary side-wide rule applies.
+
+For example, after 1.d4 Nf6 2.Bf4, excluding Bf4 in the only repertoire
+playing Nf6 stops that gap. A Slav playing 1...d5 cannot keep it open.
+Adding a second repertoire playing Nf6 makes the branch eligible again.
+This uses the existing bounded route and published contributor sets (up to
+128 scopes), with no extra database reads or writes during fresh traversal.
+Older addressed gaps recheck the route against current publications and marks
+before display or authoring, including the final opponent move. The combined input
+version invalidates old rankings. Retained marks need no migration.
+
+**Restore to coverage** removes the exact mark.
 Marks leave authored openings, Study scheduling, and Learning untouched.
 Select a repertoire and play a move in Browse to open its mark form, or open
 the form from a Priority gap board or a selected repertoire scan gap. The
@@ -168,7 +188,11 @@ An accepted save advances to the next ranked position from its exact receipt.
 If the report's authoring basis changes, the command rechecks up to ten addressed
 learner decisions against the current authored replies and coverage marks. A
 linked contribution uses an exact retained proof while its owning publication
-stays current. The variant index seeks only the addressed decision. New or
+stays current. Each learner decision retains every contributing variant under
+the same 32 MiB projection limit. Excluding one contributor on the opponent’s
+reply leaves the others eligible for inspection and saving. The addressed
+check reads each needed variant basis at most once and never resolves whole
+variant lines. The variant index seeks only the addressed decision. New or
 ambiguous coverage at that position requires a new report address. Rechecking
 an independent gap reads no unrelated variant routes and requires no
 model, Games evidence or newly published ranking.

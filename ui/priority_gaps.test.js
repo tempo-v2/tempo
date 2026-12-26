@@ -1494,6 +1494,7 @@ for (const covered of [true, false]) {
       assert.equal(screen.document.querySelector("dialog[open]"), null);
     } else {
       const dialog = screen.document.querySelector("dialog[open]");
+      assert.match(dialog?.textContent ?? "", /Exclude 1\.c4 from Priority gaps for Slav only\. Other Black repertoires can still cover it\./);
       assert.match(dialog?.textContent ?? "", /No saved reply is available for 1\.c4 in any Black repertoire\./);
       assert.equal(writes.length, 0, "the first click must not deliver an uncovered mark");
       await act(async () => dialog.querySelector("button").click());
