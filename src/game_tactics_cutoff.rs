@@ -170,8 +170,8 @@ pub(crate) fn pending(db: &Connection) -> Result<bool> {
 pub(crate) struct RunnerRepair {
     pub(crate) game: String,
     pub(crate) after_job: i64,
-    target: bool,
-    retired: bool,
+    pub(crate) target: bool,
+    pub(crate) retired: bool,
 }
 
 impl RunnerRepair {
@@ -180,7 +180,7 @@ impl RunnerRepair {
     }
 }
 
-pub(crate) fn advance(tx: &Transaction<'_>) -> Result<Option<RunnerRepair>> {
+pub(crate) fn next_repair(tx: &Transaction<'_>) -> Result<Option<RunnerRepair>> {
     let game: Option<(String, i64)> = tx
         .query_row(
             "SELECT game_id,after_job FROM game_tactic_cutoff_repair WHERE core_done=0 ORDER BY game_id LIMIT 1",
@@ -193,39 +193,6 @@ pub(crate) fn advance(tx: &Transaction<'_>) -> Result<Option<RunnerRepair>> {
     };
     let target = excluded(tx, &game)?;
     let retired = material_retired(tx, &game)?;
-    if retired && tx.execute(
-        "DELETE FROM line_tactic_findings WHERE id IN (
-            SELECT id FROM line_tactic_findings INDEXED BY line_retire_pending
-            WHERE game_id=?1 AND outcome IS NULL LIMIT 24)",
-        [&game],
-    )? > 0 {
-        return Ok(None);
-    }
-    for &(table, key) in TABLES.iter().filter(|(table, _)| *table != "job_games") {
-        // A corrected source day cannot reopen material pending disposal in
-        // the independent reuse worker. All other families track current scope.
-        let target = target || retired && matches!(table, "simple_game_tactic_work" | "line_tactic_findings");
-        let mut page=tx.prepare(&format!("SELECT {key} FROM {table} INDEXED BY {table}_cutoff_repair WHERE game_id=?1 AND cutoff_excluded=(NOT ?2) LIMIT 24"))?;
-        let keys = page
-            .query_map(params![game, target], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for address in &keys {
-            if key == "id" {
-                tx.execute(
-                    &format!("UPDATE {table} SET cutoff_excluded=?2 WHERE id=?1"),
-                    params![address, target],
-                )?;
-            } else {
-                tx.execute(
-                    &format!("UPDATE {table} SET cutoff_excluded=?3 WHERE game_id=?1 AND ply=?2"),
-                    params![game, address, target],
-                )?;
-            }
-        }
-        if !keys.is_empty() {
-            return Ok(None);
-        }
-    }
     Ok(Some(RunnerRepair {
         game,
         after_job,
@@ -271,48 +238,36 @@ pub(crate) fn reuse_pending(db: &Connection) -> Result<bool> {
     )?)
 }
 
-/// Remove at most 24 work rows and 24 prior generations per turn. Return
-/// completed addresses whose last reuse obligation was removed, for payload
-/// release by the publication owner within this same transaction.
-pub(crate) fn advance_reuse(tx: &Transaction<'_>) -> Result<Vec<i64>> {
-    let mut released = Vec::new();
-    let marker:Option<(String,i64)>=tx.query_row("SELECT game_id,after_work FROM game_tactic_cutoff_repair WHERE reuse_done=0 ORDER BY game_id LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+pub(crate) struct ReuseRepair {
+    pub(crate) game: String,
+    pub(crate) after_work: i64,
+    pub(crate) target: bool,
+    pub(crate) retired: bool,
+}
+
+pub(crate) fn next_reuse_repair(tx: &Transaction<'_>) -> Result<Option<ReuseRepair>> {
+    let marker: Option<(String, i64)> = tx.query_row(
+        "SELECT game_id,after_work FROM game_tactic_cutoff_repair WHERE reuse_done=0 ORDER BY game_id LIMIT 1",
+        [], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
     let Some((game, after_work)) = marker else {
-        return Ok(released);
+        return Ok(None);
     };
-    let retired = material_retired(tx, &game)?;
-    let target = excluded(tx, &game)?;
-    let mut page=tx.prepare("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT 24")?;
-    let work = page
-        .query_map(params![game, after_work], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut remaining = 24;
-    for id in &work {
-        if retired {
-            let removed = tx.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1", [id])?;
-            let pending: bool = tx.query_row(
-                "SELECT outcome IS NULL FROM simple_game_tactic_work WHERE id=?1",
-                [id], |r| r.get(0),
-            )?;
-            if pending {
-                // Never depend on an unbounded FK cascade after engine changes.
-                remaining -= tx.execute(
-                    "DELETE FROM simple_tactic_previous_generation WHERE work=?1 AND generation IN (
-                       SELECT generation FROM simple_tactic_previous_generation WHERE work=?1 LIMIT ?2)",
-                    params![id, remaining],
-                )?;
-                if remaining == 0 {
-                    return Ok(released);
-                }
-                tx.execute("DELETE FROM simple_game_tactic_work WHERE id=?1", [id])?;
-            } else if removed > 0 {
-                released.push(*id);
-            }
-            continue;
-        }
-        tx.execute("UPDATE game_puzzle_reuse_pending SET cutoff_excluded=?2 WHERE work=?1 AND cutoff_excluded<>?2",params![id,target])?;
-    }
-    if let Some(last) = work.last() {
+    Ok(Some(ReuseRepair {
+        retired: material_retired(tx, &game)?,
+        target: excluded(tx, &game)?,
+        game,
+        after_work,
+    }))
+}
+
+pub(crate) fn save_reuse_repair(
+    tx: &Transaction<'_>,
+    repair: &ReuseRepair,
+    next: Option<i64>,
+) -> Result<()> {
+    let game = &repair.game;
+    if let Some(last) = next {
         tx.execute(
             "UPDATE game_tactic_cutoff_repair SET after_work=?2 WHERE game_id=?1",
             params![game, last],
@@ -327,7 +282,7 @@ pub(crate) fn advance_reuse(tx: &Transaction<'_>) -> Result<Vec<i64>> {
             [&game],
         )?;
     }
-    Ok(released)
+    Ok(())
 }
 
 pub(crate) const STATUS_REPAIR_PAGE: usize = 24;
@@ -480,6 +435,9 @@ mod tests {
              INSERT INTO simple_game_tactic_work(id,game_id,ply,revision,archive,position_id,played,fen,candidates,legal)
              SELECT x,CASE WHEN x=28 THEN 'other' ELSE 'old' END,x,1,0,'p','e2e4','f','{}','[]' FROM n;
              UPDATE simple_game_tactic_work SET outcome='published',engine='saved' WHERE id=27;
+             UPDATE simple_game_tactic_work SET cursor=2,engine='accepted' WHERE id=2;
+             UPDATE simple_game_tactic_work SET generation=1,engine='prior' WHERE id=3;
+             UPDATE simple_game_tactic_work SET exchange_step=1,exchange_progress='accepted' WHERE id=4;
              INSERT INTO game_puzzle_reuse_pending(work,archive) SELECT id,0 FROM simple_game_tactic_work;
              WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<70)
              INSERT INTO simple_tactic_previous_generation SELECT 1,x,5 FROM n;
@@ -511,7 +469,7 @@ mod tests {
         advance_tactic_reuse(&tx)?;
         tx.commit()?;
         let count = |db: &Connection, sql: &str| db.query_row(sql, [], |r| r.get::<_, usize>(0));
-        assert_eq!(count(&db, "SELECT count(*) FROM simple_tactic_previous_generation")?, 47);
+        assert_eq!(count(&db, "SELECT count(*) FROM simple_tactic_previous_generation")?, 71);
         assert_eq!(count(&db, "SELECT count(*) FROM line_tactic_findings")?, 4);
         drop(db);
         let mut db = db::Database::init(&path)?;
@@ -522,7 +480,10 @@ mod tests {
             tx.commit()?;
         }
         assert!(!pending(&db)? && !reuse_pending(&db)?);
-        assert_eq!(count(&db, "SELECT count(*) FROM simple_game_tactic_work")?, 2);
+        assert_eq!(count(&db, "SELECT count(*) FROM simple_game_tactic_work")?, 6);
+        assert_eq!(count(&db, "SELECT count(*) FROM simple_game_tactic_work WHERE id BETWEEN 1 AND 4 AND outcome='retired' AND cutoff_excluded=1 AND engine IS NULL AND exchange_progress IS NULL")?, 4);
+        assert_eq!(count(&db, "SELECT count(*) FROM simple_game_tactic_work WHERE (id=2 AND cursor=2) OR (id=3 AND generation=1) OR (id=4 AND exchange_step=1)")?, 3);
+        assert_eq!(count(&db, "SELECT count(*) FROM simple_tactic_previous_generation WHERE work=1 AND cursor=5")?, 70);
         assert_eq!(count(&db, "SELECT count(*) FROM simple_game_tactic_work WHERE id=27 AND outcome='published' AND engine IS NULL")?, 1);
         assert_eq!(count(&db, "SELECT count(*) FROM simple_tactic_previous_generation WHERE work=27")?, 1);
         assert_eq!(count(&db, "SELECT count(*) FROM game_puzzle_reuse_pending")?, 1);
@@ -627,7 +588,7 @@ mod tests {
         }
         assert!(reuse_pending(&db)?);
         let tx = db.transaction()?;
-        assert!(advance_reuse(&tx).is_err());
+        assert!(crate::game_pipeline::advance_tactic_reuse(&tx).is_err());
         tx.rollback()?;
         let tx = db.transaction()?;
         assert!(
@@ -646,7 +607,7 @@ mod tests {
         )?);
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let tx = db.transaction()?;
-        advance_reuse(&tx)?;
+        crate::game_pipeline::advance_tactic_reuse(&tx)?;
         tx.commit()?;
         assert!(db.query_row(
             "SELECT cutoff_excluded FROM game_puzzle_reuse_pending WHERE work=?1",

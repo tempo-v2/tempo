@@ -19,20 +19,31 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
-/// Compose the qualification-owned projection repair with the Runner's bounded
-/// assignment page. Neither work owner reads the other's private lifecycle.
-pub(crate) fn advance_tactic_scope(tx:&rusqlite::Transaction<'_>)->Result<()> {
-    if let Some(repair)=crate::game_tactics_cutoff::advance(tx)? {
-        let next=job_store::repair_cutoff_page(tx, &repair)?;
-        crate::game_tactics_cutoff::save_runner_repair(tx,&repair,next)?;
+/// Scope owns the target and checkpoint. Only qualification interprets
+/// finding state and only the runner touches accepted job assignments.
+pub(crate) fn advance_tactic_scope(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let before = tx.total_changes();
+    if let Some(repair) = crate::game_tactics_cutoff::next_repair(tx)?
+        && capture_publication::retirement::qualification_ready(
+            tx, &repair.game, repair.target, repair.retired,
+        )?
+    {
+        let next = job_store::repair_cutoff_page(tx, &repair)?;
+        crate::game_tactics_cutoff::save_runner_repair(tx, &repair, next)?;
     }
+    ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Scope repair exceeded its write budget");
     Ok(())
 }
 
 pub(crate) fn advance_tactic_reuse(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    for work in crate::game_tactics_cutoff::advance_reuse(tx)? {
-        capture_publication::simplest::release_reuse_payload(tx, work)?;
+    let before = tx.total_changes();
+    if let Some(repair) = crate::game_tactics_cutoff::next_reuse_repair(tx)? {
+        let next = capture_publication::retirement::repair_collection(
+            tx, &repair.game, repair.after_work, repair.target, repair.retired,
+        )?;
+        crate::game_tactics_cutoff::save_reuse_repair(tx, &repair, next)?;
     }
+    ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Collection repair exceeded its write budget");
     Ok(())
 }
 
