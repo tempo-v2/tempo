@@ -1549,19 +1549,36 @@ pub(crate) fn first_guesses(
     through: i64,
     floor: &str,
 ) -> Result<(i64, Vec<FirstGuess>)> {
+    // A Play command can be receipted as Changed without ever being
+    // validated or applied. Only the resulting nudge or settled feedback
+    // proves that this first blind decision was actually played. Correct
+    // contextual recalls settle without an assessment.
     let mut query = db.prepare_cached(
         "SELECT q.rowid,q.action,s.day,json_extract(s.exercise,'$.repertoire'),
-            json_extract(s.exercise,'$.content[' || json_extract(q.reply,'$.view.opening.index') || ']'),
-            json_extract(s.exercise,'$.steps[' || json_extract(q.reply,'$.view.opening.index') || '].fen')
-         FROM (SELECT rowid,run,revision,action,reply FROM opening_session_receipt
+            json_extract(s.exercise,'$.content[' || q.idx || ']'),
+            json_extract(s.exercise,'$.steps[' || q.idx || '].fen')
+         FROM (SELECT rowid,run,revision,action,reply,
+                   CASE WHEN json_type(reply,'$.view.opening.index')='integer'
+                       AND json_extract(reply,'$.view.opening.index')>=0
+                     THEN json_extract(reply,'$.view.opening.index') END AS idx
+               FROM opening_session_receipt
                WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 16) q
          LEFT JOIN opening_session_receipt p ON p.run=q.run AND p.revision=q.revision-1
          LEFT JOIN opening_session_run s ON s.id=q.run AND s.day>=?3
-           AND json_extract(q.action,'$.kind')='play'
-           AND typeof(json_extract(q.reply,'$.view.opening.index'))='integer'
-           AND ((q.revision=0 AND json_extract(q.reply,'$.view.opening.index')=0)
-              OR (json_extract(p.action,'$.kind')='advance'
-              AND json_extract(p.reply,'$.view.opening.index')=json_extract(q.reply,'$.view.opening.index')
+           AND json_extract(CASE WHEN json_valid(q.action) THEN q.action END,'$.kind')='play'
+           AND json_extract(q.reply,'$.view.opening.run')=q.run
+           AND json_extract(q.reply,'$.view.opening.revision')=q.revision+1
+           AND ((json_extract(q.reply,'$.view.opening.phase')='prompt'
+             AND json_extract(q.reply,'$.view.opening.role') IN ('scheduled','recall')
+             AND json_type(q.reply,'$.view.opening.repertoire_nudge')='true')
+             OR (json_extract(q.reply,'$.view.opening.phase') IN ('accepted','complete','correction')
+             AND json_type(q.reply,'$.view.opening.feedback.correct') IN ('true','false')
+             AND json_extract(q.reply,'$.view.opening.feedback.before')=
+                json_extract(s.exercise,'$.steps[' || q.idx || '].fen')))
+           AND ((q.revision=0 AND q.idx=0)
+              OR (json_extract(CASE WHEN json_valid(p.action) THEN p.action END,'$.kind')='advance'
+              AND json_extract(p.reply,'$.view.opening.phase')='prompt'
+              AND json_extract(p.reply,'$.view.opening.index')=q.idx
               AND json_extract(p.reply,'$.view.opening.role') IN ('scheduled','recall')))
          ORDER BY q.rowid")?;
     let mut rows = query.query((after, through, floor))?;
@@ -1569,9 +1586,10 @@ pub(crate) fn first_guesses(
     let mut guesses = Vec::new();
     while let Some(row) = rows.next()? {
         end = row.get(0)?;
-        let (Some(content), Some(fen)) = (
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, Option<String>>(5)?,
+        let (Ok(repertoire), Ok(content), Ok(fen)) = (
+            row.get::<_, String>(3),
+            row.get::<_, String>(4),
+            row.get::<_, String>(5),
         ) else {
             continue;
         };
@@ -1585,7 +1603,12 @@ pub(crate) fn first_guesses(
         else {
             continue;
         };
-        let board = chess::position(&fen)?;
+        let Ok(board) = chess::strict_position(&fen) else {
+            continue;
+        };
+        let Ok(played) = chess::parse_move(&board, &movement) else {
+            continue;
+        };
         if !issued.introduced
             || issued.position != chess::position_id(&board)
             || issued.version.is_empty()
@@ -1595,12 +1618,12 @@ pub(crate) fn first_guesses(
         guesses.push(FirstGuess {
             occurrence: end,
             day: row.get(2)?,
-            repertoire: row.get(3)?,
+            repertoire,
             position: issued.position,
             version: issued.version,
             epoch: issued.epoch,
             expected: expected.clone(),
-            played: chess::uci(chess::parse_move(&board, &movement)?),
+            played: chess::uci(played),
         });
     }
     Ok((end, guesses))

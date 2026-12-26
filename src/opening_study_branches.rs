@@ -417,6 +417,47 @@ mod tests {
         )?)
     }
 
+    #[test]
+    fn expired_plays_never_count_as_first_guesses() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut db = db::Database::init(&folder.path().join("expired.sqlite"))?;
+        save(&db, "Tested", "white", "1. Nf3")?;
+        let mut now = Utc::now().timestamp() - 3 * 86_400;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards",
+            (now - 86_400, now - 1),
+        )?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        // A stale Play is receipted as Changed even if its movement is illegal.
+        // Neither submission is evidence and neither should block the next page.
+        for movement in ["d2d4", "a1a8"] {
+            daily_store::prepare_test_day(&mut db, now)?;
+            let view = issue(&mut db, now)?;
+            assert_eq!(view["opening"]["role"], "scheduled");
+            now += 36 * 3600;
+            let expired = review::opening_command_at(&mut db, command(&view, play(movement))?, now)?;
+            assert_eq!(expired["view"]["opening"]["phase"], "changed");
+            assert!(expired["view"]["opening"]["assessment"].is_null());
+            review::opening_command_at(
+                &mut db,
+                command(&expired["view"], json!({"kind":"leave"}))?,
+                now,
+            )?;
+        }
+        daily_store::prepare_test_day(&mut db, now)?;
+        let view = issue(&mut db, now)?;
+        let valid = review::opening_command_at(&mut db, command(&view, play("e2e4"))?, now)?;
+        assert_eq!(valid["view"]["opening"]["feedback"]["rating"], "Again");
+        let through = opening_line::guess_high_water(&db)?;
+        let (end, guesses) = opening_line::first_guesses(&db, 0, through, "2000-01-01")?;
+        assert_eq!(end, through);
+        assert_eq!(guesses.len(), 1);
+        assert_eq!(guesses[0].occurrence, through);
+        assert_eq!(guesses[0].expected, "g1f3");
+        assert_eq!(guesses[0].played, "e2e4");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn repertoire_branch_proof_through_study_and_receipts() -> Result<()> {
         for (tested, alternate, result, color, target, preseason) in [
