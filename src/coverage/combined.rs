@@ -1400,6 +1400,13 @@ mod tests {
             verifier.evaluate(&game, Color::White, &|| false)?,
             crate::opening_book::Decision::Miss { ply: 6, .. }
         ));
+        let canonical_miss = crate::game_ir::Mainline::validate(
+            &chess::parse_gap_pgn("1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bh3")?.main,
+        )?;
+        assert!(matches!(
+            verifier.evaluate(&canonical_miss, Color::White, &|| false)?,
+            crate::opening_book::Decision::Miss { ply: 6, .. }
+        ));
         let held_book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
         let held_side = capture(&db, &|| false)?.remove(0);
         let mut observed = Archive::default();
