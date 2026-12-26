@@ -1935,13 +1935,19 @@ pub(crate) mod tests {
     #[test]
     fn retry_publication_uses_saved_capture_and_leaves_archive_and_scan_complete() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&directory.path().join("tempo.sqlite3"))?;
+        // Capture v1 is a retained detector. Let the last admitting release
+        // assign the game, then recover and apply the sealed job on the current schema.
+        let path = directory.path().join("tempo.sqlite3");
+        let mut db = crate::db::Database::predecessor(&path, crate::db::OPENING_CORRECTION_SCHEMA)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
         let text = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &game, 1, 10)?;
         archive_upload(&mut db, &game, 1, 20)?;
         let scan = stage(&db, 1, job_store::scan_operation(Detector::Capture, false))?;
+        drop(db);
+        crate::db::Database::migrate_games(&path)?;
+        let mut db = crate::db::Database::init(&path)?;
         assert_eq!(
             job_store::pending_game(&db, scan)?.as_deref(),
             Some(game.game.id.as_str())
