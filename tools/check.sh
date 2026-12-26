@@ -118,6 +118,7 @@ case "${1:-develop}" in
     check_boundary optional_read::tests::cold_setup_is_budgeted_before_opening_patterns
     check_boundary optional_read::tests::setup_checks_cancellation_on_reused_connections
     check_boundary optional_read::tests::timed_out_work_keeps_slot_until_worker_exits
+    check_boundary optional_read::tests::timed_out_fixture_keeps_ownership_until_physical_release
     check_boundary optional_read::tests::dropped_caller_does_not_release_a_running_read
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
     check_boundary optional_read::tests::statement_work_accumulates_across_queries

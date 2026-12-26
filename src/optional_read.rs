@@ -721,31 +721,39 @@ pub(crate) async fn hold_optional_projections(
     let guard = Arc::new(optional_read_fixture().await?);
     let mut releases = Vec::new();
     for reader in [Reader::OpeningLabel, Reader::CoverageStudied] {
-        let (started, running) = tokio::sync::oneshot::channel();
-        let (release, held) = tokio::sync::oneshot::channel();
-        // Keep test ownership through physical completion, even after the
-        // caller drops the senders and the blocking reads start to return.
-        let ownership = guard.clone();
-        let read = project_before(
-            reader,
-            database.to_owned(),
-            Instant::now() + Duration::from_secs(6),
-            VM_BUDGET,
-            move |_, _| {
-                let _ = started.send(());
-                let _ = held.blocking_recv();
-                Ok(())
-            },
-            |value, _, _| Ok(value),
-        );
-        tokio::spawn(async move {
-            let _ownership = ownership;
-            read.await
-        });
-        tokio::time::timeout(Duration::from_secs(1), running).await??;
+        let (release, _) = hold_projection(database, reader, guard.clone(), Duration::from_secs(6)).await?;
         releases.push(release);
     }
     Ok(releases)
+}
+
+#[cfg(test)]
+async fn hold_projection(
+    database: &std::path::Path,
+    reader: Reader,
+    ownership: Arc<tokio::sync::MutexGuard<'static, ()>>,
+    timeout: Duration,
+) -> Result<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Result<()>>)> {
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(project_before(
+        reader,
+        database.to_owned(),
+        Instant::now() + timeout,
+        VM_BUDGET,
+        move |_, _| {
+            let _ = started.send(());
+            let _ = held.blocking_recv();
+            Ok(())
+        },
+        // The physical worker owns this closure even after delivery times out.
+        move |value, _, _| {
+            let _ownership = ownership;
+            Ok(value)
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(1), running).await??;
+    Ok((release, task))
 }
 
 fn observe_read(trace: Option<&ReadTrace>, wait: Duration, run: Duration, mut outcome: tempo_activity_wire::Outcome) {
@@ -798,6 +806,26 @@ fn limit_query_traced(
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn timed_out_fixture_keeps_ownership_until_physical_release() -> Result<()> {
+        use crate::db::interactive::study::CURRENT_STUDY_TEST;
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fixture.sqlite3");
+        let _db = Database::init(&path)?;
+        let guard = Arc::new(optional_read_fixture().await?);
+        let (release, task) = hold_projection(
+            &path, Reader::OpeningLabel, guard, Duration::from_millis(250),
+        ).await?;
+        let result = tokio::time::timeout(Duration::from_secs(1), task).await??;
+        assert!(result.unwrap_err().is::<Unavailable>());
+        assert!(CURRENT_STUDY_TEST.try_lock().is_err());
+        assert!(Reader::OpeningLabel.slot().try_acquire().is_err());
+        release.send(()).unwrap();
+        let _guard = tokio::time::timeout(Duration::from_secs(1), CURRENT_STUDY_TEST.lock()).await?;
+        drop(tokio::time::timeout(Duration::from_secs(1), Reader::OpeningLabel.slot().acquire()).await??);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn cold_setup_is_budgeted_before_opening_patterns() -> Result<()> {
