@@ -53,8 +53,8 @@ impl Pair {
 
 // Include every authored answer in the ambiguity check, even where only
 // one repertoire has been introduced. No arbitrary first-page fallback.
-fn repertoires(db: &Connection, color: &str) -> Result<Vec<catalog::Repertoire>> {
-    let result = catalog::repertoires_for_color(db, color, "")?;
+fn repertoires(db: &Connection, color: &str) -> Result<Vec<String>> {
+    let result = catalog::repertoire_ids_for_color(db, color)?;
     ensure!(
         result.len() <= catalog::REPERTOIRE_PAGE,
         "Too many comparison repertoires"
@@ -326,10 +326,10 @@ fn basis(db: &Connection) -> Result<Basis> {
     for color in ["white", "black"] {
         for rep in repertoires(db, color)? {
             scopes.push(Scope {
-                lines: catalog::game_review_revision(db, &rep.id, color)?,
-                replies: catalog::authored_reply_revision(db, &rep.id)?,
-                reset: opening_learning_store::reset_revision(db, &rep.id)?,
-                rep: rep.id,
+                lines: catalog::game_review_revision(db, &rep, color)?,
+                replies: catalog::authored_reply_revision(db, &rep)?,
+                reset: opening_learning_store::reset_revision(db, &rep)?,
+                rep,
                 color: color.into(),
             });
         }
@@ -810,6 +810,40 @@ mod tests {
         .await?
     }
 
+    async fn publish_without_labels(path: &std::path::Path, mut history: History) -> Result<()> {
+        // The read snapshot and publication transaction must independently
+        // succeed without permission to inspect repertoire presentation.
+        let publication = db::Database::open(path)?;
+        let read = db::Database::read(path)?;
+        for connection in [&read, &publication] {
+            connection.flush_prepared_statement_cache();
+            connection.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "repertoire_choices",
+                    column_name: "example_line" | "name_revision",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            assert!(catalog::repertoires_for_color(connection, "white", "").is_err());
+        }
+        let writer = writer::Writer::start(publication, None)?;
+        tokio::task::spawn_blocking(move || {
+            let result = turn(
+                &read,
+                &writer,
+                &mut history,
+                crate::contrast_queue::stage,
+                &writer.stopping(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            writer.close();
+            result
+        })
+        .await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn contrast_discovery_ranks_cross_repertoire_games_and_fences_ambiguity() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -860,21 +894,7 @@ mod tests {
         );
         assert!(manual(&db, "white", &a.position, &a.position)?.is_none());
         game(&db, "1. e4 e6 2. Nf3")?;
-        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
-        let read = db::Database::read(&path)?;
-        tokio::task::spawn_blocking(move || {
-            let result = turn(
-                &read,
-                &writer,
-                &mut history,
-                crate::contrast_queue::stage,
-                &writer.stopping(),
-                Instant::now() + Duration::from_secs(5),
-            );
-            writer.close();
-            result
-        })
-        .await??;
+        publish_without_labels(&path, history).await?;
         assert_eq!(
             db.query_row(
                 "SELECT tier FROM contrast_pair WHERE id=?1",
@@ -917,8 +937,23 @@ mod tests {
         assert!(games::pattern_high_water(&fresh).is_err());
         assert!(load(&fresh, &pair.id)?.is_some());
         exercise_daily(&path, &load(&fresh, &pair.id)?.unwrap())?;
+        let generation = || {
+            db.query_row(
+                "SELECT generation FROM contrast_head WHERE singleton=1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        let prior = generation()?;
         save(&db, "e7e5", "d2d4")?;
         assert!(load(&fresh, &pair.id)?.is_none());
+        publish_without_labels(&path, History::default()).await?;
+        assert_eq!(generation()?, prior + 1);
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contrast_pair WHERE generation=?1 AND id=?2)",
+            (generation()?, &pair.id),
+            |r| r.get::<_, bool>(0)
+        )?);
         assert!(manual(&db, "white", &a.position, &b.position)?.is_none());
         Ok(())
     }

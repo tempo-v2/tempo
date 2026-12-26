@@ -35,7 +35,10 @@ observations per source, 16 Study receipts or 32 games per page, 32 rows per
 stage or reclaim transaction, 8 KiB per published pair. Writer admission and
 work share 500 ms within the turn, with 50 ms for each transaction. Publication
 checks dataset, local day, repertoire, archive, introduction, reset and Study watermarks
-before switching generations. Interrupted staging is reclaimed before reuse.
+before switching generations. Both capture and publication read only
+repertoire IDs for each colour, with a 50-address limit and one lookahead.
+An excess count or address longer than 256 bytes rejects the snapshot.
+Neither step reads repertoire labels or name revisions. Interrupted staging is reclaimed before reuse.
 Existing published work survives unavailable inputs. Fresh issuance checks
 authored revision, both memberships, Learning and reset versions.
 
