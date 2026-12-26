@@ -226,13 +226,17 @@ fn migrate_until(db: &mut Connection, deadline: Instant) -> Result<()> {
     check(deadline)?;
     // Historical schemas can lack Games findings. When both sources exist,
     // refuse to promote a later mate over an earlier Games-proven miss.
+    // A pending legacy sweep will publish earlier findings beyond its cursor
+    // before this database can open for Study.
     let contradictory: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM game_puzzle_collection c WHERE c.mate=1 AND c.found=0
              AND NOT EXISTS(SELECT 1 FROM game_puzzle_collection p
                 WHERE p.game=c.game AND p.ply<c.ply AND p.mate=1 AND p.found=0)
              AND EXISTS(SELECT 1 FROM game_mate_findings m
-                WHERE m.game_id=c.game AND m.ply<c.ply AND m.outcome!='played'))",
+                WHERE m.game_id=c.game AND m.ply<c.ply AND m.outcome!='played'
+                  AND NOT EXISTS(SELECT 1 FROM game_tactic_reconciliation r
+                    WHERE (r.game,r.ply)<(m.game_id,m.ply))))",
         [],
         |r| r.get(0),
     )?;
