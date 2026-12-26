@@ -1,5 +1,7 @@
 import { Chess } from "chess.js";
 
+const MAX_NOTES = 128;
+const MAX_PGN_BYTES = 2 * 1024 * 1024;
 const bytes = value => new TextEncoder().encode(value).length;
 const invalid = () => { throw new Error("Invalid mistake note or PGN."); };
 
@@ -10,9 +12,12 @@ export function mistakeKey({ fen, movement }) {
 
 function validate({ fen, movement, note }) {
   if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(movement)) invalid();
-  new Chess(fen).move({ from: movement.slice(0, 2), to: movement.slice(2, 4), promotion: movement[4] });
+  const move = new Chess(fen).move({ from: movement.slice(0, 2), to: movement.slice(2, 4), promotion: movement[4] });
+  if (move.lan !== movement) invalid();
   if (bytes(note.text) > 4096 || note.shapes.length > 32 || (!note.text && !note.shapes.length)) invalid();
-  for (const [from, to] of note.shapes) {
+  for (const shape of note.shapes) {
+    if (!Array.isArray(shape) || shape.length !== 2) invalid();
+    const [from, to] = shape;
     const square = value => /^[a-h][1-8]$/.test(value);
     if (!square(from) || (to !== null && !square(to))) invalid();
   }
@@ -53,7 +58,7 @@ function decode(comment, fen) {
 // Replay the main line and each RAV from the position before its preceding
 // move. Keep byte-for-byte source slices for all unrelated PGN material.
 function visit(pgn, onNote) {
-  if (bytes(pgn) > 2 * 1024 * 1024) invalid();
+  if (bytes(pgn) > MAX_PGN_BYTES) throw new Error("PGN exceeds 2 MiB.");
   const tokens = /\s+|;[^\r\n]*|\{[^}]*\}|\[\w+\s+"(?:\\.|[^"\\])*"\s*\]|\d+\.{1,3}|\$\d+|[!?]+|[()]|[^\s{}()[\]$;!?]+/gy;
   let board = new Chess();
   let parent;
@@ -133,12 +138,13 @@ export function readMistakes(pgn) {
       throw new Error("Conflicting notes for the same position and mistake.");
     }
     rows.set(key, row);
-    if (rows.size > 128) invalid();
+    if (rows.size > MAX_NOTES) throw new Error("A PGN can contain at most 128 mistake notes.");
   });
   return [...rows.values()];
 }
 
 export function annotateMistakes(pgn, notes) {
+  if (notes.length > MAX_NOTES) throw new Error("A PGN can contain at most 128 mistake notes.");
   const pending = new Map();
   for (const row of notes) {
     validate(row);
@@ -177,7 +183,7 @@ export function annotateMistakes(pgn, notes) {
     cursor = end;
   }
   output += pgn.slice(cursor);
-  if (bytes(output) > 2 * 1024 * 1024) invalid();
+  if (bytes(output) > MAX_PGN_BYTES) throw new Error("Annotated PGN exceeds 2 MiB.");
   return output;
 }
 
