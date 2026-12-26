@@ -155,6 +155,13 @@ pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> 
         params![game, ply], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((puzzle, version)) = removed else { return Ok(()) };
+    // Capture an exact alias binding before the refresh fences the last source.
+    let alias_card: Option<String> = tx.query_row(
+        "SELECT s.card FROM game_puzzle_study s JOIN lichess_cards l ON l.card=s.card
+         WHERE s.alias_puzzle=?1 AND s.alias_version=?2 AND s.publication_current=1
+           AND (l.puzzle,l.version)=(s.bound_puzzle,s.bound_version)",
+        (&puzzle, &version), |row| row.get(0),
+    ).optional()?;
     let current = refresh_study_publication(tx, &puzzle, &version)?;
     drop_unlisted_study_candidate(tx, &puzzle)?;
     let surviving = exact_study_publication(tx, &puzzle, &version)?;
@@ -167,9 +174,9 @@ pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> 
     // The current binding has already applied the newest date across
     // canonical and equivalent alias occurrences. Never narrow it to one key.
     if current { return Ok(()) }
-    if let Some((card, bound)) = full_line_store::game_study_card(tx, &puzzle)?
-        && bound == version
-    {
+    let canonical = full_line_store::game_study_card(tx, &puzzle)?
+        .filter(|(_, bound)| bound == &version).map(|(card, _)| card);
+    if let Some(card) = canonical.or(alias_card) {
         if let Some(publication) = surviving {
             crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
         } else if crate::catalog::set_game_training_active(tx, &card, false)? {
@@ -2081,7 +2088,8 @@ mod tests {
         assert!(matches!(finish(&mut db, 6, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
         assert!(matches!(finish(&mut db, 7, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
         let tx = db.transaction()?;
-        withdraw_material(&tx, "earlier", 7)?;
+        crate::game_tactic_publication::exclude_material(&tx, "earlier", 7)?;
+        assert!(!crate::catalog::study_available(&tx, &card)?);
         tx.commit()?;
         assert!(!study_binding(&db, canonical.key())?.unwrap().current);
         assert_eq!(db.query_row("SELECT count(*) FROM queue_pending WHERE card_id=?1", [&card], |r| r.get::<_, i64>(0))?, 0);
