@@ -22,7 +22,11 @@ moves, and a repertoire address or a repertoire page cursor. It checks one
 indexed page of up to 50 repertoire choices. Matching rows use an indexed
 prefix range. For a selected repertoire, the position projection checks the
 current head's immutable edge references by legal move, including terminal
-positions. Exact prefix membership remains separate for Spar. Starting at
+positions. For each legal move, seek to the next supporting line, then
+seek current membership from that key. Advance the smaller key to the
+larger until they agree or either range ends. Both seeks share the read
+budget. Neither historical references nor current unrelated lines need
+a linear scan. Exact prefix membership remains separate for Spar. Starting at
 the first exact disagreement, test the entered edges up to the first
 unsaved move, then check the last edge independently for deletion.
 Suppress protected positions before sending arrows, alternatives or edit
@@ -36,8 +40,12 @@ and become visible only through current catalog membership.
 Review and Learn new moves resolve a published route through the displayed
 position, starting from move one. The disposable Drill position read uses
 the selected dataset, repertoire, color, moves, catalog revision and mode.
-Each page examines at most 16 routes and 1,024 plies, under the Drill
-deadline and SQLite limits. Refuse changed publication or withheld content.
+A separate disposable permit covers ingestion and ranking. Each page
+examines at most 16 public routes and 1,024 plies under the 250 ms and
+two-million-step limits. Fence pagination on publication and disclosure.
+Reject a protected prefix and skip protected siblings before returning
+a cursor. Recall checks authorization again at start, on moves, Reveal,
+resume and replay. A final opponent move is playback only.
 Use introduced replies for Review and existing focused introduction
 eligibility for Learn. Prefer the entered order, then compare opponent Maia
 probabilities after the anchor in sequence. A missing cache entry contributes
@@ -138,7 +146,9 @@ for that measure. Returning to Browse removes the arrows and stops analysis read
 ### Delete from here
 
 The last move is addressed by its preceding chess position and canonical
-move. Preview checks the current repertoire revision, publication and
+move. POST /api/openings/edit/branch-preview admits one independent reader
+before the first body frame, with no wait, 16 KiB input, 2 MiB output,
+two million SQLite steps and a ten-second total deadline. Preview checks the current repertoire revision, publication and
 disclosure. It reports affected lines, archives, retired practice positions
 and surviving shared positions. Cancel has no durable effect. Confirm sends
 the preview basis and an immutable request through the shared edit journal.

@@ -208,7 +208,14 @@ fn position_book(
     };
     let choices = |board: &pgn_reader::shakmaty::Chess| -> Result<Vec<String>> {
         ensure!(!stopped(), Unavailable);
-        crate::opening_edges::choices(tx, &address.id, &address.color, &chess::position_id(board))
+        let position = chess::position_id(board);
+        let mut choices = Vec::new();
+        for movement in chess::legal(board) {
+            if contains(&position, Some(&movement))? {
+                choices.push(movement);
+            }
+        }
+        Ok(choices)
     };
     // Exact membership proves all earlier edges in one prefix lookup.
     // On transposition, test only the remaining played edges and the last
@@ -223,16 +230,15 @@ fn position_book(
                 if ply + 1 == end { facts.saved_last = saved; }
                 if ply == facts.covered {
                     if saved { facts.covered += 1; }
-                    else { facts.departure_next = choices(board)?; facts.departure_next.retain(|m| !m.is_empty()); }
+                    else { facts.departure_next = choices(board)?; }
                 }
             }
             Ok(())
         })?;
     }
     let board = chess::board_at(route, end)?;
-    let mut next = choices(&board)?;
-    facts.in_book = !next.is_empty();
-    next.retain(|m| !m.is_empty());
+    facts.in_book = contains(&chess::position_id(&board), None)?;
+    let next = if facts.in_book { choices(&board)? } else { Vec::new() };
     Ok((facts, next))
 }
 
@@ -606,6 +612,14 @@ mod tests {
         writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<125000)
           INSERT INTO opening_line_edge SELECT repertoire,color,position,movement,'!'||i,ply
           FROM opening_line_edge,n WHERE line=?1 AND ply=5", [&book])?;
+        // Grow the other side too, with active unrelated canonical routes.
+        writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+          INSERT INTO openings(id,repertoire_id,name,color,route,start_at,archived)
+          SELECT '#'||i,?1,'Other','white','{}',0,1 FROM n", [&book])?;
+        writer.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+          INSERT INTO opening_catalog_line SELECT repertoire,color,generation,'#'||i,drill_root,json_array('e2e4')
+          FROM opening_catalog_line,n WHERE line=?1", [&book])?;
+        assert_eq!(lookup(&path_a, &[], true)?["books"][0]["next"], json!(["f8g7"]));
         let sibling = save(&[&path_b[..], &["d7d5"]].concat(), Some(&book))?;
         let result = lookup(&path_a, &[], true)?;
         let facts = &result["books"][0];

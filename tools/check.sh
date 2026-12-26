@@ -648,6 +648,8 @@ case "${1:-develop}" in
     check_boundary db::opening_edge_upgrade::tests::upgrade_indexes_existing_publications
     check_boundary drill::tests::blind_positions_fence_live_and_replayed_recall
     check_boundary drill::tests::position_ingress_does_not_block_recall
+    check_boundary drill::position::tests::exact_review_plays_terminal_opponent_moves_for_both_colors
+    check_boundary drill::position::tests::protected_candidates_do_not_gate_other_position_choices
     check_boundary drill::position::tests::published_position_selects_only_eligible_routes
     check_boundary opening_reply_job::tests::branch_deletion_trims_transpositions_and_preserves_shared_replies
     check_boundary opening_reply_job::tests::branch_preview_is_fenced_by_disclosure_and_publication

@@ -1,4 +1,8 @@
-use crate::{chess, db::{self, Database}, opening_edges::{INSTALL, prepare, write}};
+use crate::{
+    chess,
+    db::{self, Database},
+    opening_edges::{INSTALL, prepare, write},
+};
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use std::time::{Duration, Instant};
@@ -48,7 +52,10 @@ pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{catalog, opening_edges::{support, count}};
+    use crate::{
+        catalog,
+        opening_edges::{count, support},
+    };
     #[test]
     fn upgrade_indexes_existing_publications() -> Result<()> {
         let root = tempfile::tempdir()?;

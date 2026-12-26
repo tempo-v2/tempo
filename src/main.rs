@@ -812,6 +812,23 @@ async fn edit_opening(
     api.edit_opening(input).await
 }
 
+async fn preview_opening_branch(
+    State(api): State<application::PreviewOpeningBranch>,
+    request: Request,
+) -> Response {
+    // Reserve the only physical lane before reading even the first body frame.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let admission = match optional_read::Admission::new(optional_read::Reader::OpeningBranchPreview, deadline) {
+        Ok(admission) => admission,
+        Err(error) => return ApiError(error).into_response(),
+    };
+    match tokio::time::timeout_at(deadline.into(), Json::from_request(request, &())).await {
+        Ok(Ok(Json(input))) => api.read(admission, input).await.into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ApiError(optional_read::Unavailable.into()).into_response(),
+    }
+}
+
 async fn preview_opening_removal(
     State(api): State<application::PreviewOpeningRemoval>,
     Query(input): Query<opening_reply_edit::RemoveQuery>,
@@ -2606,6 +2623,10 @@ fn browser_routes(app: &App) -> Router<App> {
             get(opening_for_edit)
                 .post(edit_opening)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/openings/edit/branch-preview",
+            post(preview_opening_branch).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/openings/edit/preview",
@@ -7739,6 +7760,11 @@ mod preview_tests {
             Database::read(&database)?
                 .query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
         assert_eq!(jobs, 0);
+        let branch_slot = optional_read::Reader::OpeningBranchPreview.slot().try_acquire()?;
+        let preview_path = "openings/edit/branch-preview";
+        let blocked = post(preview_path, json!({})).await?;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE,
+            "branch capacity must be claimed before JSON extraction");
         for (route, payload) in [
             ("tactics/import-options", json!({"pgn":"1. d4 d5 1-0"})),
             (
@@ -7751,6 +7777,25 @@ mod preview_tests {
         }
         drop(staging_slots);
         let content_slots = app.test_content_slots().try_acquire_many_owned(2)?;
+        drop(branch_slot);
+        let branch = {
+            let db = Database::read(&database)?;
+            let repertoire: String = db.query_row(
+                "SELECT repertoire_id FROM authored_openings WHERE name='Line'", [], |row| row.get(0),
+            )?;
+            let revision = opening_replacement::revision(&db, &repertoire)?;
+            json!({"dataset":dataset,"repertoire":repertoire,"color":"white","revision":revision,"moves":["e2e4"]})
+        };
+        let response = post(preview_path, branch.clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK, "branch preview must not require a content permit");
+        let impact = response.json::<Value>().await?;
+        assert_eq!(impact["kind"], "branch_preview");
+        assert_eq!(impact["lines"], 1);
+        let oversized = post(preview_path, json!({"dataset":"x".repeat(16 * 1024)})).await?;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut retired = branch;
+        retired["kind"] = json!("preview_branch");
+        assert_eq!(post("openings/edit", retired).await?.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let mut upload = post("games/uploads", upload_payload.clone()).await?;
         if upload.status() == StatusCode::SERVICE_UNAVAILABLE {
             assert_eq!(upload.json::<Value>().await?["code"], "staging_unavailable");

@@ -512,7 +512,11 @@ impl Session {
     fn offer(&mut self, read: &Read<'_>) -> Result<()> {
         let mut playable = false;
         self.exact_reply = None;
-        if let Some(root) = &self.root {
+        if let Some(last) = self.root.as_ref()
+            .and_then(|root| root.terminal_opponent_move(&self.board, &self.prefix))
+        {
+            self.advance(&last)?;
+        } else if let Some(root) = &self.root {
             let next = read.moves(root, &self.prefix)?;
             if !next.is_empty() {
                 let i = if chess::color_name(self.board.turn()) != self.source.color {

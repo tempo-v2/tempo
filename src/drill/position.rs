@@ -68,8 +68,9 @@ struct Page {
     after: Option<String>,
 }
 
-// Stop on a protected route before returning even an opaque pagination key.
-// This also prevents testing a guessed opponent move via the mode or exclusions.
+// A protected address is withheld. Unrelated protected siblings are removed
+// before LIMIT, hydration, eligibility checks and ranking. Page boundaries
+// therefore depend only on public lines and their bounded payload sizes.
 fn capture(
     db: &Connection,
     request: &Request,
@@ -94,10 +95,8 @@ fn capture(
             && matches!(color.as_str(), "white" | "black")
             && moves.len() <= chess::MAX_PLIES
             && exclude.len() <= 128
-            && after
-                .iter()
-                .chain(exclude)
-                .all(|id| !id.is_empty() && id.len() <= 128),
+            && after.as_ref().is_none_or(|cursor| cursor.len() <= 1024)
+            && exclude.iter().all(|id| !id.is_empty() && id.len() <= 128),
         "Invalid position study request"
     );
     if crate::db::dataset(db)? != *dataset
@@ -121,13 +120,35 @@ fn capture(
     if withheld.contains(&position) {
         return Ok(Err(Reply::Withheld));
     }
-    let rows = opening_edges::support_after(
+    let disclosure = crate::opening_disclosure::basis(withheld);
+    let basis = chess::id(&[
+        "position-study-page-v1",
+        dataset,
+        repertoire,
+        color,
+        &revision.to_string(),
+        &serde_json::to_string(moves)?,
+        &disclosure,
+    ]);
+    let start = if let Some(cursor) = after {
+        let Ok((saved_basis, line)) = serde_json::from_str::<(String, String)>(cursor) else {
+            return Ok(Err(Reply::Changed));
+        };
+        if saved_basis != basis || line.is_empty() || line.len() > 128 {
+            return Ok(Err(Reply::Changed));
+        }
+        line
+    } else {
+        String::new()
+    };
+    let rows = opening_edges::visible_support_after(
         db,
         repertoire,
         color,
         &position,
-        after.as_deref().unwrap_or(""),
+        &start,
         PAGE + 1,
+        withheld,
     )?;
     let mut candidates = Vec::new();
     let mut cursor = None;
@@ -150,10 +171,12 @@ fn capture(
         }
         remaining -= path.len();
         let route = chess::Route { fen, moves: path };
-        if chess::route_crosses_positions(&route, withheld, &check)? {
-            return Ok(Err(Reply::Withheld));
-        }
-        cursor = Some(line.clone());
+        // An index/payload disagreement must never leak an answer or cursor.
+        ensure!(
+            !chess::route_crosses_positions(&route, withheld, &check)?,
+            Unavailable
+        );
+        cursor = Some(serde_json::to_string(&(&basis, &line))?);
         if exclude.contains(&line) {
             continue;
         }
@@ -301,6 +324,183 @@ mod tests {
     use super::*;
     use crate::db::Database;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn exact_review_plays_terminal_opponent_moves_for_both_colors() -> Result<()> {
+        use crate::drill::{Action, Read, Scope, Session, Start};
+        let temp = tempfile::tempdir()?;
+        let db = Database::init(&temp.path().join("leaf.sqlite3"))?;
+        let read = Read {
+            draw: || 0.,
+            db: &db,
+        };
+        for (color, tokens, learner, terminal) in [
+            ("white", vec!["e2e4", "e7e5"], "e2e4", "e7e5"),
+            ("black", vec!["e2e4", "e7e5", "g1f3"], "e7e5", "g1f3"),
+        ] {
+            let route = chess::Route {
+                fen: String::new(),
+                moves: tokens.into_iter().map(String::from).collect(),
+            };
+            let book = catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: "Leaf".into(),
+                    color: color.into(),
+                    start_at: 0,
+                    route: route.clone(),
+                },
+                None,
+            )?;
+            db.execute(
+                "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE repertoire_id=?1",
+                [&book],
+            )?;
+            let request = Request {
+                dataset: crate::db::dataset(&db)?,
+                repertoire: book.clone(),
+                color: color.into(),
+                revision: catalog::game_review_revision(&db, &book, color)?,
+                moves: route.moves.clone(),
+                mode: Mode::Review,
+                after: None,
+                exclude: vec![],
+            };
+            let Ok(page) = capture(&db, &request, &[], &|| false)? else {
+                anyhow::bail!("Expected leaf page")
+            };
+            let Reply::Page {
+                best: Some(choice),
+                after: None,
+            } = rank(page, color, |_, _| None, &|| false)?
+            else {
+                anyhow::bail!("No eligible learned {color} route at the terminal opponent move");
+            };
+            assert_eq!(choice.line, book);
+            for exact in [true, false] {
+                let source = Start {
+                    session_id: "test".into(),
+                    color: color.into(),
+                    scope: Scope::new(vec![book.clone()])?,
+                    dataset: Some(request.dataset.clone()),
+                    line: exact.then(|| choice.line.clone()),
+                };
+                let mut session = Session::new(&read, source, "test".into())?;
+                assert_eq!(session.view.status, "playing");
+                let action = Action::Move(learner.into());
+                session.execute(&read, 0, action.clone())?;
+                assert_eq!(session.view.status, "complete");
+                assert!(session.view.legal_moves.is_empty());
+                assert!(session.exact_reply.is_none());
+                let expected = if exact {
+                    vec![learner, terminal]
+                } else {
+                    vec![learner]
+                };
+                assert_eq!(session.view.playback.as_ref().unwrap().moves, expected);
+                let end = route.moves.len() - usize::from(!exact);
+                assert_eq!(session.view.fen, chess::fen(&chess::board_at(&route, end)?));
+                session.execute(&read, 0, action)?;
+                assert_eq!(session.view.revision, 1);
+                assert_eq!(session.view.playback.as_ref().unwrap().moves, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_candidates_do_not_gate_other_position_choices() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Database::init(&temp.path().join("filtered.sqlite3"))?;
+        let prefix = chess::Route {
+            fen: String::new(),
+            moves: vec!["e2e4".into()],
+        };
+        let board = chess::board_at(&prefix, 1)?;
+        let mut lines = vec![];
+        for reply in chess::legal(&board) {
+            let mut route = prefix.clone();
+            route.moves.push(reply);
+            let position = chess::position_id(&chess::board_at(&route, 2)?);
+            route.moves.push("g1f3".into());
+            let line = catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: "White".into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route,
+                },
+                Some("white"),
+            )?;
+            lines.push((line, position));
+        }
+        lines.sort();
+        assert_eq!(lines.len(), 20);
+        let mut input = Request {
+            dataset: crate::db::dataset(&db)?,
+            repertoire: "white".into(),
+            color: "white".into(),
+            revision: catalog::game_review_revision(&db, "white", "white")?,
+            moves: prefix.moves.clone(),
+            mode: Mode::Learn,
+            after: None,
+            exclude: vec![],
+        };
+        let hidden = [0, PAGE - 1, PAGE, 19];
+        let mut withheld: Vec<_> = hidden.iter().map(|&i| lines[i].1.clone()).collect();
+        for mode in [Mode::Learn, Mode::Review] {
+            if matches!(mode, Mode::Review) {
+                db.execute(
+                    "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+                    [],
+                )?;
+            }
+            input.mode = mode;
+            input.after = None;
+            // Exactly 16 public lines yield no continuation key even though
+            // protected siblings sort before, across and after the boundary.
+            let Ok(page) = capture(&db, &input, &withheld, &|| false)? else {
+                anyhow::bail!("public alternatives withheld")
+            };
+            assert_eq!(page.candidates.len(), PAGE);
+            assert!(page.after.is_none());
+            for &i in &hidden {
+                assert!(!page.candidates.iter().any(|c| c.line == lines[i].0));
+            }
+            // Restore one route. Only public support may affect page shape.
+            let protected = &withheld[..3];
+            let Ok(first) = capture(&db, &input, protected, &|| false)? else {
+                anyhow::bail!("missing page")
+            };
+            let Reply::Page {
+                best: Some(_),
+                after: Some(cursor),
+            } = rank(first, "white", |_, _| None, &|| false)?
+            else {
+                anyhow::bail!("missing cursor")
+            };
+            assert!(hidden[..3].iter().all(|&i| !cursor.contains(&lines[i].0)));
+            input.after = Some(cursor);
+            assert!(matches!(
+                capture(&db, &input, &withheld, &|| false)?,
+                Err(Reply::Changed)
+            ));
+            let Ok(last) = capture(&db, &input, protected, &|| false)? else {
+                anyhow::bail!("missing final page")
+            };
+            assert_eq!(last.candidates.len(), 1);
+            assert_eq!(last.candidates[0].line, lines[19].0);
+            assert!(last.after.is_none());
+        }
+        input.after = None;
+        withheld.push(chess::position_id(&board));
+        assert!(matches!(
+            capture(&db, &input, &withheld, &|| false)?,
+            Err(Reply::Withheld)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn published_position_selects_only_eligible_routes() -> Result<()> {

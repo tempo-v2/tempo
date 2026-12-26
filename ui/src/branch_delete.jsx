@@ -24,7 +24,7 @@ export function BranchDelete({ dataset, target, busy, onCancel, onConfirm }) {
     const controller = new AbortController();
     setError("");
     setPreview(null);
-    disposableAttempt("openings/edit", { kind: "preview_branch", ...target.command }, controller.signal, AUTHORING_ATTEMPT_MS)
+    disposableAttempt("openings/edit/branch-preview", target.command, controller.signal, AUTHORING_ATTEMPT_MS)
       .then(value => {
         if (controller.signal.aborted) return;
         if (value?.kind !== "branch_preview" || value.revision !== target.command.revision ||

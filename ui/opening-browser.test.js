@@ -278,9 +278,9 @@ test("mounted Openings plays while profile confirmation is pending and restores 
               departure_next: inBook ? [] : next, lines: [] }] : [],
           }));
         }
-        if (path === "/api/openings/edit" && (deleteLine || deleteRace || deleteAnalysis)) {
+        if (["/api/openings/edit/branch-preview", "/api/openings/edit"].includes(path) && (deleteLine || deleteRace || deleteAnalysis)) {
           const command = JSON.parse(request.body);
-          if (command.kind === "preview_branch") {
+          if (path === "/api/openings/edit/branch-preview") {
             previewReads.push(command);
             return Response.json({ kind: "branch_preview", basis, revision: command.revision,
               lines: 3, archived: 1, removed: 2, shared: 4 });
@@ -460,7 +460,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           if (deleteLine || deleteRace || deleteAnalysis) {
             if (deleteAnalysis) await act(async () => click("Analyze position"));
             await act(async () => click("Delete from here…"));
-            assert.deepEqual(previewReads, [{kind:"preview_branch", ...branch}]);
+            assert.deepEqual(previewReads, [branch]);
             assert.match(preview().textContent, /Delete from 1… e5.*Affected lines3.*Practice positions removed2.*Shared positions kept4/);
             assert.deepEqual(editCommands, []);
             if (!deleteRace) {

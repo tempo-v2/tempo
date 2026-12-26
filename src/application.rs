@@ -298,6 +298,27 @@ impl OpeningForEdit {
     }
 }
 
+pub(super) struct PreviewOpeningBranch(PathBuf);
+
+impl FromRef<App> for PreviewOpeningBranch {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl PreviewOpeningBranch {
+    pub(super) async fn read(
+        self, admission: crate::optional_read::Admission, input: crate::opening_reply_edit::BranchQuery,
+    ) -> ViewResult {
+        admission.project(
+            self.0,
+            crate::optional_read::VM_BUDGET,
+            move |db, stopped| opening_reply_job::preview_branch(db, input, stopped),
+            crate::optional_read::encode,
+        ).await.map(json_view).map_err(ApiError)
+    }
+}
+
 pub(super) struct PreviewOpeningRemoval(PathBuf);
 
 impl FromRef<App> for PreviewOpeningRemoval {
@@ -456,7 +477,6 @@ pub(super) enum OpeningEditInput {
 pub(super) enum OpeningEdit {
     EditRoute(crate::opening_edit::Edit),
     TrimRoute(crate::opening_edit::Edit),
-    PreviewBranch(crate::opening_reply_edit::BranchQuery),
     TrimBranch(crate::opening_reply_edit::TrimBranch),
     ReplaceReply(crate::opening_reply_edit::ReplaceReply),
     RemoveReply(crate::opening_reply_edit::RemoveReply),
@@ -492,12 +512,6 @@ impl EditOpeningOperation {
                     }
                 };
                 Ok(Json(receipt).into_response())
-            }
-            OpeningEditInput::Current(OpeningEdit::PreviewBranch(input)) => {
-                let preview = prepare_before(&self.content_preparation, busy, deadline, Some(self.shutdown.clone()), move |stopped| {
-                    self.source.preview_branch(input, stopped)
-                }).await?;
-                Ok(Json(preview).into_response())
             }
             OpeningEditInput::Current(OpeningEdit::TrimBranch(input)) => {
                 self.publish_reply(opening_reply_job::ReplyCommand::Branch(input)).await

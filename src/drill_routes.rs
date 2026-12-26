@@ -15,6 +15,21 @@ pub(crate) struct Root {
 }
 
 impl Root {
+    /// A published final opponent move completes an exact route. It has
+    /// no learner reply/version, so it is playback only, never an offer.
+    pub(crate) fn terminal_opponent_move(&self, board: &Chess, prefix: &[String]) -> Option<String> {
+        if prefix.is_empty() || chess::color_name(board.turn()) == self.color {
+            return None;
+        }
+        let Basis::Exact { path, .. } = &self.basis else {
+            return None;
+        };
+        let [last] = path.strip_prefix(prefix)? else {
+            return None;
+        };
+        Some(last.clone())
+    }
+
     /// Exact recall commits to one published continuation at Start. Other
     /// drills choose incrementally so only the path played so far is known.
     pub(crate) fn check_disclosure(
@@ -207,7 +222,7 @@ pub(crate) fn review_reaches(
         let movement = chess::parse_move(&board, token)?;
         board.play_unchecked(movement);
     }
-    Ok(any && anchor <= path.len() && chess::color_name(board.turn()) != color)
+    Ok(any && anchor <= path.len())
 }
 
 pub(crate) fn exact_root(
