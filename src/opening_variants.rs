@@ -616,13 +616,23 @@ pub(crate) fn replacement_page(
     Ok((replacements.into_values().collect(), hidden))
 }
 
+/// The published base suffix that follows a witnessed variant reentry.
+/// The game and the authored line can reach the same position at different plies.
+pub(crate) struct Inherited<'a> {
+    pub line: &'a str,
+    pub route: &'a chess::Route,
+    pub base_ply: usize,
+    pub game_ply: usize,
+    pub start_at: usize,
+}
+
 /// Visit the effective local paths of linked repertoires for first-departure
 /// recognition. A return to shared play ends local authorship. A later base
 /// edit can invalidate a formerly reachable override or its approach.
 pub(crate) fn visit_book_routes(
     db: &Connection,
     stopped: &dyn Fn() -> bool,
-    mut visit: impl FnMut(&str, &str, chess::Route) -> Result<()>,
+    mut visit: impl FnMut(&str, &str, chess::Route, Option<Inherited<'_>>) -> Result<()>,
 ) -> Result<()> {
     let budget = BranchCaptureBudget::new();
     let mut query = db.prepare(
@@ -648,6 +658,7 @@ pub(crate) fn visit_book_routes(
             Err(error) if error.is::<UnreachableOverride>() => continue,
             Err(error) => return Err(error),
         };
+        let mut rejoins = BTreeMap::<String, Vec<chess::Route>>::new();
         for mut line in local {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             budget.plies(line.start_at + 2 * line.route.moves.len())?;
@@ -659,10 +670,54 @@ pub(crate) fn visit_book_routes(
                 continue;
             }
             line.route.moves.truncate(end);
-            if matches!(book.scope(&line.route, color), Ok(Scope::Variant(_) | Scope::Shared(_))) {
-                visit(id, color, line.route)?;
+            match book.scope(&line.route, color) {
+                Ok(Scope::Shared(_)) => {
+                    budget.plies(end)?;
+                    let key = chess::position_id(&chess::board_at(&line.route, end)?);
+                    if book.shared.contains_key(&key) {
+                        rejoins.entry(key).or_default().push(line.route.clone());
+                    }
+                }
+                Ok(Scope::Variant(_)) => {}
+                _ => continue,
             }
+            visit(id, color, line.route, None)?;
         }
+        if rejoins.is_empty() {
+            continue;
+        }
+        // Only a witnessed local endpoint can enter a published base route.
+        // Follow every retained suffix, stopping before a replaced base edge.
+        let complete = catalog::visit_named_authored_routes(db, base, color, stopped, |line, route, start_at| {
+            budget.plies(route.moves.len())?;
+            let mut joins = Vec::new();
+            let mut end = route.moves.len();
+            walk(&route, |board, movement, ply| {
+                ensure!(!stopped(), crate::optional_read::Unavailable);
+                let key = chess::position_id(board);
+                if anchors.contains_key(&key) || book.quarantined.contains(&key) {
+                    end = ply;
+                    return Ok(false);
+                }
+                if !movement.is_empty() && let Some(prefixes) = rejoins.get(&key) {
+                    joins.push((ply, prefixes));
+                }
+                Ok(true)
+            })?;
+            for (base_ply, prefixes) in joins {
+                for prefix in prefixes {
+                    let game_ply = prefix.moves.len();
+                    budget.plies(game_ply + end - base_ply)?;
+                    let mut path = prefix.clone();
+                    path.moves.extend_from_slice(&route.moves[base_ply..end]);
+                    visit(base, color, path, Some(Inherited {
+                        line, route: &route, base_ply, game_ply, start_at,
+                    }))?;
+                }
+            }
+            Ok(())
+        })?;
+        ensure!(complete, crate::optional_read::Unavailable);
     }
     Ok(())
 }

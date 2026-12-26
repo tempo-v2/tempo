@@ -911,6 +911,18 @@ pub fn visit_authored_routes(
     })
 }
 
+/// Visit published line identities alongside their canonical paths. A linked
+/// continuation must bind a correction to the exact retained base line.
+pub(crate) fn visit_named_authored_routes(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    visit: impl FnMut(&str, Route, usize) -> Result<()>,
+) -> Result<bool> {
+    visit_bounded_routes(db, repertoire, color, stopped, true, visit)
+}
+
 /// Visit canonical lines with the first ply authored in the selected repertoire.
 pub(crate) fn visit_game_pattern_routes(
     db: &Connection,
@@ -919,7 +931,7 @@ pub(crate) fn visit_game_pattern_routes(
     stopped: &dyn Fn() -> bool,
     mut visit: impl FnMut(Route, usize) -> Result<()>,
 ) -> Result<bool> {
-    visit_bounded_routes(db, repertoire, color, stopped, true, |_, route, start| visit(route, start))
+    visit_named_authored_routes(db, repertoire, color, stopped, |_, route, start| visit(route, start))
 }
 
 fn visit_bounded_routes(

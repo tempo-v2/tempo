@@ -1294,6 +1294,58 @@ mod tests {
         assert_eq!(gaps[2].weighted, 1.);
         assert_eq!(gaps[2].exposure, 2.875);
         assert_eq!(gaps[2].last_played, Some(today().day));
+
+        let white = save(&db, "Knight", "1. Nf3 d5 2. g3", "white", 0, None)?;
+        let retained = "1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bg2";
+        save(&db, "Fianchetto", retained, "white", 0, Some(&white))?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('rejoin',?1,'white','Rejoin')",
+            [&white],
+        )?;
+        opening_variants::insert_line(
+            &db,
+            "rejoin",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3")?.main,
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let game = crate::game_ir::Mainline::validate(
+            &chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bh3")?.main,
+        )?;
+        let mut daily = crate::opening_book::Cache::default();
+        let verifier = daily.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        let crate::opening_book::Decision::Miss {
+            route, target, ply, ..
+        } = verifier.evaluate(&game, Color::White, &|| false)?
+        else {
+            anyhow::bail!("expected inherited correction after variant reentry");
+        };
+        assert_eq!(ply, 6);
+        assert_eq!(target.expected_uci, "f1g2");
+        let published: String = db.query_row(
+            "SELECT route FROM active_opening_routes WHERE id=?1 AND repertoire_id=?2",
+            (&route.line, &white),
+            |row| row.get(0),
+        )?;
+        let published: chess::Route = serde_json::from_str(&published)?;
+        assert_eq!(route.moves, chess::parse_gap_pgn(retained)?.main.moves);
+        assert!(published.moves.starts_with(&route.moves));
+        assert_eq!(
+            route.root,
+            chess::position_id(&chess::position(&published.fen)?)
+        );
+        let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        assert!(matches!(
+            book.coverage_departure(&Chess::default(), Color::White, game.moves().take(20)),
+            Some(crate::opening_book::CoverageDeparture::LearnerMiss)
+        ));
+        let mut archive = Archive::default();
+        let side = capture(&db, &|| false)?.remove(0);
+        archive.observe(&side, &game, today(), &book, &|| false)?;
+        assert_eq!(archive.totals["white"].deviated, 1);
+        assert!(archive.evidence.gaps.is_empty());
         Ok(())
     }
 

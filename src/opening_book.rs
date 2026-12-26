@@ -73,15 +73,15 @@ struct Edge {
 enum Owner {
     #[default]
     Unavailable,
-    Card(Box<MissTarget>, String),
+    Card(Box<MissTarget>, String, Option<MissRoute>),
     Ambiguous,
 }
 
 impl Owner {
-    fn observe(&mut self, target: &MissTarget, line: &str) {
+    fn observe(&mut self, target: &MissTarget, line: &str, witness: Option<MissRoute>) {
         match self {
-            Self::Unavailable => *self = Self::Card(Box::new(target.clone()), line.to_owned()),
-            Self::Card(prior, _) if prior.card_id != target.card_id => *self = Self::Ambiguous,
+            Self::Unavailable => *self = Self::Card(Box::new(target.clone()), line.to_owned(), witness),
+            Self::Card(prior, _, _) if prior.card_id != target.card_id => *self = Self::Ambiguous,
             _ => {}
         }
     }
@@ -175,13 +175,14 @@ impl Book {
             let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
             let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
             let start_at = if include_setup { row.get(4)? } else { 0 };
-            book.add_line(&repertoire, &color, &id, route, start_at, &replies, &mut bytes, stopping)?;
+            book.add_line(&repertoire, &color, &id, route, start_at, &replies, None, &mut bytes, stopping)?;
         }
         // Linked continuations count as valid choices in both readers.
         // They have no standalone Learning card and cannot own a correction.
         let no_cards = HashMap::new();
-        crate::opening_variants::visit_book_routes(db, stopping, |variant, color, route| {
-            book.add_line(variant, color, "", route, 0, &no_cards, &mut bytes, stopping)
+        crate::opening_variants::visit_book_routes(db, stopping, |scope, color, route, inherited| {
+            let (line, cards) = inherited.as_ref().map_or(("", &no_cards), |source| (source.line, &replies));
+            book.add_line(scope, color, line, route, 0, cards, inherited, &mut bytes, stopping)
         })?;
         Ok(book)
     }
@@ -194,6 +195,7 @@ impl Book {
         route: chess::Route,
         start_at: usize,
         replies: &HashMap<Key, MissTarget>,
+        inherited: Option<crate::opening_variants::Inherited<'_>>,
         bytes: &mut usize,
         stopping: &dyn Fn() -> bool,
     ) -> Result<()> {
@@ -232,6 +234,7 @@ impl Book {
                 budget(*bytes, stopping)?;
             }
             if chess::color_name(board.turn()) == color
+                && inherited.as_ref().is_none_or(|s| ply >= s.game_ply && s.base_ply + (ply - s.game_ply) >= s.start_at)
                 && let Some(target) =
                     replies.get(&(repertoire.to_owned(), chess::position_id(&board)))
                 && target.expected_uci == uci
@@ -240,7 +243,19 @@ impl Book {
                 if matches!(edge.owner, Owner::Unavailable) {
                     *bytes += line.len();
                 }
-                edge.owner.observe(target, line);
+                let witness = if let Some(source) = &inherited {
+                    let end = source.base_ply + (ply - source.game_ply) + 1;
+                    *bytes += 128 + line.len() + end * 32;
+                    budget(*bytes, stopping)?;
+                    Some(MissRoute {
+                        line: line.to_owned(),
+                        root: chess::position_id(&chess::position(&source.route.fen)?),
+                        moves: source.route.moves[..end].to_vec(),
+                    })
+                } else {
+                    None
+                };
+                edge.owner.observe(target, line, witness);
             }
             node = edge.next;
             board.play_unchecked(movement);
@@ -311,17 +326,17 @@ impl Book {
                 }
                 if let Some(owner) = sole_owner(edges) {
                     match owner {
-                        Owner::Card(target, line) => {
+                        Owner::Card(target, line, witness) => {
                             return Ok(Decision::Miss {
                                 ply,
                                 played,
                                 target: target.clone(),
-                                route: MissRoute {
+                                route: witness.clone().unwrap_or_else(|| MissRoute {
                                     line: line.clone(),
                                     root: key.1,
                                     moves: game.moves().take(ply)
                                         .chain(std::iter::once(target.expected_uci.clone())).collect(),
-                                },
+                                }),
                             });
                         }
                         Owner::Unavailable => {
