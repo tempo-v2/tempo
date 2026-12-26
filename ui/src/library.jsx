@@ -873,10 +873,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   function finishRecoveredEdit(result, entry) {
     if (replacementEntry && finishBrowserReplacement(result, entry)) return;
     const scope = result.repertoire;
-    notify(entry.name + (result.kind === "removed" ? " deleted." : " saved."));
+    notify(entry.name + (["removed", "branch_trimmed"].includes(result.kind) ? " deleted." : " saved."));
     setOpening(current => {
       if (current?.id === entry.command.line_id || (scope && current?.repertoire_id === scope.id &&
-        current?.color === scope.color && ["replace_reply", "remove_reply"].includes(entry.command.kind))) return null;
+        current?.color === scope.color && ["replace_reply", "remove_reply", "trim_branch"].includes(entry.command.kind))) return null;
       return current;
     });
     refreshSavedRepertoire(scope, entry.command.dataset);

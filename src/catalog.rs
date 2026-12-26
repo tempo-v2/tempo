@@ -1174,6 +1174,7 @@ pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
 }
 
 pub struct OpeningPlan {
+    pub(crate) edges: crate::opening_edges::Edges,
     pub color: String,
     pub(super) name: String,
     fen: String,
@@ -1315,10 +1316,12 @@ fn prepare_opening_with_trace(
         !cards.is_empty(),
         "the continuation needs a move for the selected color"
     );
+    let edges = crate::opening_edges::prepare(&route, stopped)?;
     let moves = serde_json::to_string(&route.moves)?;
     let fen = route.fen.clone();
     let route = serde_json::to_string(&route)?;
     Ok(OpeningPlan {
+        edges,
         name,
         color: input.color.clone(),
         fen,
@@ -1662,6 +1665,9 @@ pub(crate) fn prepare_opening_write<'a>(
     let mut base_writes =
         usize::from(finish_line) * OPENING_LINE_WRITES + 3 * usize::from(new_choice);
     if let Some(limit) = budget {
+        if finish_line {
+            base_writes += plan.edges.len().saturating_sub(crate::opening_edges::count(db, &id)?);
+        }
         ensure!(base_writes <= limit, OverBudget);
         let mut probe = db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM opening_reply_line WHERE card=?1 AND line=?2)",
@@ -1745,6 +1751,7 @@ pub(super) fn insert_line_payload(
         )?;
         return Ok(());
     }
+    crate::opening_edges::write(db, repertoire, &plan.color, id, &plan.edges, 0)?;
     let restoring = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1)
            AND NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",

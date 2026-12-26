@@ -1,4 +1,6 @@
 //! Disposable, ungraded repertoire repetitions. Sessions live only in this runtime.
+mod position;
+
 use crate::{
     ApiError, application::App, catalog, chess, drill_routes as route, drill_signals, optional_read,
 };
@@ -221,6 +223,10 @@ const FILTER_BODY_LIMIT: usize = 64 * 1024;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
+        .route(
+            "/api/drill/position",
+            post(position::resolve).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+        )
         .route(
             "/api/drill/start",
             post(start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
@@ -875,6 +881,7 @@ mod tests {
             [],
         )?;
         let dataset = crate::db::dataset(&conn)?;
+        let revision = catalog::game_review_revision(&conn, &book, "white")?;
         let writer = crate::writer::Writer::start(conn, None)?;
         let app = Arc::new(crate::Runtime::new(database.clone(), writer.clone(), None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -931,6 +938,14 @@ mod tests {
         let mut unbound = selection.clone();
         unbound.as_object_mut().unwrap().remove("dataset");
         let run = async {
+            let ranked = response("position", json!({
+                "dataset":dataset, "repertoire":book, "color":"white", "mode":"review",
+                "revision":revision,"moves":["e2e4","e7e5","g1f3","b8c6","f1c4","f8c5"]
+            })).await?;
+            assert_eq!(ranked["kind"], "page");
+            assert_eq!(ranked["best"]["line"], line);
+            assert_eq!(ranked["best"]["exact"], true);
+            assert!(ranked["after"].is_null());
             assert_eq!(post("start", unbound).await?.status(), reqwest::StatusCode::BAD_REQUEST);
             for line in [Value::Null, json!(line)] {
                 let mut stale = selection.clone();
@@ -1486,9 +1501,8 @@ mod tests {
                 &[],
                 &|| false,
             )?)?;
-            let lines = browse["books"][0]["lines"].as_array().unwrap();
-            assert_eq!(lines.len(), 1);
-            assert_eq!(lines[0]["id"], repertoire);
+            assert_eq!(browse["books"][0]["next"], json!(["e7e5"]));
+            assert!(browse["books"][0].get("lines").is_none());
             Ok(steps.load(Ordering::Relaxed))
         };
 

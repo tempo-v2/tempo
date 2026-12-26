@@ -124,7 +124,7 @@ pub(crate) fn root_page(
 }
 
 /// Read one published canonical path by its owning repertoire, color and saved line.
-fn exact_path(
+pub(crate) fn exact_path(
     db: &Connection,
     repertoire: &str,
     color: &str,
@@ -147,6 +147,40 @@ fn exact_path(
     let path: Vec<String> = serde_json::from_str(&path)?;
     ensure!(path.len() <= chess::MAX_PLIES, "Invalid drill route");
     Ok(Some((fen, path)))
+}
+
+/// A position review must be able to replay the prefix and reach the
+/// next learner decision, or the selected endpoint if this is a leaf.
+pub(crate) fn review_reaches(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    path: &[String],
+    anchor: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let mut board = Chess::default();
+    let mut any = false;
+    for (ply, token) in path.iter().enumerate() {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        if chess::color_name(board.turn()) == color {
+            let Some((answers, _)) =
+                introduced_answers(db, repertoire, color, &board, i64::MAX)?
+            else {
+                return Ok(false);
+            };
+            if !answers.contains(token) {
+                return Ok(false);
+            }
+            any = true;
+            if ply >= anchor {
+                return Ok(true);
+            }
+        }
+        let movement = chess::parse_move(&board, token)?;
+        board.play_unchecked(movement);
+    }
+    Ok(any && anchor <= path.len() && chess::color_name(board.turn()) != color)
 }
 
 pub(crate) fn exact_root(
@@ -236,13 +270,13 @@ pub(crate) struct Move {
     pub answer_version: String,
 }
 
-fn replies(
+fn introduced_answers(
     db: &Connection,
     repertoire: &str,
-    root: &Root,
+    color: &str,
     board: &Chess,
-    path: &mut Vec<String>,
-) -> Result<Vec<Move>> {
+    through: i64,
+) -> Result<Option<(Vec<String>, String)>> {
     let mut introduced = db.prepare_cached(
         "SELECT c.answers,i.version
         FROM active_opening_position c
@@ -253,18 +287,29 @@ fn replies(
         .query_row(
             params![
                 repertoire,
-                root.color,
+                color,
                 chess::position_id(board),
-                root.introduced_through
+                through
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
+    answers.map(|(json, version)| Ok((serde_json::from_str(&json)?, version))).transpose()
+}
+
+fn replies(
+    db: &Connection,
+    repertoire: &str,
+    root: &Root,
+    board: &Chess,
+    path: &mut Vec<String>,
+) -> Result<Vec<Move>> {
+    let answers = introduced_answers(db, repertoire, &root.color, board, root.introduced_through)?;
     let Some((answers, answer_version)) = answers else {
         return Ok(vec![]);
     };
     let mut valid = Vec::new();
-    for answer in serde_json::from_str::<Vec<String>>(&answers)? {
+    for answer in answers {
         chess::parse_move(board, &answer)?;
         path.push(answer.clone());
         if has_prefix(db, repertoire, root, path)? {

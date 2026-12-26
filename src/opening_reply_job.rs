@@ -5,7 +5,7 @@ use crate::{
     db::{self, Database},
     opening_catalog,
     opening_replacement::{self, EditRejected as Rejected},
-    opening_reply_edit::{RemovalSelection, RemoveReply, ReplaceReply, ReplyEditPlan, ReplySelection},
+    opening_reply_edit::{BranchQuery, TrimBranch, RemovalSelection, RemoveReply, ReplaceReply, ReplyEditPlan, ReplySelection},
     queue_store,
     study_disclosure::{OpeningAnswerWithheld, withheld_opening_positions},
     study_marks,
@@ -157,6 +157,7 @@ pub(crate) enum Submission {
 pub(crate) enum ReplyCommand {
     Replace(ReplaceReply),
     Remove(RemoveReply),
+    Branch(TrimBranch),
 }
 
 impl From<ReplaceReply> for ReplyCommand {
@@ -170,6 +171,7 @@ impl ReplyCommand {
         match self {
             Self::Replace(input) => &input.dataset,
             Self::Remove(input) => &input.dataset,
+            Self::Branch(input) => &input.branch.dataset,
         }
     }
 
@@ -179,6 +181,7 @@ impl ReplyCommand {
                 input.validate()?;
                 input.command_id()
             }
+            Self::Branch(input) => input.command_id()?,
             Self::Remove(input) => {
                 input.validate()?;
                 input.command_id()
@@ -194,6 +197,11 @@ impl ReplyCommand {
                 let selection = disclosed_selection(&snapshot, input, &withheld, check)?;
                 input.prepare_selected(&snapshot, selection, check)?
             }
+            Self::Branch(input) => {
+                let plan = input.branch.prepare(&snapshot, &withheld, check)?;
+                ensure!(input.branch.basis(&plan)? == input.preview, Rejected::Stale);
+                plan
+            }
             Self::Remove(input) => {
                 let selection = disclosed_removal(&snapshot, input, &withheld)?;
                 input.prepare_selected(&snapshot, selection, check)?
@@ -202,6 +210,21 @@ impl ReplyCommand {
         check_publication_disclosure(&plan, &withheld)?;
         Ok(plan)
     }
+}
+
+pub(crate) fn preview_branch(
+    db: &Connection, input: BranchQuery, stopped: &dyn Fn() -> bool,
+) -> Result<Value> {
+    let snapshot = db.unchecked_transaction()?;
+    let withheld = withheld_opening_positions(&snapshot)?;
+    let plan = input.prepare(&snapshot, &withheld, &|| {
+        ensure!(!stopped(), crate::writer::Unavailable);
+        Ok(())
+    })?;
+    check_publication_disclosure(&plan, &withheld)?;
+    let mut preview = plan.branch_counts("branch_preview", plan.revision);
+    preview["basis"] = json!(input.basis(&plan)?);
+    Ok(preview)
 }
 
 fn disclosed_selection(
@@ -263,6 +286,9 @@ pub(crate) fn submit(
                     ReplyCommand::Replace(replacement) => {
                         disclosed_selection(&tx, replacement, &withheld, &|| Ok(()))?;
                     }
+                    // No move data leaves admission. The worker checks the whole
+                    // displayed route and affected suffixes before staging and publishing.
+                    ReplyCommand::Branch(_) => {}
                     ReplyCommand::Remove(removal) => {
                         disclosed_removal(&tx, removal, &withheld)?;
                     }
@@ -403,6 +429,7 @@ enum Stage {
     RetainedLine(usize),
     RewrittenLine(usize),
     LineReply(usize, usize),
+    PositionEdge(usize, usize),
     ActiveReply(usize),
     RetiredReply(usize),
 }
@@ -419,6 +446,10 @@ fn staging(plan: &ReplyEditPlan) -> Vec<Stage> {
     }
     work.extend((0..plan.live_cards.len()).map(Stage::ActiveReply));
     work.extend((0..plan.retired_cards.len()).map(Stage::RetiredReply));
+    // Append only: predecessor cursors count all earlier steps.
+    for (line, (_, route)) in plan.rewritten.iter().enumerate() {
+        work.extend((0..route.edges.len()).map(|ply| Stage::PositionEdge(line, ply)));
+    }
     work
 }
 
@@ -544,11 +575,17 @@ fn publish(
         Rejected::Stale
     );
     check_publication_disclosure(plan, &withheld_opening_positions(&tx)?)?;
-    let missed = plan.destination.is_some() && db::has_opening_miss(&tx, &plan.old_card)?;
-    let targeted = plan.destination.is_some()
-        && (missed || queue_store::has_opening_work(&tx, &plan.old_card)?);
-    queue_store::cancel(&tx, &plan.old_card)?;
-    db::withdraw_opening_miss(&tx, &plan.old_card)?;
+    let (missed, targeted) = if let Some((card, _)) = &plan.old_reply {
+        let missed = plan.destination.is_some() && db::has_opening_miss(&tx, card)?;
+        let targeted = plan.destination.is_some()
+            && (missed || queue_store::has_opening_work(&tx, card)?);
+        queue_store::cancel(&tx, card)?;
+        db::withdraw_opening_miss(&tx, card)?;
+        (missed, targeted)
+    } else {
+        // Entire branch retirements use the bounded retirement journal.
+        (false, false)
+    };
     ensure!(
         opening_catalog::publish(
             &tx,
@@ -564,13 +601,14 @@ fn publish(
     daily_store::opening_catalog_changed(&tx)?;
     let revision = opening_replacement::revision(&tx, &plan.repertoire)?;
     let repertoire = json!({"id":plan.repertoire,"color":plan.color});
-    let old = (plan.old_card.as_str(), plan.old_version.as_str());
+    let old = plan.old_reply.as_ref().map(|(card, version)| (card.as_str(), version.as_str()));
     let receipt = if let Some(destination) = &plan.destination {
+        let old = old.context("Replacement requires a current reply")?;
         queue_store::cancel(&tx, &destination.card)?;
         db::withdraw_opening_miss(&tx, &destination.card)?;
         queue_store::activate_opening(&tx, &destination.card)?;
         if missed {
-            db::reset_review(&tx, &plan.old_card)?;
+            db::reset_review(&tx, old.0)?;
             db::reset_review(&tx, &destination.card)?;
         }
         if targeted {
@@ -591,9 +629,13 @@ fn publish(
         study_marks::replace(&tx, old, Some((&destination.card, &version)))?;
         json!({"id":destination.line, "revision":revision, "requeued":usize::from(missed),
             "repertoire":repertoire})
-    } else {
+    } else if let Some(old) = old {
         study_marks::replace(&tx, old, None)?;
         json!({"kind":"removed", "revision":revision, "repertoire":repertoire})
+    } else {
+        let mut receipt = plan.branch_counts("branch_trimmed", revision);
+        receipt["repertoire"] = repertoire;
+        receipt
     };
     opening_replacement::record_receipt(&tx, command, &receipt)?;
     tx.execute(
@@ -638,6 +680,10 @@ fn stage(
                 opening_catalog::stage_route(db, rep, color, generation, route)? == *id,
                 "Opening route identity changed"
             );
+        }
+        Stage::PositionEdge(line, ply) => {
+            let (id, route) = &plan.rewritten[line];
+            crate::opening_edges::write(db, rep, color, id, &route.edges[ply..=ply], ply)?;
         }
         Stage::LineReply(line, card) => {
             let (id, route) = &plan.rewritten[line];
@@ -757,6 +803,116 @@ mod tests {
         };
         input.preview = Some(input.preview_basis(&input.prepare(db, &|| Ok(()))?));
         Ok(input)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn branch_deletion_trims_transpositions_and_preserves_shared_replies() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("branch.sqlite3");
+        let mut db = Database::init(&path)?;
+        let moves = |text: &str| text.split_whitespace().map(ToOwned::to_owned).collect();
+        let prefix = "g1f3 g8f6 g2g3 g7g6 f1g2";
+        let repertoire = save(&db, moves(&format!("{prefix} f8g7 e1g1 e8g8 d2d3")), None)?;
+        save(&db, moves("g1f3 g7g6 g2g3 g8f6 f1g2 f8g7 e1g1 d7d6 c2c3"), Some(&repertoire))?;
+        let surviving = save(&db, moves("g1f3 g7g6 g2g3 f8g7 f1g2 g8f6 e1g1 e8g8 d2d3"), Some(&repertoire))?;
+        let query = BranchQuery {
+            dataset: db::dataset(&db)?,
+            revision: opening_replacement::revision(&db, &repertoire)?,
+            repertoire: repertoire.clone(),
+            color: "white".into(),
+            moves: moves(&format!("{prefix} f8g7")),
+        };
+        let removed: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('c2c3')", [], |r| r.get(0),
+        )?;
+        db.execute("INSERT INTO learning VALUES (?1,3,5,300,400)", [&removed])?;
+        let before = db.total_changes();
+        let preview = preview_branch(&db, query.clone(), &|| false)?;
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(preview["lines"], 2);
+        assert_eq!(preview["removed"], 1);
+        assert_eq!(preview["shared"], 2);
+        assert_eq!(preview["archived"], 0);
+        let trim = TrimBranch {
+            branch: query,
+            request: "d087dbcf-3219-4cfa-a729-000000000013".into(),
+            preview: preview["basis"].as_str().unwrap().to_owned(),
+        };
+        let mut wire = serde_json::to_value(&trim)?;
+        wire["kind"] = json!("trim_branch");
+        assert!(matches!(
+            serde_json::from_value::<crate::application::OpeningEditInput>(wire)?,
+            crate::application::OpeningEditInput::Current(crate::application::OpeningEdit::TrimBranch(_))
+        ));
+        let command = trim.command_id()?;
+        let input = ReplyCommand::Branch(trim.clone());
+        let plan = input.prepare(&db, &|| Ok(()))?;
+        assert!(matches!(submit(&mut db, input, true)?, Submission::Pending(_)));
+        stage_plan(&mut db, &command, &plan)?;
+        assert!(catalog::current_opening_reply(&db, &repertoire,
+            &chess::position_id(&chess::position("")?))?.is_some());
+        assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM active_cards WHERE id=?1)",
+            [&removed], |r| r.get::<_, bool>(0))?);
+        drop(db);
+        let writer = Writer::start(Database::init(&path)?, None)?;
+        assert!(run_worker(path.clone(), writer.clone()).await?);
+        let read = Database::read(&path)?;
+        let Status::Saved { receipt } = read_status(&read, &command)? else {
+            anyhow::bail!("Branch publication did not finish");
+        };
+        assert_eq!(receipt["kind"], "branch_trimmed");
+        assert_eq!(receipt["lines"], 2);
+        let position = chess::position_id(&chess::board_at(
+            &chess::Route { fen: String::new(), moves: moves(prefix) }, 5)?);
+        assert!(crate::opening_edges::support(&read, &repertoire, "white", &position, Some("f8g7"), 1)?.is_empty());
+        assert!(read.query_row("SELECT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",
+            [&surviving], |r| r.get::<_, bool>(0))?);
+        assert_eq!(read.query_row("SELECT count(*) FROM active_cards WHERE answers=json_array('e1g1')",
+            [], |r| r.get::<_, usize>(0))?, 1);
+        assert!(!read.query_row("SELECT EXISTS(SELECT 1 FROM active_cards WHERE id=?1)",
+            [&removed], |r| r.get::<_, bool>(0))?);
+        assert_eq!(read.query_row("SELECT last_at FROM learning WHERE card_id=?1",
+            [&removed], |r| r.get::<_, i64>(0))?, 300);
+        writer.foreground(move |db| {
+            let writes = db.total_changes();
+            assert!(matches!(submit(db, ReplyCommand::Branch(trim), false)?,
+                Submission::Saved(value) if value == receipt));
+            assert_eq!(db.total_changes(), writes);
+            Ok(())
+        }).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn branch_preview_is_fenced_by_disclosure_and_publication() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("branch-fence.sqlite3"))?;
+        let moves = |text: &str| text.split_whitespace().map(ToOwned::to_owned).collect();
+        let repertoire = save(&db, moves("e2e4 e7e5 g1f3"), None)?;
+        let mut query = BranchQuery {
+            dataset: db::dataset(&db)?,
+            revision: opening_replacement::revision(&db, &repertoire)?,
+            repertoire: repertoire.clone(),
+            color: "white".into(),
+            moves: moves("e2e4"),
+        };
+        let preview = preview_branch(&db, query.clone(), &|| false)?;
+        assert_eq!(preview["archived"], 1);
+        let command = ReplyCommand::Branch(TrimBranch {
+            branch: query.clone(),
+            request: "d087dbcf-3219-4cfa-a729-000000000014".into(),
+            preview: preview["basis"].as_str().unwrap().to_owned(),
+        });
+        save(&db, moves("e2e4 c7c5 g1f3"), Some(&repertoire))?;
+        assert!(matches!(command.prepare(&db, &|| Ok(())),
+            Err(error) if matches!(error.downcast_ref::<Rejected>(), Some(Rejected::Stale))));
+        query.revision = opening_replacement::revision(&db, &repertoire)?;
+        assert_eq!(preview_branch(&db, query.clone(), &|| false)?["archived"], 2);
+        crate::opening_disclosure_tests::issue_blind_position(&mut db, &["e2e4", "e7e5"], "g1f3")?;
+        let before = db.total_changes();
+        assert!(preview_branch(&db, query, &|| false).unwrap_err().is::<OpeningAnswerWithheld>());
+        assert_eq!(db.total_changes(), before);
+        Ok(())
     }
 
     #[test]

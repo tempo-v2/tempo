@@ -456,6 +456,8 @@ pub(super) enum OpeningEditInput {
 pub(super) enum OpeningEdit {
     EditRoute(crate::opening_edit::Edit),
     TrimRoute(crate::opening_edit::Edit),
+    PreviewBranch(crate::opening_reply_edit::BranchQuery),
+    TrimBranch(crate::opening_reply_edit::TrimBranch),
     ReplaceReply(crate::opening_reply_edit::ReplaceReply),
     RemoveReply(crate::opening_reply_edit::RemoveReply),
 }
@@ -490,6 +492,15 @@ impl EditOpeningOperation {
                     }
                 };
                 Ok(Json(receipt).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::PreviewBranch(input)) => {
+                let preview = prepare_before(&self.content_preparation, busy, deadline, Some(self.shutdown.clone()), move |stopped| {
+                    self.source.preview_branch(input, stopped)
+                }).await?;
+                Ok(Json(preview).into_response())
+            }
+            OpeningEditInput::Current(OpeningEdit::TrimBranch(input)) => {
+                self.publish_reply(opening_reply_job::ReplyCommand::Branch(input)).await
             }
             OpeningEditInput::Current(OpeningEdit::ReplaceReply(input)) => {
                 self.publish_reply(opening_reply_job::ReplyCommand::Replace(input))

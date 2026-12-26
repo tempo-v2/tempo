@@ -570,7 +570,7 @@ fn plan_changes(
         + rewritten
             .iter()
             .chain(incoming)
-            .map(|plan| plan.cards.len())
+            .map(|plan| plan.cards.len() + plan.edges.len())
             .sum::<usize>()
         + RETIRE_WRITES * retired.len();
     let mut publications = Vec::new();

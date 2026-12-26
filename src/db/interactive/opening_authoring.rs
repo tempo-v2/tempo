@@ -411,6 +411,9 @@ mod tests {
                     table_name: "opening_drill_path_input",
                     column_name: "id" | "available",
                 } => true,
+                // Only immutable Catalog references keyed by route identity.
+                Read { table_name: "opening_line_edge", column_name: "line" | "ply" } => true,
+                Insert { table_name: "opening_line_edge" } => true,
                 Read { table_name, .. } => CATALOG_TABLES.contains(&table_name),
                 Insert {
                     table_name: "cards" | "opening_line_label" | "opening_reply_line" | "openings",

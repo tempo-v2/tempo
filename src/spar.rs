@@ -828,7 +828,7 @@ mod tests {
                 assert_eq!(page(&[])?["books"][0]["repertoire"]["example_line"], display_name);
                 let protected = page(&withheld)?;
                 assert_eq!(protected["books"][0]["repertoire"]["example_line"], display_name);
-                assert_eq!(protected["books"][0]["lines"], json!([]));
+                assert!(protected["books"][0].get("lines").is_none());
                 assert!(protected["books"][0]["more_lines"].is_null());
                 assert_eq!(protected["books"][0]["matched"], 1);
                 assert_eq!(protected["books"][0]["next"], json!([]));

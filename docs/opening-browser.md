@@ -6,10 +6,11 @@ keeps the game and the working analysis line separately. After application
 context verifies the dataset, an untouched board may restore the matching
 session. Moves, resets, board options and in-progress notation entered during
 the wait take precedence. Before verification, the browser reads and writes no
-saved board state and makes no repertoire lookups. The repertoire filter uses
-the exact canonical move order from the standard root. A pinned repertoire identifies
-the earliest uncovered move and the saved continuations at that point. An
-exhausted saved line has its own message. Linked variants and other starting
+saved board state and makes no repertoire lookups. The visible cursor determines the route. Selecting a repertoire shows its
+distinct saved next moves in SAN, with blue arrows for each origin and
+destination. The same move handler accepts board play, SAN buttons and
+keyboard notation. Transpositions share continuations within one repertoire.
+Linked variants and other starting
 positions remain available through their existing workflows.
 
 ## Read operations
@@ -19,11 +20,33 @@ Catalog owns the addressed repertoire, published route membership, and exact
 reply facts. The book query accepts the active dataset, up to 1,024 canonical
 moves, and a repertoire address or a repertoire page cursor. It checks one
 indexed page of up to 50 repertoire choices. Matching rows use an indexed
-prefix range. A selected repertoire supplies up to 20 line previews and one
-cursor tied to the addressed revision. The indexed lower bound follows the
-cursor even when multiple lines share one path. A newer revision restarts the
-page. A learner departure is described as a missed move only when the
-repertoire has a prepared continuation at that position.
+prefix range. For a selected repertoire, the position projection checks the
+current head's immutable edge references by legal move, including terminal
+positions. Exact prefix membership remains separate for Spar. Starting at
+the first exact disagreement, test the entered edges up to the first
+unsaved move, then check the last edge independently for deletion.
+Suppress protected positions before sending arrows, alternatives or edit
+actions. No line labels or line payloads are needed to play a move.
+Schema 115 streams the existing standard-start catalog paths during a
+stopped atomic migration. New route references are prepared at publication
+and become visible only through current catalog membership.
+
+## Study this line
+
+Review and Learn new moves resolve a published route through the displayed
+position, starting from move one. The disposable Drill position read uses
+the selected dataset, repertoire, color, moves, catalog revision and mode.
+Each page examines at most 16 routes and 1,024 plies, under the Drill
+deadline and SQLite limits. Refuse changed publication or withheld content.
+Use introduced replies for Review and existing focused introduction
+eligibility for Learn. Prefer the entered order, then compare opponent Maia
+probabilities after the anchor in sequence. A missing cache entry contributes
+zero and ties keep stable route order. Neither Games data nor model execution
+is required. The browser keeps one read outstanding for at most 30 seconds
+across pages and rotates the last 128 selected routes per mode and scope.
+Only the resolved line enters existing exact Recall or focused Study.
+Selection and rotation supply no practice evidence. Focus retains its
+original request, day and revision across uncertain delivery.
 
 Changing the draft destination uses a separate addressed anchor read that
 needs only prefix membership and legal move order. A rejected save can request
@@ -112,48 +135,29 @@ for that measure. Returning to Browse removes the arrows and stops analysis read
 
 ## Authoring and recovery
 
-### Delete moves from a saved line
+### Delete from here
 
-Browse exposes **Delete from a move onward** beside each disclosed saved line in a selected
-repertoire. Select the first move to remove and review both the retained prefix
-and the deleted suffix before confirming. The selected line is the scope of
-this command. Other lines and their shared replies stay published. A prefix
-without any authored learner reply archives the entire line; a prefix already
-saved in the same repertoire reuses that line. The old version remains archived.
+The last move is addressed by its preceding chess position and canonical
+move. Preview checks the current repertoire revision, publication and
+disclosure. It reports affected lines, archives, retired practice positions
+and surviving shared positions. Cancel has no durable effect. Confirm sends
+the preview basis and an immutable request through the shared edit journal.
+Openings stages the affected repertoire under the existing reply publication
+limits, rechecks its basis and commits the head switch and receipt together.
+Keep the preceding prefix where it still contains a learner move. Archive
+shorter lines and preserve shared replies and accepted history. Previous
+single-route trim requests can still settle through the journal.
+After acceptance, refresh the addressed dataset and return to the parent
+only if still displaying the submitted route. A changed tab, position or
+disclosure invalidates a preview without cancelling accepted work.
 
-The Browse response carries the current selected repertoire's edit revision and
-the visible line's authoring start. Confirmation sends `trim_route` through the
-existing `/api/openings/edit` operation with dataset, immutable line identity,
-revision and the retained canonical prefix. Catalog validates that it is a
-strict prefix of that exact saved route, and the writer checks revision and
-active membership again before archiving the line, retiring unshared replies,
-and publishing the prefix. Existing route-edit limits apply: 1,024 plies,
-2,048 shared-reply support probes, 128 online writes, and the ten-second command
-deadline. Study disclosure is checked before both preparation and acceptance.
-The operation uses the existing route-edit receipt and browser journal with a
-separate command identity and the previewed archival outcome. A matching
-receipt must confirm that outcome before the journal settles. A lost response
-can be retried using the original payload with zero additional effects. A
-retry waiting for journal admission keeps its own live presentation and may
-share the exact request only once it is dispatched. A queued retry also joins
-the accepted receipt if its peer settles before journal admission. The journal
-publishes a dataset-scoped conclusive trim outcome to the mounted Browse
-controller independently of the original preview or route navigation. That
-controller discards obsolete saved-line reads and saved playback and refreshes
-its authorized position even if the originating view was remounted. When another
-browser window removes or replaces a valid retained trim, Browse invalidates
-its addressed page and saved playback without inferring acceptance or displaying
-a success notice from storage. A stale
-or unavailable edit leaves the catalog unchanged and requests a refreshed
-Browse view. The browser discards unconfirmed deletion previews on hide or a
-changed profile, repertoire, disclosure basis or edit revision. Analysis
-sources never gate confirmation.
+### Save a continuation
 
-The handoff provides the chosen complete route and exact continuation start
-to the existing Openings form. In Browse, Add played line uses all entered
-moves, even with the board rewound. It is available when the selected
-repertoire has a known departure and the entered route includes a learner
-reply at the authoring anchor. An addressed draft from Browse, Games or
+Play or paste a continuation at the visible cursor. Save passes only that
+route and its first uncovered learner decision to the existing authoring
+preview. Explicit imported variations retain their shared lead-in.
+A conflicting reply still requires a reviewed replacement.
+An addressed draft from Browse, Games or
 Opening Patterns carries its original dataset. The Library destination page
 checks that dataset in the same read snapshot before looking up repertoires.
 Saved-line navigation and retained rename refresh also check the dataset in

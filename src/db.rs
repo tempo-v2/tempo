@@ -53,7 +53,8 @@ const MISTAKE_NOTES_SCHEMA: i32 = 111;
 const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
 const MISSED_ONLY_SCHEMA: i32 = 113;
 pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
-pub(crate) const SCHEMA: i32 = TACTIC_STORAGE_SCHEMA;
+pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
+pub(crate) const SCHEMA: i32 = OPENING_EDGE_SCHEMA;
 mod tactic_storage;
 mod cutoff_schema;
 const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");
@@ -271,7 +272,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
-            if version == SCHEMA { tactic_storage::check_layout(&db)?; }
+            if version >= TACTIC_STORAGE_SCHEMA { tactic_storage::check_layout(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -1038,8 +1039,15 @@ impl Database {
         if version >= TACTIC_STORAGE_SCHEMA {
             db.execute_batch(tactic_storage::INSTALL)?;
         }
+        if version >= OPENING_EDGE_SCHEMA {
+            db.execute_batch(crate::opening_edges::INSTALL)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
+        #[cfg(test)]
+        if version < OPENING_EDGE_SCHEMA {
+            db.execute_batch(&crate::opening_edges::INSTALL.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        }
         // Current test consumers can seed real historical files without adding
         // new persisted schema to those predecessors.
         #[cfg(test)]
@@ -1130,13 +1138,13 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
-        if version == SCHEMA { tactic_storage::check_layout(&db)?; }
+        if version >= TACTIC_STORAGE_SCHEMA { tactic_storage::check_layout(&db)?; }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
             missed_only::migrate(&mut db)?;
         }

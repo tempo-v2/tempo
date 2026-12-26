@@ -27,6 +27,12 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    ...["Italian", "Renamed", undefined].flatMap(name => ["review", "learn"].map(position => ({
+      label: "position " + position + " resolves across pages with title " + String(name), position, name,
+    }))),
+    { label: "lost position start recovers without resolving another line", position:"learn", lostPosition:true },
+    { label: "protected position never starts a session", position:"review", protectedPosition:true },
+    { label: "empty position never starts a focus", position:"learn", emptyPosition:true },
     { label: "playback follows mounted recall and backlog Study", playback: true, names: ["First line", "Second line"] },
     { label: "accepted start with a lost reply and an unavailable Study status", accepted: true,
       failStatus: true, names: ["First line", "Second line"] },
@@ -119,6 +125,7 @@ test("mounted Opening study settles the original start before starting a differe
       const additions = [];
       const additionDeliveries = [];
       const drills = [];
+      const ranked = [];
       const playbackReads = [];
       let playbackDelay = 100;
       let playbackUnavailable = false;
@@ -181,7 +188,23 @@ test("mounted Opening study settles the original start before starting a differe
             activeStudy = false;
             return Response.json(null);
           }
-          case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
+          case "/api/openings/browse": {
+            const {book, moves} = JSON.parse(options.body);
+            const label = book ? scenario.name : "Italian";
+            return Response.json({ kind: "page", disclosure_basis: "constant", books: scenario.position ? [{
+              repertoire: {...repertoire, example_line:label}, revision: 34, next: moves.length ? ["e7e5"] : ["e2e4"],
+              in_book:true, matched:moves.length, lines:[],
+            }] : [] });
+          }
+          case "/api/drill/position": {
+            const input = JSON.parse(options.body);
+            ranked.push(input);
+            if (scenario.protectedPosition) return Response.json({kind:"withheld"});
+            if (scenario.emptyPosition) return Response.json({kind:"page",best:null,after:null});
+            return Response.json({kind:"page", best: input.after
+              ? {line: scenario.lostPosition ? "first" : "second", exact:true, score:"08000"}
+              : {line:"other",exact:true,score:"02000"}, after:input.after ? null : "page2"});
+          }
           case "/api/openings/repertoires": return Response.json([repertoire]);
           case "/api/openings/repertoires/italian/white/lines":
             return Response.json({ kind: "page", disclosure_basis: "constant",
@@ -391,6 +414,46 @@ test("mounted Opening study settles the original start before starting a differe
           await click("Next card");
           assert.deepEqual(nexts, [{ dataset: "original", after: 91 }]);
           assert.deepEqual(unexpected, []);
+          return;
+        }
+        if (scenario.position) {
+          await click("Openings");
+          await until(() => button("Italian (white)"), "choose a repertoire");
+          await click("Italian (white)");
+          await until(() => button("e4"), "next move");
+          await click("e4");
+          await until(() => button("e5"), "next position");
+          await click("Study this line");
+          assert.deepEqual(ranked, [], "the mode must be chosen first");
+          await click(scenario.position === "review" ? "Review" : "Learn new moves");
+          const expected = { dataset:"original",repertoire:"italian",color:"white",mode:scenario.position,
+            revision:34,moves:["e2e4"],exclude:[] };
+          if (scenario.protectedPosition || scenario.emptyPosition) {
+            assert.deepEqual(ranked,[expected]);
+            assert.match(document.querySelector("[role=alert]").textContent,
+              scenario.protectedPosition ? /Finish the active/ : /No new moves/);
+            assert.deepEqual(scopeEffects,[]);
+            assert.deepEqual(drills,[]);
+          } else {
+            assert.deepEqual(ranked,[expected,{...expected,after:"page2"}]);
+            if (scenario.position === "review") {
+              assert.deepEqual(drills,[{session_id:drills[0].session_id,color:"white",
+                repertoire_ids:["italian"],line:"second",dataset:"original"}]);
+              assert.deepEqual(scopeEffects,[]);
+            } else {
+              if (scenario.lostPosition) {
+                const pending = JSON.parse(session.get(journalKey));
+                await click("Learn new moves");
+                assert.deepEqual(trace.filter(item=>item.action), [pending,pending]);
+                assert.equal(ranked.length,2,"replay does not rank again");
+              }
+              await until(() => button("End focused study"),"focused study");
+              assert.deepEqual(scopeEffects,[{line:scenario.lostPosition ? "first" : "second",dataset,day}]);
+              assert.deepEqual(drills,[]);
+            }
+          }
+          assert.deepEqual(additions,[]);
+          assert.deepEqual(unexpected,[]);
           return;
         }
         await chooseLine(scenario.names[0]);

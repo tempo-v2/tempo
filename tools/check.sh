@@ -644,6 +644,11 @@ case "${1:-develop}" in
     check_boundary preview_tests::repertoire_page_rejects_another_dataset_without_returning_choices
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
+    check_boundary opening_browser::tests::position_projection_unites_transpositions_without_payloads
+    check_boundary opening_edges::tests::upgrade_indexes_existing_publications
+    check_boundary drill::position::tests::published_position_selects_only_eligible_routes
+    check_boundary opening_reply_job::tests::branch_deletion_trims_transpositions_and_preserves_shared_replies
+    check_boundary opening_reply_job::tests::branch_preview_is_fenced_by_disclosure_and_publication
     check_boundary drill::tests::resume_missing_session_does_not_allocate_a_replacement
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
     check_boundary daily_store::add_new::tests::focused_slots_use_the_pause_at_receipt_commit

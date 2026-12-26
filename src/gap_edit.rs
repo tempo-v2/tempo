@@ -149,7 +149,7 @@ fn build_save(
     }
     let batched = 1
         + catalog::OPENING_LINE_WRITES * edit.plans.len()
-        + edit.plans.iter().map(|plan| plan.cards.len()).sum::<usize>()
+        + edit.plans.iter().map(|plan| plan.cards.len() + plan.edges.len()).sum::<usize>()
         + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &edit.command)?;
@@ -1255,6 +1255,17 @@ fn batch_turn(
             "UPDATE gap_batch SET indexed=?2 WHERE command=?1",
             (&edit.command, end),
         )?;
+        catalog::check_opening_write_budget(&tx, before)?;
+        tx.commit()?;
+        return Ok(None);
+    }
+    // Immutable references are invisible until publication. The line identity
+    // itself checkpoints this bounded preparation across interrupted batches.
+    let (line, _) = catalog::opening_destination(&tx, plan, Some(&edit.repertoire))?;
+    let indexed = crate::opening_edges::count(&tx, &line)?;
+    if indexed < plan.edges.len() {
+        let end = plan.edges.len().min(indexed + catalog::ONLINE_WRITE_LIMIT);
+        crate::opening_edges::write(&tx, &edit.repertoire, &plan.color, &line, &plan.edges[indexed..end], indexed)?;
         catalog::check_opening_write_budget(&tx, before)?;
         tx.commit()?;
         return Ok(None);

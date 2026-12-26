@@ -163,14 +163,15 @@ for (const changedProfile of [false, true]) test(`Browse export conceals the sav
     if (path === "/api/openings/browse") {
       requests.push(body);
       return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
-        books: body.dataset === "profile" ? [{ repertoire: origin, matched: 2, next: [], lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] : [] });
+        books: body.dataset === "profile" ? [{ repertoire: origin, matched: 4, in_book: true, next: [], lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] : [] });
     }
     return reply({ status: "unavailable" });
   });
-  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.render("OpeningBrowser", { start: { dataset: "profile", book: origin,
+    route: { fen: new Chess().fen(), moves: ["e2e4","e7e5","g1f3","b8c6"] } }, sounds: { cancel() {}, play() {} } });
   await screen.until(() => context, "initial context");
   await act(async () => context(reply({ dataset })));
-  await screen.click("Saved example");
+  await screen.until(() => screen.button("2… Nc6"), "authorized saved reply");
   assert.ok(screen.button("2… Nc6"));
   assert.equal(screen.document.querySelectorAll("a.lichess-analysis-link").length, 1, "one Lichess handoff for the displayed position");
   await screen.click("Paste PGN");
@@ -339,7 +340,7 @@ for (const withheld of [false, true]) test(`Nearby comparison Lichess return ${w
 for (const outcome of ["authorized", "book-withheld", "basis-changed", "comparison-withheld", "different-profile"]) test(`Browse saved-tape nested Lichess handoff ${outcome}`, async t => {
   const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
   screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
-  const book = { kind: "page", disclosure_basis: "basis", replies_withheld: false, books: [{ repertoire: origin, matched: 2, next: [],
+  const book = { kind: "page", disclosure_basis: "basis", replies_withheld: false, books: [{ repertoire: origin, matched: 4, in_book: true, next: [],
     lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] };
   const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
     target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
@@ -368,8 +369,9 @@ for (const outcome of ["authorized", "book-withheld", "basis-changed", "comparis
     }
     return reply({ status: "unavailable" });
   });
-  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
-  await screen.click("Saved example");
+  await screen.render("OpeningBrowser", { start: { dataset: "profile", book: origin,
+    route: { fen: new Chess().fen(), moves: ["e2e4","e7e5","g1f3","b8c6"] } }, sounds: { cancel() {}, play() {} } });
+  await screen.until(() => screen.button("2… Nc6"), "authorized saved reply");
   await screen.click("Similar positions");
   await screen.click("Nf3 · Distance 3");
   const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
@@ -444,7 +446,7 @@ test("Browse local analysis retains only its explicitly exported nested comparis
     return reply({ status: "unavailable" });
   });
   await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
-  await screen.click("Edit repertoire at this position");
+  await screen.click("Analyze position");
   await screen.click("Similar positions");
   await screen.click("Nf3 · Distance 3");
   const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
@@ -593,7 +595,7 @@ for (const covered of [false, true]) test(`Browse hands off all imported leaves 
     return reply({ status: "unavailable" });
   });
   await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} }, onDraft: draft => { handoff = draft; } });
-  await screen.click("Edit repertoire at this position");
+  await screen.click("Analyze position");
   await screen.click("Paste PGN");
   await screen.paste("1. e4 e5 (1... c5 2. Nf3) 2. Nf3");
   await screen.click("Import PGN branches");

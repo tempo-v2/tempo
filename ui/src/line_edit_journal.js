@@ -30,7 +30,7 @@ export function subscribeTrimSettlement(listener) {
     const dataset = event.key.slice(journalEvent.length + 1);
     try {
       const prior = JSON.parse(event.oldValue);
-      if (prior?.command.kind === "trim_route" && validLineEdit(prior, dataset)) listener({ dataset });
+      if (isTrim(prior?.command) && validLineEdit(prior, dataset)) listener({ dataset });
     } catch { /* An unreadable journal does not establish a trim scope. */ }
   };
   window.addEventListener(journalEvent, settled);
@@ -41,10 +41,11 @@ export function subscribeTrimSettlement(listener) {
   };
 }
 
-function announceTrimSettlement(entry, message) {
-  if (entry.command.kind !== "trim_route") return;
+const isTrim = command => ["trim_route", "trim_branch"].includes(command?.kind);
+function announceTrimSettlement(entry, message, accepted = false) {
+  if (!isTrim(entry.command)) return;
   window.dispatchEvent(new window.CustomEvent(journalEvent, { detail: {
-    kind: "trim_settled", dataset: entry.command.dataset, message,
+    kind: "trim_settled", dataset: entry.command.dataset, message, accepted, command: entry.command,
   } }));
 }
 export const validRepertoireScope = scope => typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
@@ -52,6 +53,14 @@ export const validRepertoireScope = scope => typeof scope?.id === "string" && Bo
 
 function validLineEdit(entry, dataset) {
   const command = entry?.command;
+  if (command?.kind === "trim_branch") {
+    return typeof entry.name === "string" && command.dataset === dataset &&
+      validRepertoireScope({ id: command.repertoire, color: command.color }) &&
+      Number.isSafeInteger(command.revision) && command.revision >= 0 &&
+      /^[a-f0-9-]{36}$/.test(command.request) && /^[a-f0-9]{64}$/.test(command.preview) &&
+      Array.isArray(command.moves) && command.moves.length > 0 && command.moves.length <= 1024 &&
+      command.moves.every(move => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move));
+  }
   if (command?.kind === "remove_reply") {
     return typeof entry.name === "string" && command.dataset === dataset &&
       /^[a-f0-9]{64}$/.test(command.card) && /^[a-f0-9]{64}$/.test(command.preview) &&
@@ -144,7 +153,7 @@ function clearLineEditStatus(entry, command) {
 }
 
 function stagedLineEdit(command) {
-  return command.kind === "replace_reply" || command.kind === "remove_reply";
+  return command.kind === "trim_branch" || command.kind === "replace_reply" || command.kind === "remove_reply";
 }
 
 function savedReceipt({ command, expectedRepertoire, expectedArchived }, result) {
@@ -158,6 +167,9 @@ function savedReceipt({ command, expectedRepertoire, expectedArchived }, result)
       return result.kind === undefined && changedLine && hasScope && [0, 1].includes(result.requeued)
         && result.revision === command.revision + 1 && (expectedRepertoire === undefined ||
           (expectedRepertoire?.id === scope.id && expectedRepertoire?.color === scope.color));
+    case "trim_branch":
+      return result.kind === "branch_trimmed" && hasScope && scope.id === command.repertoire &&
+        scope.color === command.color && result.revision > command.revision;
     case "trim_route":
       return result.kind === "route_trimmed" && hasScope && result.requeued === 0 &&
         result.revision > command.revision &&
@@ -179,7 +191,7 @@ function savedReceipt({ command, expectedRepertoire, expectedArchived }, result)
 
 export async function deliverLineEdit(entry, originActive) {
   const { command } = entry;
-  const trim = command.kind === "trim_route";
+  const trim = isTrim(command);
   const serialized = JSON.stringify(entry);
   let admission;
   if (trim) {
@@ -238,7 +250,7 @@ async function sendLineEdit(entry) {
     }
     if (!savedReceipt(entry, result)) throw new Error("Save confirmation was incomplete. Retry this save.");
     settleLineEdit(entry);
-    announceTrimSettlement(entry, `Moves deleted from ${entry.name}.`);
+    announceTrimSettlement(entry, `Moves deleted from ${entry.name}.`, true);
     return result;
   } catch (problem) {
     if (terminalLineEditRejection(problem)) {
@@ -275,6 +287,7 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
           const matched = settleLineEdit(entry);
           settled = true;
           if (matched || received) {
+            announceTrimSettlement(entry, `Moves deleted from ${entry.name}.`, true);
             if (mounted.current) saved(status.receipt, entry);
             else await savedDetached(entry);
           }
@@ -282,6 +295,7 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
           if (!directRejectionStatuses.has(status.code) || !status.error.trim()) return read(status.error);
           const matched = settleLineEdit(entry);
           settled = true;
+          if (matched || received) announceTrimSettlement(entry, status.error);
           if (matched || received) await rejected(Object.assign(new Error(status.error), { code: status.code }), entry);
         } else if (status?.kind === "missing") {
           const matched = await clearLineEditStatus(entry, command);

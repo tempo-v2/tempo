@@ -141,22 +141,38 @@ pub(crate) fn current(db: &Connection, now: i64) -> Result<Option<Current>> {
     }))
 }
 
+/// Browser-initiated Learn resolves one published line at a time using the
+/// same introduction prerequisites as the active focus availability read.
+pub(crate) fn line_has_unseen(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    line: &str,
+) -> Result<bool> {
+    has_unseen(db, &Scope {
+        repertoire: repertoire.into(),
+        color: color.into(),
+        line: Some(line.into()),
+    })
+}
+
+fn has_unseen(db: &Connection, scope: &Scope) -> Result<bool> {
+    let mut learned = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)")?;
+    for entry in scope.cards(db)?.into_iter().filter(|entry| entry.teachable) {
+        if !learned.query_row([entry.card], |row| row.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn unseen(db: &Connection, now: i64) -> Result<Option<Availability>> {
     let Some(current) = current(db, now)? else {
         return Ok(None);
     };
     let scope = current.scope;
     let unseen = if scope.line.is_some() {
-        let mut unseen = false;
-        let mut learned =
-            db.prepare_cached("SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)")?;
-        for entry in scope.cards(db)?.into_iter().filter(|entry| entry.teachable) {
-            if !learned.query_row([entry.card], |row| row.get::<_, bool>(0))? {
-                unseen = true;
-                break;
-            }
-        }
-        unseen
+        has_unseen(db, &scope)?
     } else {
         ensure!(
             !catalog::published_scope_is_incomplete(db, &scope.repertoire, &scope.color)?,
