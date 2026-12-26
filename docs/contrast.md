@@ -86,14 +86,23 @@ to the daily order, considering at most eight rows in each of three lanes
 addressed prepared offer, and continues ordinary work on stale or missing
 optional content. No search, game lookup or history reconstruction runs in Next.
 
-POST `/api/study/contrast` accepts dataset, id, revision and either side
+Discovery, manual membership and Daily hydration read introduction by
+addressed Learning row existence. Opening schedule revisions have no effect.
+
+POST `/api/study/contrast` accepts dataset, id, practice, revision and either side
 (0 or 1) with movement (UCI), or finish=true. POST
 `/api/study/contrast/practice` takes dataset, request UUID and the Review
 similar positions address. Request limits are 1 KiB and 8 KiB respectively.
 The Study writer transaction records issued content, progress and command
 receipts. Daily attempts use the Study singleton. Manual attempts use a
 separate request identity and cannot reveal an overlapping blind daily move.
-Replay returns the saved command result without additional writes. Stale or
+Study returns a positive opaque attempt id and a boolean practice flag
+from the retained request association. The browser checks this flag against
+the caller and journals commands separately per dataset and mode. Commands
+must echo the issued mode. Disclosure checks use the addressed attempt and
+receipt for that revision, including closed attempts. A mismatched mode
+cannot advance an attempt or replay a reply. Replay returns the saved
+command result without additional writes. Stale or
 conflicting commands return HTTP 409. Current restores unfinished daily play.
 
 Learning advances only the pair, with successive intervals of 1, 3, 7 and

@@ -51,13 +51,13 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   for (const mask of [0, 1, 2, 3, 5]) {
     const cross = mask === 5;
     const manual = mask === 2 || cross;
-    const id = manual ? -42 : mask + 1;
+    const id = 42; // Scope can vary independently of the numeric address.
     const boards = ["Bc5", "Nf6"].map(reply => {
       const game = new Chess();
       for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", reply]) game.move(move);
       return { fen: game.fen(), legal: game.moves({ verbose: true }).map(m => m.lan) };
     });
-    const pair = { id, revision: 0, boards, phase: "prompt", color: "white" };
+    const pair = { id, practice: manual, revision: 0, boards, phase: "prompt", color: "white" };
     const repertoire = { id: "italian", color: "white", example_line: "Italian" };
     const address = { basis: { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, replies: 1, lines: 1 },
       positions: ["a", "b"] };
@@ -101,6 +101,9 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         case "/api/study/contrast": {
           const command = JSON.parse(options.body);
           calls.push(command);
+          assert.equal(command.practice, manual);
+          assert.deepEqual(JSON.parse(saved.get("tempo.contrast." + dataset + (manual ? ".practice" : ".study"))), command);
+          assert.equal(saved.has("tempo.contrast." + dataset + (manual ? ".study" : ".practice")), false);
           if (lost) { lost = false; throw new TypeError("lost delivery"); }
           assert.equal(command.id, id);
           assert.equal(command.dataset, dataset);
@@ -199,6 +202,10 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
       await until(() => boards[i].corrected, "corrected");
     }
     await until(() => manual ? finished && !document.querySelector(".contrast") : next === 1, "auto advance");
+    assert.equal(decodeContrast(view, dataset, manual), view);
+    for (const practice of [undefined, !manual, "true"]) {
+      assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, practice } }, dataset, manual), /incomplete/);
+    }
     assert.ok(finished);
     assert.equal(next, manual ? 0 : 1);
     assert.deepEqual(unexpected, []);

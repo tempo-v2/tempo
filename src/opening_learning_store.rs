@@ -14,6 +14,12 @@ pub(crate) fn introduced(db: &Connection, cards: &[&str]) -> Result<HashSet<Stri
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) fn is_introduced(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)")?
+        .query_row([card], |row| row.get(0))?)
+}
+
 pub(crate) fn basis(db: &Connection, card: &str) -> Result<(bool, i64)> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1),

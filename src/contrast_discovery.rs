@@ -83,7 +83,8 @@ impl Choice {
             return Ok(());
         }
         let card = catalog::opening_card_id(rep, position, &version);
-        if opening_learning_store::basis(db, &card)?.0 && catalog::study_available(db, &card)? {
+        if opening_learning_store::is_introduced(db, &card)? && catalog::study_available(db, &card)?
+        {
             if let Some(epoch) = opening_catalog::reply_epoch(db, &card)? {
                 self.introduced.insert(
                     rep.to_owned(),
@@ -193,7 +194,7 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
         let card = catalog::opening_card_id(&board.repertoire, &board.position, &board.version);
         if opening_catalog::reply_epoch(db, &card)? != Some(board.epoch)
             || !catalog::study_available(db, &card)?
-            || !opening_learning_store::basis(db, &card)?.0
+            || !opening_learning_store::is_introduced(db, &card)?
             || opening_learning_store::reset_revision(db, &board.repertoire)? != board.reset
         {
             return Ok(None);
@@ -215,7 +216,7 @@ pub(crate) fn selected_membership(
             catalog::opening_comparison_target(db, (selected, &pair.color), &board.position, None)?
         {
             membership[i] = catalog::study_available(db, &target.card)?
-                && opening_learning_store::basis(db, &target.card)?.0;
+                && opening_learning_store::is_introduced(db, &target.card)?;
         }
     }
     Ok(membership)
@@ -1176,7 +1177,8 @@ mod tests {
                     ..
                 }
                 | AuthAction::Read {
-                    table_name: "game_import_details" | "game_source_basis",
+                    table_name:
+                        "game_import_details" | "game_source_basis" | "opening_learning_revision",
                     ..
                 }
                 | AuthAction::Read {
@@ -1476,7 +1478,6 @@ mod tests {
                     | "opening_catalog_head"
                     | "opening_catalog_reply"
                     | "learning"
-                    | "opening_learning_revision"
                     | "opening_introduction_resets",
                 ..
             } => Authorization::Allow,
@@ -1543,7 +1544,8 @@ mod tests {
                     | "opening_session_receipt"
                     | "opening_pattern_evidence"
                     | "openings"
-                    | "opening_catalog_line",
+                    | "opening_catalog_line"
+                    | "opening_learning_revision",
                 ..
             }
             | AuthAction::Update {
@@ -1573,7 +1575,7 @@ mod tests {
                 .find(|target| board["fen"] == target.fen)
                 .unwrap()
                 .answer;
-            json!({"dataset":first["dataset"],"id":first["contrast"]["id"],"revision":side,"side":side,"movement":answer})
+            json!({"dataset":first["dataset"],"id":first["contrast"]["id"],"practice":false,"revision":side,"side":side,"movement":answer})
         };
         let locked = review::contrast_command(&mut db, (command(0), false))?;
         assert!(locked["contrast"].get("passed").is_none());
@@ -1608,7 +1610,7 @@ mod tests {
             grade
         );
         assert_eq!(db.total_changes(), writes);
-        let finish = json!({"dataset":first["dataset"],"id":first["contrast"]["id"],"revision":2,"finish":true});
+        let finish = json!({"dataset":first["dataset"],"id":first["contrast"]["id"],"practice":false,"revision":2,"finish":true});
         review::contrast_command(&mut db, (finish, false))?;
         assert!(crate::contrast::current(&db)?.is_none());
         assert_eq!(opening_retry::completion_basis(&db)?, 10);
@@ -1872,8 +1874,18 @@ mod tests {
                     "selection": {"dataset": dataset, "repertoire": repertoire, "color": "white"}
                 }
             });
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "opening_learning_revision",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
             let answer = crate::review::contrast_command(&mut db, (input, true))?;
-            assert!(answer["contrast"]["id"].as_i64().unwrap() < 0);
+            assert!(answer["contrast"]["id"].as_i64().unwrap() > 0);
+            assert_eq!(answer["contrast"]["practice"], true);
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
             db.execute_batch("DROP TRIGGER reject_slot")?;
             // Even a failed discovery can resume Queue work on this same publication.
             game(&db, "1. e4 e6 2. Nf3")?;

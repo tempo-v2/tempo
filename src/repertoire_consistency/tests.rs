@@ -720,7 +720,9 @@ async fn same_book_practice_requires_both_selected_introductions() -> Result<()>
     );
     let before = schedule(&db)?;
     assert_eq!(offers(&mut db, &b)?, [0]);
-    assert!(start(&mut db, &b, 1)?["contrast"]["id"].as_i64().unwrap() < 0);
+    let started = start(&mut db, &b, 1)?;
+    assert!(started["contrast"]["id"].as_i64().unwrap() > 0);
+    assert_eq!(started["contrast"]["practice"], true);
     let reset = crate::opening_learning_store::reset_revision(&db, &duplicate)?;
     db.execute("DELETE FROM learning WHERE card_id IN
                 (SELECT id FROM cards WHERE repertoire_id=?1)", [&duplicate])?;
@@ -731,7 +733,9 @@ async fn same_book_practice_requires_both_selected_introductions() -> Result<()>
     assert!(available.is_empty() && denied.is_err(), "offered {available:?}, Start {denied:?}");
     assert!(matches!(denied.unwrap_err().downcast_ref(), Some(Rejected::Stale)));
     assert_eq!(offers(&mut db, &a)?, [0]);
-    assert!(start(&mut db, &a, 3)?["contrast"]["id"].as_i64().unwrap() < 0);
+    let started = start(&mut db, &a, 3)?;
+    assert!(started["contrast"]["id"].as_i64().unwrap() > 0);
+    assert_eq!(started["contrast"]["practice"], true);
     assert_eq!(practice(&db, &serde_json::to_value(&a)?)?.id, pair.id);
     assert_eq!(schedule(&db)?, before);
     Ok(())

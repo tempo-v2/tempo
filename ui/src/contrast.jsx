@@ -13,7 +13,7 @@ const label = side => side === 0 ? "A" : "B";
 export function decodeContrast(body, dataset, practice = false) {
   const pair = body?.contrast;
   if (typeof body?.dataset !== "string" || !body.dataset || (dataset && dataset !== body.dataset) ||
-      !Number.isSafeInteger(pair?.id) || !pair.id || (pair.id < 0) !== practice ||
+      !Number.isSafeInteger(pair?.id) || pair.id <= 0 || pair.practice !== practice ||
       !Number.isSafeInteger(pair.revision) || pair.revision < 0 ||
       !["white", "black"].includes(pair.color) || !["prompt", "correction", "complete"].includes(pair.phase) ||
       !Array.isArray(pair.boards) || pair.boards.length !== 2) throw new Error(incomplete);
@@ -81,7 +81,7 @@ function Position({ pair, side, held, locked, submit, highlights }) {
 // Current (or practice replay) settles revisions that already advanced.
 export function ContrastExercise({ view, held = false, onView, onFinish, onRefresh, onLeave }) {
   const { dataset, contrast: pair } = view;
-  const key = "tempo.contrast." + dataset + (pair.id < 0 ? ".practice" : ".study");
+  const key = "tempo.contrast." + dataset + (pair.practice ? ".practice" : ".study");
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState(null);
   const active = useRef(false);
@@ -101,7 +101,7 @@ export function ContrastExercise({ view, held = false, onView, onFinish, onRefre
       const result = await commandAttempt("study/contrast", command);
       if (result?.dataset !== dataset || (command.finish ? result.contrast !== null :
         result.contrast?.id !== pair.id || result.contrast.revision !== command.revision + 1)) throw new Error(incomplete);
-      if (!command.finish) decodeContrast(result, dataset, pair.id < 0);
+      if (!command.finish) decodeContrast(result, dataset, pair.practice);
       if (!active.current) return;
       try { sessionStorage.removeItem(key); } catch { /* A newer Current also settles it. */ }
       if (command.finish) onFinish();
@@ -118,13 +118,13 @@ export function ContrastExercise({ view, held = false, onView, onFinish, onRefre
     try {
       const saved = JSON.parse(sessionStorage.getItem(key));
       if (!saved) return;
-      if (saved.dataset === dataset && saved.id === pair.id && saved.revision === pair.revision) void send(saved);
+      if (saved.dataset === dataset && saved.id === pair.id && saved.practice === pair.practice && saved.revision === pair.revision) void send(saved);
       else sessionStorage.removeItem(key);
     } catch (error) { setFailure({ error }); }
-  }, [key, pair.id, pair.revision, held]);
+  }, [key, pair.id, pair.practice, pair.revision, held]);
 
   function submit(action) {
-    if (!failure && !pending) void send({ dataset, id: pair.id, revision: pair.revision, ...action });
+    if (!failure && !pending) void send({ dataset, id: pair.id, practice: pair.practice, revision: pair.revision, ...action });
   }
   const blind = pair.phase === "prompt";
   const highlights = blind ? [] : differences(pair.boards);

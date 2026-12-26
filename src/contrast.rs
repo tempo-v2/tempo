@@ -170,7 +170,7 @@ impl Attempt {
             }
             boards.push(visible);
         }
-        let mut view = json!({"id":self.id,"revision":self.revision,"color":self.issued.color,
+        let mut view = json!({"id":self.id,"practice":self.practice,"revision":self.revision,"color":self.issued.color,
                               "boards":boards,"phase":"prompt"});
         if self.graded() {
             view["passed"] = json!(self.passed());
@@ -198,7 +198,7 @@ fn insert(db: &Connection, issued: Issued, manual: Option<(&str, &str)>) -> Resu
     }
     Attempt {
         practice: manual.is_some(),
-        id: if manual.is_some() { -id } else { id },
+        id,
         revision: 0,
         issued,
         progress,
@@ -215,7 +215,7 @@ fn read(db: &Connection, id: i64) -> Result<Attempt> {
         .query_row(
             "SELECT revision,issued,progress,request IS NOT NULL FROM contrast_attempt
          WHERE id=?1 AND closed=0",
-            [id.abs()],
+            [id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -227,7 +227,6 @@ fn read(db: &Connection, id: i64) -> Result<Attempt> {
         )
         .optional()?
         .ok_or(Conflict)?;
-    ensure!(practice == (id < 0), Conflict);
     Ok(Attempt {
         practice,
         id,
@@ -244,7 +243,11 @@ fn active(db: &Connection) -> Result<Option<Attempt>> {
         |r| r.get(0),
     )
     .optional()?
-    .map(|id| read(db, id))
+    .map(|id| {
+        let attempt = read(db, id)?;
+        ensure!(!attempt.practice, Conflict);
+        Ok(attempt)
+    })
     .transpose()
 }
 
@@ -282,15 +285,16 @@ pub(crate) fn needs_disclosure(db: &Connection, input: &Value) -> Result<bool> {
         .as_u64()
         .filter(|n| *n <= 4)
         .ok_or(Conflict)?;
-    if id < 0 {
-        return Ok(true);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM contrast_receipt
-       WHERE attempt=?1 AND revision=?2 AND disclosure IS NOT NULL)",
+    db.query_row(
+        "SELECT request IS NOT NULL OR EXISTS(
+           SELECT 1 FROM contrast_receipt
+           WHERE attempt=?1 AND revision=?2 AND disclosure IS NOT NULL)
+         FROM contrast_attempt WHERE id=?1",
         (id, revision),
         |r| r.get(0),
-    )?)
+    )
+    .optional()?
+    .ok_or_else(|| Conflict.into())
 }
 
 /// The request is also the resume address. A retained attempt never consults
@@ -326,7 +330,7 @@ pub(crate) fn practice(
         if closed {
             Value::Null
         } else {
-            let attempt = read(db, -id)?;
+            let attempt = read(db, id)?;
             if attempt.graded() {
                 check_disclosure(&attempt.positions(), withheld)?;
             }
@@ -350,6 +354,7 @@ pub(crate) fn start(db: &Connection, input: Start, pair: &Pair) -> Result<Value>
 #[serde(deny_unknown_fields)]
 struct Command {
     dataset: String,
+    practice: bool,
     id: i64,
     revision: u8,
     side: Option<usize>,
@@ -368,7 +373,7 @@ pub(crate) fn command(
     ensure!(payload.len() <= 1024, Conflict);
     let input: Command = serde_json::from_value(input).map_err(|_| Conflict)?;
     db::check_dataset(db, &input.dataset)?;
-    let id = input.id.checked_abs().ok_or(Conflict)?;
+    let id = input.id;
     let saved = db
         .query_row(
             "SELECT command,reply,disclosure FROM contrast_receipt WHERE attempt=?1 AND revision=?2",
@@ -384,7 +389,10 @@ pub(crate) fn command(
         return Ok((serde_json::from_str(&reply)?, None));
     }
     let mut attempt = read(db, input.id)?;
-    ensure!(attempt.revision == input.revision, Conflict);
+    ensure!(
+        attempt.practice == input.practice && attempt.revision == input.revision,
+        Conflict
+    );
     let (view, assessment) = match (input.finish, input.side, input.movement) {
         (Some(true), None, None) if attempt.complete() => (Value::Null, None),
         (None, Some(side), Some(movement)) => {
@@ -481,7 +489,7 @@ mod tests {
     }
 
     fn play(id: i64, revision: u8, side: usize, movement: &str) -> Value {
-        json!({"id":id,"revision":revision,"side":side,"movement":movement,"dataset":"test"})
+        json!({"id":id,"practice":false,"revision":revision,"side":side,"movement":movement,"dataset":"test"})
     }
 
     fn no_visibility_read() -> Result<Vec<String>> {
@@ -551,7 +559,7 @@ mod tests {
                 assert_eq!(graded["contrast"]["passed"], mask == 0);
                 assert!(blind_positions(&db)?.is_none());
                 let mut revision = 2;
-                let finish = |revision: u8| json!({"dataset":"test","id":id,"revision":revision,"finish":true});
+                let finish = |revision: u8| json!({"dataset":"test","id":id,"practice":false,"revision":revision,"finish":true});
                 for side in 0..2 {
                     let board = &graded["contrast"]["boards"][side];
                     assert_eq!(board["answer"], moves[side]);
@@ -634,14 +642,27 @@ mod tests {
             1
         };
         let id = manual["id"].as_i64().unwrap();
-        assert!(id < 0);
-        assert!(command(&db, play(-id, 0, first, "g1f3"), no_visibility_read()).is_err());
-        let (locked, _) = command(&db, play(id, 0, first, "g1f3"), no_visibility_read())?;
+        assert!(id > 0);
+        assert_eq!(manual["practice"], true);
+        assert_eq!(daily["practice"], false);
+        let mut one = play(id, 0, first, "g1f3");
+        let mut wrong = play(daily["id"].as_i64().unwrap(), 0, 0, "g1f3");
+        wrong["practice"] = json!(true);
+        let writes = db.total_changes();
+        assert!(needs_disclosure(&db, &one)?);
+        assert!(!needs_disclosure(&db, &wrong)?);
+        assert!(command(&db, one.clone(), no_visibility_read()).is_err());
+        assert!(command(&db, wrong, no_visibility_read()).is_err());
+        assert_eq!(db.total_changes(), writes);
+        one["practice"] = json!(true);
+        let (locked, _) = command(&db, one, no_visibility_read())?;
         assert_eq!(resume(&db, start.clone(), no_visibility_read())?, locked);
         let mut conflicting = start.clone();
         conflicting["address"] = Value::Null;
         assert!(resume(&db, conflicting, no_visibility_read()).is_err());
-        let two = play(id, 1, 1 - first, "b1c3");
+        let mut two = play(id, 1, 1 - first, "b1c3");
+        two["practice"] = json!(true);
+        assert!(needs_disclosure(&db, &two)?);
         let blocked = command(&db, two.clone(), Ok(blind_positions(&db)?.unwrap().1));
         assert!(blocked.unwrap_err().is::<Withheld>());
         assert_eq!(current(&db)?.unwrap(), daily);
@@ -659,6 +680,9 @@ mod tests {
         let before = current(&db)?;
         let (graded, result) = command(&db, two.clone(), Ok(vec![]))?;
         assert_eq!(result, None);
+        let mut wrong_replay = two.clone();
+        wrong_replay["practice"] = json!(false);
+        assert!(command(&db, wrong_replay, Ok(vec![])).is_err());
         let withheld = || Ok(vec![pair().boards[0].position.clone()]);
         assert!(
             command(&db, two.clone(), withheld())
@@ -671,7 +695,7 @@ mod tests {
                 .is::<Withheld>()
         );
         assert_eq!(command(&db, two, Ok(vec![]))?, (graded, None));
-        let finish = json!({"dataset":"test","id":id,"revision":2,"finish":true});
+        let finish = json!({"dataset":"test","id":id,"practice":true,"revision":2,"finish":true});
         let (closed, _) = command(&db, finish, no_visibility_read())?;
         assert_eq!(resume(&db, start, no_visibility_read())?, closed);
         assert_eq!(current(&db)?, before);
