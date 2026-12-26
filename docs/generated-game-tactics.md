@@ -62,8 +62,7 @@ accepted exercise to Study and Game Puzzles, then offers the exact practice
 link to the existing Games finding. An unavailable or divergent Games replay
 leaves the exercise available. An occurrence is Found if the played move is
 an accepted root. Misses appear in Games → Missed tactics with replay and a
-practice link when a matching exercise is available. Both Found and Missed
-enter the existing 90-day Study eligibility policy, with the usual holds
+practice link when a matching exercise is available. Only collected misses enter the existing 90-day Study eligibility policy, with the usual holds
 and daily allowance exemption.
 Collection practice uses the same branches and starts ungraded. Terminal
 Game Puzzles play retains the existing addressed Study assessment contract.
@@ -216,10 +215,10 @@ reports mate verdicts and actual material withdrawals separately.
 
 The mate scan independently examines the archived learner turns in order.
 Chess proves all immediate mates before considering M2. An M2 root must
-leave an immediate mate against every legal defense. The scanner marks the
-first miss in a continuous run; a played shortest move leaves the next
-position eligible. Catalog uses one standalone mate start per canonical
-position and preserves all source occurrences. An independent miss in
+leave an immediate mate against every legal defense. Games retains every verified finding. The lowest missed ply per game
+wins across distances, even across a break in the sequence or a reversed
+delivery order. A played shortest move consumes no slot. Catalog uses one
+standalone mate start per canonical position with all qualifying sources. An independent miss in
 another game can supply the M1 inside an M2 from a different game.
 
 Study receives one versioned line per shortest root and a general checkmate
@@ -366,7 +365,8 @@ unavailable while the alternate board branch is displayed.
 ## Browse verified game puzzles
 
 In Tactics → From your games → Puzzles, Catalog owns the collection query.
-Outcome describes whether the original move matched any published answer.
+Only missed exercises appear here. A match against any accepted first move
+is analysis-only. This rule also applies to saved material and scan retries.
 Theme is the published motif. First-move piece is Chess's role for the first
 move of the canonical published solution, including pawn for a promotion.
 An alternate valid answer may start with a different piece. The collection
@@ -393,7 +393,7 @@ schema change requires no Games archive rescan, provider, engine, or Study
 reads.
 
 `GET /api/tactics/game-puzzles` checks the dataset and accepts optional
-`filter` (found or missed), `motif` (exact value), `piece` (chess role),
+`motif` (exact value), `piece` (chess role),
 `from`, `through`, and the opaque `after` cursor. It seeks by the selected
 equality prefix and date range, returns at most 25 rows with one additional
 row read to determine continuation, and uses at most 32 distinct motif
@@ -404,6 +404,10 @@ enforces a 250 ms deadline, 2 million SQL steps and 2 MiB JSON. The read uses
 only dataset identity and the Catalog projection, with zero writes and no
 access to routes, Games archives, detector state, Study or Queue. Rows never
 include solution moves.
+
+The cursor carries a digest of the dataset, filter values and collection
+revision. An obsolete cursor returns `stale_puzzle_cursor`. The client restarts
+once at page one with the selected filters.
 
 The browser keys result delivery by dataset, filters and cursor. Changing
 a filter returns to page one and cancels obsolete reads. The visible first
@@ -498,3 +502,26 @@ collection control authority or a qualification backlog. The qualification write
 An import that establishes a previously unknown eligible date admits the usual
 current tactic lanes. The Activity census resets when the scope revision
 changes.
+
+
+## Missed-only collection cutover
+
+Schema 113 converts the retained occurrence set in stopped, restartable
+transactions of up to 250 addresses. The predecessor's verified found bit
+and lowest missed mate ply per game determine the conversion. Archive the
+excluded memberships. Detach only their Games practice links, preserving the
+actual findings and demonstrations. Full-line launch replay precedes the
+fresh membership check, so a lost response retains its issued version.
+
+Only the final loss of a qualifying source retires an automatic game card.
+A later qualifying miss can reactivate that identity with its Learning intact.
+Independent user removals still apply. The finite conversion verifies the
+two bulk removal ledgers against accepted commands before releasing matching
+holds. Unrelated capture, authored and temporary holds are outside this operation.
+
+Routine publication checks one game and ply, one indexed earlier-miss
+existence query and at most one superseded winner. Each source change refreshes
+the newest exact publication by indexed seek. Games owns verified evidence,
+Catalog owns training availability and Queue owns invalidation. Review analysis,
+Study attempts and Learning history are never inputs to the collection decision.
+The existing detector job budgets, single writer and retry identities apply.

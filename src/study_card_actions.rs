@@ -1938,7 +1938,7 @@ mod tests {
             let tx = db.transaction()?;
             game_puzzles::publish_mate(&tx, "game", Some(day.parse()?), &MateFinding {
                 ply: 7, position: chess::position_id(&board), fen: fen.into(),
-                played: solved_move.clone(), covered: false, proof,
+                played: "g6h6".into(), covered: false, proof,
             })?;
             assert!(game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?);
             let version: String = tx.query_row("SELECT version FROM game_puzzle_collection", [], |row| row.get(0))?;
@@ -2040,8 +2040,8 @@ mod tests {
         full_line_store::bind_existing_card(&tx, &legacy, &card)?;
         full_line_store::publish(&tx, &collection)?;
         tx.execute(
-            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
-             VALUES ('held-game',7,?1,?2,?3,1,'Mate in 1',1)",
+            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate)
+             VALUES ('held-game',7,?1,?2,?3,'Mate in 1',1)",
             (collection.key(), collection.version(), game_day.to_string()),
         )?;
         tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now - 600, now - 300))?;

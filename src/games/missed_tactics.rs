@@ -146,6 +146,16 @@ struct Exercise {
     revision: String,
 }
 
+/// A withdrawn training occurrence leaves its analysis and gain intact.
+pub(crate) fn detach_exercise(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    tx.execute(
+        "UPDATE game_review_exercise SET puzzle=NULL,version=NULL
+         WHERE game=?1 AND ply=?2 AND puzzle IS NOT NULL",
+        params![game, ply],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn attach_exercise(
     tx: &Transaction<'_>, game: &str, ply: usize, key: &str, version: &str, gain: Option<i16>,
 ) -> Result<()> {

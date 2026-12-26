@@ -183,7 +183,7 @@ case "${1:-develop}" in
     check_boundary catalog::tests::personal_tactics_page_skips_both_retired_and_game_rows
     check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
     check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations
-    check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
+    check_boundary capture_publication::simplest::tests::collection_excludes_found_and_collects_missed_with_exact_score_resume
     check_boundary game_puzzles::tests::game_intake_offers_recent_puzzles_after_regular_work_and_captures
     check_boundary game_puzzles::tests::corrected_game_date_fences_prepared_daily_next_before_intake
     check_boundary game_puzzles::tests::corrected_game_date_fences_explicit_games_backlog_before_intake
@@ -281,6 +281,9 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::capture_publication_rejects_a_favorable_engine_score_for_a_back_rank_blunder
     check_boundary capture_publication::tests::schema_95_withdraws_the_unsafe_capture_and_preserves_accepted_work
     check_boundary capture_publication::tests::expired_stopped_material_audit_cannot_complete_even_without_candidates
+    check_boundary db::missed_only::tests::interrupted_upgrade_archives_once_and_keeps_earliest_miss_across_pages
+    check_boundary db::missed_only::tests::bulk_conversion_requires_complete_receipts_and_preserves_individual_removals
+    check_boundary game_pipeline::tests::earlier_missed_mate_displaces_later_even_when_discovered_last
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
