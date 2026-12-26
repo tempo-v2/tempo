@@ -30,9 +30,15 @@ One optional worker has no request backlog. Each cycle reserves 15 seconds
 for discovery and a separate 500 ms for Queue preparation, then idles for
 30 seconds. Even an expired discovery turn permits Queue to repair a dirty
 slot and prepare an offer from the last valid publication. It retains in-memory cursors between turns. Bounds
-are one repertoire page per colour, 16,384 replies and pairs, 65,536
-observations per source, 16 Study receipts or 32 games per page, 32 rows per
-stage or reclaim transaction, 8 KiB per published pair. Writer admission and
+are one repertoire page per colour, 16,384 authored replies total, 16,384
+pairs and 65,536 observations per source, 16 Study receipts or 32 games per
+page, 32 rows per
+stage or reclaim transaction, 8 KiB per published pair. Each scope receives
+the remaining reply capacity and one lookahead row. An excess row stops
+publication before its payload is decoded. Every reply counts, including
+duplicate positions and unintroduced answers. Games comparison books use
+the same turn deadline across at most 100 scopes. Each scope is limited to
+2,000 canonical lines, 100,000 plies and 4 MiB. Writer admission and
 work share 500 ms within the turn, with 50 ms for each transaction. Publication
 checks dataset, local day, repertoire, archive, introduction, reset and Study watermarks
 before switching generations. Both capture and publication read only

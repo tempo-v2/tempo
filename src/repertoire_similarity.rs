@@ -435,7 +435,7 @@ pub fn snapshot(db: &Connection, repertoire_id: &str, color: &str) -> anyhow::Re
     snapshot_with_limit(db, repertoire_id, color, MAX_REPLIES)
 }
 
-fn snapshot_with_limit(
+pub(crate) fn snapshot_with_limit(
     db: &Connection,
     repertoire_id: &str,
     color: &str,

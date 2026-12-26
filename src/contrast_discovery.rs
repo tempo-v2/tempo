@@ -106,7 +106,7 @@ impl Choice {
 
 #[cfg(test)]
 pub(crate) fn manual(db: &Connection, color: &str, a: &str, b: &str) -> Result<Option<Pair>> {
-    let positions = capture(db, &basis(db)?, &History::default(), &|| false)?;
+    let positions = capture(db, &basis(db)?, &History::default(), REPLY_LIMIT, &|| false)?;
     Ok(rank(&positions, &|| false)?
         .into_iter()
         .map(|r| r.pair)
@@ -446,21 +446,27 @@ impl History {
     }
 }
 
+const REPLY_LIMIT: usize = 16_384;
+
 fn capture(
     db: &Connection,
     input: &Basis,
     history: &History,
+    reply_limit: usize,
     stop: &dyn Fn() -> bool,
 ) -> Result<Vec<Candidate>> {
     let mut choices = BTreeMap::<String, Choice>::new();
     let mut issued = BTreeSet::new();
+    let mut remaining = reply_limit;
     for scope in &input.scopes {
-        let snapshot = repertoire_similarity::snapshot(db, &scope.rep, &scope.color)?;
+        ensure!(!stop(), crate::optional_read::Unavailable);
+        let snapshot =
+            repertoire_similarity::snapshot_with_limit(db, &scope.rep, &scope.color, remaining)?;
         for (fen, answer, version) in snapshot.authored_moves() {
-            ensure!(
-                !stop() && issued.len() < 16_384,
-                crate::optional_read::Unavailable
-            );
+            // Every decoded row counts, even if unintroduced, ambiguous
+            // or absent from the issued-version set.
+            remaining -= 1;
+            ensure!(!stop(), crate::optional_read::Unavailable);
             let board = chess::strict_position(&fen)?;
             ensure!(chess::color_name(board.turn()) == scope.color);
             let position = chess::position_id(&board);
@@ -543,6 +549,7 @@ fn write<T: Send + 'static>(
 }
 
 fn turn(
+    reply_limit: usize,
     db: &Connection,
     writer: &writer::Writer,
     history: &mut History,
@@ -563,7 +570,7 @@ fn turn(
         return Ok(());
     }
     history.capture(&tx, &input, &stop)?;
-    let positions = capture(&tx, &input, history, &stop)?;
+    let positions = capture(&tx, &input, history, reply_limit, &stop)?;
     drop(tx);
     let pairs = rank(&positions, &stop)?;
     let expected = pairs.len();
@@ -655,7 +662,7 @@ fn worker_turn(
             Some(move || *cancelled.borrow() || Instant::now() >= deadline),
         );
         let work = reclaim(&db, writer, shutdown, deadline)
-            .and_then(|_| turn(&db, writer, history, stage, shutdown, deadline))
+            .and_then(|_| turn(REPLY_LIMIT, &db, writer, history, stage, shutdown, deadline))
             .and_then(|_| reclaim(&db, writer, shutdown, deadline));
         db.progress_handler(0, None::<fn() -> bool>);
         work
@@ -751,6 +758,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn contrast_aggregate_reply_budget_stops_before_overflow_decode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budget.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut history = History::default();
+            let mut publish = |limit| {
+                turn(
+                    limit, &db, &writer, &mut history, crate::contrast_queue::stage,
+                    &writer.stopping(), Instant::now()+Duration::from_secs(5),
+                )
+            };
+            // The fourth authored answer is outside the shared three-row
+            // budget. Its malformed payload must never reach the decoder.
+            db.execute_batch(
+                "CREATE TEMP VIEW active_opening_position AS
+                 SELECT repertoire_id,color,position_id,id,answer_version,
+                 CASE WHEN row_number() OVER(ORDER BY repertoire_id,position_id)=4 THEN 'poison' ELSE answers END answers
+                 FROM main.active_opening_position;"
+            )?;
+            let overflow = publish(3).unwrap_err();
+            assert!(matches!(
+                overflow.downcast_ref::<repertoire_similarity::Error>(),
+                Some(repertoire_similarity::Error::WorkLimit)
+            ), "{overflow:#}");
+            let invalid = publish(4).unwrap_err();
+            assert!(matches!(
+                invalid.downcast_ref::<repertoire_similarity::Error>(),
+                Some(repertoire_similarity::Error::InvalidSnapshot)
+            ));
+            let head = || db.query_row("SELECT generation FROM contrast_head",[],|r|r.get::<_,i64>(0));
+            assert_eq!(head()?,0);
+            assert_eq!(db.query_row("SELECT count(*) FROM contrast_pair",[],|r|r.get::<_,i64>(0))?,0);
+            db.execute_batch("DROP VIEW temp.active_opening_position")?;
+            publish(4)?;
+            assert_eq!(head()?,1);
+            writer.close();
+            Ok(())
+        }).await?
+    }
+
+    #[tokio::test]
     async fn same_day_membership_rebuilds_without_new_plays() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("membership.sqlite");
@@ -763,6 +819,7 @@ mod tests {
             let mut history = History::default();
             let mut publish = || {
                 turn(
+                    REPLY_LIMIT,
                     &read,
                     &writer,
                     &mut history,
@@ -830,6 +887,7 @@ mod tests {
         let writer = writer::Writer::start(publication, None)?;
         tokio::task::spawn_blocking(move || {
             let result = turn(
+                REPLY_LIMIT,
                 &read,
                 &writer,
                 &mut history,
@@ -855,12 +913,12 @@ mod tests {
         let mut history = History::default();
         let input = basis(&db)?;
         history.capture(&db, &input, &|| false)?;
-        assert!(capture(&db, &input, &history, &|| false)?.is_empty());
+        assert!(capture(&db, &input, &history, REPLY_LIMIT, &|| false)?.is_empty());
         db.execute(
             "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
             [],
         )?;
-        let positions = capture(&db, &input, &history, &|| false)?;
+        let positions = capture(&db, &input, &history, REPLY_LIMIT, &|| false)?;
         let ranked = rank(&positions, &|| false)?;
         assert_eq!(ranked[0].rank.tier, 2);
         assert!(!ranked[0].evidence.is_empty());
@@ -884,7 +942,10 @@ mod tests {
                 played: movement.clone(),
             });
         }
-        let mixed = rank(&capture(&db, &input, &history, &|| false)?, &|| false)?;
+        let mixed = rank(
+            &capture(&db, &input, &history, REPLY_LIMIT, &|| false)?,
+            &|| false,
+        )?;
         assert_eq!(mixed[0].rank.instances, Reverse(2));
         assert_eq!(mixed[0].rank.miss_rate, Reverse(500_000));
         history.study.clear();
@@ -1121,11 +1182,12 @@ mod tests {
         let mut history = History::default();
         let current = || basis(&db);
         let published = |history: &History| -> Result<Pair> {
-            Ok(
-                rank(&capture(&db, &current()?, history, &|| false)?, &|| false)?
-                    .remove(0)
-                    .pair,
-            )
+            Ok(rank(
+                &capture(&db, &current()?, history, REPLY_LIMIT, &|| false)?,
+                &|| false,
+            )?
+            .remove(0)
+            .pair)
         };
         let initial = published(&history)?;
         let a = initial.boards.iter().find(|b| b.answer == "g1f3").unwrap();
@@ -1181,7 +1243,7 @@ mod tests {
         )?;
         let input = basis(&db)?;
         let mut history = History::default();
-        let initial = capture(&db, &input, &history, &|| false)?;
+        let initial = capture(&db, &input, &history, REPLY_LIMIT, &|| false)?;
         let pair = rank(&initial, &|| false)?.remove(0);
         assert_eq!(pair.rank.tier, 4);
         let a = &pair.pair.boards[0];
@@ -1198,7 +1260,10 @@ mod tests {
             });
         }
         assert_eq!(
-            rank(&capture(&db, &input, &history, &|| false)?, &|| false)?[0]
+            rank(
+                &capture(&db, &input, &history, REPLY_LIMIT, &|| false)?,
+                &|| false
+            )?[0]
                 .rank
                 .tier,
             4
@@ -1206,7 +1271,7 @@ mod tests {
         for g in &mut history.study {
             g.version = a.version.clone();
         }
-        let mut positions = capture(&db, &input, &history, &|| false)?;
+        let mut positions = capture(&db, &input, &history, REPLY_LIMIT, &|| false)?;
         assert_eq!(rank(&positions, &|| false)?[0].rank.tier, 3);
         let b = positions
             .iter_mut()
