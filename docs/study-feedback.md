@@ -530,7 +530,7 @@ the alternative move from the parent position. Drawings refer to the resulting
 position after the alternative.
 
 ```pgn
-1. e4 {[%tempo_mistake d2d4] Remember the e-pawn first. [%cal Rd4e5]} *
+1. e4 {[%tempo_mistake d2d4] Remember the e-pawn first. [%cal Rd4e5] [%tempo_end]} *
 ```
 
 The importer reads conditional comments across games and variations. Preview
