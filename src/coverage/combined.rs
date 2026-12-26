@@ -854,10 +854,11 @@ impl Archive {
             }
             // A surviving transposed reply still wins over a declined gap.
             if board.turn() == learner {
-                previous = rule
-                    .and_then(|rule| rule.authored.get(&movement))
-                    .map(|owners| owners.intersection(&active).copied().collect())
-                    .unwrap_or(setup);
+                // A fully excluded authored move can still be setup in another line.
+                previous = setup;
+                if let Some(owners) = rule.and_then(|rule| rule.authored.get(&movement)) {
+                    previous.extend(owners.intersection(&active).copied());
+                }
             } else {
                 declined = marked.is_some_and(|mark| mark.cuts(&previous));
             }
@@ -1440,6 +1441,37 @@ mod tests {
             book.coverage_departure(&Chess::default(), Color::White, game.moves().take(20)),
             Some(crate::opening_book::CoverageDeparture::LearnerMiss)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_opponent_mark_follows_the_surviving_setup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::Database::init(&dir.path().join("setup-mark.sqlite"))?;
+        let knight = save(&db, "Knight", "1. Nf3", "white", 0, None)?;
+        let setup = save(&db, "Setup", "1. Nf3 d5 2. g3", "white", 2, None)?;
+        save(&db, "Other", "1. e4 e5 2. Nf3", "white", 2, None)?;
+        let route = chess::parse_gap_pgn("1. Nf3 c5")?.main;
+        let game = crate::game_ir::Mainline::validate(&route)?;
+        let book = crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
+        for (ply, target) in [knight, setup].iter().enumerate() {
+            let mut prefix = route.clone();
+            prefix.moves.truncate(ply);
+            db.execute(
+                "INSERT INTO coverage_exclusion VALUES('white',?1,?2,?3,?4,1,1)",
+                (
+                    chess::position_id(&chess::board_at(&route, ply)?),
+                    &route.moves[ply],
+                    target,
+                    serde_json::to_string(&prefix)?,
+                ),
+            )?;
+            let side = capture(&db, &|| false)?.remove(0);
+            let mut observed = Archive::default();
+            observed.observe(&side, &game, today(), &book, &|| false)?;
+            assert_eq!(observed.evidence.gaps.len(), 1 - ply);
+            assert_eq!(observed.totals["white"].totals.outside as usize, ply);
+        }
         Ok(())
     }
 
