@@ -20,6 +20,6 @@ CREATE TABLE contrast_receipt (
     revision INTEGER NOT NULL CHECK(revision BETWEEN 0 AND 4),
     command TEXT NOT NULL CHECK(length(CAST(command AS BLOB))<=1024),
     reply TEXT NOT NULL CHECK(length(CAST(reply AS BLOB))<=8192),
-    practice_disclosure TEXT CHECK(practice_disclosure IS NULL OR length(practice_disclosure)<=256),
+    disclosure TEXT CHECK(disclosure IS NULL OR length(disclosure)<=256),
     PRIMARY KEY(attempt,revision)
 ) STRICT, WITHOUT ROWID;

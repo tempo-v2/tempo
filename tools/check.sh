@@ -35,6 +35,8 @@ case "${1:-develop}" in
       exit 1
     fi
     check_boundary contrast::tests::both_orders_grade_once_and_replay_blind_receipts
+    check_boundary contrast_discovery::tests::same_day_membership_rebuilds_without_new_plays
+    check_boundary repertoire_consistency::tests::comparison_offers_start_from_both_repertoires_and_respect_blind_study
     check_boundary contrast::tests::practice_is_isolated
     check_boundary contrast::tests::failed_receipt_rolls_back_grade_and_preserves_issued_answers
     check_boundary contrast_learning::tests::comparison_spacing_graduation_and_reactivation

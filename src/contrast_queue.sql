@@ -20,15 +20,18 @@ CREATE INDEX contrast_ready ON contrast_slot(generation,kind,due,rank);
 CREATE INDEX contrast_delta ON contrast_slot(id);
 CREATE TABLE contrast_pace(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
- last_offer INTEGER NOT NULL, day TEXT NOT NULL, introduced INTEGER NOT NULL,
- leased TEXT, evidence TEXT
+ last_offer INTEGER NOT NULL, day TEXT NOT NULL, introduced INTEGER NOT NULL
 ) STRICT;
-INSERT INTO contrast_pace VALUES(1,(SELECT value FROM study_completion_clock WHERE singleton=1),'',0,NULL,NULL);
+INSERT INTO contrast_pace VALUES(1,(SELECT value FROM study_completion_clock WHERE singleton=1),'',0);
 
 -- At most one background-prepared addition to the daily order.
 CREATE TABLE contrast_offer(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  generation INTEGER NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
- is_new INTEGER NOT NULL, evidence TEXT NOT NULL,
+ is_new INTEGER NOT NULL,
  FOREIGN KEY(generation,id) REFERENCES contrast_pair(generation,id) ON DELETE CASCADE
 ) STRICT;
+
+-- A first assessment commits this addressed invalidation. Background
+-- projection repair never gates acceptance or command receipt recovery.
+CREATE TABLE contrast_dirty(id TEXT PRIMARY KEY) STRICT;

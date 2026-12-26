@@ -436,28 +436,41 @@ pub fn opening_command_at(
 }
 
 pub(crate) fn contrast_command(
-    db:&mut Connection, (input,practice):(serde_json::Value,bool)
+    db: &mut Connection,
+    (input, practice): (serde_json::Value, bool),
 ) -> Result<serde_json::Value> {
-    use crate::{contrast,contrast_queue,study_disclosure};
-    let tx=db.transaction_with_behavior(Immediate)?;
+    use crate::{contrast, contrast_queue, study_disclosure};
+    let tx = db.transaction_with_behavior(Immediate)?;
     let reply = if practice {
-        match contrast::practice(&tx,input,study_disclosure::withheld_opening_positions(&tx))? {
-            contrast::Practice::Resume(value)=>value,
-            contrast::Practice::Start(start)=>{
-                let pair=crate::repertoire_consistency::practice(&tx,&start.address)?;
-                contrast::start(&tx,start,&pair)?
+        match contrast::practice(
+            &tx,
+            input,
+            study_disclosure::withheld_opening_positions(&tx),
+        )? {
+            contrast::Practice::Resume(value) => value,
+            contrast::Practice::Start(start) => {
+                let pair = crate::repertoire_consistency::practice(&tx, &start.address)?;
+                contrast::start(&tx, start, &pair)?
             }
         }
     } else {
-        let withheld=if contrast::is_practice(&input) {
+        let withheld = if contrast::needs_disclosure(&tx, &input)? {
             study_disclosure::withheld_opening_positions(&tx)
-        } else {Ok(vec![])};
-        let (reply,assessment)=contrast::command(&tx,input,withheld)?;
-        if let Some((id,passed))=assessment {
-            let evidence=contrast_queue::accept(&tx,&id)?;
-            let day=learning::day_at(Utc::now().timestamp())?;
-            crate::contrast_learning::assess(&tx,&id,&evidence,passed,&day,opening_retry::completion_basis(&tx)?)?;
-            contrast_queue::refresh(&tx,&id)?;
+        } else {
+            Ok(vec![])
+        };
+        let (reply, assessment) = contrast::command(&tx, input, withheld)?;
+        if let Some((id, evidence, passed)) = assessment {
+            let day = learning::day_at(Utc::now().timestamp())?;
+            crate::contrast_learning::assess(
+                &tx,
+                &id,
+                &evidence,
+                passed,
+                &day,
+                opening_retry::completion_basis(&tx)?,
+            )?;
+            contrast_queue::invalidate(&tx, &id)?;
         }
         reply
     };
@@ -508,15 +521,15 @@ fn next_with_source(
     // Only unscoped Next can consume a prepared comparison. Optional
     // publication failure leaves the ordinary prepared head untouched.
     if source.is_none()
-        && let Ok(Some(offer)) = crate::contrast_queue::prepared(&tx,now)
-        && let Ok(Some(pair)) = crate::contrast_discovery::load(&tx,&offer.id)
+        && let Ok(Some(offer)) = crate::contrast_queue::prepared(&tx, now)
+        && let Ok(Some(pair)) = crate::contrast_discovery::load(&tx, &offer.id)
     {
         tx.execute_batch("SAVEPOINT contrast_issue")?;
         let issued = (|| -> Result<Review> {
-            study_store::issue(&tx,None)?;
-            crate::contrast_queue::lease(&tx,offer)?;
-            let view=crate::contrast::issue(&tx,&pair)?;
-            study_store::comparison(&tx,view,now)
+            study_store::issue(&tx, None)?;
+            crate::contrast_queue::lease(&tx, offer)?;
+            let view = crate::contrast::issue(&tx, &pair)?;
+            study_store::comparison(&tx, view, now)
         })();
         match issued {
             Ok(view) => {

@@ -48,8 +48,9 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   }
 
   const answers = ["c2c3", "d2d4"];
-  for (const mask of [0, 1, 2, 3]) {
-    const manual = mask === 2;
+  for (const mask of [0, 1, 2, 3, 5]) {
+    const cross = mask === 5;
+    const manual = mask === 2 || cross;
     const id = manual ? -42 : mask + 1;
     const boards = ["Bc5", "Nf6"].map(reply => {
       const game = new Chess();
@@ -61,6 +62,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     const address = { basis: { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, replies: 1, lines: 1 },
       positions: ["a", "b"] };
     let start;
+    const crossAddress = { contrast_id: "c".repeat(64), selection: address.basis.selection };
     const view = { dataset, title: mask ? "Old title" : undefined, activity_mode: "contrast", contrast: pair };
     assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, boards: [{ ...boards[0], answer: answers[0] }, boards[1]] } },
       dataset, manual), /incomplete/);
@@ -75,14 +77,16 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
         case "/api/study/counts": return Response.json({ dataset, day: "2026-12-16", reviews: 2, new: 1, captured: 0, games: 0, immediate: 0 });
         case "/api/openings/repertoires": return Response.json([repertoire]);
-        case "/api/openings/consistency/scan": return Response.json({ positions: 2, matches: 1, pairs: [
+        case "/api/openings/consistency/scan": return Response.json(cross ? {
+          positions: 2, matches: 0, pairs: [], cross_pairs: [{ address: crossAddress, other_label: "French" }],
+        } : { positions: 2, matches: 1, pairs: [
           { address, distance: 4, practice_available: true, replies: boards.map(({ fen }, i) => ({ fen, san: i ? "d4" : "c3" })) },
         ] });
         case "/api/openings/consistency/routes": return Response.json({ lines: ["Italian", "Two Knights"],
           targets: [{ card: "a", version: "v1" }, { card: "b", version: "v2" }], limited: false });
         case "/api/study/contrast/practice":
           start ??= JSON.parse(options.body);
-          assert.deepEqual(start.address, address);
+          assert.deepEqual(start.address, cross ? crossAddress : address);
           assert.equal(start.dataset, dataset);
           assert.ok(start.request);
           assert.deepEqual(JSON.parse(options.body), start);
@@ -135,8 +139,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         option.closest("select").dispatchEvent(new window.Event("change", { bubbles: true }));
       });
       await act(async () => button("Scan repertoire").click());
-      await act(async () => button("Practise this pair").click());
-      assert.doesNotMatch(document.body.textContent, /Saved reply|Italian|Two Knights/);
+      await act(async () => button(cross ? "Practise pair 1 · French" : "Practise this pair").click());
+      assert.doesNotMatch(document.body.textContent, /Saved reply|Italian|Two Knights|French/);
     }
     const first = mask % 2, second = 1 - first;
     const guess = side => answers[mask & (1 << side) ? side : 1 - side];

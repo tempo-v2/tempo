@@ -38,6 +38,7 @@ impl Pair {
     fn new(color: &str, mut boards: [Board; 2]) -> Self {
         boards.sort_by(|a, b| a.position.cmp(&b.position));
         Self {
+            evidence: String::new(),
             id: chess::id(&[
                 "contrast-v1",
                 color,
@@ -103,43 +104,26 @@ impl Choice {
     }
 }
 
-/// Explicit practice can address a pair without waiting for a report.
+#[cfg(test)]
 pub(crate) fn manual(db: &Connection, color: &str, a: &str, b: &str) -> Result<Option<Pair>> {
-    if a == b || !matches!(color, "white" | "black") {
-        return Ok(None);
-    }
-    let reps = repertoires(db, color)?;
-    let resolve = |position: &str| -> Result<Option<Board>> {
-        let mut choice = Choice::default();
-        for rep in &reps {
-            if let Some(reply) = catalog::authored_reply_position(db, &rep.id, color, position)? {
-                choice.offer(
-                    db,
-                    &rep.id,
-                    position,
-                    reply.fen,
-                    reply.movement,
-                    reply.version,
-                )?;
-            }
-        }
-        Ok(choice.finish())
-    };
-    let (Some(left), Some(right)) = (resolve(a)?, resolve(b)?) else {
-        return Ok(None);
-    };
-    if left.answer == right.answer || !repertoire_similarity::close_enough(&left.fen, &right.fen)? {
-        return Ok(None);
-    }
-    Ok(Some(Pair::new(color, [left, right])))
+    let positions = capture(db, &basis(db)?, &History::default(), &|| false)?;
+    Ok(rank(&positions, &|| false)?
+        .into_iter()
+        .map(|r| r.pair)
+        .find(|p| {
+            let [left, right] = &p.boards;
+            p.color == color
+                && ((left.position == a && right.position == b)
+                    || (left.position == b && right.position == a))
+        }))
 }
 
 pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
     let Some(content) = db
         .query_row(
             "SELECT p.content FROM contrast_head h CROSS JOIN contrast_pair p
-         ON p.generation=h.generation AND p.id=?1 WHERE h.singleton=1 AND h.authored=?2",
-            (id, crate::opening_study_branches::authored_revision(db)?),
+         ON p.generation=h.generation AND p.id=?1 WHERE h.singleton=1 AND h.authored=?2 AND h.introduced=?3",
+            (id, crate::opening_book::revision(db)?,opening_learning_store::introduction_frontier(db)?),
             |row| row.get::<_, String>(0),
         )
         .optional()?
@@ -260,13 +244,14 @@ fn compare(a: &Candidate, b: &Candidate) -> Option<Ranked> {
     let mut boards = [a.board.clone(), b.board.clone()];
     boards[0].confused = ab.is_some();
     boards[1].confused = ba.is_some();
-    let pair = Pair::new(chess::color_name(a.chess.turn()), boards);
+    let mut pair = Pair::new(chess::color_name(a.chess.turn()), boards);
     let events = [ab, ba].into_iter().flatten();
     let instances = events.clone().map(|(count, _)| *count).sum();
     let latest = events.map(|(_, event)| event).max();
     let evidence = latest
         .map(|e| chess::id(&[&e.day, &e.source.to_string(), &e.occurrence.to_string()]))
         .unwrap_or_default();
+    pair.evidence = evidence.clone();
     let last = latest.map_or_else(
         || std::cmp::max(&a.stats.last, &b.stats.last).clone(),
         |e| e.day.clone(),
@@ -298,6 +283,7 @@ struct Scope {
 #[derive(Clone, Serialize, PartialEq)]
 struct Basis {
     authored: i64,
+    introduced: i64,
     dataset: String,
     day: String,
     archive: String,
@@ -320,7 +306,8 @@ fn basis(db: &Connection) -> Result<Basis> {
         }
     }
     Ok(Basis {
-        authored: crate::opening_study_branches::authored_revision(db)?,
+        authored: crate::opening_book::revision(db)?,
+        introduced: opening_learning_store::introduction_frontier(db)?,
         dataset: db::dataset(db)?,
         day: Local::now().date_naive().to_string(),
         archive: games::pattern_revision(db)?,
@@ -596,9 +583,9 @@ fn turn(
     }
     write(writer, deadline, move |db| {
         ensure!(basis(db)? == input, "Comparison basis changed");
-        ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5 WHERE singleton=1 AND generation=?3
+        ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5,introduced=?6 WHERE singleton=1 AND generation=?3
             AND (SELECT coalesce(max(rank),0) FROM contrast_pair WHERE generation=?1)=?4",
-            params![generation,key,current,expected,input.authored])?==1);
+            params![generation,key,current,expected,input.authored,input.introduced])?==1);
         Ok(())
     })
 }
@@ -637,20 +624,24 @@ pub(crate) fn start(
         .name("tempo-contrast".into())
         .spawn(move || {
             let _runtime = runtime.enter();
-            let Ok(db) = db::Database::read_with_busy_timeout(&path, Duration::ZERO) else {
-                return;
-            };
             let mut history = History::default();
             while !*shutdown.borrow() {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let cancelled = shutdown.clone();
-                db.progress_handler(
-                    1000,
-                    Some(move || *cancelled.borrow() || Instant::now() >= deadline),
-                );
-                let work = reclaim(&db, &writer, &shutdown, deadline)
-                    .and_then(|_| turn(&db, &writer, &mut history, stage, &shutdown, deadline))
-                    .and_then(|_| reclaim(&db, &writer, &shutdown, deadline));
+                let work =
+                    db::Database::read_with_busy_timeout(&path, Duration::ZERO).and_then(|db| {
+                        db.progress_handler(
+                            1000,
+                            Some(move || *cancelled.borrow() || Instant::now() >= deadline),
+                        );
+                        let work = reclaim(&db, &writer, &shutdown, deadline)
+                            .and_then(|_| {
+                                turn(&db, &writer, &mut history, stage, &shutdown, deadline)
+                            })
+                            .and_then(|_| reclaim(&db, &writer, &shutdown, deadline));
+                        db.progress_handler(0, None::<fn() -> bool>);
+                        work
+                    });
                 // An incomplete discovery turn leaves the previous publication
                 // usable. Prepare an addressed priority update independently.
                 if !*shutdown.borrow() && Instant::now() < deadline {
@@ -660,7 +651,6 @@ pub(crate) fn start(
                         eprintln!("Contrast priority unavailable: {error:#}");
                     }
                 }
-                db.progress_handler(0, None::<fn() -> bool>);
                 if let Err(error) = work
                     && !*shutdown.borrow()
                 {
@@ -711,6 +701,66 @@ mod tests {
         };
         games::record_import(db, &id, &game, games::ImportSource::Lichess)?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_day_membership_rebuilds_without_new_plays() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("membership.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        let read = db::Database::read(&path)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut history = History::default();
+            let mut publish = || {
+                turn(
+                    &read,
+                    &writer,
+                    &mut history,
+                    crate::contrast_queue::stage,
+                    &writer.stopping(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+            };
+            let generation = || {
+                db.query_row("SELECT generation FROM contrast_head", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            };
+            publish()?;
+            let first = generation()?;
+            db.execute(
+                "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+                [],
+            )?;
+            publish()?;
+            assert_eq!(generation()?, first + 1);
+            let id: String = db.query_row("SELECT id FROM contrast_pair", [], |r| r.get(0))?;
+            let pair = load(&db, &id)?.unwrap();
+            let a = &pair.boards[0];
+            let card = catalog::opening_card_id(&a.repertoire, &a.position, &a.version);
+            db.execute("UPDATE learning SET stability=2 WHERE card_id=?1", [&card])?;
+            publish()?;
+            assert_eq!(generation()?, first + 1);
+            db.execute("UPDATE cards SET quarantined=1 WHERE id=?1", [&card])?;
+            assert!(load(&db, &id)?.is_none());
+            publish()?;
+            assert_eq!(generation()?, first + 2);
+            assert!(load(&db, &id)?.is_none());
+            db.execute("UPDATE cards SET quarantined=0 WHERE id=?1", [&card])?;
+            publish()?;
+            assert_eq!(generation()?, first + 3);
+            assert!(load(&db, &id)?.is_some());
+            db.execute("DELETE FROM learning WHERE card_id=?1", [&card])?;
+            assert!(load(&db, &id)?.is_none());
+            publish()?;
+            assert_eq!(generation()?, first + 4);
+            writer.close();
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]
@@ -771,7 +821,8 @@ mod tests {
                 table_name:
                     "contrast_head"
                     | "contrast_pair"
-                    | "opening_study_branch_basis"
+                    | "daily_clock"
+                    | "opening_introduction_order"
                     | "cards"
                     | "opening_catalog_head"
                     | "opening_catalog_reply"
@@ -797,7 +848,7 @@ mod tests {
         // attempt to consult archive history in the interactive operation.
         assert!(games::pattern_high_water(&fresh).is_err());
         assert!(load(&fresh, &pair.id)?.is_some());
-        exercise_daily(&path, pair)?;
+        exercise_daily(&path, &load(&fresh, &pair.id)?.unwrap())?;
         save(&db, "e7e5", "d2d4")?;
         assert!(load(&fresh, &pair.id)?.is_none());
         assert!(manual(&db, "white", &a.position, &b.position)?.is_none());
@@ -864,7 +915,26 @@ mod tests {
         assert!(crate::contrast_learning::read(&db, &pair.id)?.is_none());
         let resumed = serde_json::to_value(review::next_at(&mut db, next(), now)?)?;
         assert_eq!(resumed["contrast"], locked["contrast"]);
+        // An accepted first guess survives loss of every disposable Queue row.
+        db.execute_batch("DELETE FROM contrast_slot; DELETE FROM contrast_pace;")?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER require_old_lease BEFORE UPDATE ON contrast_attempt
+            WHEN NOT EXISTS(SELECT 1 FROM contrast_pace)
+            BEGIN SELECT RAISE(ABORT,'missing comparison lease'); END;",
+        )?;
+        let rejected = review::contrast_command(&mut db, (command(1), false)).unwrap_err();
+        assert!(format!("{rejected:#}").contains("missing comparison lease"));
+        assert!(crate::contrast_learning::read(&db, &pair.id)?.is_none());
+        db.execute_batch("DROP TRIGGER require_old_lease;")?;
         let grade = review::contrast_command(&mut db, (command(1), false))?;
+        assert_eq!(
+            db.query_row(
+                "SELECT evidence FROM contrast_learning WHERE id=?1",
+                [&pair.id],
+                |r| r.get::<_, String>(0)
+            )?,
+            pair.evidence
+        );
         assert_eq!(grade["contrast"]["passed"], true);
         assert!(crate::contrast_learning::read(&db, &pair.id)?.is_some());
         let writes = db.total_changes();

@@ -16,6 +16,7 @@ pub(crate) struct Board {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub(crate) struct Pair {
     pub id: String,
+    pub evidence: String,
     pub color: String,
     pub boards: [Board; 2],
 }

@@ -28,15 +28,17 @@ are one repertoire page per colour, 16,384 replies and pairs, 65,536
 observations per source, 16 Study receipts or 32 games per page, 32 rows per
 stage or reclaim transaction, 8 KiB per published pair. Writer admission and
 work share 500 ms within the turn, with 50 ms for each transaction. Publication
-checks dataset, local day, repertoire, archive, reset and Study watermarks
+checks dataset, local day, repertoire, archive, introduction, reset and Study watermarks
 before switching generations. Interrupted staging is reclaimed before reuse.
 Existing published work survives unavailable inputs. Fresh issuance checks
 authored revision, both memberships, Learning and reset versions.
 
 ## Scheduling and commands
 
-Queue stages its indexed priority rows with each generation, updating the
-addressed rows on first assessment. The worker prepares at most one addition
+Queue stages its indexed priority rows with each generation, repairing addressed
+rows from the marker committed with the first assessment. Losing an offer or
+priority row cannot invalidate a grade. Study pins comparison evidence before
+the first move. The worker prepares at most one addition
 to the daily order, considering at most eight rows in each of three lanes
 (retries, due reviews, new pairs). Next resumes first, consumes only an
 addressed prepared offer, and continues ordinary work on stale or missing
@@ -61,3 +63,8 @@ ungraded. Manual practice changes no schedules.
 Schema 115 adds comparison storage and a nullable Study cursor during stopped
 migration from 114. The existing receipt history supplies the backfill.
 No comparison attempt or assessment is synthesized by migration.
+
+Review similar positions shows eligible same-repertoire pairs and up to 24
+cross-repertoire offers from two ranked indexes. An explicit practice request
+rechecks the published pair, scope and withheld positions. The ordinary
+authoring report can still display without a comparison publication.

@@ -56,3 +56,14 @@ pub(crate) fn reset_revision(db: &Connection, repertoire: &str) -> Result<i64> {
         "SELECT coalesce((SELECT revision FROM opening_introduction_resets WHERE repertoire=?1),0)",
     )?.query_row([repertoire], |row| row.get(0))?)
 }
+
+/// New opening introductions have distinct, increasing sequence numbers.
+/// Routine grades update learning in place. The scoped reset revision
+/// separately fences deletions below this high water.
+pub(crate) fn introduction_frontier(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(sequence),0) FROM opening_introduction_order",
+        [],
+        |row| row.get(0),
+    )?)
+}

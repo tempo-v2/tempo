@@ -32,37 +32,41 @@ pub(crate) fn stage(
 
 pub(crate) struct Offer {
     pub id: String,
-    evidence: String,
     new: bool,
-
     day: String,
 }
 
 // Only the background preparer evaluates spacing, evidence and quotas.
 pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
-    let busy: bool = db.query_row(
-        "SELECT leased IS NOT NULL FROM contrast_pace WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
-    if busy {
-        return Ok(());
-    }
     let clock = opening_retry::completion_basis(db)?;
+    let today = daily_store::day_at(now)?;
+    // Conservative recovery cannot introduce a sixth new pair after losing
+    // the daily counter. Due reviews remain eligible.
+    db.execute(
+        "INSERT OR IGNORE INTO contrast_pace VALUES(1,?1,?2,5)",
+        (clock, &today),
+    )?;
+    if let Some(id) = db
+        .query_row("SELECT id FROM contrast_dirty LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        refresh(db, &id)?;
+        db.execute("DELETE FROM contrast_dirty WHERE id=?1", [id])?;
+    }
     let (last, day, count): (i64, String, i64) = db.query_row(
-        "SELECT last_offer,day,introduced FROM contrast_pace WHERE singleton=1 AND leased IS NULL",
+        "SELECT last_offer,day,introduced FROM contrast_pace WHERE singleton=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if clock - last < 10 {
         return Ok(());
     }
-    let today = daily_store::day_at(now)?;
     let recent = opening_retry::recent(db)?;
     let mut candidates = db.prepare_cached(
-        "SELECT s.id,p.evidence FROM contrast_head h
+        "SELECT s.id FROM contrast_head h
         CROSS JOIN contrast_slot s INDEXED BY contrast_ready
-        CROSS JOIN contrast_pair p ON p.generation=s.generation AND p.id=s.id
         WHERE h.singleton=1 AND s.generation=h.generation AND s.kind=?1 AND s.due<=?2
         ORDER BY s.due,s.rank LIMIT 8",
     )?;
@@ -73,15 +77,14 @@ pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
         let mut rows = candidates.query((kind, &today))?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
-            let evidence: String = row.get(1)?;
             if kind == 0 && !learning::read(db, &id)?.is_some_and(|s| s.spaced(&recent)) {
                 continue;
             }
-            db.execute("INSERT INTO contrast_offer SELECT 1,generation,?1,?2,?3,?4 FROM contrast_head WHERE singleton=1
+            db.execute("INSERT INTO contrast_offer SELECT 1,generation,?1,?2,?3 FROM contrast_head WHERE singleton=1
                 ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation,id=excluded.id,day=excluded.day,
-                    is_new=excluded.is_new,evidence=excluded.evidence
+                    is_new=excluded.is_new
                 WHERE generation!=excluded.generation OR id!=excluded.id OR day!=excluded.day",
-                (&id,&today,kind==2,&evidence))?;
+                (&id,&today,kind==2))?;
             return Ok(());
         }
     }
@@ -92,16 +95,15 @@ pub(crate) fn prepared(db: &Connection, now: i64) -> Result<Option<Offer>> {
     let today = daily_store::day_at(now)?;
     let offer = db
         .query_row(
-            "SELECT o.id,o.evidence,o.is_new,o.day FROM contrast_offer o
+            "SELECT o.id,o.is_new,o.day FROM contrast_offer o
         JOIN contrast_head h ON h.singleton=o.singleton AND h.generation=o.generation
-        WHERE o.singleton=1 AND o.day=?1",
+        WHERE o.singleton=1 AND o.day=?1 AND NOT EXISTS(SELECT 1 FROM contrast_dirty)",
             [&today],
             |r| {
                 Ok(Offer {
                     id: r.get(0)?,
-                    evidence: r.get(1)?,
-                    new: r.get(2)?,
-                    day: r.get(3)?,
+                    new: r.get(1)?,
+                    day: r.get(2)?,
                 })
             },
         )
@@ -135,23 +137,20 @@ pub(crate) fn lease(db: &Connection, offer: Offer) -> Result<()> {
     ensure!(
         db.execute(
             "UPDATE contrast_pace SET last_offer=?1,day=?2,
-        introduced=CASE WHEN day=?2 THEN introduced ELSE 0 END+?3,leased=?4,evidence=?5
-        WHERE singleton=1 AND leased IS NULL",
-            (clock, offer.day, offer.new, offer.id, offer.evidence)
+        introduced=CASE WHEN day=?2 THEN introduced ELSE 0 END+?3
+        WHERE singleton=1",
+            (clock, offer.day, offer.new)
         )? == 1
     );
     Ok(())
 }
 
-pub(crate) fn accept(db: &Connection, id: &str) -> Result<String> {
-    Ok(db.query_row(
-        "UPDATE contrast_pace SET leased=NULL WHERE singleton=1 AND leased=?1 RETURNING evidence",
-        [id],
-        |r| r.get(0),
-    )?)
+pub(crate) fn invalidate(db: &Connection, id: &str) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO contrast_dirty VALUES(?1)", [id])?;
+    Ok(())
 }
 
-pub(crate) fn refresh(db: &Connection, id: &str) -> Result<()> {
+fn refresh(db: &Connection, id: &str) -> Result<()> {
     // Cover publication racing the grade. Publication re-reads Learning when
     // staging rows, including rows not yet present at acceptance.
     let mut generations = db.prepare(

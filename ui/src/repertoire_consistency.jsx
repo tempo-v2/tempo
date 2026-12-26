@@ -440,6 +440,11 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     }
   }
 
+  function practise(address) {
+    engineRequest.current?.abort();
+    setPractice({ dataset, request: crypto.randomUUID(), address });
+  }
+
   if (practice && practice.dataset === dataset && contextFresh) {
     return <PracticePair start={practice} onClose={() => { setPractice(null); setVerified(null); setResuming(true); }} />;
   }
@@ -493,7 +498,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     </p>}
     {report && <>
       {authorized && !resuming && <div className="repertoire-review-actions">
-        <p>{report.matches === 0 ? `No similar positions with different replies across ${report.positions} saved positions.`
+        <p>{report.matches === 0 ? `No different replies among similar positions within this repertoire (${report.positions} saved positions).`
           : `${report.matches} ${report.matches === 1 ? "pair uses" : "pairs use"} different replies across ${report.positions} saved positions.`}
         </p>
         {report.next && <button disabled={saving || Boolean(pending)}
@@ -502,6 +507,16 @@ export function RepertoireConsistency({ renderEditor } = {}) {
           {analyzing ? "Checking with Stockfish…" : `Check ${Math.min(engineBatch, unchecked.length)} ${Math.min(engineBatch, unchecked.length) === 1 ? "pair" : "pairs"} with Stockfish`}
         </button>}
       </div>}
+      {authorized && !resuming && report.cross_pairs?.length > 0 && <section aria-label="Across repertoires">
+        <h2>Across repertoires</h2>
+        <p>Compare this repertoire with another one for the same color. Both moves stay hidden until you answer.</p>
+        <div className="repertoire-review-actions">
+          {report.cross_pairs.map(({ address, other_label }, index) =>
+            <button key={address.contrast_id} disabled={saving || Boolean(pending)} onClick={() => practise(address)}>
+              Practise pair {index + 1}{other_label && " · " + other_label}
+            </button>)}
+        </div>
+      </section>}
       {current ? <div className="repertoire-review-layout">
         {authorized && !resuming && <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
           maxRows={24} sortBy={pairSort} onSortChange={setPairSort}
@@ -513,10 +528,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
             distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
           }} />}
-        <ReviewPair practise={() => {
-          engineRequest.current?.abort();
-          setPractice({ dataset, request: crypto.randomUUID(), address: current.address });
-        }} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
+        <ReviewPair practise={() => practise(current.address)} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
           authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
           onDisclosureLost={() => { setVerified(null); setResuming(true); }}
           analyzing={analyzing} analyze={() => compare([current])} save={save}

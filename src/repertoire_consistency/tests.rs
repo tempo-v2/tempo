@@ -185,19 +185,12 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let repertoire = opening(&db, "First", "1. Nf3 Nc6 2. e4 e5 *", None)?;
     let scan = request(&db, repertoire.clone())?;
     let second = request(&db, repertoire.clone())?;
+    let withheld=crate::study_disclosure::withheld_opening_positions(&db)?;
     let mut read = Database::read(&path)?;
     read.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
             table_name: "metadata",
             column_name: "dataset",
-        }
-        | AuthAction::Read {
-            table_name: "opening_session_current",
-            column_name: "",
-        }
-        | AuthAction::Read {
-            table_name: "study",
-            column_name: "active",
         }
         | AuthAction::Read {
             table_name: "repertoire_choices",
@@ -236,7 +229,7 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
             == ["d4", "e4"].into_iter().collect()
     };
     assert!(
-        scan_repertoire(&mut read, scan, &|| false)?
+        scan_authored(&mut read, scan, &withheld, &|| false)?
             .pairs
             .iter()
             .all(|pair| !wanted(&pair))
@@ -253,18 +246,29 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         "1. Nf3 Nf6 2. d4 g6 3. c4 *",
         Some(&repertoire),
     )?;
-    let expected = scan_repertoire(&mut read, second, &|| false)?;
+    let expected = scan_authored(&mut read, second, &withheld, &|| false)?;
     assert_eq!(expected.pairs.iter().filter(wanted).count(), 1);
     assert_eq!(expected.pairs.iter().find(wanted).unwrap().distance, 4);
 
     let other = opening(&db, "Other book", "1. e4 e5 2. Nf3 Nc6 3. Bc4 *", None)?;
     db.execute("INSERT INTO learning SELECT id,1,2,3,4 FROM cards WHERE repertoire_id=?1 AND kind='opening'", [other])?;
-    let after = scan_repertoire(&mut read, request(&db, repertoire)?, &|| false)?;
+    let after = scan_authored(&mut read, request(&db, repertoire.clone())?, &withheld, &|| false)?;
     assert_eq!(
         serde_json::to_value(expected)?,
-        serde_json::to_value(after)?
+        serde_json::to_value(&after)?
     );
     assert_eq!(read.total_changes(), 0);
+    // Verify the same authored result through the complete report when
+    // neither prepared practice nor an optional enrichment can load.
+    let mut full=Database::read(&path)?;
+    full.authorizer(Some(|context:AuthContext<'_>| match context.action {
+        AuthAction::Read {table_name:"contrast_pair"|"contrast_head"|"learning"|"games"|"opening_session_receipt",..}
+            | AuthAction::Update {..}|AuthAction::Delete {..}|AuthAction::Insert {..}=>Authorization::Deny,
+        _=>Authorization::Allow,
+    }));
+    let report=scan_repertoire(&mut full, request(&db,repertoire)?, &|| false)?;
+    assert_eq!(serde_json::to_value(report)?,serde_json::to_value(&after)?);
+    assert_eq!(full.total_changes(),0);
     Ok(())
 }
 
@@ -519,5 +523,108 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     assert_eq!(db.total_changes(), changes);
     assert_eq!(crate::study_store::blind_position(&db)?.map(|(_, value)| value),
         Some(chess::position_id(&chess::position(hidden_fen)?)));
+    Ok(())
+}
+
+#[test]
+fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Result<()> {
+    for cross in [true, false] {
+        let folder = tempfile::tempdir()?;
+        let mut db = Database::init(&folder.path().join("compare.sqlite"))?;
+        let first = opening(&db, "First", "1. e4 e5 2. Nf3 *", None)?;
+        let second = opening(
+            &db,
+            "Second",
+            "1. e4 e6 2. Nc3 *",
+            (!cross).then_some(first.as_str()),
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let position = |line| -> Result<String> {
+            Ok(chess::position_id(&chess::board_at(
+                &chess::parse_gap_pgn(line)?.main,
+                2,
+            )?))
+        };
+        let pair = crate::contrast_discovery::manual(
+            &db,
+            "white",
+            &position("1. e4 e5 *")?,
+            &position("1. e4 e6 *")?,
+        )?
+        .context("introduced pair")?;
+        let [a, b] = &pair.boards;
+        db.execute(
+            "UPDATE contrast_head SET generation=1,authored=?1,introduced=?2",
+            (
+                crate::opening_book::revision(&db)?,
+                crate::opening_learning_store::introduction_frontier(&db)?,
+            ),
+        )?;
+        db.execute(
+            "INSERT INTO contrast_pair(generation,id,rank,tier,color,a,b,content,evidence)
+             VALUES(1,?1,1,4,'white',?2,?3,?4,'')",
+            (
+                &pair.id,
+                &a.position,
+                &b.position,
+                serde_json::to_string(&pair)?,
+            ),
+        )?;
+        let mut addresses = Vec::new();
+        for repertoire in [&first, &second]
+            .into_iter()
+            .take(if cross { 2 } else { 1 })
+        {
+            let input = request(&db, repertoire.clone())?;
+            let scan = scan_repertoire(&mut db, input, &|| false)?;
+            let offers = scan.cross_pairs.context("practice projection")?;
+            let address = if cross {
+                assert_eq!(offers.len(), 1);
+                serde_json::to_value(&offers[0].address)?
+            } else {
+                assert!(offers.is_empty());
+                let offer = scan
+                    .pairs
+                    .iter()
+                    .find(|p| p.practice_available)
+                    .context("same repertoire")?;
+                serde_json::to_value(&offer.address)?
+            };
+            assert_eq!(practice(&db, &address)?.id, pair.id);
+            addresses.push(address);
+        }
+        let route = chess::Route {
+            fen: a.fen.clone(),
+            moves: vec![a.answer.clone()],
+        };
+        let tx = db.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(
+            &tx,
+            &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Blind comparison",
+                route: &route,
+                answers: &route.moves,
+                source: None,
+            })?,
+            None,
+        )?;
+        crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+        crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+        tx.commit()?;
+        for address in addresses {
+            let error = practice(&db, &address).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Rejected>(),
+                Some(Rejected::Withheld)
+            ));
+        }
+        let input = request(&db, first)?;
+        let scan = scan_repertoire(&mut db, input, &|| false)?;
+        assert!(scan.cross_pairs.context("filtered offers")?.is_empty());
+        assert!(!scan.pairs.iter().any(|p| p.practice_available));
+    }
     Ok(())
 }

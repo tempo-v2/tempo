@@ -91,16 +91,6 @@ struct Witness {
     movement: String,
 }
 
-/// Catalog authority shared by prepared opening consumers. Branch readiness
-/// and branch payloads are unrelated to other publication lifetimes.
-pub(crate) fn authored_revision(db: &Connection) -> Result<i64> {
-    Ok(db.query_row(
-        "SELECT source FROM opening_study_branch_basis WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
 fn basis(db: &Connection) -> Result<(i64, Option<i64>)> {
     Ok(db.query_row(
         "SELECT source,ready FROM opening_study_branch_basis WHERE singleton=1",

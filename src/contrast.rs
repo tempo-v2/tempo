@@ -45,6 +45,7 @@ struct Board {
 #[derive(Serialize, Deserialize)]
 struct Issued {
     key: String,
+    evidence: String,
     color: String,
     boards: [Board; 2],
 }
@@ -63,6 +64,7 @@ impl Issued {
         }
         Self {
             key: pair.id.clone(),
+            evidence: pair.evidence.clone(),
             color: pair.color.clone(),
             boards,
         }
@@ -272,11 +274,23 @@ pub(crate) enum Practice {
     Start(Start),
 }
 
-pub(crate) fn is_practice(input: &Value) -> bool {
-    input
-        .get("id")
-        .and_then(Value::as_i64)
-        .is_some_and(|id| id < 0)
+/// New daily submissions never need visibility facts. Manual play and the
+/// replay of a previously disclosed reply must respect today's blind activity.
+pub(crate) fn needs_disclosure(db: &Connection, input: &Value) -> Result<bool> {
+    let id = input["id"].as_i64().ok_or(Conflict)?;
+    let revision = input["revision"]
+        .as_u64()
+        .filter(|n| *n <= 4)
+        .ok_or(Conflict)?;
+    if id < 0 {
+        return Ok(true);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contrast_receipt
+       WHERE attempt=?1 AND revision=?2 AND disclosure IS NOT NULL)",
+        (id, revision),
+        |r| r.get(0),
+    )?)
 }
 
 /// The request is also the resume address. A retained attempt never consults
@@ -343,7 +357,7 @@ struct Command {
     finish: Option<bool>,
 }
 
-type Outcome = (Value, Option<(String, bool)>);
+type Outcome = (Value, Option<(String, String, bool)>);
 
 pub(crate) fn command(
     db: &Connection,
@@ -357,7 +371,7 @@ pub(crate) fn command(
     let id = input.id.checked_abs().ok_or(Conflict)?;
     let saved = db
         .query_row(
-            "SELECT command,reply,practice_disclosure FROM contrast_receipt WHERE attempt=?1 AND revision=?2",
+            "SELECT command,reply,disclosure FROM contrast_receipt WHERE attempt=?1 AND revision=?2",
             (id, input.revision),
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,r.get::<_,Option<String>>(2)?)),
         )
@@ -378,16 +392,22 @@ pub(crate) fn command(
             attempt.revision += 1;
             (
                 attempt.view()?,
-                result
-                    .filter(|_| !attempt.practice)
-                    .map(|passed| (attempt.issued.key.clone(), passed)),
+                result.filter(|_| !attempt.practice).map(|passed| {
+                    (
+                        attempt.issued.key.clone(),
+                        attempt.issued.evidence.clone(),
+                        passed,
+                    )
+                }),
             )
         }
         _ => return Err(Conflict.into()),
     };
-    let disclosure = if attempt.practice && attempt.graded() && input.finish.is_none() {
+    let disclosure = if attempt.graded() && input.finish.is_none() {
         let positions = attempt.positions();
-        check_disclosure(&positions, withheld)?;
+        if attempt.practice {
+            check_disclosure(&positions, withheld)?;
+        }
         Some(serde_json::to_string(&positions)?)
     } else {
         None
@@ -416,7 +436,7 @@ pub(crate) fn command(
     }
     let reply = json!({"dataset":input.dataset,"contrast":view});
     db.execute(
-        "INSERT INTO contrast_receipt(attempt,revision,command,reply,practice_disclosure) VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO contrast_receipt(attempt,revision,command,reply,disclosure) VALUES(?1,?2,?3,?4,?5)",
         (id, input.revision, payload, serde_json::to_string(&reply)?,disclosure),
     )?;
     Ok((reply, assessment))
@@ -445,6 +465,7 @@ mod tests {
         };
         Issued {
             key: "pair-v1".into(),
+            evidence: "issued-evidence".into(),
             color: "white".into(),
             boards: [
                 board(
@@ -521,8 +542,12 @@ mod tests {
                 );
 
                 let two = play(id, 1, 1 - first, choice(1 - first));
+                assert!(!needs_disclosure(&db, &two)?);
                 let (graded, result) = command(&db, two.clone(), no_visibility_read())?;
-                assert_eq!(result, Some(("pair-v1".into(), mask == 0)));
+                assert_eq!(
+                    result,
+                    Some(("pair-v1".into(), "issued-evidence".into(), mask == 0))
+                );
                 assert_eq!(graded["contrast"]["passed"], mask == 0);
                 assert!(blind_positions(&db)?.is_none());
                 let mut revision = 2;
@@ -548,7 +573,7 @@ mod tests {
                         assert_eq!(current(&db)?.unwrap(), reply["contrast"]);
                         assert_eq!(reply["contrast"]["boards"][side]["corrected"], true);
                         assert_eq!(reply["contrast"]["passed"], false);
-                        assert_eq!(command(&db, correct, no_visibility_read())?, (reply, None));
+                        assert_eq!(command(&db, correct, Ok(vec![]))?, (reply, None));
                         revision += 1;
                     }
                 }
@@ -558,7 +583,17 @@ mod tests {
                 assert!(current(&db)?.is_none());
                 let writes = db.total_changes();
                 assert_eq!(command(&db, one, no_visibility_read())?, (locked, None));
-                assert_eq!(command(&db, two, no_visibility_read())?, (graded, None));
+                assert!(needs_disclosure(&db, &two)?);
+                assert!(
+                    command(
+                        &db,
+                        two.clone(),
+                        Ok(vec![pair().boards[0].position.clone()])
+                    )
+                    .unwrap_err()
+                    .is::<Withheld>()
+                );
+                assert_eq!(command(&db, two, Ok(vec![]))?, (graded, None));
                 assert_eq!(command(&db, finish(revision), no_visibility_read())?, end);
                 assert_eq!(db.total_changes(), writes);
             }
@@ -579,6 +614,7 @@ mod tests {
         let data = pair();
         let published = Pair {
             id: data.key,
+            evidence: String::new(),
             color: data.color,
             boards: data.boards.map(|board| crate::contrast_content::Board {
                 answer: board.answer,
@@ -656,7 +692,7 @@ mod tests {
         assert_eq!(current(&db)?.unwrap(), locked["contrast"]);
         assert_eq!(
             command(&db, answer.clone(), no_visibility_read())?.1,
-            Some(("pair-v1".into(), true))
+            Some(("pair-v1".into(), "issued-evidence".into(), true))
         );
         db.execute("UPDATE metadata SET dataset='other'", [])?;
         assert!(

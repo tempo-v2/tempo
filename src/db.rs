@@ -64,15 +64,25 @@ fn install_contrast(db: &Connection) -> Result<()> {
 
 fn check_contrast(db: &Connection) -> Result<()> {
     db.prepare("SELECT comparison FROM main.study")?;
-    db.prepare("SELECT generation,id,is_new,day,evidence FROM main.contrast_offer")?;
-    db.prepare("SELECT generation,id,kind,rank,due FROM main.contrast_slot INDEXED BY contrast_ready")?;
+    db.prepare("SELECT generation,id,is_new,day FROM main.contrast_offer")?;
+    db.prepare(
+        "SELECT generation,id,kind,rank,due FROM main.contrast_slot INDEXED BY contrast_ready",
+    )?;
     db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
     db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
-    db.prepare("SELECT attempt,revision,command,reply,practice_disclosure FROM main.contrast_receipt")?;
+    db.prepare("SELECT attempt,revision,command,reply,disclosure FROM main.contrast_receipt")?;
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
-    ensure!(db.query_row("SELECT count(*) FROM main.contrast_head CROSS JOIN main.contrast_pace", [], |r|r.get::<_,i64>(0))? == 1, "Incomplete comparison state");
+    db.prepare("SELECT id FROM main.contrast_dirty")?;
+    db.prepare("SELECT introduced,last_offer,day FROM main.contrast_pace")?;
+    ensure!(
+        db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
+            .get::<_, i64>(0))?
+            == 1,
+        "Incomplete comparison state"
+    );
     Ok(())
 }
+
 mod tactic_storage;
 mod cutoff_schema;
 const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");

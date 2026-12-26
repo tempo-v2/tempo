@@ -2077,7 +2077,7 @@ store_capability!(Contrast, study_storage::StudyCommand<(serde_json::Value,bool)
 
 impl Contrast {
     pub(super) async fn apply(&self, input: serde_json::Value, practice: bool) -> ApiResult {
-        command_json(self.0.execute((input,practice)).await.map_err(ApiError)?)
+        command_json(self.0.execute((input, practice)).await.map_err(ApiError)?)
     }
 }
 

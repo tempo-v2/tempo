@@ -2,14 +2,19 @@ use crate::{chess, learning::Rating, study::*};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(crate) fn comparison(db: &Connection, contrast: serde_json::Value, now:i64) -> Result<Review> {
+pub(crate) fn comparison(db: &Connection, contrast: serde_json::Value, now: i64) -> Result<Review> {
     Ok(Review {
         attempt: contrast["id"].as_i64().ok_or(Conflict::Attempt)?,
         dataset: crate::db::dataset(db)?,
         kind: "contrast".into(),
         title: "Compare positions".into(),
-        color: contrast["color"].as_str().ok_or(Conflict::Attempt)?.to_owned(),
-        fen: String::new(), legal: vec![], editable: false,
+        color: contrast["color"]
+            .as_str()
+            .ok_or(Conflict::Attempt)?
+            .to_owned(),
+        fen: String::new(),
+        legal: vec![],
+        editable: false,
         study_day: crate::learning::day_at(now)?,
         activity: Activity::Contrast { contrast },
     })
