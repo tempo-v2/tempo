@@ -81,6 +81,7 @@ mod position_notes;
 mod private_web;
 mod providers;
 mod queue;
+mod queue_projection;
 mod queue_store;
 mod repertoire_consistency;
 mod repertoire_similarity;

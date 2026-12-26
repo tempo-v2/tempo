@@ -1091,7 +1091,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?)
         };
-        let priority = queue_store::GAME_PUZZLE_MISS_PRIORITY;
+        let priority = crate::queue::GAME_PUZZLE_MISS_PRIORITY;
         let receipt = match scenario {
             GameMissBury::BeforeRevision => {
                 let receipt = bury(&mut db)?;
@@ -1193,7 +1193,7 @@ mod tests {
             })?;
             assert_eq!(saved["id"], card);
         }
-        queue_store::release_tactic_holds(&db, &daily_store::day_at(today)?)?;
+        crate::daily_store::release_tactic_holds(&mut db, &daily_store::day_at(today)?)?;
         prepare(&mut db, today).context("prepare after hold expiry")?;
         let regular = next(&mut db, today).context("issue ordinary review after expiry")?.unwrap();
         assert_ne!(regular.attempt, attempt.attempt);
@@ -1905,7 +1905,7 @@ mod tests {
         assert!(
             next(&mut db, now)
                 .err()
-                .is_some_and(|error| error.is::<daily_store::Preparing>()),
+                .is_some_and(|error| error.is::<crate::queue::Preparing>()),
             "the withdrawn review must invalidate the previously published head",
         );
         prepare(&mut db, now)?;
@@ -2005,7 +2005,7 @@ mod tests {
                 assert_eq!(db.query_row(
                     "SELECT immediate,available_after,obligation FROM queue_pending WHERE card_id=?1",
                     [&issued.card], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-                )?, (true, queue_store::GAME_PUZZLE_MISS_PRIORITY, -tactics.play));
+                )?, (true, crate::queue::GAME_PUZZLE_MISS_PRIORITY, -tactics.play));
             }
             prepare(&mut db, now)?;
             assert!(next(&mut db, now)?.is_none(), "The held puzzle is unavailable in current Study");

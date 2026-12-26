@@ -403,7 +403,7 @@ mod tests {
         crate::daily_store::prepare_test_day(&mut db, now)?;
         let day = crate::daily_store::day_at(now)?;
         queue_store::hold_card(&db, &game_card, "tactic", Some(&day))?;
-        assert!(queue_store::tactic_holds_need_release(&db, &day)?);
+        assert!(crate::daily_store::tactic_holds_need_release(&db, &day)?);
         let preparing = review::next_requested(
             &mut db,
             (
@@ -416,9 +416,9 @@ mod tests {
         )
         .err()
         .expect("expired hold waits for its prepared projection");
-        assert!(preparing.is::<crate::daily_store::Preparing>());
-        queue_store::release_tactic_holds(&db, &day)?;
-        assert!(!queue_store::tactic_holds_need_release(&db, &day)?);
+        assert!(preparing.is::<crate::queue::Preparing>());
+        crate::daily_store::release_tactic_holds(&mut db, &day)?;
+        assert!(!crate::daily_store::tactic_holds_need_release(&db, &day)?);
         db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT)", [])?;
         db.flush_prepared_statement_cache();

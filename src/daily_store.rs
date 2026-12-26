@@ -13,6 +13,7 @@ use crate::{
     daily_openings::{self, ForecastReply, OpeningProjectionExpired, Projection, Reply, SavedLine},
     daily_plan::{self, Candidate, Prerequisites, Selection},
     db::{self, Database},
+    queue::Preparing,
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
@@ -188,14 +189,43 @@ impl Quantum {
 
 }
 
-#[derive(Debug)]
-pub struct Preparing;
-impl std::fmt::Display for Preparing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Study is temporarily unavailable.")
-    }
+pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM prepared_queue
+         INDEXED BY prepared_tactic_backlog_expiry WHERE tactic_hold_until<=?1)",
+        [day],
+        |row| row.get(0),
+    )?)
 }
-impl std::error::Error for Preparing {}
+
+/// The day worker refreshes only the Queue projection, in bounded writes.
+/// Expiry and its trigger effects must roll back if the revision cannot advance.
+pub(crate) fn release_tactic_holds(db: &mut Connection, day: &str) -> Result<()> {
+    // Each release can update the hold, insert pending work, reserve the card,
+    // invalidate order and change the candidate up to three times under either
+    // trigger order. Reserve two more writes for the clock and its order fence.
+    const BATCH_LIMIT: usize = (128 - 2) / 7;
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let before = tx.total_changes();
+    let released = tx.execute(
+        "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
+            SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
+            WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT ?2
+        )",
+        (day, BATCH_LIMIT),
+    )?;
+    if released != 0 {
+        // daily_clock has a single key constrained to 1 by daily_queue.sql.
+        let revised = tx.execute(
+            "UPDATE daily_clock SET personal_tactics=personal_tactics+1",
+            [],
+        )?;
+        ensure!(revised == 1, "Missing daily Queue revision");
+    }
+    ensure!(tx.total_changes() - before <= 128, "Tactic expiry exceeded the writer budget");
+    tx.commit()?;
+    Ok(())
+}
 
 pub(crate) fn day_at(now: i64) -> Result<String> {
     Ok(DateTime::from_timestamp(now, 0)
@@ -2873,12 +2903,12 @@ async fn turn_controlled(
     let clock = clock(&tx)?;
     if matches!(lane, Lane::Day) {
         if clock.current_day.as_ref() == Some(&key) {
-            if !crate::queue_store::tactic_holds_need_release(&tx, &key)? {
+            if !tactic_holds_need_release(&tx, &key)? {
                 return Ok(false);
             }
             tx.commit()?;
             preparation.write_resumable(deadline, |db| {
-                crate::queue_store::release_tactic_holds(db, &day_at(Utc::now().timestamp())?)
+                release_tactic_holds(db, &day_at(Utc::now().timestamp())?)
             }).await?;
             return Ok(true);
         }
@@ -3291,6 +3321,221 @@ mod tests {
         study::{AnswerAction, AnswerIntentV1, Next},
     };
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn daily_preparation_does_not_depend_on_selection() {
+        // Only skip an explicitly test-only item, up to its unindented
+        // closing brace. Production can follow it (opening_pass::member_current).
+        fn without_test_item(source: &str, item: &str) -> String {
+            let marker = format!("\n#[cfg(test)]\n{item}");
+            let (before, body) = source.split_once(&marker).expect("missing test-only item");
+            let (_, after) = body.split_once("\n}\n").expect("missing test item terminator");
+            format!("{before}\n{after}")
+        }
+        let rebuild = without_test_item(include_str!("daily_store/rebuild.rs"), "fn fixture_with_slots(");
+        for (path, source) in [
+            ("daily_store", include_str!("daily_store.rs")),
+            ("order", include_str!("daily_store/order.rs")),
+            ("add_new", include_str!("daily_store/add_new.rs")),
+            ("game_openings", include_str!("daily_store/game_openings.rs")),
+            ("opening_pass", include_str!("daily_store/opening_pass.rs")),
+            ("priority", include_str!("daily_store/priority.rs")),
+            ("rebuild", rebuild.as_str()),
+        ] {
+            let production = without_test_item(source, "mod tests {");
+            assert!(!production.contains("queue_store"), "{path} imports the selector");
+        }
+        for (path, source) in [
+            ("opening_rank", include_str!("opening_rank.rs")),
+            ("focus", include_str!("daily_store/focus.rs")),
+            ("forecast", include_str!("daily_store/forecast.rs")),
+            ("correction_count", include_str!("daily_store/game_openings/correction_count.rs")),
+        ] {
+            assert!(!source.contains("queue_store"), "{path} imports the selector");
+        }
+        // Require explicit paths to the named Queue contracts. Grouped root
+        // imports and parent aliases would hide the owner from this check.
+        fn check_dependencies(path: &str, source: &str, owners: &[&str], imports: &[&str]) {
+            let compact = source.split_whitespace().collect::<String>();
+            assert!(!compact.contains("super::"), "{path} imports its parent");
+            for reference in compact.split("crate::").skip(1) {
+                let owner = reference.split("::").next().unwrap();
+                assert!(owners.contains(&owner), "{path} depends on unauthorized owner {owner}");
+            }
+            for line in source.lines() {
+                if let Some(import) = line.trim_start().strip_prefix("use ") {
+                    let root = import.split("::").next().unwrap();
+                    assert!(imports.contains(&root), "{path} imports {root}");
+                }
+            }
+        }
+        check_dependencies("queue", include_str!("queue.rs"), &[], &["rand", "serde"]);
+        check_dependencies("queue_projection", include_str!("queue_projection.rs"), &[], &["anyhow", "rusqlite"]);
+        let priority = without_test_item(include_str!("opening_priority.rs"), "mod tests {");
+        check_dependencies("opening_priority", &priority, &["daily_plan", "daily_openings", "queue"],
+            &["crate", "anyhow", "rusqlite", "serde", "serde_json", "std"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mature_held_capture_recovers_on_expiry_and_upgrade() -> Result<()> {
+        for retained in [false, true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("mature-held.sqlite3");
+            let mut db = if retained {
+                drop(Database::predecessor(&path, 111)?);
+                Database::open(&path)?
+            } else {
+                Database::init(&path)?
+            };
+            let now = Utc::now().timestamp();
+            let day = day_at(now)?;
+            tactic(&db, "recall", Some(now + 86_400 * 30))?;
+            db.execute("UPDATE cards SET tactic_captured=1 WHERE id='recall'", [])?;
+            while !queue_store::seed_batch(&mut db)? {}
+            crate::capture_recall::restart(&db, "recall", 0)?;
+            queue_store::hold_card(&db, "recall", "tactic", Some(&day))?;
+            // A predecessor hold may have cancelled a one-shot reservation.
+            db.execute("DELETE FROM queue_pending WHERE card_id='recall'", [])?;
+            assert!(crate::capture_recall::waiting(&db, "recall")?);
+            for other in ["one", "two", "three"] {
+                crate::opening_retry::completed(&db, other)?;
+            }
+            assert!(!crate::capture_recall::waiting(&db, "recall")?);
+            let prior = db::learning_snapshot(&db, "recall")?;
+            drop(db);
+            if retained {
+                Database::migrate_games(&path)?;
+            }
+            let mut db = Database::init(&path)?;
+            prepare_test_day(&mut db, now)?;
+            assert!(db.query_row(
+                "SELECT reserved=0 AND tactic_hold_until=?1 AND due_at>?2
+                 FROM prepared_queue WHERE card_id='recall'", (&day,now), |r| r.get::<_,bool>(0))?);
+            let dataset = db::dataset(&db)?;
+            let writer = Writer::start(db, None)?;
+            let guard = WorkerSqlGuard::default();
+            assert!(guarded_worker_turn(&path, &writer, now, Lane::Day, &mut None, &guard).await?);
+            assert_worker_guard(&guard);
+            let read = Database::read(&path)?;
+            assert_eq!(db::learning_snapshot(&read, "recall")?, prior);
+            assert!(read.query_row(
+                "SELECT EXISTS(SELECT 1 FROM capture_recall_candidates WHERE card_id='recall'
+                 AND started_at_completion=0)", [], |r| r.get::<_,bool>(0))?,
+                "expiry lost a mature outstanding confirmation (retained={retained})");
+            let issued = writer.submit_before(false, Instant::now() + Duration::from_secs(2), None, move |db| {
+                let review = review::next_requested(db, (
+                    Next { after: None, dataset: Some(dataset) }, Some(queue_store::TacticSource::Captured),
+                ))?.context("future review must still receive its owed confirmation")?;
+                crate::study_store::test_attempt_card(db, review.attempt)
+            })?.wait().await?;
+            assert_eq!(issued, "recall");
+            assert_eq!(db::learning_snapshot(&read, "recall")?, prior);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn day_worker_expires_only_one_due_tactic_hold_batch() -> Result<()> {
+        for recreate_unhold in [false, true] {
+            exercise_hold_expiry(recreate_unhold).await?;
+        }
+        Ok(())
+    }
+
+    async fn exercise_hold_expiry(recreate_unhold: bool) -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("day-expiry.sqlite3");
+        let mut db = Database::init(&path)?;
+        if recreate_unhold {
+            // SQLite does not promise a relative order for two AFTER UPDATE
+            // triggers. Re-register the same trigger after the candidate trigger.
+            let sql: String = db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='capture_recall_unhold'",
+                [], |row| row.get(0))?;
+            db.execute_batch("DROP TRIGGER capture_recall_unhold")?;
+            db.execute_batch(&sql)?;
+        }
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        for n in 0..35 {
+            tactic(&db, &format!("held-{n:02}"), None)?;
+        }
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id LIKE 'held-%'", [])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        for n in 0..35 {
+            let until = match n {
+                33 => Some("9999-12-31"),
+                34 => None,
+                _ => Some(today.as_str()),
+            };
+            let card = format!("held-{n:02}");
+            crate::capture_recall::restart(&db, &card, 0)?;
+            queue_store::hold_card(&db, &card, "tactic", until)?;
+        }
+        // Retained waiting captures may have lost their reservation before
+        // confirmation-aware cancellation. Expiry must rebuild every projection.
+        db.execute("DELETE FROM queue_pending WHERE card_id LIKE 'held-%'", [])?;
+        prepare_test_day(&mut db, now)?;
+        let current = |db: &Connection| db.query_row(
+            "SELECT basis=revision FROM study_order_state", [], |r| r.get::<_, bool>(0));
+        assert!(current(&db)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_waiting", [], |r| r.get::<_, i64>(0))?, 35);
+        let restored = |db: &Connection| db.query_row(
+            "SELECT count(*) FROM prepared_queue p JOIN queue_pending q USING(card_id)
+             JOIN capture_recall_candidates c USING(card_id)
+             WHERE p.reserved=1 AND p.tactic_hold_until IS NULL AND p.availability_version=q.availability
+               AND c.started_at_completion=0", [], |r| r.get::<_, i64>(0));
+        assert_eq!(restored(&db)?, 0);
+        db.execute_batch(
+            "CREATE TRIGGER reject_revision BEFORE UPDATE OF personal_tactics ON daily_clock
+             BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END;",
+        )?;
+        let writer = Writer::start(db, None)?;
+        let db = Database::read(&path)?;
+        let revision = || db.query_row("SELECT personal_tactics FROM daily_clock WHERE singleton=1",
+            [], |r| r.get::<_, i64>(0));
+        let initial = revision()?;
+        let failure = tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Day, &mut None))
+            .expect_err("the expiry revision must fail");
+        assert!(format!("{failure:#}").contains("injected revision failure"), "{failure:#}");
+        assert_eq!(revision()?, initial);
+        assert!(current(&db)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM capture_recall_candidates", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM prepared_queue WHERE tactic_hold_until=?1",
+            [&today], |r| r.get::<_, i64>(0))?, 33, "expiry must roll back with its revision");
+        writer.submit_before(false, Instant::now() + Duration::from_secs(2), None, |db| {
+            db.execute_batch("DROP TRIGGER reject_revision")?;
+            Ok(())
+        })?.wait().await?;
+        async fn changes(writer: &Writer) -> Result<u64> {
+            writer.submit_before(false, Instant::now() + Duration::from_secs(2), None,
+                |db| Ok(db.total_changes()))?.wait().await
+        }
+        let guard = WorkerSqlGuard::default();
+        for (worked, released, delta) in [(true, 18, 1), (true, 33, 2), (false, 33, 2)] {
+            let before = changes(&writer).await?;
+            let changed = guarded_worker_turn(&path, &writer, now, Lane::Day, &mut None, &guard).await?;
+            let affected = changes(&writer).await? - before;
+            eprintln!("Day hold expiry changed {affected} rows including triggers");
+            assert!(affected <= 128, "expiry changed {affected} rows including triggers");
+            assert_eq!(affected != 0, worked);
+            assert_eq!(changed, worked);
+            assert!(!current(&db)?);
+            assert_eq!(restored(&db)?, released);
+            assert_eq!(revision()?, initial + delta);
+            assert_eq!(db.query_row(
+                "SELECT count(*) FROM prepared_queue WHERE card_id LIKE 'held-%' AND tactic_hold_until IS NULL",
+                [], |r| r.get::<_, i64>(0))?, released);
+            assert_eq!(db.query_row(
+                "SELECT count(*) FROM prepared_queue WHERE (card_id='held-33' AND tactic_hold_until='9999-12-31')
+                 OR (card_id='held-34' AND tactic_hold_until='~')", [], |r| r.get::<_, i64>(0))?, 2);
+            assert_eq!(db.query_row("SELECT count(*) FROM study_card_holds", [], |r| r.get::<_, i64>(0))?, 35);
+        }
+        assert_worker_guard(&guard);
+        Ok(())
+    }
 
     fn peek(db: &Connection, now: i64) -> Result<Option<(String, String)>> {
         order::peek_test(db, now)
@@ -3743,13 +3988,6 @@ mod tests {
                 | AuthAction::Update { table_name: "prepared_queue", column_name: "tactic_hold_until" }
                 | AuthAction::Update { table_name: "daily_clock", column_name: "personal_tactics" }) {
                 return true;
-            }
-            if event.accessor == Some("capture_recall_waiting") {
-                return matches!(event.action,
-                    AuthAction::Select
-                    | AuthAction::Function { function_name: "count" }
-                    | AuthAction::Read { table_name: "capture_recall", column_name: "card_id" | "after_completion" }
-                    | AuthAction::Read { table_name: "study_recent_completion", column_name: "card" | "completed" });
             }
             if event.accessor == Some("queue_pending_reserve") {
                 return matches!(event.action,

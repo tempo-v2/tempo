@@ -1534,7 +1534,7 @@ mod tests {
             assert_eq!(selected(&db)?, before_game + 1);
 
             let next_study = review::next_at(&mut db, next(), now);
-            let preparing = matches!(&next_study, Err(error) if error.is::<daily_store::Preparing>());
+            let preparing = matches!(&next_study, Err(error) if error.is::<crate::queue::Preparing>());
             let next_study = if preparing && retry_offset == 1 {
                 order::prepare_test(&mut db, now)?;
                 review::next_at(&mut db, next(), now)?

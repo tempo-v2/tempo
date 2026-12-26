@@ -75,10 +75,12 @@ pub(crate) fn candidate_projection_access(context: rusqlite::hooks::AuthContext<
     use rusqlite::hooks::AuthAction::{Delete, Insert, Read, Select};
     let accessor = context.accessor?;
     let allowed = match accessor {
+        "capture_recall_outstanding" => matches!(context.action,
+            Select | Read { table_name: "capture_recall", column_name: "card_id" }),
         "capture_recall_unhold" => matches!(context.action,
             Select
                 | Read { table_name: "prepared_queue", column_name: "card_id" | "kind" | "availability_version" | "active" | "tactic_source" | "tactic_hold_until" }
-                | Read { table_name: "capture_recall_waiting", column_name: "card_id" }
+                | Read { table_name: "capture_recall_outstanding", column_name: "card_id" }
                 | Read { table_name: "queue_issued", column_name: "card_id" }
                 // SQLite prepares the parent-key check for the addressed reservation.
                 | Read { table_name: "cards", column_name: "id" }
@@ -146,7 +148,7 @@ mod tests {
     fn migration_restores_retained_waiting_capture_reservation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("orphaned-confirmation.sqlite3");
-        let db = Database::predecessor(&path, 107)?;
+        let mut db = Database::predecessor(&path, 107)?;
         capture(&db, "waiting")?;
         restart(&db, "waiting", 12)?;
         // Reproduce a schema107 waiting capture whose one-shot priority was
@@ -155,7 +157,7 @@ mod tests {
         db.execute("UPDATE queue_pending SET available_after=-2000000 WHERE card_id='waiting'", [])?;
         db.execute("INSERT INTO study_card_holds VALUES('waiting','2026-12-20')", [])?;
         db.execute("DELETE FROM queue_pending WHERE card_id='waiting'", [])?;
-        queue_store::release_tactic_holds(&db, "2026-12-21")?;
+        crate::daily_store::release_tactic_holds(&mut db, "2026-12-21")?;
         assert!(waiting(&db, "waiting")?);
         assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id='waiting')", [], |row| row.get::<_,bool>(0))?);
         drop(db);
