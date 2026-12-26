@@ -100,6 +100,17 @@ pub enum Decision {
     },
 }
 
+/// Effective linked choices constrain comparisons but never supply a new
+/// learning target. Preserve distinct replies even across move orders.
+#[derive(Default)]
+pub(crate) struct LinkedReplies(HashMap<String, Option<String>>);
+
+impl LinkedReplies {
+    pub(crate) fn agrees(&self, position: &str, answer: &str) -> bool {
+        self.0.get(position).is_none_or(|reply| reply.as_deref() == Some(answer))
+    }
+}
+
 impl Book {
     fn new_node(&mut self) -> usize {
         let id = self.nodes.len();
@@ -108,14 +119,25 @@ impl Book {
     }
 
     fn capture(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
-        Self::capture_lines(db, stopping, false)
+        Self::capture_lines(db, stopping, false, None)
     }
 
     pub(crate) fn capture_for_coverage(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
-        Self::capture_lines(db, stopping, true)
+        Self::capture_lines(db, stopping, true, None)
     }
 
-    fn capture_lines(db: &Connection, stopping: &dyn Fn() -> bool, include_setup: bool) -> Result<Self> {
+    pub(crate) fn capture_for_comparisons(
+        db: &Connection, stopping: &dyn Fn() -> bool,
+    ) -> Result<(Self, LinkedReplies)> {
+        let mut linked = LinkedReplies::default();
+        let book = Self::capture_lines(db, stopping, false, Some(&mut linked))?;
+        Ok((book, linked))
+    }
+
+    fn capture_lines(
+        db: &Connection, stopping: &dyn Fn() -> bool, include_setup: bool,
+        mut linked: Option<&mut LinkedReplies>,
+    ) -> Result<Self> {
         let mut bytes = 0;
         let mut replies = HashMap::new();
         let mut stmt = db.prepare(
@@ -175,7 +197,7 @@ impl Book {
             let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
             let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
             let start_at = if include_setup { row.get(4)? } else { 0 };
-            book.add_line(&repertoire, &color, &id, route, (&repertoire, 0..start_at), &replies, None, &mut bytes, stopping)?;
+            book.add_line(&repertoire, &color, &id, route, (&repertoire, 0..start_at), &replies, None, None, &mut bytes, stopping)?;
         }
         // Linked continuations count as valid choices in both readers.
         // They have no standalone Learning card and cannot own a correction.
@@ -188,7 +210,7 @@ impl Book {
                 let count = s.start_at.min(s.route.moves.len()).saturating_sub(s.base_ply);
                 (s.variant, s.game_ply..s.game_ply + count)
             });
-            book.add_line(scope, color, line, route, setup, cards, inherited, &mut bytes, stopping)
+            book.add_line(scope, color, line, route, setup, cards, inherited, linked.as_deref_mut(), &mut bytes, stopping)
         })?;
         Ok(book)
     }
@@ -202,6 +224,7 @@ impl Book {
         (setup_owner, setup): (&str, std::ops::Range<usize>),
         replies: &HashMap<Key, MissTarget>,
         inherited: Option<crate::opening_variants::Inherited<'_>>,
+        mut linked: Option<&mut LinkedReplies>,
         bytes: &mut usize,
         stopping: &dyn Fn() -> bool,
     ) -> Result<()> {
@@ -219,6 +242,20 @@ impl Book {
             budget(*bytes, stopping)?;
             let movement = chess::parse_move(&board, &notation)?;
             let uci = chess::uci(movement);
+            if let Some(replies) = linked.as_deref_mut()
+                && chess::color_name(board.turn()) == color
+            {
+                let position = chess::position_id(&board);
+                if !replies.0.contains_key(&position) {
+                    *bytes += position.len() + uci.len() + 128;
+                    budget(*bytes, stopping)?;
+                }
+                replies.0.entry(position).and_modify(|reply| {
+                    if reply.as_ref() != Some(&uci) {
+                        *reply = None;
+                    }
+                }).or_insert_with(|| Some(uci.clone()));
+            }
             if !self.nodes[node].contains_key(&uci) {
                 let next = self.new_node();
                 *bytes += 768;

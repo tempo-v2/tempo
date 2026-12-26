@@ -18,8 +18,13 @@ daily pair's schedule. Issued attempts retain their original versions.
 Opening Study supplies the first accepted blind Play per decision, including
 the guess preceding an ungraded retry. The cursor pages immutable receipts,
 ignores unverifiable history, and binds to issued content. Games supplies
-dated archive lines. Opening review checks actionable learner misses against
-the current book, deduplicating the same observation across repertoires.
+dated archive lines. The opening book verifies the first departure against
+all current repertoires and effective linked branches. A game contributes
+only a learner miss with one authoritative target. An accepted alternative
+or an ambiguous departure contributes no miss. A linked reply differing
+from the base reply excludes that position from both practice and Daily
+Study. Matching replies are harmless. Linked edits invalidate cached game
+observations, in-flight publication and unissued comparisons.
 Only the latest 90 local days contribute. Comparisons never feed discovery.
 
 Preparation ranks reciprocal substitutions first, then one-way substitutions,
@@ -44,9 +49,9 @@ page, 32 rows per
 stage or reclaim transaction, 8 KiB per published pair. Each scope receives
 the remaining reply capacity and one lookahead row. An excess row stops
 publication before its payload is decoded. Every reply counts, including
-duplicate positions and unintroduced answers. Games comparison books use
-the same turn deadline across at most 100 scopes. Each scope is limited to
-2,000 canonical lines, 100,000 plies and 4 MiB. Writer admission and
+duplicate positions and unintroduced answers. The shared game verification book
+uses a 32 MiB capture budget under the same deadline. Linked route resolution
+allows 128 scopes, 250,000 plies and 100,000 reply reads. Writer admission and
 work share 500 ms within the turn, with 50 ms for each transaction. Publication
 checks dataset, local day, repertoire, archive, introduction, reset and Study watermarks
 before switching generations. Both capture and publication read only

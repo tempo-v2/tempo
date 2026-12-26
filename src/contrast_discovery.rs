@@ -1,9 +1,9 @@
 //! Optional preparation of same-colour comparisons. No Study command runs
 //! the builder. An exercise depends on published replies, never on its rank.
 use crate::{
-    catalog, chess, db,
-    game_opening_review::{BookOutcome, PatternBook},
-    games, opening_catalog, opening_learning_store, opening_line,
+    catalog, chess, db, games,
+    opening_book::{Book, Decision, LinkedReplies},
+    opening_catalog, opening_learning_store, opening_line,
     repertoire_similarity::{self, Fingerprint, MAX_DISTANCE},
     writer,
 };
@@ -149,7 +149,7 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
         .query_row(
             "SELECT p.content FROM contrast_head h CROSS JOIN contrast_pair p
          ON p.generation=h.generation AND p.id=?1 WHERE h.singleton=1 AND h.authored=?2 AND h.introduced=?3",
-            (id, crate::opening_book::revision(db)?,opening_learning_store::introduction_frontier(db)?),
+            (id, crate::opening_book::game_revision(db)?,opening_learning_store::introduction_frontier(db)?),
             |row| row.get::<_, String>(0),
         )
         .optional()?
@@ -398,7 +398,7 @@ fn basis(db: &Connection) -> Result<Basis> {
         }
     }
     Ok(Basis {
-        authored: crate::opening_book::revision(db)?,
+        authored: crate::opening_book::game_revision(db)?,
         introduced: opening_learning_store::introduction_frontier(db)?,
         dataset: db::dataset(db)?,
         day: Local::now().date_naive().to_string(),
@@ -423,6 +423,7 @@ struct History {
     through: i64,
     study: Vec<opening_line::FirstGuess>,
     game_basis: String,
+    linked: LinkedReplies,
     ordinal: i64,
     games: Vec<(String, String, String, Event)>,
 }
@@ -448,25 +449,20 @@ impl History {
             self.through = next;
         }
         let key = chess::id(&[
+            &input.authored.to_string(),
             &input.archive,
             &input.day,
             &serde_json::to_string(&input.scopes)?,
         ]);
+        if self.game_basis == key && self.ordinal == input.games {
+            return Ok(());
+        }
+        let (book, linked) = Book::capture_for_comparisons(db, stop)?;
+        self.linked = linked;
         if self.game_basis != key || self.ordinal > input.games {
             self.games.clear();
             self.ordinal = 0;
             self.game_basis = key;
-        }
-        if self.ordinal == input.games {
-            return Ok(());
-        }
-        let mut books = Vec::new();
-        for scope in &input.scopes {
-            ensure!(!stop(), crate::optional_read::Unavailable);
-            books.push((
-                &scope.color,
-                PatternBook::capture_for_patterns(db, &scope.rep, &scope.color, stop)?,
-            ));
         }
         while self.ordinal < input.games {
             let page = games::archive_page(db, self.ordinal, input.games, 32)?;
@@ -477,26 +473,16 @@ impl History {
                     games::pattern_day(db, &game.id)?.filter(|d| d >= &floor && d <= &input.day)
                 {
                     let (mainline, learner) = games::book_game(db, &game.id)?;
-                    let mut seen = BTreeSet::new();
-                    for (color, book) in &books {
-                        if **color == chess::color_name(learner)
-                            && let BookOutcome::Observed(found) =
-                                book.observe(&mainline, learner, stop)?
-                            && found.kind == "miss"
-                            && found.actionable
-                            && let [expected] = found.expected.as_slice()
-                        {
-                            seen.insert((found.position, expected.clone(), found.played_uci));
-                        }
-                    }
-                    ensure!(self.games.len() + seen.len() <= 65_536);
-                    for (position, expected, played) in seen {
+                    if let Decision::Miss { target, played, .. } =
+                        book.evaluate(&mainline, learner, stop)?
+                    {
+                        ensure!(self.games.len() < 65_536);
                         self.games.push((
-                            position,
-                            expected,
+                            target.position_id,
+                            target.expected_uci,
                             played,
                             Event {
-                                day: day.clone(),
+                                day,
                                 observation: Observation::Game(game.ordinal),
                             },
                         ));
@@ -545,7 +531,9 @@ fn capture(
     }
     let mut positions = BTreeMap::new();
     for (key, choice) in choices {
-        if let Some(candidate) = choice.finish(db, &key)? {
+        if let Some(candidate) = choice.finish(db, &key)?
+            && history.linked.agrees(&key, &candidate.board.answer)
+        {
             positions.insert(key, candidate);
         }
     }
@@ -977,9 +965,11 @@ mod tests {
         game(&db, "1. e4 e5 2. Nc3")?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening' AND repertoire_id<>?1",[&earlier])?;
         super::publish_without_labels(&path).await?;
+        // Two distinct owners agree on the move, so the position can
+        // be compared but the game has no unique correction target.
         let current = || {
             db.query_row(
-                "SELECT id FROM contrast_pair JOIN contrast_head USING(generation) WHERE tier=2",
+                "SELECT id FROM contrast_pair JOIN contrast_head USING(generation) WHERE tier=4",
                 [],
                 |r| r.get::<_, String>(0),
             )
@@ -1238,6 +1228,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_reply_invalidates_published_comparison_miss() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("linked.sqlite");
+        let db = db::Database::init(&path)?;
+        let save_line = |name: &str, moves: &str| {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: chess::parse_gap_pgn(moves)?.main,
+                },
+                None,
+            )
+        };
+        let base = save_line("Italian", "1. e4 e5 2. Nf3 Nc6 3. Bc4 *")?;
+        save_line("Petroff", "1. e4 e5 2. Nf3 Nf6 3. Bb5 *")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        game(&db, "1. e4 e5 2. Nf3 Nc6 3. Bb5")?;
+        let mut history = History::default();
+        history.capture(&db, &basis(&db)?, &|| false)?;
+        assert_eq!(history.games.len(), 1);
+        assert_eq!(history.games[0].2, "f1b5");
+        super::publish_without_labels(&path).await?;
+        let id: String = db.query_row("SELECT id FROM contrast_pair WHERE tier=2", [], |r| {
+            r.get(0)
+        })?;
+        let published = load(&db, &id)?.unwrap();
+        let italian = published
+            .boards
+            .iter()
+            .find(|board| board.answer == "f1c4")
+            .unwrap();
+        assert!(italian.confused);
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('ruy',?1,'white','Spanish')",
+            [&base],
+        )?;
+        crate::opening_variants::insert_line(
+            &db,
+            "ruy",
+            &crate::opening_variants::Line {
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5")?.main,
+                start_at: 4,
+                replaces: true,
+            },
+        )?;
+        assert!(load(&db, &id)?.is_none());
+        history.capture(&db, &basis(&db)?, &|| false)?;
+        assert!(history.games.is_empty());
+        assert!(!history.linked.agrees(&italian.position, &italian.answer));
+        assert!(history.linked.agrees(&italian.position, "f1b5"));
+        publish_without_labels(&path, history).await?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM contrast_pair JOIN contrast_head USING(generation)
+             WHERE a=?1 OR b=?1 OR tier<4",
+                [&italian.position],
+                |r| r.get::<_, i64>(0),
+            )?,
+            0
+        );
+        assert!(load(&db, &id)?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn game_labels_do_not_invalidate_comparisons() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("labels.sqlite");
@@ -1337,6 +1398,7 @@ mod tests {
                     "contrast_head"
                     | "contrast_pair"
                     | "daily_clock"
+                    | "coverage_variant_revision"
                     | "opening_introduction_order"
                     | "cards"
                     | "opening_catalog_head"
