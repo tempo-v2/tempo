@@ -10,7 +10,7 @@ import { commandAttempt, readView } from "./api.js";
 import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
-import { selectStudyRoute } from "./position_study.js";
+import { selectStudyRoute, studyRouteKey } from "./position_study.js";
 import { OpeningBrowser } from "./opening_browser.jsx";
 import { isContinuationDraft, readContinuation } from "./opening_continuation.js";
 import { Openings, Tactics } from "./library.jsx";
@@ -55,6 +55,11 @@ function savedContinuation(dataset) {
 const sameOpeningScope = (left, right) => left.dataset === right.dataset && left.repertoire === right.repertoire &&
   left.color === right.color && (left.line ?? null) === (right.line ?? null);
 
+function clearOpeningStart(journal) {
+  sessionStorage.removeItem(journal);
+  sessionStorage.removeItem(journal + ":position");
+}
+
 async function settleOpeningStart(journal, saved, intent) {
   let receipt;
   try {
@@ -62,13 +67,13 @@ async function settleOpeningStart(journal, saved, intent) {
   } catch (error) {
     // A dataset change cannot resolve what happened in the original dataset.
     if (error.code === "stale_dataset" || ![400, 409, 422].includes(error.status)) throw error;
-    if (sessionStorage.getItem(journal) === saved) sessionStorage.removeItem(journal);
+    if (sessionStorage.getItem(journal) === saved) clearOpeningStart(journal);
     return { rejection: error };
   }
   if (receipt?.request !== intent.request || typeof receipt.active !== "boolean") {
     throw new Error("Could not confirm focused study.");
   }
-  if (sessionStorage.getItem(journal) === saved) sessionStorage.removeItem(journal);
+  if (sessionStorage.getItem(journal) === saved) clearOpeningStart(journal);
   return { receipt };
 }
 
@@ -153,7 +158,6 @@ function App({ privateAccess }) {
         setOpeningStudyError("The selected Study scope changed. Choose Learn new moves again.");
         return;
       }
-      if (ranked) rememberRoute(ranked);
       setOpeningStudy(current => ({ ...current, line, focusRequest: receipt.request }));
       setPage("Study");
     }
@@ -182,9 +186,15 @@ function App({ privateAccess }) {
         if (previous?.action !== "start" || previous.dataset !== dataset) {
           throw new Error("Could not recover the saved Study request.");
         }
-        const addressed = selection.moves && sessionStorage.getItem(journal + ":position") ===
-          JSON.stringify([previous.request, repertoire, color, selection.revision, selection.moves]);
+        // A bookmark is presentation state, outside the immutable Focus command.
+        const bookmark = readParkedContinuation(journal + ":position");
+        const recovered = bookmark?.request === previous.request &&
+          bookmark.choice?.line === previous.line && typeof bookmark.key === "string" &&
+          typeof bookmark.choice?.exact === "boolean" && typeof bookmark.choice.score === "string" &&
+          /^\d{0,2560}$/.test(bookmark.choice.score);
+        const addressed = recovered && selection.moves && bookmark.key === studyRouteKey(selection, mode);
         const outcome = await settleOpeningStart(journal, saved, previous);
+        if (recovered && outcome.receipt?.active) rememberRoute(bookmark);
         if (addressed || (!selection.moves && sameOpeningScope(previous, selection))) {
           line = previous.line;
           showOutcome(outcome);
@@ -206,10 +216,12 @@ function App({ privateAccess }) {
       const intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
         dataset, repertoire, color, line, expected: basis.revision, day: basis.day };
       const envelope = JSON.stringify(intent);
-      if (selection.moves) sessionStorage.setItem(journal + ":position",
-        JSON.stringify([intent.request, repertoire, color, selection.revision, selection.moves]));
+      if (ranked) sessionStorage.setItem(journal + ":position",
+        JSON.stringify({ request: intent.request, key: ranked.key, choice: ranked.choice }));
       sessionStorage.setItem(journal, envelope);
-      showOutcome(await settleOpeningStart(journal, envelope, intent));
+      const outcome = await settleOpeningStart(journal, envelope, intent);
+      if (ranked && outcome.receipt?.active) rememberRoute(ranked);
+      showOutcome(outcome);
     } catch (problem) {
       if (stillSelected()) setOpeningStudyError(problem.message);
     } finally {

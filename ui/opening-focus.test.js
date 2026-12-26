@@ -221,6 +221,9 @@ test("mounted Opening study settles the original start before starting a differe
               rankingSignal = options.signal;
               await recovery.promise; // Deliberately deliver despite cancellation.
             }
+            if (scenario.lostPosition && input.previous?.line === "first") {
+              return Response.json({kind:"page",best:{line:"second",exact:true,score:"07000"},after:null});
+            }
             if (scenario.relaunch && input.previous?.line === "second") return Response.json({kind:"page",best:null,after:null});
             if (scenario.protectedPosition) return Response.json({kind:"withheld"});
             if (scenario.emptyPosition) return Response.json({kind:"page",best:null,after:null});
@@ -586,6 +589,14 @@ test("mounted Opening study settles the original start before starting a differe
               }
               await until(() => button("End focused study"),"focused study");
               assert.deepEqual(scopeEffects,[{line:scenario.lostPosition ? "first" : "second",dataset,day}]);
+              if (scenario.lostPosition) {
+                await click("Openings");
+                await until(() => button("e5"), "return to the same position after recovery");
+                await click("Study this line");
+                await click("Learn new moves");
+                assert.deepEqual(ranked[2].previous, {line:"first",exact:true,score:"08000"});
+                assert.deepEqual(scopeEffects.map(effect => effect.line), ["first", "second"]);
+              }
               assert.deepEqual(drills,[]);
             }
           }

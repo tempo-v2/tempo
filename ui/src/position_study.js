@@ -1,10 +1,14 @@
 import { disposableAttempt } from "./api.js";
 
+export function studyRouteKey({ dataset, repertoire, color, revision, moves }, mode) {
+  return JSON.stringify([dataset, repertoire, color, revision, moves, mode]);
+}
+
 // Only a published route id crosses into the existing Recall / Learn commands.
 // A ranking page is disposable, never an assessment or proof of practice.
 export async function selectStudyRoute(selection, mode, recent, signal) {
   const { dataset, repertoire, color, revision, moves } = selection;
-  const key = JSON.stringify([dataset, repertoire, color, revision, moves, mode]);
+  const key = studyRouteKey(selection, mode);
   let previous = recent.get(key) ?? null;
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
   for (;;) {
