@@ -402,8 +402,8 @@ fn basis(db: &Connection) -> Result<Basis> {
         introduced: opening_learning_store::introduction_frontier(db)?,
         dataset: db::dataset(db)?,
         day: Local::now().date_naive().to_string(),
-        archive: games::pattern_revision(db)?,
-        games: games::pattern_high_water(db)?,
+        archive: games::coverage_archive_revision(db)?.to_string(),
+        games: games::archive_end(db)?,
         study: opening_line::guess_high_water(db)?,
         scopes,
     })
@@ -469,7 +469,7 @@ impl History {
             ));
         }
         while self.ordinal < input.games {
-            let page = games::pattern_page(db, self.ordinal, input.games, 32)?;
+            let page = games::archive_page(db, self.ordinal, input.games, 32)?;
             ensure!(!page.is_empty());
             for game in page {
                 ensure!(!stop(), crate::optional_read::Unavailable);
@@ -479,7 +479,7 @@ impl History {
                     let (mainline, learner) = games::book_game(db, &game.id)?;
                     let mut seen = BTreeSet::new();
                     for (color, book) in &books {
-                        if **color == game.color
+                        if **color == chess::color_name(learner)
                             && let BookOutcome::Observed(found) =
                                 book.observe(&mainline, learner, stop)?
                             && found.kind == "miss"
@@ -1112,10 +1112,20 @@ mod tests {
                     table_name: "repertoire_choices",
                     column_name: "example_line" | "name_revision",
                     ..
+                }
+                | AuthAction::Read {
+                    table_name: "game_import_details" | "game_source_basis",
+                    ..
+                }
+                | AuthAction::Read {
+                    table_name: "games",
+                    column_name: "white" | "black" | "source_url" | "outcome",
+                    ..
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
             }));
             assert!(catalog::repertoires_for_color(connection, "white", "").is_err());
+            assert!(games::pattern_page(connection, 0, 1, 1).is_err());
         }
         let writer = writer::Writer::start(publication, None)?;
         tokio::task::spawn_blocking(move || {
@@ -1228,6 +1238,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn game_labels_do_not_invalidate_comparisons() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("labels.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        super::publish_without_labels(&path).await?;
+        let publication = || {
+            db.query_row(
+                "SELECT generation,tier FROM contrast_pair JOIN contrast_head USING(generation)",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+        };
+        assert_eq!(publication()?, (1, 2));
+        db.execute("UPDATE games SET black='Other opponent'", [])?;
+        db.execute("DELETE FROM game_import_details", [])?;
+        super::publish_without_labels(&path).await?;
+        assert_eq!(publication()?, (1, 2));
+        game(&db, "1. e4 e6 2. Nf3")?;
+        super::publish_without_labels(&path).await?;
+        assert_eq!(publication()?, (2, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn contrast_discovery_ranks_cross_repertoire_games_and_fences_ambiguity() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.sqlite");
@@ -1320,7 +1361,7 @@ mod tests {
         );
         // Negative probe: the same consumer's read capability rejects an
         // attempt to consult archive history in the interactive operation.
-        assert!(games::pattern_high_water(&fresh).is_err());
+        assert!(games::archive_end(&fresh).is_err());
         assert!(load(&fresh, &pair.id)?.is_some());
         exercise_daily(&path, &load(&fresh, &pair.id)?.unwrap())?;
         let generation = || {
@@ -1628,7 +1669,8 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             assert_eq!(
-                db.query_row("SELECT count(*) FROM contrast_offer", [], |r| r.get::<_, i64>(0))?,
+                db.query_row("SELECT count(*) FROM contrast_offer", [], |r| r
+                    .get::<_, i64>(0))?,
                 0
             );
             let dataset = db::dataset(&db)?;
@@ -1647,11 +1689,10 @@ mod tests {
             game(&db, "1. e4 e6 2. Nf3")?;
             assert!(cycle(Instant::now()).is_err());
             writer.close();
-            let recovered: (i64, String) = db.query_row(
-                "SELECT generation,id FROM contrast_offer",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            let recovered: (i64, String) =
+                db.query_row("SELECT generation,id FROM contrast_offer", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             assert_eq!(recovered, (generation, id));
             Ok(())
         })
