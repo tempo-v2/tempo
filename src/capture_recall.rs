@@ -75,10 +75,12 @@ pub(crate) fn candidate_projection_access(context: rusqlite::hooks::AuthContext<
     use rusqlite::hooks::AuthAction::{Delete, Insert, Read, Select};
     let accessor = context.accessor?;
     let allowed = match accessor {
+        "capture_recall_outstanding" => matches!(context.action,
+            Select | Read { table_name: "capture_recall", column_name: "card_id" }),
         "capture_recall_unhold" => matches!(context.action,
             Select
                 | Read { table_name: "prepared_queue", column_name: "card_id" | "kind" | "availability_version" | "active" | "tactic_source" | "tactic_hold_until" }
-                | Read { table_name: "capture_recall_waiting", column_name: "card_id" }
+                | Read { table_name: "capture_recall_outstanding", column_name: "card_id" }
                 | Read { table_name: "queue_issued", column_name: "card_id" }
                 // SQLite prepares the parent-key check for the addressed reservation.
                 | Read { table_name: "cards", column_name: "id" }

@@ -48,7 +48,9 @@ const CAPTURE_RECALL_SCHEMA: i32 = 107;
 const RETENTION_SCHEMA: i32 = 108;
 const TACTIC_CORRECTION_SCHEMA: i32 = 109;
 pub(crate) const GAME_TACTICS_CUTOFF_SCHEMA: i32 = 110;
-pub(crate) const SCHEMA: i32 = 111;
+const MISTAKE_NOTES_SCHEMA: i32 = 111;
+pub(crate) const SCHEMA: i32 = 112;
+const CAPTURE_RECALL_UNHOLD: &str = include_str!("capture_recall_unhold.sql");
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
 const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
@@ -264,6 +266,7 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             Self::require_mistake_layout(&db)?;
+            Self::require_capture_expiry_layout(&db)?;
             ensure!(
                 Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?
                     && !crate::game_tactic_reconcile::pending(&db)?,
@@ -295,6 +298,17 @@ impl Database {
             [], |row| row.get(0),
         )?;
         ensure!(complete, "Missing opening mistake-note schema");
+        Ok(())
+    }
+
+    fn require_capture_expiry_layout(db: &Connection) -> Result<()> {
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+             WHERE type='trigger' AND name='capture_recall_unhold' AND sql=?1)",
+            [CAPTURE_RECALL_UNHOLD.trim().trim_end_matches(';')], |row| row.get(0),
+        )?;
+        ensure!(current, "Missing current capture expiry trigger");
+        db.prepare("SELECT card_id FROM main.capture_recall_outstanding")?;
         Ok(())
     }
 
@@ -993,7 +1007,13 @@ impl Database {
         }
         if version >= TACTIC_CORRECTION_SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
         if version >= GAME_TACTICS_CUTOFF_SCHEMA { crate::game_tactics_cutoff::install(&db)?; }
-        if version >= SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
+        if version >= MISTAKE_NOTES_SCHEMA { db.execute_batch(include_str!("mistake_notes.sql"))?; }
+        #[cfg(test)]
+        if (RETENTION_SCHEMA..SCHEMA).contains(&version) {
+            // Historical fixtures must reproduce the former waiting-only trigger.
+            db.execute_batch("DROP TRIGGER capture_recall_unhold")?;
+            db.execute_batch(&CAPTURE_RECALL_UNHOLD.replace("capture_recall_outstanding", "capture_recall_waiting"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         // Current test consumers can seed real historical files without adding
@@ -1052,6 +1072,7 @@ impl Database {
             [], |row| row.get(0),
         )?;
         ensure!(!orphaned_waiting, "Retained waiting capture confirmation lacks a coherent reservation");
+        db.execute_batch(CAPTURE_RECALL_UNHOLD)?;
         db.execute_batch(CAPTURE_RECALL_CANDIDATES)?;
         Ok(())
     }
@@ -1061,6 +1082,7 @@ impl Database {
         let version = Self::version(&db)?;
         if version == SCHEMA {
             Self::require_mistake_layout(&db)?;
+            Self::require_capture_expiry_layout(&db)?;
             ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                     "earlier candidate layout is unsupported");
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -1070,6 +1092,20 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if (RETENTION_SCHEMA..SCHEMA).contains(&previous) {
+            // A held confirmation can mature while waiting for release. Restore
+            // its reservation by outstanding identity only at actual unhold.
+            // Do not re-enrol already abandoned, unheld offers on upgrade.
+            tx.execute_batch("DROP TRIGGER capture_recall_unhold")?;
+            tx.execute_batch(CAPTURE_RECALL_UNHOLD)?;
+            Self::require_capture_expiry_layout(&tx)?;
+        }
+        if previous == MISTAKE_NOTES_SCHEMA {
+            Self::require_mistake_layout(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if matches!(previous, TACTIC_CORRECTION_SCHEMA | GAME_TACTICS_CUTOFF_SCHEMA) {
             if previous == TACTIC_CORRECTION_SCHEMA {
                 crate::game_tactics_cutoff::install(&tx)?;
@@ -2142,6 +2178,65 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_expiry_upgrade_preserves_reservations_and_rejects_invalid_layout() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        for version in [108, 109, 110, 111] {
+            let path = files.path().join(format!("expiry-{version}.sqlite3"));
+            let db = Database::create(&path, version)?;
+            let dataset_id = dataset(&db)?;
+            let original = |db: &Connection| db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='capture_recall_unhold'",
+                [], |r| r.get::<_, String>(0));
+            assert!(original(&db)?.contains("capture_recall_waiting"));
+            for card in ["issued", "pending", "abandoned"] {
+                db.execute(
+                    "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+                     VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'),1)",
+                    (card, crate::chess::fen(&crate::chess::position("")?)))?;
+                crate::capture_recall::admit_reviewed(&db, card)?;
+            }
+            db.execute_batch(
+                "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+                 SELECT card_id,kind,availability_version,0,17 FROM prepared_queue WHERE card_id='pending';
+                 INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at)
+                 SELECT card_id,kind,availability_version,schedule_version,19 FROM prepared_queue WHERE card_id='issued';",
+            )?;
+            let reservations = |db: &Connection| db.query_row(
+                "SELECT json_array(
+                    (SELECT json_group_array(json_array(card_id,availability,available_after,accepted_at)) FROM queue_pending),
+                    (SELECT json_group_array(json_array(work,card_id,availability,schedule,issued_at)) FROM queue_issued),
+                    (SELECT json_group_array(json_array(card_id,after_completion)) FROM capture_recall ORDER BY card_id),
+                    (SELECT json_group_array(json_array(card_id,started_at_completion)) FROM capture_recall_candidates))",
+                [], |r| r.get::<_, String>(0));
+            let before = reservations(&db)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_,i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |r| r.get::<_,i64>(0))?, 1);
+            drop(db);
+            Database::migrate_games(&path)?;
+            Database::migrate_games(&path)?;
+            let db = Database::init(&path)?;
+            assert_eq!(Database::version(&db)?, SCHEMA);
+            assert_eq!(dataset(&db)?, dataset_id);
+            assert_eq!(reservations(&db)?, before);
+            assert!(original(&db)?.contains("capture_recall_outstanding"));
+        }
+        let path = files.path().join("invalid-expiry.sqlite3");
+        let db = Database::create(&path, 111)?;
+        db.execute_batch("DROP VIEW capture_recall_outstanding")?;
+        drop(db);
+        assert!(Database::migrate_games(&path).is_err());
+        let db = Database::open(&path)?;
+        assert_eq!(Database::version(&db)?, 111);
+        assert!(db.query_row("SELECT instr(sql,'capture_recall_waiting')>0 FROM sqlite_schema
+            WHERE name='capture_recall_unhold'", [], |r| r.get::<_,bool>(0))?);
+        db.pragma_update(None, "user_version", SCHEMA)?;
+        drop(db);
+        assert!(Database::init(&path).is_err());
+        assert!(Database::migrate_games(&path).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mistake_notes_preserve_schema_110_cutoff() -> Result<()> {
         let dir = tempfile::tempdir()?;
