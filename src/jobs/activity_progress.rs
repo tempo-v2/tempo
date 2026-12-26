@@ -22,7 +22,7 @@ const PAGE: u8 = games::ARCHIVE_RESUME_PAGE;
 #[derive(Clone, Copy)]
 pub(super) struct Address {
     pub id: i64,
-    pub operation: Operation,
+    pub detector: Detector,
     pub whole_archive: bool,
     pub collection: bool,
 }
@@ -155,7 +155,7 @@ impl Count {
         db: &Connection,
         target: i64,
         legacy_after: Option<&str>,
-        tactics: bool,
+        detector: Detector,
         receipt_job: Option<i64>,
     ) -> anyhow::Result<()> {
         if self.through >= target {
@@ -165,7 +165,7 @@ impl Count {
         let mut games = 0;
         for game in &page {
             if legacy_after.is_none_or(|after| game.id.as_str() > after)
-                && (!tactics || !crate::game_tactics_cutoff::excluded(db, &game.id)?) {
+                && !crate::game_tactics_cutoff::detector_excluded(db, &game.id, detector)? {
                 if let Some(job) = receipt_job && !crate::job_store::has_scan_receipt(db, job,&game.id)? { continue; }
                 games += 1;
             }
@@ -236,7 +236,7 @@ impl Scan {
             _ => ProgressState::Running,
         };
         if !self.address.whole_archive {
-            let tactics = self.address.operation != Operation::OpeningScan;
+            let tactics = self.address.detector != Detector::Repertoire;
             if tactics && self.ordinary.scope_revision != crate::game_tactics_cutoff::revision(db)? {
                 self.last_terminal=None;
                 self.last_report=None;
@@ -249,7 +249,7 @@ impl Scan {
             }
             let report = self
                 .ordinary
-                .advance(db, self.address.id, parent_done, state, self.address.operation != Operation::OpeningScan)?;
+                .advance(db, self.address.id, parent_done, state, self.address.detector)?;
             return Ok(report.is_some_and(|report| self.publish(version, 0, report)));
         }
         let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(cursor.as_deref())?
@@ -258,7 +258,7 @@ impl Scan {
         };
         // Report the remaining legacy scope if a retained ID cursor was converted.
         let legacy = v2.legacy_after_id.as_deref();
-        let tactics = self.address.operation != Operation::OpeningScan;
+        let tactics = self.address.detector != Detector::Repertoire;
         let revision = if tactics { crate::game_tactics_cutoff::revision(db)? } else { 0 };
         if !self
             .scope
@@ -272,9 +272,9 @@ impl Scan {
             self.archive_baseline = false;
         }
         if self.total.through < v2.through {
-            self.total.advance(db, v2.through, legacy, tactics, None)?;
+            self.total.advance(db, v2.through, legacy, self.address.detector, None)?;
         } else {
-            self.completed.advance(db, v2.after_ordinal, legacy, tactics, tactics.then_some(self.address.id))?;
+            self.completed.advance(db, v2.after_ordinal, legacy, self.address.detector, tactics.then_some(self.address.id))?;
         }
         let caught_up =
             self.total.through >= v2.through && self.completed.through >= v2.after_ordinal;
@@ -305,7 +305,7 @@ impl Scan {
         // Resend absolute observations after a dropped frame.
         if self.last_report != Some(report) || self.sequence.is_multiple_of(8) {
             tempo_activity_wire::emit(Event::Progress(Progress {
-                operation: self.address.operation,
+                operation: operation(self.address.detector),
                 cohort: self.address.id,
                 version,
                 scope,
@@ -349,9 +349,9 @@ impl OrdinaryCount {
         id: i64,
         frozen: bool,
         state: ProgressState,
-        tactics: bool,
+        detector: Detector,
     ) -> anyhow::Result<Option<(u64, Option<u64>, ProgressState)>> {
-        if tactics {
+        if detector != Detector::Repertoire {
             let revision = crate::game_tactics_cutoff::revision(db)?;
             if self.scope_revision != revision {
                 *self = Self { scope_revision: revision, ..Self::default() };
@@ -372,7 +372,7 @@ impl OrdinaryCount {
         let mut last = None;
         while let Some(row) = rows.next()? {
             let game: String = row.get(0)?;
-            if !tactics || !crate::game_tactics_cutoff::excluded(db,&game)? {
+            if !crate::game_tactics_cutoff::detector_excluded(db, &game, detector)? {
                 scanned += u64::from(row.get::<_,bool>(1)?);
                 eligible += 1;
             }
@@ -399,7 +399,7 @@ impl OrdinaryCount {
         }
         let total = frozen.then_some(self.total);
         self.exact_total = total;
-        let completed = if !tactics && frozen && state == ProgressState::Done {
+        let completed = if detector == Detector::Repertoire && frozen && state == ProgressState::Done {
             self.total
         } else {
             self.seen_completed
@@ -435,7 +435,7 @@ mod tests {
         db.execute_batch("INSERT INTO jobs(id,provider,username,operation,status) VALUES(1,'archive','','mate_new','done'),(2,'archive','','mate_new','failed');
             INSERT INTO job_games(job_id,game_id,scanned,cutoff_excluded) VALUES(1,'eligible',1,1),(1,'older',0,0),(2,'eligible',0,1),(2,'older',0,0);")?;
         for (job,state,completed) in [(1,ProgressState::Done,1),(2,ProgressState::Failed,0)] {
-            let mut scan=Scan::new(Address{id:job,operation:Operation::MateScan,whole_archive:false,collection:false});
+            let mut scan=Scan::new(Address{id:job,detector:Detector::Mate,whole_archive:false,collection:false});
             scan.observe(&db)?;
             assert_eq!(scan.last_report,Some((completed,Some(1),state)));
         }
@@ -451,7 +451,7 @@ mod tests {
         db.execute("INSERT INTO game_tactic_cutoff_exclusions VALUES('skipped')",[])?;
         db.execute("INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor) VALUES(1,'archive','','mate_all','done',2,'{\"v2\":{\"through\":2,\"after_ordinal\":2,\"legacy_after_id\":null}}')",[])?;
         db.execute("INSERT INTO job_games(job_id,game_id,scanned) VALUES(1,'scanned',1)",[])?;
-        let mut scan=Scan::new(Address{id:1,operation:Operation::MateScan,whole_archive:true,collection:false});
+        let mut scan=Scan::new(Address{id:1,detector:Detector::Mate,whole_archive:true,collection:false});
         scan.observe(&db)?;scan.observe(&db)?;
         assert_eq!(scan.last_report,Some((1,Some(1),ProgressState::Done)));
         let tx=db.transaction()?;
@@ -461,6 +461,37 @@ mod tests {
         scan.observe(&db)?;scan.observe(&db)?;
         assert_eq!(scan.last_report,Some((1,Some(2),ProgressState::Done)));
         assert!(!crate::job_store::has_scan_receipt(&db,1,"skipped")?);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_material_is_skipped_by_archive_replay_and_progress() -> anyhow::Result<()> {
+        use crate::jobs::{ArchiveCursor, ArchiveStep, JobReads};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("retired-scope");
+        let db = Database::init(&path)?;
+        games::test_puzzle_game(&db, "older", Some("2026.09.10"))?;
+        games::test_puzzle_game(&db, "next", Some("2026.09.11"))?;
+        db.execute("INSERT INTO retired_material_game VALUES('older')", [])?;
+        db.execute_batch(r#"INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor)
+            VALUES(1,'archive','','simple_tactics_all','done',2,'{"v2":{"through":2,"after_ordinal":2,"legacy_after_id":null}}');
+            INSERT INTO job_games(job_id,game_id,scanned) VALUES(1,'older',0),(1,'next',1);"#)?;
+        let read = JobReads::open(&path)?;
+        let replay = ArchiveCursor { through: 2, after_ordinal: 0, legacy_after_id: None };
+        assert!(matches!(replay.next(&read, Detector::Simple)?, ArchiveStep::Game(g) if g.id == "next"));
+        assert!(matches!(replay.next(&read, Detector::Mate)?, ArchiveStep::Game(g) if g.id == "older"));
+        for whole_archive in [true, false] {
+            let mut scan = Scan::new(Address { id: 1, detector: Detector::Simple, whole_archive, collection: false });
+            scan.observe(&db)?;
+            scan.observe(&db)?;
+            assert_eq!(scan.last_report, Some((1, Some(1), ProgressState::Done)));
+        }
+        // Negative control exercises the same worker with the retired address
+        // missing. Date-only selection would offer the excluded game again.
+        db.execute("DELETE FROM retired_material_game WHERE game_id='older'", [])?;
+        assert!(matches!(replay.next(&read, Detector::Simple)?, ArchiveStep::Game(g) if g.id == "older"));
+        db.execute("INSERT INTO retired_material_game VALUES('older')", [])?;
+        assert!(matches!(replay.next(&read, Detector::Simple)?, ArchiveStep::Game(g) if g.id == "next"));
         Ok(())
     }
 
@@ -484,7 +515,7 @@ mod tests {
         crate::job_store::complete_scan_game(&tx,1,"older",false)?;
         crate::job_store::complete_in(&tx,1,"archive","",None)?;
         tx.commit()?;
-        let mut scan=Scan::new(Address{id:1,operation:Operation::OpeningScan,whole_archive:false,collection:false});
+        let mut scan=Scan::new(Address{id:1,detector:Detector::Repertoire,whole_archive:false,collection:false});
         for _ in 0..16 { if scan.observe(&db)? { break; } }
         assert_eq!(scan.last_report,Some((1,Some(1),ProgressState::Done)));
         Ok(())
@@ -526,7 +557,7 @@ mod tests {
         }));
         let mut scan = Scan::new(Address {
             id: 1,
-            operation: Operation::ForkScan,
+            detector: Detector::Fork,
             whole_archive: true,
             collection: false,
         });
@@ -571,12 +602,12 @@ mod tests {
         let mut paused_count = OrdinaryCount::default();
         for _ in 0..4 {
             assert!(matches!(
-                paused_count.advance(&db, 1, true, ProgressState::Paused, true)?,
+                paused_count.advance(&db, 1, true, ProgressState::Paused, Detector::Fork)?,
                 Some((_, _, ProgressState::Paused))
             ));
         }
         let mut count = OrdinaryCount::default();
-        count.advance(&db, 1, true, ProgressState::Running, true)?;
+        count.advance(&db, 1, true, ProgressState::Running, Detector::Fork)?;
         assert_eq!(
             (count.after.as_str(), count.total, count.scanned),
             ("064", 64, 32)
@@ -590,16 +621,16 @@ mod tests {
                 steps > 40
             }),
         );
-        let interrupted = count.advance(&db, 1, true, ProgressState::Running, true);
+        let interrupted = count.advance(&db, 1, true, ProgressState::Running, Detector::Fork);
         db.progress_handler(0, None::<fn() -> bool>);
         assert!(interrupted.is_err());
         assert_eq!(
             (count.after.as_str(), count.total, count.scanned),
             ("064", 64, 32)
         );
-        count.advance(&db, 1, true, ProgressState::Running, true)?;
+        count.advance(&db, 1, true, ProgressState::Running, Detector::Fork)?;
         assert_eq!(
-            count.advance(&db, 1, true, ProgressState::Running, true)?,
+            count.advance(&db, 1, true, ProgressState::Running, Detector::Fork)?,
             Some((65, Some(130), ProgressState::Running))
         );
         Ok(())
@@ -616,7 +647,7 @@ mod tests {
         )?;
         let mut scan = Scan::new(Address {
             id: 1,
-            operation: Operation::ForkScan,
+            detector: Detector::Fork,
             whole_archive: false,
             collection: false,
         });
@@ -644,7 +675,7 @@ mod tests {
         )?;
         let mut scan = Scan::new(Address {
             id: 1,
-            operation: Operation::ForkScan,
+            detector: Detector::Fork,
             whole_archive: true,
             collection: false,
         });

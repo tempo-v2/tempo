@@ -23,8 +23,15 @@ use rusqlite::{Connection, TransactionBehavior::Immediate};
 /// assignment page. Neither work owner reads the other's private lifecycle.
 pub(crate) fn advance_tactic_scope(tx:&rusqlite::Transaction<'_>)->Result<()> {
     if let Some(repair)=crate::game_tactics_cutoff::advance(tx)? {
-        let next=job_store::repair_cutoff_page(tx,&repair.game,repair.after_job,repair.target)?;
+        let next=job_store::repair_cutoff_page(tx, &repair)?;
         crate::game_tactics_cutoff::save_runner_repair(tx,&repair,next)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn advance_tactic_reuse(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    for work in crate::game_tactics_cutoff::advance_reuse(tx)? {
+        capture_publication::simplest::release_reuse_payload(tx, work)?;
     }
     Ok(())
 }
@@ -313,8 +320,7 @@ fn apply_detector_window(
         batch.file.is_some() || (batch.finished && batch.findings.is_empty()),
         "only empty work can skip sealing"
     );
-    let excluded = batch.detector != scanner::Detector::Repertoire
-        && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
+    let excluded = crate::game_tactics_cutoff::detector_excluded(tx, &batch.game, batch.detector)?;
     // Chronology can change after sizing an ordinary batch. Retry from the
     // intact seal so the runner selects the paced writer and window.
     ensure!(!excluded || paced, crate::writer::Unavailable);
@@ -1134,6 +1140,19 @@ pub(crate) mod tests {
         assert_eq!(db.query_row("SELECT status,deferred_intake FROM jobs WHERE id=?1",[child],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?,("queued".into(),Some("detector".into())));
         assert_eq!(job_store::pending_tactic_game(&db,child)?.as_deref(),Some(game.as_str()));
         assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND operation='mate_new'",[parent],|r|r.get::<_,u64>(0))?,1);
+        let material: i64 = db.query_row(
+            "SELECT id FROM jobs WHERE parent_id=?1 AND operation='simple_tactics_new'",
+            [parent], |r| r.get(0),
+        )?;
+        // A corrected date reopens mate work only. Running the stale assignment
+        // repair must never reactivate the retired material child.
+        assert!(job_store::pending_tactic_game(&db, material)?.is_none());
+        while crate::game_tactics_cutoff::pending(&db)? {
+            let tx = db.transaction()?;
+            advance_tactic_scope(&tx)?;
+            tx.commit()?;
+        }
+        assert!(job_store::pending_tactic_game(&db, material)?.is_none());
         Ok(())
     }
 

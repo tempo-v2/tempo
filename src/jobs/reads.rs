@@ -88,8 +88,8 @@ impl JobReads {
         crate::game_tactics_cutoff::revision(&self.0)
     }
 
-    pub fn cutoff_excluded(&self, game: &str) -> Result<bool> {
-        crate::game_tactics_cutoff::excluded(&self.0, game)
+    pub fn cutoff_excluded(&self, game: &str, detector: Detector) -> Result<bool> {
+        crate::game_tactics_cutoff::detector_excluded(&self.0, game, detector)
     }
 
     pub fn archive_ordinal(&self, id: &str) -> Result<i64> {

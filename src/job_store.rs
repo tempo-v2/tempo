@@ -1255,7 +1255,8 @@ pub(crate) fn record_archive_result(
     if (first_import && added) || (was_excluded && tactic_eligible) {
         for detector in scan_detectors(tx)? {
             if (detector == Detector::Repertoire && added)
-                || (detector != Detector::Repertoire && tactic_eligible) {
+                || (detector != Detector::Repertoire && tactic_eligible
+                    && !crate::game_tactics_cutoff::detector_excluded(tx, game_id, detector)?) {
                 enqueue(tx, job, detector, game_id, &mut admissions)?;
             }
         }
@@ -1425,8 +1426,8 @@ pub(crate) fn settle_detector_window(
 }
 
 /// Advance the runner past an excluded game without recording a completed scan.
-pub(crate) fn skip_cutoff_game(tx: &Transaction<'_>, job: i64, game: &str, cursor: Option<&str>) -> Result<()> {
-    ensure!(crate::game_tactics_cutoff::excluded(tx, game)?, crate::writer::Unavailable);
+pub(crate) fn skip_cutoff_game(tx: &Transaction<'_>, job: i64, game: &str, cursor: Option<&str>, detector: Detector) -> Result<()> {
+    ensure!(crate::game_tactics_cutoff::detector_excluded(tx, game, detector)?, crate::writer::Unavailable);
     tx.execute("INSERT INTO job_games(job_id,game_id,cutoff_excluded) VALUES (?1,?2,1)
         ON CONFLICT(job_id,game_id) DO UPDATE SET cutoff_excluded=1", params![job,game])?;
     game_payload_store::release_empty_output(tx, job, false)?;
@@ -1441,9 +1442,9 @@ pub(crate) fn skip_cutoff_page(tx: &Transaction<'_>, job: i64, cursor: &str, rev
     yield_turn(tx, job, Some(cursor), 0)
 }
 
-pub(crate) fn settle_cutoff_proposal(tx: &Transaction<'_>, job: i64, game: &str) -> Result<()> {
+pub(crate) fn settle_cutoff_proposal(tx: &Transaction<'_>, job: i64, game: &str, detector: Detector) -> Result<()> {
     use game_payload_store::{Kind, OutputProposal};
-    ensure!(crate::game_tactics_cutoff::excluded(tx, game)?, crate::writer::Unavailable);
+    ensure!(crate::game_tactics_cutoff::detector_excluded(tx, game, detector)?, crate::writer::Unavailable);
     match game_payload_store::recover_output(tx, job, Kind::Detector)? {
         Some(OutputProposal::Complete { id, basis }) if basis==game => seal_detector(tx, job, game, &id),
         Some(OutputProposal::Partial { id, basis, .. }) if basis==game => {
@@ -1488,18 +1489,27 @@ pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, arc
 
 /// Bounded page of a game's accepted assignments. The game/job index bounds
 /// the read before looking up the exact owning jobs.
-pub(crate) fn repair_cutoff_page(tx: &Transaction<'_>, game: &str, after_job: i64, target: bool) -> Result<Option<i64>> {
-    let mut page = tx.prepare("SELECT jg.job_id,j.tactic_detector IS NOT NULL,jg.cutoff_excluded
+pub(crate) fn repair_cutoff_page(
+    tx: &Transaction<'_>,
+    repair: &crate::game_tactics_cutoff::RunnerRepair,
+) -> Result<Option<i64>> {
+    let game = &repair.game;
+    let mut page = tx.prepare("SELECT jg.job_id,j.tactic_detector IS NOT NULL,jg.cutoff_excluded,j.operation
         FROM job_games jg INDEXED BY job_games_cutoff_repair CROSS JOIN jobs j ON j.id=jg.job_id
         WHERE jg.game_id=?1 AND jg.job_id>?2 ORDER BY jg.job_id LIMIT 24")?;
-    let assignments = page.query_map(params![game,after_job], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?)))?
+    let assignments = page.query_map(params![game, repair.after_job], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?))
+    })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for &(job, tactics, excluded) in &assignments {
-        if tactics && excluded != target {
+    for &(job, tactics, excluded, ref operation) in &assignments {
+        if !tactics { continue; }
+        let (detector, _) = scan_detector(operation).context("Unknown tactic assignment")?;
+        let target = repair.excluded(detector);
+        if excluded != target {
             tx.execute("UPDATE job_games SET cutoff_excluded=?3 WHERE job_id=?1 AND game_id=?2", params![job,game,target])?;
         }
     }
-    Ok(assignments.last().map(|(job,_,_)|*job))
+    Ok(assignments.last().map(|(job,_,_,_)|*job))
 }
 
 #[cfg(test)]
