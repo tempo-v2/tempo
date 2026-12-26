@@ -336,6 +336,16 @@ pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub(crate) fn has_scan_receipt(db:&Connection,job:i64,game:&str)->Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM job_games WHERE job_id=?1 AND game_id=?2 AND scanned=1)",params![job,game],|r|r.get(0))?)
+}
+
+pub(crate) fn pending_tactic_game(db: &Connection, job: i64) -> Result<Option<String>> {
+    Ok(db.query_row(&crate::game_tactics_cutoff::query(db,
+        "SELECT game_id FROM job_games WHERE job_id=?1 AND cutoff_excluded=0 AND scanned=0 ORDER BY game_id LIMIT 1")?,
+        [job], |row|row.get(0)).optional()?)
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FeedbackCursor {
     pub game: String,
@@ -1198,11 +1208,18 @@ fn enqueue(db: &Connection, parent: i64, detector: Detector, game: &str, admissi
     let operation = scan_operation(detector, false);
     let (job, inserted) = stage_at_revision(db, parent, operation, detector, detector.current_version(), None)?;
     admissions.scan_jobs += inserted;
-    if db.execute(
+    let new_assignment = db.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id) VALUES (?1,?2)",
         params![job, game],
-    )? == 1
-    {
+    )? == 1;
+    // The import may enrich an assignment previously excluded as undated.
+    // Reopen an exact unfinished child even if the parent already knew it.
+    let reactivated = if !new_assignment && detector != Detector::Repertoire
+        && crate::db::Database::version(db)? >= crate::db::GAME_TACTICS_CUTOFF_SCHEMA {
+        db.execute("UPDATE job_games SET cutoff_excluded=0 WHERE job_id=?1 AND game_id=?2 AND scanned=0
+            AND (cutoff_excluded=1 OR EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='done'))",params![job,game])?==1
+    } else { false };
+    if new_assignment || reactivated {
         admissions.scan_games += 1;
         // An unfinished parent can resume after its earlier child batch completed.
         let reopened = db.execute(
@@ -1223,17 +1240,22 @@ pub(crate) fn record_archive_result(
     added: bool,
 ) -> Result<QueueAdmissions> {
     let mut admissions = QueueAdmissions::default();
-    if tx.execute(
+    let was_excluded = !added && crate::game_tactics_cutoff::excluded(tx, game_id)?;
+    let tactic_eligible = crate::game_tactics_cutoff::refresh(tx, game_id, added)?;
+    let first_import = tx.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
         params![job, game_id],
-    )? == 1
-    {
+    )? == 1;
+    if first_import {
         tx.execute(
             "UPDATE jobs SET added=added+?1,existing=existing+?2 WHERE id=?3",
             params![added, !added, job],
         )?;
-        if added {
-            for detector in scan_detectors(tx)? {
+    }
+    if (first_import && added) || (was_excluded && tactic_eligible) {
+        for detector in scan_detectors(tx)? {
+            if (detector == Detector::Repertoire && added)
+                || (detector != Detector::Repertoire && tactic_eligible) {
                 enqueue(tx, job, detector, game_id, &mut admissions)?;
             }
         }
@@ -1341,11 +1363,30 @@ pub(crate) fn advance_detector_window(
     Ok(())
 }
 
+/// Retain an excluded detector window at its original receipt address. The
+/// window and evidence commit together in the caller's Runner transaction.
+pub(crate) fn archive_cutoff_seal(
+    tx: &Transaction<'_>,
+    batch: &DetectorCheckpoint<'_>,
+    observations: &str,
+) -> Result<()> {
+    if let Some(payload) = batch.file {
+        tx.execute(
+            "INSERT INTO game_tactic_cutoff_retired_seals
+             (job,payload,game_id,detector_version,before_offset,after_offset,observations)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![batch.job,payload,batch.game,batch.version,batch.before,batch.after,observations],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn settle_detector_window(
     tx: &Transaction<'_>,
     batch: &DetectorCheckpoint<'_>,
     found: usize,
     cursor: Option<&str>,
+    cutoff_excluded: bool,
 ) -> Result<()> {
     if found != 0 {
         tx.execute(
@@ -1360,13 +1401,18 @@ pub(crate) fn settle_detector_window(
         }
     }
     if batch.finished {
-        complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
+        if cutoff_excluded {
+            tx.execute("INSERT INTO job_games(job_id,game_id,cutoff_excluded) VALUES (?1,?2,1)
+                ON CONFLICT(job_id,game_id) DO UPDATE SET cutoff_excluded=1", params![batch.job,batch.game])?;
+        } else {
+            complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
+        }
         if batch.detector.tactic().is_some() {
             // If staging reclaimed an empty proposal before this checkpoint,
             // there will be no later physical-delete callback to release it.
             game_payload_store::release_empty_output(tx, batch.job, false)?;
         }
-        if batch.detector == Detector::Mate {
+        if batch.detector == Detector::Mate && !cutoff_excluded {
             tx.execute(
                 "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
                 [batch.job],
@@ -1376,6 +1422,37 @@ pub(crate) fn settle_detector_window(
     let cursor = cursor.filter(|_| batch.finished);
     yield_turn(tx, batch.job, cursor, 0)?;
     Ok(())
+}
+
+/// Advance the runner past an excluded game without recording a completed scan.
+pub(crate) fn skip_cutoff_game(tx: &Transaction<'_>, job: i64, game: &str, cursor: Option<&str>) -> Result<()> {
+    ensure!(crate::game_tactics_cutoff::excluded(tx, game)?, crate::writer::Unavailable);
+    tx.execute("INSERT INTO job_games(job_id,game_id,cutoff_excluded) VALUES (?1,?2,1)
+        ON CONFLICT(job_id,game_id) DO UPDATE SET cutoff_excluded=1", params![job,game])?;
+    game_payload_store::release_empty_output(tx, job, false)?;
+    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
+    yield_turn(tx, job, cursor, 0)
+}
+
+pub(crate) fn skip_cutoff_page(tx: &Transaction<'_>, job: i64, cursor: &str, revision: i64) -> Result<()> {
+    ensure!(crate::game_tactics_cutoff::revision(tx)? == revision, crate::writer::Unavailable);
+    game_payload_store::release_empty_output(tx, job, false)?;
+    tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
+    yield_turn(tx, job, Some(cursor), 0)
+}
+
+pub(crate) fn settle_cutoff_proposal(tx: &Transaction<'_>, job: i64, game: &str) -> Result<()> {
+    use game_payload_store::{Kind, OutputProposal};
+    ensure!(crate::game_tactics_cutoff::excluded(tx, game)?, crate::writer::Unavailable);
+    match game_payload_store::recover_output(tx, job, Kind::Detector)? {
+        Some(OutputProposal::Complete { id, basis }) if basis==game => seal_detector(tx, job, game, &id),
+        Some(OutputProposal::Partial { id, basis, .. }) if basis==game => {
+            game_payload_store::retire_output(tx, job, &id)?;
+            tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1 AND tactic_detector IS NOT NULL", [job])?;
+            yield_turn(tx, job, None, 0)
+        }
+        _ => Err(game_payload_store::Unavailable.into()),
+    }
 }
 
 pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> {
@@ -1390,6 +1467,8 @@ pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> 
 pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, archive: bool) -> Result<()> {
     mark_scanned(db, job, game)?;
     if archive {
+        // Count genuinely completed scans across all admitted lanes. Passing
+        // over a retired, unscanned game never inflates this count.
         db.execute(
             "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
              AND NOT EXISTS (
@@ -1405,6 +1484,22 @@ pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, arc
         )?;
     }
     Ok(())
+}
+
+/// Bounded page of a game's accepted assignments. The game/job index bounds
+/// the read before looking up the exact owning jobs.
+pub(crate) fn repair_cutoff_page(tx: &Transaction<'_>, game: &str, after_job: i64, target: bool) -> Result<Option<i64>> {
+    let mut page = tx.prepare("SELECT jg.job_id,j.tactic_detector IS NOT NULL,jg.cutoff_excluded
+        FROM job_games jg INDEXED BY job_games_cutoff_repair CROSS JOIN jobs j ON j.id=jg.job_id
+        WHERE jg.game_id=?1 AND jg.job_id>?2 ORDER BY jg.job_id LIMIT 24")?;
+    let assignments = page.query_map(params![game,after_job], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for &(job, tactics, excluded) in &assignments {
+        if tactics && excluded != target {
+            tx.execute("UPDATE job_games SET cutoff_excluded=?3 WHERE job_id=?1 AND game_id=?2", params![job,game,target])?;
+        }
+    }
+    Ok(assignments.last().map(|(job,_,_)|*job))
 }
 
 #[cfg(test)]
@@ -1471,8 +1566,8 @@ mod tests {
             let scanned = chess::Route { fen: fen.into(), moves: vec!["e1d2".into()] };
             for (id, route) in [("pending", &pending), ("scanned", &scanned)] {
                 old.execute(
-                    "INSERT INTO games(id,white,black,learner_color,route)
-                     VALUES (?1,'Learner','Opponent','white',?2)",
+                    "INSERT INTO games(id,white,black,learner_color,route,played_on)
+                     VALUES (?1,'Learner','Opponent','white',?2,'2026.12.01')",
                     params![id, serde_json::to_string(route)?],
                 )?;
             }

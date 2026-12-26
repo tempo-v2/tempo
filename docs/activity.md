@@ -117,3 +117,11 @@ on cache or seed success. Fresh datasets and portable copies can populate
 the cache independently. Recovery backups contain the authoritative dataset
 and exclude sidecar files. Existing saved game and glyph evidence still
 serves its existing consumers.
+
+The game-tactic search backlog includes eligible unfinished work from games
+played on or after September 1, 2026. Earlier and undated candidates and saved
+scores remain available as history, with no further automatic qualification
+admission. Eligibility membership is indexed independently of the score
+cursor. The census drops its saved totals when the scope revision changes;
+while an addressed date correction is being projected, it withholds an exact
+remaining count.

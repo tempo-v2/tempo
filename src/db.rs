@@ -42,7 +42,9 @@ const SPAR_SCHEMA: i32 = 105;
 const SPAR_REVIEW_SCHEMA: i32 = 106;
 const CAPTURE_RECALL_SCHEMA: i32 = 107;
 const RETENTION_SCHEMA: i32 = 108;
-pub(crate) const SCHEMA: i32 = 109;
+const TACTIC_CORRECTION_SCHEMA: i32 = 109;
+pub(crate) const GAME_TACTICS_CUTOFF_SCHEMA: i32 = 110;
+pub(crate) const SCHEMA: i32 = GAME_TACTICS_CUTOFF_SCHEMA;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
 const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
@@ -165,6 +167,8 @@ impl Database {
     pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Self::open_for_migration(path, busy_timeout)?;
         Self::require_complete_schema(&db)?;
+        // Resolve the writable schema before the first bounded transaction.
+        db.prepare(DATASET_SQL)?;
         Ok(db)
     }
 
@@ -342,6 +346,7 @@ impl Database {
     /// earlier schema. Preserve its saved settings, revision, and frozen days.
     #[cfg(test)]
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
+        crate::game_tactics_cutoff::remove_fixture(db)?;
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(
             "DROP TRIGGER new_opening_settings_revision;
@@ -381,6 +386,9 @@ impl Database {
     /// Restore the collection-free predecessor layout in a disposable migration fixture.
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
+        if Self::version(db)? >= GAME_TACTICS_CUTOFF_SCHEMA {
+            crate::game_tactics_cutoff::remove_fixture(db)?;
+        }
         db.execute_batch(
             "DROP TABLE game_puzzle_tactics_grade;
              DROP TABLE game_puzzle_study_seed;
@@ -900,13 +908,14 @@ impl Database {
             db.execute_batch(include_str!("learning_assessment_revision.sql"))?;
             db.execute_batch(include_str!("review_schedule_rebase.sql"))?;
         }
-        if version >= SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
+        if version >= TACTIC_CORRECTION_SCHEMA { db.execute_batch(include_str!("tactic_correction.sql"))?; }
+        if version >= GAME_TACTICS_CUTOFF_SCHEMA { crate::game_tactics_cutoff::install(&db)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         // Current test consumers can seed real historical files without adding
         // new persisted schema to those predecessors.
         #[cfg(test)]
-        if version < SCHEMA {
+        if version < TACTIC_CORRECTION_SCHEMA {
             db.execute_batch(&include_str!("tactic_correction.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         }
         #[cfg(test)]
@@ -976,9 +985,16 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == TACTIC_CORRECTION_SCHEMA {
+            crate::game_tactics_cutoff::install(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if previous == RETENTION_SCHEMA {
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -992,6 +1008,7 @@ impl Database {
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -1007,6 +1024,7 @@ impl Database {
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -1023,6 +1041,7 @@ impl Database {
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -1040,6 +1059,7 @@ impl Database {
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -1067,6 +1087,7 @@ impl Database {
             crate::queue_store::review_schedule_changed(&tx)?;
             tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -1118,6 +1139,7 @@ impl Database {
             crate::queue_store::review_schedule_changed(&tx)?;
         tx.execute_batch(include_str!("tactic_correction.sql"))?;
             crate::study_store::migrate_active_correction(&tx)?;
+            crate::game_tactics_cutoff::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)
@@ -1807,8 +1829,10 @@ fn upgrade_daily_queue(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+const DATASET_SQL: &str = "SELECT dataset FROM metadata";
+
 pub fn dataset(db: &Connection) -> Result<String> {
-    Ok(db.query_row("SELECT dataset FROM metadata", [], |r| r.get(0))?)
+    Ok(db.query_row(DATASET_SQL, [], |r| r.get(0))?)
 }
 
 pub(crate) fn opened_file_is_current(db: &Connection) -> Result<bool> {
@@ -2685,8 +2709,8 @@ mod tests {
         let db = Database::create(&path, 46)?;
         let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
         db.execute(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             VALUES ('game','w','b','white',zeroblob(8),'fixture','*')",
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome,played_on)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*','2026.12.01')",
             [],
         )?;
         db.execute(
@@ -2715,8 +2739,8 @@ mod tests {
         let board = crate::chess::position(fen)?;
         let position = crate::chess::position_id(&board);
         db.execute_batch(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             VALUES ('game','w','b','white',zeroblob(8),'fixture','*');",
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome,played_on)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*','2026.12.01');",
         )?;
         let roots = r#"[{"movement":"c7b8","piece":"king","targets":["a7","b7"]}]"#;
         for ply in [0, 2, 4, 6] {
