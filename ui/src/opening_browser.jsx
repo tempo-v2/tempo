@@ -1,4 +1,4 @@
-import { mergeAnalysisBranches } from "./analysis_pgn.js";
+import { MAX_PLIES, mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
@@ -14,7 +14,6 @@ import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
 const rootFen = new Chess().fen();
-const MAX_PLIES = 1024;
 const storageKey = "tempo-opening-browser";
 const fresh = { game: [], gamePly: 0, analysis: null, selected: null, flipped: false };
 

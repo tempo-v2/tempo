@@ -639,3 +639,45 @@ for (const compact of [false, true]) for (const allowContinuation of [true, fals
     }
   });
 }
+
+for (const oversized of ["main", "variation"]) {
+  test(`anchored PGN rejects an oversized ${oversized} before replacing the displayed route or draft`, async t => {
+    const screen = await mount(t, 'export { WorkspacePgnImport } from "./src/opening_workspace.jsx";');
+    const board = new Chess();
+    board.move("e4");
+    const anchor = { fen: new Chess().fen(), moves: ["e2e4"] };
+    const draft = { moves: anchor.moves, variations: [["e2e4", "c7c5"]] };
+    const before = structuredClone(draft);
+    const cycle = ["g8f6", "g1f3", "f6g8", "f3g1"];
+    const fragment = Array.from({ length: 1024 }, (_, i) => cycle[i % cycle.length]);
+    const short = { fen: board.fen(), moves: ["e7e5"] };
+    const attempts = [];
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      assert.equal(path, "/api/openings/pgn");
+      const { pgn } = JSON.parse(request.body);
+      attempts.push(pgn);
+      const long = { fen: board.fen(), moves: pgn === "corrected" ? fragment.slice(0, -1) : fragment };
+      return reply(oversized === "main"
+        ? { main: long, variations: [short] } : { main: short, variations: [long] });
+    });
+    await screen.render("WorkspacePgnImport", {
+      route: anchor, color: "white", compact: true, allowContinuation: true,
+      onImport: (moves, variations) => Object.assign(draft, { moves, variations }),
+    });
+    await screen.click("Paste PGN");
+    await screen.paste("too long");
+    await screen.click("Import PGN branches");
+    assert.equal(draft.moves, anchor.moves, "no branch is dispatched");
+    assert.deepEqual(draft, before);
+    assert.equal(screen.document.querySelector("textarea").value, "too long");
+    assert.match(screen.document.querySelector('[role="alert"]').textContent, /1024/);
+    assert.equal(screen.button("View imported branch 1"), undefined);
+    await screen.paste("corrected");
+    await screen.click("Import PGN branches");
+    assert.deepEqual(attempts, ["too long", "corrected"]);
+    assert.equal(screen.document.querySelector('[role="alert"]'), null);
+    const branches = [draft.moves, ...draft.variations];
+    assert.deepEqual(branches[oversized === "main" ? 0 : 1], [...anchor.moves, ...fragment.slice(0, -1)]);
+    assert.deepEqual(branches[oversized === "main" ? 1 : 0], ["e2e4", "e7e5"]);
+  });
+}

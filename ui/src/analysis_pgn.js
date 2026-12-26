@@ -3,6 +3,10 @@ import { position, play } from "./board.jsx";
 
 class AnchorMismatch extends Error {}
 
+// Chess limits the parsed fragment. The same limit applies after reattaching
+// the displayed route, including every alternative in the import.
+export const MAX_PLIES = 1024;
+
 // Chess parses every branch on the existing bounded PGN preview operation.
 export function analysisPgnRoutes(parsed, anchor) {
   const identity = fen => new Chess(fen || undefined).fen().split(" ").slice(0, 4).join(" ");
@@ -13,6 +17,9 @@ export function analysisPgnRoutes(parsed, anchor) {
     if (identity(fen) === root) return [...anchor.moves, ...moves];
     throw new AnchorMismatch("Every PGN branch must continue the original analysis position.");
   });
+  if (anchored.some(line => line.length > MAX_PLIES)) {
+    throw new Error(`Each line, including the moves already played, must be at most ${MAX_PLIES} half-moves.`);
+  }
   return [...new Map(anchored.map(line => [line.join(" "), line])).values()];
 }
 
