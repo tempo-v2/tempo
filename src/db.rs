@@ -2508,16 +2508,14 @@ mod tests {
         for version in [OPENING_ROUTE_MISS_SCHEMA, STOCKFISH_CACHE_SCHEMA] {
             let path = directory.path().join(format!("predecessor-{version}.sqlite3"));
             let db = Database::create(&path, version)?;
-            db.execute(
-                "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-                 VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
-                 VALUES('retained',0,1,0,'retained','e2e4','retained','{}','[broken','{broken')",
-                [],
-            )?;
+            for (game, day) in [("retained", Some("2026.09.01")), ("excluded", None)] {
+                crate::games::test_puzzle_game(&db, game, day)?;
+                db.execute(
+                    "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
+                     VALUES(?1,0,1,0,?1,'e2e4',?1,'{}','[broken','{broken')",
+                    [game],
+                )?;
+            }
             if version == STOCKFISH_CACHE_SCHEMA {
                 db.execute(
                     "INSERT INTO stockfish_cache(digest,frame) VALUES(?1,'{}')",
@@ -2530,7 +2528,12 @@ mod tests {
             Database::migrate_games(&path)?;
             let db = Database::init(&path)?;
             assert_eq!(Database::version(&db)?, SCHEMA);
-            assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work", [], |row| row.get::<_, String>(0))?, "[broken");
+            assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work WHERE game_id='retained'", [], |row| row.get::<_, String>(0))?, "[broken");
+            assert!(db.query_row("SELECT exchange_progress='{broken' AND outcome IS NULL AND cutoff_excluded=0
+                 FROM simple_game_tactic_work WHERE game_id='retained'", [], |r| r.get::<_, bool>(0))?);
+            assert!(crate::capture_publication::eligibility::material_retired(&db, "excluded")?);
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id='excluded')",
+                [], |r| r.get::<_, bool>(0))?);
             assert!(!Database::has_legacy_stockfish_cache(&db)?);
         }
         let fresh = Database::init(&directory.path().join("fresh.sqlite3"))?;
