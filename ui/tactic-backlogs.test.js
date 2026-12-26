@@ -113,11 +113,11 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
       color: "white", legal: ["e2e4"],
     };
-    const found = { puzzle: "game-puzzle:one", revision: "first", game: "game-1", ply: 7,
-      found: true, motif: "Mate in 1", first_piece: "queen", played_day: "2022-01-01" };
-    const following = { ...found, puzzle: "game-puzzle:two", game: "game-2", motif: "Hanging piece", first_piece: "rook", ply: 11 };
+    const firstPuzzle = { puzzle: "game-puzzle:one", revision: "first", game: "game-1", ply: 7,
+      motif: "Mate in 1", first_piece: "queen", played_day: "2022-01-01" };
+    const following = { ...firstPuzzle, puzzle: "game-puzzle:two", game: "game-2", motif: "Hanging piece", first_piece: "rook", ply: 11 };
     const board = new Chess("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
-    const gameView = { dataset, mode: "practice", play: 73, puzzle: found.puzzle, color: "white",
+    const gameView = { dataset, mode: "practice", play: 73, puzzle: firstPuzzle.puzzle, color: "white",
       fen: board.fen(), legal: board.moves({ verbose: true }).map(move => move.lan),
       step: 0, result: null, solution: null, last_move: null };
     const exchangeBoard = new Chess("6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1");
@@ -145,8 +145,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let loseGameCorrectionReply = false;
     let holdTargetStart = false;
     let releaseTargetStart;
-    let holdFoundStart = false;
-    let releaseFoundStart;
+    let holdFirstStart = false;
+    let releaseFirstStart;
     const requests = [];
     const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -155,9 +155,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       requests.push(body ? { method, path, body } : { method, path });
       if (path.startsWith("/api/tactics/game-puzzles?")) {
         const params = new URLSearchParams(path.split("?")[1]);
+        assert.ok(!params.has("filter"));
+        if (params.has("after") && params.has("piece")) {
+          return Response.json({ code: "stale_puzzle_cursor" }, { status: 409 });
+        }
         const motifs = ["Hanging piece", "Mate in 1", "Skewer"];
-        const rows = [found, following].filter(entry =>
-          (params.get("filter") !== "missed") &&
+        const rows = [firstPuzzle, following].filter(entry =>
           (!params.has("motif") || entry.motif === params.get("motif")) &&
           (!params.has("piece") || entry.first_piece === params.get("piece")) &&
           (!params.has("from") || entry.played_day >= params.get("from")) &&
@@ -186,8 +189,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             }
             return Response.json(alternativeFinish ? alternativeView : exchangeView);
           }
-          assert.equal(body.puzzle, found.puzzle);
-          if (holdFoundStart) return new Promise(resolve => { releaseFoundStart = () => resolve(Response.json(gameView)); });
+          assert.equal(body.puzzle, firstPuzzle.puzzle);
+          if (holdFirstStart) return new Promise(resolve => { releaseFirstStart = () => resolve(Response.json(gameView)); });
           return Response.json(gameView);
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
@@ -304,20 +307,24 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     ].sort());
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.equal(document.querySelectorAll(".puzzle-row").length, 2);
+    assert.match(document.body.textContent, /Only the first missed mate from each game is included/);
+    for (const retired of ["All", "Found", "Missed"]) assert.equal(button(retired), undefined);
+    assert.doesNotMatch(document.querySelector(".game-puzzle-list").textContent, /Found|Missed/);
     await click("Show themes and pieces");
     assert.ok([...document.querySelector(themeSelect).options].some(option => option.value === "Skewer"));
     await chooseTheme("Hanging piece");
     assert.equal(document.querySelectorAll(".puzzle-row").length, 1);
-    assert.match(document.querySelector(".puzzle-row").textContent, /Hanging piece · RookFoundMove 6/);
+    assert.match(document.querySelector(".puzzle-row").textContent, /Hanging piece · RookMove 6/);
     await click("Next page");
     assert.match(requests.at(-1).path, /motif=Hanging\+piece&after=older$/);
-    await click("Found");
-    assert.match(requests.at(-1).path, /filter=found&motif=Hanging\+piece$/);
+    assert.match(document.body.textContent, /Page 2/);
     await change("label:nth-of-type(2) select", "rook");
-    assert.match(requests.at(-1).path, /filter=found&motif=Hanging\+piece&piece=rook$/);
-    await click("Missed");
+    assert.match(requests.at(-1).path, /motif=Hanging\+piece&piece=rook$/);
+    await click("Next page");
+    assert.match(document.body.textContent, /Page 1/, "a stale cursor reloads the first page with current filters");
+    assert.match(document.querySelector(".puzzle-row").textContent, /Hanging piece · RookMove 6/);
+    await change("label:nth-of-type(2) select", "queen");
     assert.match(document.body.textContent, /No playable game puzzles match/);
-    await click("All");
     await click("Hide themes and pieces");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.equal(document.querySelectorAll(".puzzle-row").length, 2);
@@ -325,10 +332,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.deepEqual(requests.splice(0), reads(
       "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece",
       "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&after=older",
-      "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found&motif=Hanging+piece",
-      "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found&motif=Hanging+piece&piece=rook",
-      "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=missed&motif=Hanging+piece&piece=rook",
       "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&piece=rook",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&piece=rook&after=older",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&piece=rook",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&piece=queen",
       "/api/tactics/game-puzzles?dataset=" + dataset,
     ));
     await click("Pause archive qualification");
@@ -362,9 +369,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Puzzles");
     assert.match(document.body.textContent, /Archive was scanned with an earlier detector/);
     assert.ok(button("Scan archive"));
-    await click("Found");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
-    await click("Game puzzleFoundMove 42022-01-01Practice →");
+    await click("Game puzzleMove 42022-01-01Practice →");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.ok(button("Reveal answer"));
     assert.equal(button("View source game"), undefined);
@@ -376,9 +382,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.deepEqual(moves[0], moves[1]);
     await click("Show themes and pieces");
     await chooseTheme("Mate in 1");
-    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
+    await click("Mate in 1 · QueenMove 42022-01-01Practice →");
     await click("Reveal answer");
     assert.ok(button("View source game"));
+    assert.doesNotMatch(document.body.textContent, /Found in game|Missed in game/);
     assert.match(document.body.textContent, /Queued for Study review/);
     assert.equal(button("Next puzzle"), undefined);
     await click("Back to game puzzles");
@@ -386,7 +393,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(!requests.some(request => request.path.startsWith("/api/study/next")), "Tactics does not open or advance the Study session");
     assert.deepEqual(opened, []);
 
-    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
+    await click("Mate in 1 · QueenMove 42022-01-01Practice →");
     await click("Reveal answer");
     assert.ok(button("View source game"));
     assert.match(document.body.textContent, /Queued for Study review/);
@@ -402,7 +409,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     // Depart a held foreground Start, then choose a fresh row. Its physical
     // request remains in flight without owning the collection or new board.
     await click("Back to game puzzles");
-    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
+    await click("Mate in 1 · QueenMove 42022-01-01Practice →");
     await click("Reveal answer");
     holdTargetStart = true;
     requests.splice(0);
@@ -413,11 +420,11 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await flush();
     const freshRow = document.querySelector(".puzzle-row");
     assert.ok(freshRow && !freshRow.disabled, "departed foreground Start cannot block a fresh row");
-    holdFoundStart = true;
+    holdFirstStart = true;
     await act(async () => freshRow.click());
     await flush();
     const freshStart = requests.filter(request => request.path === "/api/tactics/game-puzzles/start").at(-1);
-    assert.equal(freshStart.body.puzzle, found.puzzle);
+    assert.equal(freshStart.body.puzzle, firstPuzzle.puzzle);
     assert.ok(!document.querySelector(".puzzle-row") || document.querySelector(".puzzle-row").disabled,
       "two outstanding foreground deliveries exhaust the physical admission bound");
     holdTargetStart = false;
@@ -425,10 +432,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.match(document.body.textContent, /Opening puzzle/, "old settlement cannot clear the newer pending selection");
     assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.request === departed.body.request).length, 1, "recovery never duplicates a live departed Start delivery");
-    holdFoundStart = false;
-    await act(async () => { releaseFoundStart(); await new Promise(resolve => setImmediate(resolve)); });
+    holdFirstStart = false;
+    await act(async () => { releaseFirstStart(); await new Promise(resolve => setImmediate(resolve)); });
     assert.ok(button("Reveal answer"));
-    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, found.puzzle,
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).entry.puzzle, firstPuzzle.puzzle,
       "the later selected board survives old completion");
 
     await click("Reveal answer");
@@ -447,7 +454,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
 
 
     await act(async () => root.render(null));
-    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: firstPuzzle }));
     storage.setItem("tempo.lichess.v1.game-puzzles", JSON.stringify({ kind: "move", intent: {
       dataset, play: 999, step: 0, played: "e2e4",
     } }));
@@ -540,14 +547,14 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await act(async () => row.click());
     await flush();
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
-      request.body.puzzle === found.puzzle), "the selected row starts while unrelated recovery is held");
+      request.body.puzzle === firstPuzzle.puzzle), "the selected row starts while unrelated recovery is held");
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
 
     // An accepted play pointer uses a distinct addressed restore and retry.
     await act(async () => root.render(null));
     globals.indexedDB.clear();
     restoreFailures = 2;
-    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: firstPuzzle }));
     requests.splice(0);
     await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
       sounds, openGame: (...args) => opened.push(args),
@@ -569,8 +576,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     storage.removeItem("tempo.game-puzzle-play." + dataset);
     globals.indexedDB.clear();
     holdSavedStart = "00000000-0000-0000-0000-000000000001";
-    const olderStart = { kind: "start", entry: found, intent: {
-      dataset, puzzle: found.puzzle, revision: found.revision, practice: true, request: holdSavedStart,
+    const olderStart = { kind: "start", entry: { ...firstPuzzle, found: true }, intent: {
+      dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision, practice: true, request: holdSavedStart,
     } };
     globals.indexedDB.seed(["game-puzzles", dataset, "start", holdSavedStart], olderStart);
     requests.splice(0);
@@ -620,7 +627,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     requests.splice(0);
     await renderJump(false);
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)); });
-    assert.deepEqual(starts().filter(request => request.body.puzzle === found.puzzle).map(request => request.body.request),
+    assert.deepEqual(starts().filter(request => request.body.puzzle === firstPuzzle.puzzle).map(request => request.body.request),
       Array.from({ length: 9 }, (_, index) => "00000000-0000-0000-0000-" + String(index + 1).padStart(12, "0")),
       "failed Start cleanup retains the cursor and does not starve later requests");
 
@@ -629,7 +636,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     storage.removeItem("tempo.game-puzzle-play." + dataset);
     globals.indexedDB.clear();
     let changeJump;
-    const nextJump = { ...found, dataset };
+    const nextJump = { ...firstPuzzle, dataset };
     function Host() {
       const [currentJump, setCurrentJump] = useState(jump);
       changeJump = setCurrentJump;
@@ -647,16 +654,16 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await act(async () => changeJump(nextJump));
     await flush();
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
-      request.body.puzzle === found.puzzle), "superseding jump proceeds while the earlier foreground delivery is held");
+      request.body.puzzle === firstPuzzle.puzzle), "superseding jump proceeds while the earlier foreground delivery is held");
     await act(async () => { releaseTargetStart(); await new Promise(resolve => setImmediate(resolve)); });
     holdTargetStart = false;
     await flush();
     assert.ok(requests.some(request => request.path === "/api/tactics/game-puzzles/start" &&
-      request.body.puzzle === found.puzzle), "an older Start receipt cannot clear the newer jump");
-    const previousStart = starts().find(request => request.body.puzzle === found.puzzle);
+      request.body.puzzle === firstPuzzle.puzzle), "an older Start receipt cannot clear the newer jump");
+    const previousStart = starts().find(request => request.body.puzzle === firstPuzzle.puzzle);
     await act(async () => changeJump({ ...nextJump }));
     await flush();
-    const latestStart = starts().filter(request => request.body.puzzle === found.puzzle).at(-1);
+    const latestStart = starts().filter(request => request.body.puzzle === firstPuzzle.puzzle).at(-1);
     assert.notEqual(latestStart.body.request, previousStart.body.request,
       "a fresh selection of the same displayed puzzle creates a new practice request");
     lostNext = true;
@@ -693,7 +700,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await act(async () => root.render(null));
     globals.indexedDB.clear();
     pendingGameCorrection = false;
-    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: found }));
+    storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: firstPuzzle }));
     await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, { sounds }))));
     await flush();
     await click("From your games");
