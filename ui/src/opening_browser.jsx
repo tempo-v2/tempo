@@ -531,7 +531,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   }
 
   const next = !replyWithheld && matched === shown.length ? chosen.next : [];
-  const noteFen = notesOpen && !overlayOpen && !document.hidden &&
+  const noteFen = notesOpen && !comparingEdit && !overlayOpen && !document.hidden &&
     next.length > 0 && selected?.color?.[0] === game.turn() ? game.fen() : null;
   const savedNext = replyWithheld ? undefined : chosen?.next;
   const savedMoves = useMemo(() => {
@@ -598,7 +598,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis.sourceLine, analysis.savedReply, analysis.disclosureBasis]}
-          active={Boolean(dataset && dataset === activeDataset && !document.hidden)} retainedDraft={primaryPgn} initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
+          active={Boolean(dataset && dataset === activeDataset && !comparingEdit && !overlayOpen && !document.hidden)} retainedDraft={primaryPgn} initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}

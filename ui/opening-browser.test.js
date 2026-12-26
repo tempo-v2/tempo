@@ -835,6 +835,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let resolveReplacement;
   let manualGame;
   let browseHandoff;
+  const comparisonNoteReads = [];
   const sicilianEntry = ["e2e4", "c7c5", "g1f3", "b8c6"];
   const nearbySicilian = { card: "c".repeat(64), version: "opening:1:similar" };
   const acceptedSicilian = [...sicilianEntry, "c2c3"];
@@ -864,6 +865,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
+      case "/api/openings/mistake":
+        comparisonNoteReads.push(request.signal);
+        return new Promise(resolve => request.signal.addEventListener("abort", resolve));
       case "/api/openings/browse": {
         if (acceptedStartMode) {
           const input = JSON.parse(request.body);
@@ -1203,8 +1207,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Similar positions");
     await waitForHandoff(() => button("Nc3 · Distance 2"), "the mounted nearby-position result");
     await click("Nc3 · Distance 2");
+    const picker = [...document.querySelectorAll("summary")].find(node => node.textContent === "Mistake notes").parentNode;
+    const open = node => act(async () => {
+      node.open = true;
+      node.dispatchEvent(new window.Event("toggle"));
+    });
+    await open(picker);
+    await open(picker.querySelector("details"));
+    assert.equal(comparisonNoteReads.length, 1);
     await click("Edit similar reply");
     await waitForHandoff(() => button("Back to comparison") && document.querySelector("textarea"), "the addressed edit is open");
+    assert.ok(picker.closest("[inert]"));
+    assert.ok(comparisonNoteReads[0].aborted, "the editor cancels the covered note read");
+    assert.equal(picker.querySelector("details"), null, "the inert picker builds no alternatives");
+    assert.equal(comparisonNoteReads.length, 1);
+    await click("Back to comparison");
+    await waitForHandoff(() => comparisonNoteReads.length === 2, "returning rechecks the selected mistake");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "nearby position is available again");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    assert.ok(comparisonNoteReads[1].aborted);
     holdContext = true;
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
