@@ -49,6 +49,7 @@ case "${1:-develop}" in
     check_boundary contrast_discovery::tests::unreadable_opening_history_preserves_ranked_later_guess
     check_boundary opening_study_branches::tests::expired_plays_never_count_as_first_guesses
     check_boundary contrast_discovery::tests::redundant_membership_preserves_graduated_comparison
+    check_boundary contrast_discovery::tests::expired_substitution_blocks_only_new_comparisons
     check_boundary contrast_discovery::tests::contrast_aggregate_reply_budget_stops_before_overflow_decode
     check_boundary contrast_discovery::tests::frequent_misses_require_mutual_legality_and_exact_versions
     check_boundary daily_store::tests::mature_held_capture_recovers_on_expiry_and_upgrade
