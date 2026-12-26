@@ -198,6 +198,7 @@ async fn prepare(
     let encoded_basis = serde_json::to_string(&captured)?;
     let archive_revision = captured.archive;
     let openings = captured.openings;
+    let variants = captured.variants;
     let day = captured.day.clone();
     let game_stop = shutdown.clone();
     let archive = tokio::task::spawn_blocking(move || {
@@ -211,7 +212,8 @@ async fn prepare(
             );
             let tx = db.transaction()?;
             ensure!(
-                crate::opening_book::revision(&tx)? == openings,
+                crate::opening_book::revision(&tx)? == openings
+                    && crate::opening_variants::coverage_revision(&tx)? == variants,
                 catalog::Stale
             );
             let book = crate::opening_book::Book::capture_for_coverage(&tx, &stopped)?;

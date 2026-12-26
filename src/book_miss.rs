@@ -104,7 +104,7 @@ fn run(db: &Connection) -> Result<Option<Run>> {
         .optional()?)
 }
 
-use crate::opening_book::revision as authoring;
+use crate::opening_book::game_revision as authoring;
 
 fn check_dataset(db: &Connection, expected: &str) -> Result<()> {
     ensure!(db::dataset(db)? == expected, Conflict("stale_dataset"));
@@ -1032,7 +1032,7 @@ mod tests {
         db.execute(
             "INSERT INTO book_miss_run(singleton,run,phase,as_of,first_day,last_day,authoring,cutoff,future_after)
              VALUES(1,'forward-test','done',?1,?2,?2,?3,0,0)",
-            (now - 4 * 86400, first, authoring(db)?),
+            (now - 4 * 86400, first, crate::opening_book::revision(db)?),
         )?;
         db.execute("UPDATE book_miss_settings SET enabled=1", [])?;
         while !crate::queue_store::seed_batch(db)? {}
@@ -1111,6 +1111,37 @@ mod tests {
         let accepted = study_command(db, now, view, action)?;
         assert_eq!(accepted["opening"]["feedback"]["moves"][0], movement);
         study_command(db, now, &accepted, json!({"kind":"advance"}))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn linked_reply_invalidates_pending_game_miss_before_acceptance() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("variant.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        study_fixture(&mut db, now, 0)?;
+        assert!(matches!(imported_game(&db, now, "Bb5")?, games::Acceptance::Added(_)));
+        let revision = authoring(&db)?;
+        let archived = games::archive_page(&db, 0, games::archive_end(&db)?, 1)?.pop().unwrap();
+        let item = Item::from_archive(
+            &db, &run(&db)?.unwrap(), FUTURE, revision, &mut Cache::default(), archived, &|| false,
+        )?;
+        assert_eq!(item.result, "selected_introduction");
+        item.persist(&db, "forward-test", FUTURE)?;
+        db.execute("UPDATE book_miss_run SET future_after=?1", [item.ordinal])?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name)
+            SELECT 'ruy',repertoire_id,'white','Spanish' FROM active_opening_routes LIMIT 1", [])?;
+        let before_reply = authoring(&db)?;
+        crate::opening_variants::insert_line(&db, "ruy", &crate::opening_variants::Line {
+            route: crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5")?.main,
+            start_at: 4, replaces: true,
+        })?;
+        assert_ne!(authoring(&db)?, revision);
+        assert_ne!(authoring(&db)?, before_reply);
+        recover_forward(&path)?;
+        assert_eq!(db.query_row("SELECT result FROM book_miss_item", [], |r| r.get::<_, String>(0))?, "needs_review");
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1933,7 +1964,8 @@ mod tests {
         imported_game(&db, now, "Bb5")?;
         let archived = games::archive_page(&db, 0, games::archive_end(&db)?, 1)?.pop()
             .context("archived fixture")?;
-        let revision = authoring(&db)?;
+        // Schema 84 stored only the base publication revision.
+        let revision = crate::opening_book::revision(&db)?;
         let item = Item::from_archive(
             &db, &run(&db)?.unwrap(), FUTURE, revision, &mut Cache::default(), archived, &|| false,
         )?;

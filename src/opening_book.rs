@@ -11,6 +11,19 @@ pub fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
 }
 
+/// Game verification includes linked branches. Both publication clocks only
+/// advance. Their sum therefore changes on either edit. Keep linked epochs
+/// distinct from all legacy base-only receipts and the -1 refresh sentinel.
+pub(crate) fn game_revision(db: &Connection) -> Result<i64> {
+    let base = revision(db)?;
+    let variants = crate::opening_variants::coverage_revision(db)?;
+    if variants == 0 {
+        return Ok(base);
+    }
+    (-2i64).checked_sub(base).and_then(|v| v.checked_sub(variants))
+        .ok_or_else(|| anyhow::anyhow!("Opening game revision exhausted"))
+}
+
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]

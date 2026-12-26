@@ -18,12 +18,15 @@ moves. Games covers the latest 30 local Study days.
 
 Priority Gaps ranks actual opponent-first departures ahead of every other
 gap. An opponent move beyond the last saved learner move counts. A setup move
-still in the authored line does not. When an uncovered setup position leads
-to a verified learner miss, only the correction is eligible. Follow matching
+still in the authored line does not qualify for promotion. An uncovered
+setup can remain in the fallback list. When it leads to a verified learner
+miss within ten moves, only the correction is eligible. Follow matching
 setup moves to a later opponent departure. A game ending on that opponent
 move counts if the learner has a legal decision to make. Automatic
 corrections still follow the saved recovery setting and existing eligibility
-rules. Coverage never reads or writes correction, Learning or Queue state.
+rules. A linked reply is a valid alternative during game verification.
+A changed base or linked publication invalidates pending verification.
+Accepted receipts keep their effects. Coverage never reads or writes correction, Learning or Queue state.
 
 Each game contributes 2^(-age in local days / 7) using its played date.
 For a promoted position, divide its summed opponent-first weights plus
@@ -34,7 +37,7 @@ date describe actual games. Missing sources leave affected rows provisional.
 
 The background archive reader captures the same version of the authored
 book as Coverage under its existing 32 MiB book budget. It checks the first
-departure for open candidates only. A failed capture leaves game evidence
+departure over at most 20 plies of each eligible game. A failed capture leaves game evidence
 unavailable. Import changes the archive revision atomically. Visible Priority
 Gaps coalesces refresh requests and the nightly worker prepares in the
 background. Publication rechecks all revisions and the local day. Neither

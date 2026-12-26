@@ -639,7 +639,7 @@ impl Apply {
         if read_delivery(db, &self.command.request_id)?.is_some() || read_event(db, &self.event)?.is_some() {
             return Ok(());
         }
-        ensure!(crate::opening_book::revision(db)? == forward.book, Rejected::AuthoringChanged);
+        ensure!(crate::opening_book::game_revision(db)? == forward.book, Rejected::AuthoringChanged);
         let actual = current_expected(db, &self.command.target)?;
         self.command.expected.check_content(db, &self.command.target.card_id, &actual)?;
         self.command.expected = Expected::Current(actual);

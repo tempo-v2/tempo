@@ -17,7 +17,7 @@ pub fn latest(db: &Connection, card: &str, position: &str, version: &str) -> Res
             "SELECT day,played FROM verified_game_departure
          WHERE book=?1 AND card=?2 AND position=?3 AND version=?4
          ORDER BY day DESC,game DESC,ply DESC LIMIT 1",
-            params![opening_book::revision(db)?, card, position, version],
+            params![opening_book::game_revision(db)?, card, position, version],
             |r| {
                 Ok(Cue {
                     day: r.get(0)?,
