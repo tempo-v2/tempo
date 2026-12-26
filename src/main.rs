@@ -2401,6 +2401,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/openings/mistake-notes", get(export_mistake_notes))
         .merge(Router::new()
             .route("/api/openings/mistake-notes", post(import_mistake_notes))
+            .route("/api/openings/mistake-notes/preview", post(preview_mistake_notes))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(app.note_receive(), receive_note_import)))
         .route(
@@ -7848,4 +7849,11 @@ async fn import_mistake_notes(
     Json(input): Json<repertoire_notes::Import>,
 ) -> ApiResult {
     api.apply(input, deadline).await
+}
+
+async fn preview_mistake_notes(
+    State(api): State<application::PreviewMistakeNotes>,
+    Json(input): Json<repertoire_notes::Preview>,
+) -> ViewResult {
+    api.read(input).await
 }

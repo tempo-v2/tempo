@@ -1554,6 +1554,14 @@ fn mistake_replay_never_reauthorizes_or_rewrites_after_advancement() -> Result<(
     edit["expected"] = json!(1);
     edit["note"]["text"] = json!("Later");
     save(&mut f.db, &edit)?;
+    f.db.flush_prepared_statement_cache();
+    f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read {table_name: "mistake_notes" | "mistake_note_receipts" | "mistake_import_receipts", ..}
+        | AuthAction::Insert {table_name: "mistake_notes" | "mistake_note_receipts" | "mistake_import_receipts"}
+        | AuthAction::Update {table_name: "mistake_notes", ..}
+        | AuthAction::Delete {table_name: "mistake_notes"} => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
     f.play(&correction, "e2e4")?;
     assert_eq!(f.assessments()?, 1);
     f.db.flush_prepared_statement_cache();

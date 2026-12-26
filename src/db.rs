@@ -42,7 +42,8 @@ const SPAR_SCHEMA: i32 = 105;
 const SPAR_REVIEW_SCHEMA: i32 = 106;
 const CAPTURE_RECALL_SCHEMA: i32 = 107;
 const RETENTION_SCHEMA: i32 = 108;
-pub(crate) const SCHEMA: i32 = 110;
+// Schema 110 belongs to the separate game-tactics cutoff migration.
+pub(crate) const SCHEMA: i32 = 111;
 const CAPTURE_RECALL: &str = include_str!("capture_recall.sql");
 const CAPTURE_RECALL_READY: &str = include_str!("capture_recall_ready.sql");
 const CAPTURE_RECALL_CANDIDATES: &str = include_str!("capture_recall_candidates.sql");
@@ -977,6 +978,7 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        ensure!(previous != 110, "Schema 110 requires the combined game-tactics cutoff and mistake-note release");
         if previous == 109 {
             tx.execute_batch(include_str!("mistake_notes.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -2036,6 +2038,20 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mistake_notes_refuse_uncombined_cutoff_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cutoff.sqlite");
+        let db = Database::create(&path, 109)?;
+        db.pragma_update(None, "user_version", 110)?;
+        drop(db);
+        assert!(Database::migrate_games(&path).is_err());
+        let db = Database::open(&path)?;
+        assert_eq!(Database::version(&db)?, 110);
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'mistake_%'", [], |r| r.get::<_,i64>(0))?, 0);
+        Ok(())
+    }
+
     #[test]
     fn mistake_notes_preserve_schema_109_study() -> Result<()> {
         let dir = tempfile::tempdir()?;

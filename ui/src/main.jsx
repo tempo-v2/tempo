@@ -395,7 +395,7 @@ function App({ privateAccess }) {
         setAnalysisStart(null);
         setOpeningTab(t);
       }}>{label}</button>)}</nav>}
-      {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
+      {page === "Openings" && openingTab==="Browse" && <OpeningBrowser overlayOpen={Boolean(captureOpener)}
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}

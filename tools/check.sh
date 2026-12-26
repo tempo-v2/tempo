@@ -30,7 +30,12 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    if grep -En 'study_disclosure|mistake_notes|repertoire_notes' src/opening_line.rs; then
+      printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
+      exit 1
+    fi
     check_boundary repertoire_notes::tests::transfer_is_atomic_addressed_replayable_and_respects_disclosure
+    check_boundary db::tests::mistake_notes_refuse_uncombined_cutoff_schema
     check_boundary db::tests::mistake_notes_preserve_schema_109_study
     check_boundary opening_line::tests::mistake_note_requires_accepted_play
     check_boundary opening_line::tests::mistake_replay_never_reauthorizes_or_rewrites_after_advancement

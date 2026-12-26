@@ -2439,3 +2439,10 @@ impl ImportMistakeNotes {
         command_json(self.0.execute_before(input, deadline).await.map_err(ApiError)?)
     }
 }
+
+store_capability!(PreviewMistakeNotes, study_storage::Query<crate::repertoire_notes::Preview, serde_json::Value>, study_storage::preview_mistake_notes, database);
+impl PreviewMistakeNotes {
+    pub(super) async fn read(&self, input: crate::repertoire_notes::Preview) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}

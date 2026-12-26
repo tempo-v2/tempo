@@ -527,3 +527,7 @@ pub(crate) fn export_mistake_notes(database: PathBuf) -> Query<crate::repertoire
 pub(crate) fn import_mistake_notes(writer: Writer) -> Command<crate::repertoire_notes::Import, Value> {
     Command { writer, apply: crate::repertoire_notes::import }
 }
+
+pub(crate) fn preview_mistake_notes(database: PathBuf) -> Query<crate::repertoire_notes::Preview, Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::repertoire_notes::preview }
+}
