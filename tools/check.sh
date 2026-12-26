@@ -372,6 +372,7 @@ case "${1:-develop}" in
     check_boundary variant_authoring::tests::variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim
     check_boundary coverage::combined::tests::published_union_skips_the_slav_e4_gap_and_counts_each_recent_game_once
     check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
+    check_boundary coverage::combined::tests::london_gap_tracks_the_repertoires_that_played_nf6
     check_boundary coverage::combined::tests::archive_and_model_share_the_live_proof_budget
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
     check_boundary coverage::exclusion::tests::terminal_mark_rejections_release_capacity_without_losing_receipts
@@ -382,6 +383,7 @@ case "${1:-develop}" in
     check_boundary coverage::exclusion::tests::handoff_reports_incomplete_for_unpickable_retained_scopes
     check_boundary coverage::exclusion::tests::marked_page_uses_addressed_marks_labels_and_disclosure_only
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
+    check_boundary coverage::priority::tests::retained_gap_accepts_another_variant_after_scoped_exclusion
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
     check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py

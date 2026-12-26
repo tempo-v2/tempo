@@ -23,7 +23,6 @@ use super::{
 
 const MAIA_PRIOR_GAMES: f64 = 20.0;
 const ARCHIVE_INPUT_VERSION: &str = "combined-standard-horizon-v3";
-const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -275,7 +274,7 @@ async fn prepare(
             .collect::<Result<Vec<_>, _>>()?;
         encoded_bytes += entries.iter().map(String::len).sum::<usize>();
         ensure!(
-            encoded_bytes <= MAX_OUTPUT_BYTES,
+            encoded_bytes <= combined::MAX_OUTPUT_BYTES,
             "Priority gap projection exceeds its byte budget"
         );
         let key = generation.clone();
@@ -956,39 +955,136 @@ mod tests {
         Ok(())
     }
 
+    fn stage_gap(db: &Connection, generation: &str, route: &Route) -> Result<()> {
+        let forecast = json!({
+            "model":super::super::CURRENT_MODEL,
+            "sides":{
+                "white":{"totals":{"covered":0.,"open":1.,"outside":0.,"ended":0.,"unresolved":0.},
+                    "gaps":[{"moves":route.moves,"probability":1.}]},
+                "black":{"totals":{"covered":0.,"open":0.,"outside":0.,"ended":1.,"unresolved":0.},"gaps":[]}
+            }
+        });
+        let model = combined::ModelReport::decode(&serde_json::to_vec(&forecast)?)?;
+        let (mut gaps, _) = combined::projection(
+            combined::capture(db, &|| false)?,
+            Some(model),
+            None,
+            &|| false,
+        )?;
+        assert_eq!(gaps.len(), 1);
+        let mut row = RankedGap::combined(gaps.remove(0));
+        row.authority = Some(AuthoringBasis::capture(db)?);
+        db.execute(
+            "INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES(?1,1,1)",
+            [generation],
+        )?;
+        db.execute(
+            "INSERT INTO priority_gap_row VALUES(?1,0,?2)",
+            (generation, serde_json::to_string(&row)?),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_gap_accepts_another_variant_after_scoped_exclusion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("variant-gap.sqlite3");
+        let db = Database::init(&path)?;
+        let base = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Queen pawn".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. d4 d5 2. c4")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let before = chess::parse_gap_pgn("1. e4")?.main;
+        let after = chess::parse_gap_pgn("1. e4 c5")?.main;
+        for id in ["a", "b"] {
+            db.execute(
+                "INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white',?1)",
+                (id, &base),
+            )?;
+            crate::opening_variants::insert_line(
+                &db,
+                id,
+                &crate::opening_variants::Line {
+                    route: before.clone(),
+                    start_at: 0,
+                    replaces: true,
+                },
+            )?;
+        }
+        let mark = |target: &str| -> Result<()> {
+            db.execute(
+                "INSERT INTO coverage_exclusion VALUES('white',?1,'c7c5',?2,?3,1,1)",
+                (
+                    chess::position_id(&chess::board_at(&before, 1)?),
+                    target,
+                    serde_json::to_string(&before)?,
+                ),
+            )?;
+            db.execute(
+                "UPDATE coverage_exclusion_revision SET revision=revision+1",
+                [],
+            )?;
+            Ok(())
+        };
+        let dataset = db::dataset(&db)?;
+        let inspect_status = |generation: &'static str| {
+            let address = Address {
+                dataset: dataset.clone(),
+                generation: generation.into(),
+                ordinal: 0,
+            };
+            let path = path.clone();
+            async move {
+                let response = inspect(path, address, |_| Ok(vec![]))
+                    .await
+                    .map_err(|error| error.0)?;
+                let body: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 128 * 1024).await?,
+                )?;
+                Ok::<_, anyhow::Error>(body["status"].clone())
+            }
+        };
+        stage_gap(&db, "before", &after)?;
+        mark("a")?;
+        stage_gap(&db, "after", &after)?;
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Other color".into(),
+                color: "black".into(),
+                route: chess::parse_gap_pgn("1. c4 e5")?.main,
+                start_at: 1,
+            },
+            None,
+        )?;
+        for generation in ["before", "after"] {
+            assert_eq!(inspect_status(generation).await?, "ready");
+            selected(&db, generation, 0, "b", &|| false)?;
+            assert!(
+                selected(&db, generation, 0, "a", &|| false)
+                    .is_err_and(|e| e.is::<catalog::Stale>())
+            );
+        }
+        mark("b")?;
+        for generation in ["before", "after"] {
+            assert_eq!(inspect_status(generation).await?, "stale");
+            assert!(
+                selected(&db, generation, 0, &base, &|| false)
+                    .is_err_and(|e| e.is::<catalog::Stale>())
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn priority_save_settles_changed_destinations_and_recovers_exact_receipts() -> Result<()>
     {
-        fn stage_gap(db: &Connection, generation: &str, route: &Route) -> Result<()> {
-            let forecast = json!({
-                "model":super::super::CURRENT_MODEL,
-                "sides":{
-                    "white":{"totals":{"covered":0.,"open":1.,"outside":0.,"ended":0.,"unresolved":0.},
-                        "gaps":[{"moves":route.moves,"probability":1.}]},
-                    "black":{"totals":{"covered":0.,"open":0.,"outside":0.,"ended":1.,"unresolved":0.},"gaps":[]}
-                }
-            });
-            let model = combined::ModelReport::decode(&serde_json::to_vec(&forecast)?)?;
-            let (mut gaps, _) = combined::projection(
-                combined::capture(db, &|| false)?,
-                Some(model),
-                None,
-                &|| false,
-            )?;
-            assert_eq!(gaps.len(), 1);
-            let mut row = RankedGap::combined(gaps.remove(0));
-            row.authority = Some(AuthoringBasis::capture(db)?);
-            db.execute(
-                "INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES(?1,1,1)",
-                [generation],
-            )?;
-            db.execute(
-                "INSERT INTO priority_gap_row VALUES(?1,0,?2)",
-                (generation, serde_json::to_string(&row)?),
-            )?;
-            Ok(())
-        }
-
         let fixture = [
             ("accepted", "e5", "Nc6"),
             ("marked", "c5", "d6"),

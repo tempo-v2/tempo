@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{PRIORITY_HORIZON, STARTING_FEN, exclusion};
 use crate::{catalog, chess, games, opening_variants, optional_read};
 
+pub(super) const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TARGETS: usize = 128;
 const MAX_FACTS: usize = 100_000;
 const MAX_GAMES: u64 = 32_768;
@@ -361,6 +362,7 @@ pub(super) fn revalidate(
         }
     }
 
+    let mut current_bases = BTreeMap::new();
     for probe in probes
         .iter_mut()
         .filter(|probe| probe.played.is_some() && !probe.covered)
@@ -375,10 +377,16 @@ pub(super) fn revalidate(
                 base == &witness.base
                     && variants.iter().any(|variant| variant.id == witness.variant)
             });
-            if still_live
-                && opening_variants::basis(db, &witness.base, color, &witness.variant)?
-                    == witness.basis
-            {
+            if !still_live {
+                continue;
+            }
+            let current = match current_bases.entry((&witness.base, &witness.variant)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    opening_variants::basis(db, &witness.base, color, &witness.variant)?,
+                ),
+            };
+            if *current == witness.basis {
                 probe.covered = true;
                 break;
             }
@@ -424,10 +432,11 @@ impl Side {
                     .and_then(|rule| rule.authored.get(&movement))
                     .map(|owners| owners.intersection(&active).copied().collect())
                     .unwrap_or_default();
-                if let Some((target, basis)) = last
+                // Any one contributor may later be excluded independently.
+                for (target, basis) in last
                     .iter()
                     .filter_map(|owner| self.targets.get(*owner))
-                    .find_map(|target| target.basis.as_ref().map(|basis| (target, basis)))
+                    .filter_map(|target| target.basis.as_ref().map(|basis| (target, basis)))
                 {
                     witnesses.push(VariantWitness {
                         position: chess::position_id(board),
@@ -841,6 +850,7 @@ pub(super) fn projection(
 
     let mut rows = Vec::new();
     let mut summary = Vec::new();
+    let mut witness_bytes_left = MAX_OUTPUT_BYTES;
     for side in sides {
         let maia = model
             .as_mut()
@@ -859,6 +869,13 @@ pub(super) fn projection(
             ensure!(!stopped(), optional_read::Unavailable);
             let route = gap.route.expect("a contributing gap has a route");
             let (destinations, destination, variant_witnesses) = side.destinations(&route)?;
+            // Bound retained evidence during construction, before staging checks
+            // the complete encoded rows against the same limit.
+            if !variant_witnesses.is_empty() {
+                witness_bytes_left = witness_bytes_left
+                    .checked_sub(serde_json::to_vec(&variant_witnesses)?.len())
+                    .ok_or(optional_read::Unavailable)?;
+            }
             rows.push(GapEvidence {
                 position,
                 color: side.color.clone(),

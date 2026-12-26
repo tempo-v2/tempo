@@ -188,7 +188,11 @@ An accepted save advances to the next ranked position from its exact receipt.
 If the report's authoring basis changes, the command rechecks up to ten addressed
 learner decisions against the current authored replies and coverage marks. A
 linked contribution uses an exact retained proof while its owning publication
-stays current. The variant index seeks only the addressed decision. New or
+stays current. Each learner decision retains every contributing variant under
+the same 32 MiB projection limit. Excluding one contributor on the opponent’s
+reply leaves the others eligible for inspection and saving. The addressed
+check reads each needed variant basis at most once and never resolves whole
+variant lines. The variant index seeks only the addressed decision. New or
 ambiguous coverage at that position requires a new report address. Rechecking
 an independent gap reads no unrelated variant routes and requires no
 model, Games evidence or newly published ranking.
