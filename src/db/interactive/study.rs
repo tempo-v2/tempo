@@ -519,3 +519,11 @@ pub(crate) fn mistake(database: PathBuf) -> Query<crate::opening_line::StepQuery
 pub(crate) fn browse_mistake(database: PathBuf) -> Query<crate::opening_line::BrowseMistake, serde_json::Value> {
     Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::opening_line::browse_mistake }
 }
+
+pub(crate) fn export_mistake_notes(database: PathBuf) -> Query<crate::repertoire_notes::Scope, Value> {
+    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::repertoire_notes::export }
+}
+
+pub(crate) fn import_mistake_notes(writer: Writer) -> Command<crate::repertoire_notes::Import, Value> {
+    Command { writer, apply: crate::repertoire_notes::import }
+}

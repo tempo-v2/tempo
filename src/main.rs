@@ -48,6 +48,7 @@ mod opening_edit;
 mod opening_engine;
 mod threat_analysis;
 mod opening_line;
+mod repertoire_notes;
 mod opening_retry;
 mod capture_recall;
 mod opening_learning_store;
@@ -148,6 +149,11 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         if let Some(rejection) = self.0.downcast_ref::<axum::extract::rejection::JsonRejection>() {
             return (rejection.status(), rejection.body_text()).into_response();
+        }
+        if let Some(error) = self.0.downcast_ref::<repertoire_notes::Rejected>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":"mistake_import_rejected", "error":error.to_string()
+            }))).into_response();
         }
         if let Some(conflict) = self.0.downcast_ref::<learning_store::SettingsConflict>() {
             return (StatusCode::CONFLICT, Json(json!({
@@ -2391,6 +2397,11 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/spar", get(spar_read).post(spar_command).layer(DefaultBodyLimit::max(16 * 1024)))
         .merge(drill::routes())
         .route("/api/openings/repertoires", get(repertoires))
+        .route("/api/openings/mistake-notes", get(export_mistake_notes))
+        .merge(Router::new()
+            .route("/api/openings/mistake-notes", post(import_mistake_notes))
+            .layer(DefaultBodyLimit::max(1024 * 1024))
+            .layer(middleware::from_fn_with_state(app.note_receive(), receive_note_import)))
         .route(
             "/api/openings/patterns",
             get(opening_patterns_read).post(opening_patterns_prepare),
@@ -7815,4 +7826,25 @@ async fn mistake(State(api): State<application::Mistake>, Query(query): Query<op
 
 async fn browse_mistake(State(api): State<application::BrowseMistake>, Query(query): Query<opening_line::BrowseMistake>) -> ViewResult {
     api.read(query).await
+}
+
+async fn receive_note_import(
+    State(slot): State<Arc<Semaphore>>, request: Request, next: Next,
+) -> Response {
+    receive_pgn_with_limit(slot, request, next, 1024 * 1024, PGN_DEADLINE).await
+}
+
+async fn export_mistake_notes(
+    State(api): State<application::ExportMistakeNotes>,
+    Query(input): Query<repertoire_notes::Scope>,
+) -> ViewResult {
+    api.read(input).await
+}
+
+async fn import_mistake_notes(
+    State(api): State<application::ImportMistakeNotes>,
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
+    Json(input): Json<repertoire_notes::Import>,
+) -> ApiResult {
+    api.apply(input, deadline).await
 }

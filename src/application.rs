@@ -47,6 +47,7 @@ pub(super) struct Runtime {
     upload_decode_checkpoint: Option<Arc<dyn Fn() + Send + Sync>>,
     games_pgn_receive: Arc<Semaphore>,
     tactics_pgn_receive: Arc<Semaphore>,
+    note_receive: Arc<Semaphore>,
 }
 
 impl Runtime {
@@ -79,6 +80,7 @@ impl Runtime {
             upload_decode_checkpoint: None,
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
+            note_receive: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -2415,5 +2417,25 @@ store_capability!(BrowseMistake, study_storage::Query<crate::opening_line::Brows
 impl BrowseMistake {
     pub(super) async fn read(&self, input: crate::opening_line::BrowseMistake) -> ViewResult {
         self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+impl Runtime {
+    pub(super) fn note_receive(&self) -> Arc<Semaphore> {
+        self.note_receive.clone()
+    }
+}
+
+store_capability!(ExportMistakeNotes, study_storage::Query<crate::repertoire_notes::Scope, serde_json::Value>, study_storage::export_mistake_notes, database);
+impl ExportMistakeNotes {
+    pub(super) async fn read(&self, input: crate::repertoire_notes::Scope) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(ImportMistakeNotes, study_storage::Command<crate::repertoire_notes::Import, serde_json::Value>, study_storage::import_mistake_notes, writer);
+impl ImportMistakeNotes {
+    pub(super) async fn apply(&self, input: crate::repertoire_notes::Import, deadline: std::time::Instant) -> ApiResult {
+        command_json(self.0.execute_before(input, deadline).await.map_err(ApiError)?)
     }
 }

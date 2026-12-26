@@ -2037,6 +2037,30 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn mistake_notes_preserve_schema_109_study() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("predecessor.sqlite");
+        let db = Database::create(&path, 109)?;
+        let identity = dataset(&db)?;
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+            VALUES('old','tactic','Retained','white',?1,'old','[\"e2e4\"]')",
+            [crate::chess::fen(&crate::chess::position("")?)])?;
+        db.execute("INSERT INTO study_card_annotations(card,version,revision,notes)
+            VALUES('old','v',7,'{}')", [])?;
+        let before = db.query_row("SELECT count(*) FROM sqlite_schema WHERE name LIKE 'mistake_%'", [], |r| r.get::<_,i64>(0))?;
+        assert_eq!(before, 0);
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(dataset(&db)?, identity);
+        assert_eq!(db.query_row("SELECT revision FROM study_card_annotations WHERE card='old'", [], |r| r.get::<_,i64>(0))?, 7);
+        assert_eq!(db.query_row("SELECT count(*) FROM mistake_notes", [], |r| r.get::<_,i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_session_receipt", [], |r| r.get::<_,i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn spar_schema_105_retains_existing_line_game_report_and_evidence() -> Result<()> {
         let dir=tempfile::tempdir()?;
         let path=dir.path().join("spar-review-predecessor.sqlite");
