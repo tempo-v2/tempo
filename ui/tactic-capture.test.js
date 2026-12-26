@@ -39,7 +39,7 @@ test("Capture previews the server's inferred start and saves without a setup cho
     const require = createRequire(import.meta.url);
     const journal = {
       pendingTacticCapture: async () => null,
-      editableTacticCapture: async () => ({ input: { pgn }, message: "", verification: null }),
+      editableTacticCapture: async () => ({ input: { pgn, name: "Corner mate" }, message: "", verification: null }),
       saveTacticCapture: async command => { saves.push(command); },
       resolveTacticCapture: async () => {},
     };
@@ -89,6 +89,8 @@ test("Capture previews the server's inferred start and saves without a setup cho
 
     assert.match(document.querySelector(".puzzle-start-summary").textContent, /Black to move.*e4/);
     assert.equal(document.querySelector("details").hasAttribute("open"), false);
+    const nameField = document.querySelector('fieldset > label > input:not([type="file"])');
+    assert.equal(nameField?.value, "Corner mate", "the restored name is visible without opening import options");
     assert.equal(document.querySelector('input[type="radio"]'), null);
     assert.equal(document.querySelector("button.primary").disabled, false);
     await act(async () => {
@@ -96,7 +98,7 @@ test("Capture previews the server's inferred start and saves without a setup cho
     });
     assert.deepEqual(views, [{ id: "tactic" }]);
     assert.deepEqual(saves.map(({ input }) => input), [{
-      pgn, name: "", puzzle_url: "", format: null, first_move_is_setup: null,
+      pgn, name: "Corner mate", puzzle_url: "", format: null, first_move_is_setup: null,
       setup_default: "main_line_parity",
     }]);
   } finally {

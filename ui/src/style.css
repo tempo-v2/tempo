@@ -109,6 +109,15 @@ nav button { background: transparent; color: inherit; border-color: transparent;
 .section-nav button:hover, .view-switch button[aria-pressed]:hover { background: var(--hover); }
 .page-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .5rem; margin-bottom: .75rem; }
 .page-heading h1 { margin: 0; }
+.opening-import > summary {
+  width: fit-content;
+  padding: .5rem .75rem;
+  color: var(--accent);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  border-radius: .4rem;
+}
+.opening-import > summary:hover { border-color: var(--border-hover); background: var(--hover); }
 .game-import > summary { color: var(--accent); padding-block: .5rem; }
 .game-import[open] { padding-bottom: .5rem; border-bottom: 1px solid var(--divider); }
 .study-link { color: var(--accent); font-weight: 650; }
