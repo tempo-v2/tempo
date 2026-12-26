@@ -88,9 +88,9 @@ under the 60-second deadline and 32 MiB output limit. Apply processes at most
 
 An explicit archive scan saves up to 16 detector revisions at acceptance.
 Its first turn installs the saved lanes at the frozen archive cutoff. New
-imports register the current lanes. Schema 92 preserves already accepted
+imports register the eligible current lanes. Schema 92 preserves already accepted
 detector versions, seals and byte offsets. Previously accepted independent
-capture, fork, pin, skewer and discovery jobs settle the evidence they accepted.
+capture, fork, pin, skewer and discovery jobs can settle eligible work only.
 When the shared verdict already owns the occurrence, a predecessor receipt
 cannot overwrite its effects. Migration queues no new archive scan.
 
@@ -151,8 +151,9 @@ arrives after an ordinary material verdict. The stopped schema 98 migration
 imports the accepted authority and mate facts from predecessor rows. It leaves
 the Runner work, score cursors, and receipts in place.
 
-Retained material jobs keep their original depth-10 qualification, comparison
-frames and exact receipts. When a retained job changes published content or
+Eligible predecessor material jobs use their original depth-10 qualification.
+Replay uses the saved receipt after settlement. Raw comparison frames follow
+the retention rules above. When a retained job changes published content or
 availability, it still uses the existing Queue offer interval. A retained
 submission can replay its accepted result without consulting Queue.
 
@@ -201,7 +202,8 @@ occurrences. Each committed batch preserves its cursor, and serving waits
 for the stopped reconciliation to finish. A previously issued version
 remains addressable. Retained review rows without a shared lesson remain
 in the review archive. New imports and explicit archive scans use the shared
-revision. Accepted older scan jobs retain their inputs and checkpoints.
+revision. Older scan jobs resume from saved inputs and checkpoints only for
+eligible work.
 
 ## Pins, skewers and discoveries
 
@@ -307,7 +309,7 @@ retained record leaves the repair failed at its last checkpoint for Retry.
 The publisher saves one addressed immutable feedback record with the catalog
 publication. It contains the legal root scores from the accepted depth-14
 evaluation, or recorded depth-10 predecessor evidence, plus the played move
-and the verified targets or arrows. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. A rescan that confirms the same capture address keeps its first accepted comparison while the new qualification retains its own scores. An issued full-line version identifies the fork solution and targets.
+and the verified targets or arrows. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. A rescan that confirms the same capture address keeps its first accepted comparison. The new qualification uses its own scores until settlement. An issued full-line version identifies the fork solution and targets.
 
 The browser may request `GET /api/study/tactic-feedback/{attempt}?dataset=…`
 for a visible, settled `Again` at the first decision. It keys the result by
@@ -504,34 +506,34 @@ schedule to enforce this rule. A stale Daily head follows normal preparation.
 
 ## Historical discovery scope
 
-Automated discovery and qualification use the archived source day supplied by
-Games, beginning on September 1, 2026 (inclusive). An unknown day is outside
-this fixed scope. The original game, completed detector results, score frames,
-accepted review and Catalog verdicts, issued exercises and Learning remain
-available. An explicitly requested archive scan and a newly imported older game
-both respect this rule; opening comparisons and game replay retain their full
-archive scope.
+Games supplies the archived source day. Automatic discovery and qualification
+begin on September 1, 2026 inclusive. An unknown day is outside this window.
+Imports and explicit archive scans enforce the same rule. Opening comparisons
+and game replay retain their full archive scope.
 
-Schema 110 projects the excluded source games into indexed Runner and
-qualification readiness rows. Exclusion is separate from a completed verdict:
-no evidence or cursor is replaced, and an exact accepted submission still
-replays. A newly offered or retried excluded occurrence cannot advance its
-score or publication cursor. The Activity census and sampled readiness use the
-same eligible unfinished rows. Old archive cursor spans are passed in pages of
-at most 64 headers without invoking Chess. Completely written retained detector payloads preserve their saved observations
-in an addressable evidence archive without publishing new verdicts or withdrawing
-existing material; partial disposable output is reclaimed through the staging
-owner. Previously accepted mate-review findings remain saved. Recovery only reproves eligible occurrences; excluded old addresses advance the retained cursor without a proof search or new verdict.
+Schema 113 records permanent retirement for shared material, pin, skewer and
+discovery analysis when a game is excluded. A corrected date can restore
+independent mate eligibility. It cannot restore the retired families, even on
+reimport, collection intake, archive rescan or a new detector revision.
 
-When a duplicate import supplies a more precise archived date that changes the
-scope, the Games import commits the new eligibility fact and an addressed
-repair marker. The Runner repairs up to 24 readiness rows per turn. Each indexed qualification
-lane validates its addressed head against the current scope, allowing clean
-lanes to continue while stale heads are repaired. Exact progress totals wait
-for the relevant projection to become coherent while Games import and Study
-acceptance remain available. The retained collection repairs its own scope
-cursor in a separate transaction. An unrelated repair marker never implies
-collection control authority or a qualification backlog. The qualification writer fences obsolete receipts against the authoritative scope.
-An import that establishes a previously unknown eligible date admits the usual
-current tactic lanes. The Activity census resets when the scope revision
-changes.
+The original game, accepted review and Catalog verdicts, published feedback,
+issued exercises and Learning remain available. Completed results and accepted
+search turns replay from compact receipts. Late submissions cannot advance
+retired work. The verified offline predecessor archive preserves historical
+raw frames removed during migration. Live replay never reads that archive.
+New disposable search data expires under the material storage rules above.
+
+Games commits date changes and an addressed repair marker together. Each
+indexed qualification lane checks its head against the authoritative scope
+while other lanes continue. The Runner repairs at most 24 assignments per
+turn. Tactics repairs qualification and collection work independently in
+bounded transactions. The Activity census resets on a scope revision and
+waits for coherent projections before reporting exact totals. A skipped game
+does not count as a completed scan or a negative finding.
+
+Archive cursors skip excluded games in pages of at most 64 headers without
+invoking Chess. The Runner preserves already sealed detector observations at
+their receipt address without publishing new verdicts or withdrawing existing
+material. The staging owner reclaims partial disposable output. Mate-review
+recovery preserves accepted findings and advances past excluded addresses
+without a proof search or a new verdict.
