@@ -103,13 +103,21 @@ pub(crate) fn record_collection(
     if already_recorded {
         return Ok(CollectionIntake { changed: 0, searches: 0 });
     }
-    let shared: Option<i64> = tx.query_row(
-        "SELECT id FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3
-         AND outcome IS NOT 'retired' AND engine IS NOT NULL AND json_array_length(scores)=json_array_length(legal)",
-        params![game, finding.ply, detector_revision], |row| row.get(0),
+    let source: Option<(i64, bool, bool)> = tx.query_row(
+        "SELECT id, outcome IS NOT NULL,
+                outcome IS NOT 'retired' AND engine IS NOT NULL AND json_array_length(scores)=json_array_length(legal)
+         FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3",
+        params![game, finding.ply, detector_revision], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    if let Some(id) = shared {
-        return Ok(CollectionIntake { changed: reuse_shared_frame(tx, id, archive)?, searches: 0 });
+    if let Some((id, settled, reusable)) = source {
+        if reusable {
+            return Ok(CollectionIntake { changed: reuse_shared_frame(tx, id, archive)?, searches: 0 });
+        }
+        // A compact verdict has already settled this detector occurrence.
+        // Releasing its frame must not admit a second full search.
+        if settled {
+            return Ok(CollectionIntake { changed: 0, searches: 0 });
+        }
     }
     let changed = tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive,review_saved,collection_detector_revision)
