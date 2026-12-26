@@ -1,14 +1,27 @@
 //! First-departure evidence over all live authored lines, independent of Games reports.
 use crate::{catalog::MissTarget, chess, game_ir::Mainline, opening_catalog::MissRoute};
 use anyhow::{Result, ensure};
-use pgn_reader::shakmaty::{Color, Position};
+use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::Connection;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The retained Catalog revision paired with the published replies and routes
 /// in `Book::capture`. Queue projection changes do not advance it.
 pub fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
+}
+
+/// Game verification includes linked branches. Both publication clocks only
+/// advance. Their sum therefore changes on either edit. Keep linked epochs
+/// distinct from all legacy base-only receipts and the -1 refresh sentinel.
+pub(crate) fn game_revision(db: &Connection) -> Result<i64> {
+    let base = revision(db)?;
+    let variants = crate::opening_variants::coverage_revision(db)?;
+    if variants == 0 {
+        return Ok(base);
+    }
+    (-2i64).checked_sub(base).and_then(|v| v.checked_sub(variants))
+        .ok_or_else(|| anyhow::anyhow!("Opening game revision exhausted"))
 }
 
 const CAPTURE_LIMIT: usize = 32 * 1024 * 1024;
@@ -36,6 +49,19 @@ type Key = (String, String);
 pub struct Book {
     roots: HashMap<Key, usize>,
     nodes: Vec<HashMap<String, Edge>>,
+    setup: HashMap<usize, HashSet<String>>,
+}
+
+pub(crate) enum CoverageDeparture<'a> {
+    LearnerMiss,
+    Opponent {
+        ply: usize,
+        setup: HashMap<usize, &'a HashSet<String>>,
+    },
+}
+
+fn sole_owner(edges: &HashMap<String, Edge>) -> Option<&Owner> {
+    (edges.len() == 1).then(|| &edges.values().next().expect("singleton reply").owner)
 }
 
 struct Edge {
@@ -47,15 +73,15 @@ struct Edge {
 enum Owner {
     #[default]
     Unavailable,
-    Card(Box<MissTarget>, String),
+    Card(Box<MissTarget>, String, Option<MissRoute>),
     Ambiguous,
 }
 
 impl Owner {
-    fn observe(&mut self, target: &MissTarget, line: &str) {
+    fn observe(&mut self, target: &MissTarget, line: &str, witness: Option<MissRoute>) {
         match self {
-            Self::Unavailable => *self = Self::Card(Box::new(target.clone()), line.to_owned()),
-            Self::Card(prior, _) if prior.card_id != target.card_id => *self = Self::Ambiguous,
+            Self::Unavailable => *self = Self::Card(Box::new(target.clone()), line.to_owned(), witness),
+            Self::Card(prior, _, _) if prior.card_id != target.card_id => *self = Self::Ambiguous,
             _ => {}
         }
     }
@@ -82,6 +108,14 @@ impl Book {
     }
 
     fn capture(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
+        Self::capture_lines(db, stopping, false)
+    }
+
+    pub(crate) fn capture_for_coverage(db: &Connection, stopping: &dyn Fn() -> bool) -> Result<Self> {
+        Self::capture_lines(db, stopping, true)
+    }
+
+    fn capture_lines(db: &Connection, stopping: &dyn Fn() -> bool, include_setup: bool) -> Result<Self> {
         let mut bytes = 0;
         let mut replies = HashMap::new();
         let mut stmt = db.prepare(
@@ -120,9 +154,11 @@ impl Book {
         drop(stmt);
 
         let mut book = Self::default();
-        let mut stmt = db.prepare(
-            "SELECT repertoire_id,color,id,octet_length(route) FROM active_opening_routes ORDER BY id",
-        )?;
+        let mut stmt = db.prepare(if include_setup {
+            "SELECT repertoire_id,color,id,octet_length(route),start_at FROM active_opening_routes ORDER BY id"
+        } else {
+            "SELECT repertoire_id,color,id,octet_length(route) FROM active_opening_routes ORDER BY id"
+        })?;
         let mut payload = db.prepare_cached(
             "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
              FROM active_opening_routes WHERE id=?1",
@@ -138,8 +174,22 @@ impl Book {
             let mut addressed = payload.query((&id, size))?;
             let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
             let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
-            book.add_line(&repertoire, &color, &id, route, &replies, &mut bytes, stopping)?;
+            let start_at = if include_setup { row.get(4)? } else { 0 };
+            book.add_line(&repertoire, &color, &id, route, (&repertoire, 0..start_at), &replies, None, &mut bytes, stopping)?;
         }
+        // Linked continuations count as valid choices in both readers.
+        // They have no standalone Learning card and cannot own a correction.
+        let no_cards = HashMap::new();
+        crate::opening_variants::visit_book_routes(db, stopping, |scope, color, route, inherited| {
+            let (line, cards) = inherited.as_ref().map_or(("", &no_cards), |source| (source.line, &replies));
+            // Only the inherited suffix can carry the base line's setup.
+            // Its approach belongs to the variant, even at a different ply.
+            let setup = inherited.as_ref().filter(|_| include_setup).map_or((scope, 0..0), |s| {
+                let count = s.start_at.min(s.route.moves.len()).saturating_sub(s.base_ply);
+                (s.variant, s.game_ply..s.game_ply + count)
+            });
+            book.add_line(scope, color, line, route, setup, cards, inherited, &mut bytes, stopping)
+        })?;
         Ok(book)
     }
 
@@ -149,7 +199,9 @@ impl Book {
         color: &str,
         line: &str,
         route: chess::Route,
+        (setup_owner, setup): (&str, std::ops::Range<usize>),
         replies: &HashMap<Key, MissTarget>,
+        inherited: Option<crate::opening_variants::Inherited<'_>>,
         bytes: &mut usize,
         stopping: &dyn Fn() -> bool,
     ) -> Result<()> {
@@ -163,7 +215,7 @@ impl Book {
                 id
             }
         };
-        for notation in route.moves {
+        for (ply, notation) in route.moves.into_iter().enumerate() {
             budget(*bytes, stopping)?;
             let movement = chess::parse_move(&board, &notation)?;
             let uci = chess::uci(movement);
@@ -181,7 +233,14 @@ impl Book {
             let edge = self.nodes[node]
                 .get_mut(&uci)
                 .expect("registered book edge");
+            if setup.contains(&ply) && chess::color_name(board.turn()) == color
+                && self.setup.entry(edge.next).or_default().insert(setup_owner.to_owned())
+            {
+                *bytes += 128 + setup_owner.len();
+                budget(*bytes, stopping)?;
+            }
             if chess::color_name(board.turn()) == color
+                && inherited.as_ref().is_none_or(|s| ply >= s.game_ply && s.base_ply + (ply - s.game_ply) >= s.start_at)
                 && let Some(target) =
                     replies.get(&(repertoire.to_owned(), chess::position_id(&board)))
                 && target.expected_uci == uci
@@ -190,12 +249,54 @@ impl Book {
                 if matches!(edge.owner, Owner::Unavailable) {
                     *bytes += line.len();
                 }
-                edge.owner.observe(target, line);
+                let witness = if let Some(source) = &inherited {
+                    let end = source.base_ply + (ply - source.game_ply) + 1;
+                    *bytes += 128 + line.len() + end * 32;
+                    budget(*bytes, stopping)?;
+                    Some(MissRoute {
+                        line: line.to_owned(),
+                        root: chess::position_id(&chess::position(&source.route.fen)?),
+                        moves: source.route.moves[..end].to_vec(),
+                    })
+                } else {
+                    None
+                };
+                edge.owner.observe(target, line, witness);
             }
             node = edge.next;
             board.play_unchecked(movement);
         }
         budget(*bytes, stopping)
+    }
+
+    /// First missing edge in this validated game, including a move past
+    /// the end of a line. Only the exact path supplies setup contributors.
+    pub(crate) fn coverage_departure(
+        &self,
+        start: &Chess,
+        learner: Color,
+        moves: impl Iterator<Item = String>,
+    ) -> Option<CoverageDeparture<'_>> {
+        let key = (chess::color_name(learner).to_owned(), chess::position_id(start));
+        let mut node = *self.roots.get(&key)?;
+        let mut turn = start.turn();
+        let mut setup = HashMap::new();
+        for (ply, movement) in moves.enumerate() {
+            let edges = &self.nodes[node];
+            let Some(edge) = edges.get(&movement) else {
+                if turn != learner {
+                    return Some(CoverageDeparture::Opponent { ply, setup });
+                }
+                return matches!(sole_owner(edges), Some(Owner::Card(..)))
+                    .then_some(CoverageDeparture::LearnerMiss);
+            };
+            node = edge.next;
+            if let Some(owners) = self.setup.get(&node) {
+                setup.insert(ply, owners);
+            }
+            turn = !turn;
+        }
+        None
     }
 
     pub fn evaluate(
@@ -229,19 +330,19 @@ impl Book {
                         ply: Some(ply),
                     });
                 }
-                if edges.len() == 1 {
-                    match &edges.values().next().expect("singleton reply").owner {
-                        Owner::Card(target, line) => {
+                if let Some(owner) = sole_owner(edges) {
+                    match owner {
+                        Owner::Card(target, line, witness) => {
                             return Ok(Decision::Miss {
                                 ply,
                                 played,
                                 target: target.clone(),
-                                route: MissRoute {
+                                route: witness.clone().unwrap_or_else(|| MissRoute {
                                     line: line.clone(),
                                     root: key.1,
                                     moves: game.moves().take(ply)
                                         .chain(std::iter::once(target.expected_uci.clone())).collect(),
-                                },
+                                }),
                             });
                         }
                         Owner::Unavailable => {
