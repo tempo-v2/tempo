@@ -616,6 +616,57 @@ pub(crate) fn replacement_page(
     Ok((replacements.into_values().collect(), hidden))
 }
 
+/// Visit the effective local paths of linked repertoires for first-departure
+/// recognition. A return to shared play ends local authorship. A later base
+/// edit can invalidate a formerly reachable override or its approach.
+pub(crate) fn visit_book_routes(
+    db: &Connection,
+    stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(&str, &str, chess::Route) -> Result<()>,
+) -> Result<()> {
+    let budget = BranchCaptureBudget::new();
+    let mut query = db.prepare(
+        "SELECT id,base,color FROM opening_variant ORDER BY id LIMIT ?1",
+    )?;
+    let mut rows = query.query([budget.scope_lookahead()])?;
+    while let Some(row) = rows.next()? {
+        budget.scopes(1)?;
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        let id = row.get_ref(0)?.as_str()?;
+        let base = row.get_ref(1)?.as_str()?;
+        let color = row.get_ref(2)?.as_str()?;
+        let local = lines(db, id)?;
+        for line in &local {
+            budget.plies(line.route.moves.len())?;
+        }
+        let anchors = explicit_replies(color, &local)?;
+        if anchors.is_empty() {
+            continue;
+        }
+        let book = match resolve_lines(db, base, color, &local, &anchors, stopped, Some(&budget)) {
+            Ok(book) => book,
+            Err(error) if error.is::<UnreachableOverride>() => continue,
+            Err(error) => return Err(error),
+        };
+        for mut line in local {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            budget.plies(line.start_at + 2 * line.route.moves.len())?;
+            if !follows_replacement(&line, &anchors, &book.shared)? {
+                continue;
+            }
+            let end = walk_local(color, &line, &book.shared, |_, _, _, _| Ok(()))?;
+            if end <= line.start_at {
+                continue;
+            }
+            line.route.moves.truncate(end);
+            if matches!(book.scope(&line.route, color), Ok(Scope::Variant(_) | Scope::Shared(_))) {
+                visit(id, color, line.route)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Emit only effective, explicitly published overrides through their exact route prefixes.
 pub(crate) fn visit_study_overrides(
     db: &Connection,

@@ -177,6 +177,12 @@ impl Book {
             let start_at = if include_setup { row.get(4)? } else { 0 };
             book.add_line(&repertoire, &color, &id, route, start_at, &replies, &mut bytes, stopping)?;
         }
+        // Linked continuations count as valid choices in both readers.
+        // They have no standalone Learning card and cannot own a correction.
+        let no_cards = HashMap::new();
+        crate::opening_variants::visit_book_routes(db, stopping, |variant, color, route| {
+            book.add_line(variant, color, "", route, 0, &no_cards, &mut bytes, stopping)
+        })?;
         Ok(book)
     }
 

@@ -1197,15 +1197,34 @@ mod tests {
     fn recent_departures_include_extensions_and_exclude_later_book_corrections() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = crate::Database::init(&dir.path().join("departures.sqlite"))?;
-        save(&db, "Sicilian", "1. e4 c5", "black", 1, None)?;
+        let base = save(&db, "Sicilian", "1. e4 c5", "black", 1, None)?;
         save(&db, "Slav", "1. d4 d5 2. c4 c6", "black", 3, None)?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",
+            [&base],
+        )?;
+        let alternate = opening_variants::Line {
+            route: chess::parse_gap_pgn("1. e4 e5")?.main,
+            start_at: 1,
+            replaces: true,
+        };
+        opening_variants::insert_line(&db, "linked", &alternate)?;
+        let played =
+            crate::game_ir::Mainline::validate(&chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main)?;
+        let mut daily = crate::opening_book::Cache::default();
+        let verifier = daily.current(&db, crate::opening_book::revision(&db)?, &|| false)?;
+        assert!(matches!(
+            verifier.evaluate(&played, Color::Black, &|| false)?,
+            crate::opening_book::Decision::NoMiss { .. }
+        ));
         let old = games::coverage_archive_revision(&db)?;
+        archive_game(&db, "1. e4 e5 2. Nf3 Nc6", "2026-11-19", "Linked")?;
         archive_game(&db, "1. e4 c5 2. Nc3", "2026-12-10", "Today")?;
         archive_game(&db, "1. d4 d5 2. Nf3 Nf6", "2026-11-26", "Setup")?;
         archive_game(&db, "1. e4 c5 2. Nf3 d6", "2026-12-03", "Last week")?;
         archive_game(&db, "1. d4 d5 2. c4 e6", "2026-12-10", "Correction")?;
         let revision = games::coverage_archive_revision(&db)?;
-        assert_eq!(revision, old + 4);
+        assert_eq!(revision, old + 5);
         let side = black(&db)?;
         let book = &crate::opening_book::Book::capture_for_coverage(&db, &|| false)?;
         let correction = chess::parse_gap_pgn("1. d4 d5 2. c4 e6")?.main;
@@ -1243,7 +1262,21 @@ mod tests {
         assert_eq!(observed.totals["black"].deviated, 1);
         let (mut gaps, _) = projection(vec![side], None, Some(observed), &|| false)?;
         gaps.sort_by_key(|g| g.last_played);
-        assert_eq!(gaps.len(), 3);
+        assert_eq!(gaps.len(), 4);
+        let linked = gaps.remove(0);
+        assert_eq!(linked.weighted, 0.125);
+        assert_eq!(
+            linked.route.moves,
+            chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main.moves
+        );
+        revalidate(
+            &db,
+            "black",
+            &linked.route,
+            &linked.position,
+            &linked.variant_witnesses,
+            &|| false,
+        )?;
         assert_eq!(gaps[0].weighted, 0.25);
         assert_eq!(
             gaps[0].route.moves,
@@ -1259,7 +1292,7 @@ mod tests {
         )?;
         assert_eq!(gaps[1].weighted, 0.5);
         assert_eq!(gaps[2].weighted, 1.);
-        assert_eq!(gaps[2].exposure, 2.75);
+        assert_eq!(gaps[2].exposure, 2.875);
         assert_eq!(gaps[2].last_played, Some(today().day));
         Ok(())
     }
