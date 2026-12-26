@@ -2560,6 +2560,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     await openLibrary();
     await click("Create a line");
+    const importControl = document.querySelector('textarea[aria-label="Opening PGN or FEN"]').closest("details").querySelector("summary");
+    assert.match(importControl.textContent, /Paste or upload PGN/);
+    assert.equal(importControl.parentElement.hasAttribute("open"), true, "pasted moves are available immediately");
     await click("Analyze position");
     if (button("Paste PGN")) await click("Paste PGN");
     await act(async () => {
