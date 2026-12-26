@@ -207,7 +207,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
     </p>}
     <div className="repertoire-review-actions">
-      {pair.practice_available && <button onClick={practise} disabled={saveDisabled}>Practise this pair</button>}
+      {practise && <button onClick={practise} disabled={saveDisabled}>Practise this pair</button>}
       <button onClick={keepBoth} disabled={saveDisabled}>Keep both replies</button>
       {canCompare(pair) && evidence?.status !== "compared" &&
         <button onClick={analyze} disabled={analyzing}>Check this pair with Stockfish</button>}
@@ -230,6 +230,37 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
       <button disabled={saveDisabled} onClick={() => setPreview(null)}>Cancel preview</button>
     </section>}</>}
   </section>;
+}
+
+// Offers belong to one visible scan page in its original address order.
+// Sorting, selecting and keeping pairs do not start another lookup.
+function usePracticeOffers(report) {
+  const [offers, setOffers] = useState(null);
+  useEffect(() => {
+    setOffers(null);
+    if (!report) return;
+    return visibleRead(async signal => {
+      const { selection, pairs } = report;
+      try {
+        const result = await api(endpoint + "offers", {
+          selection, addresses: pairs.map(pair => pair.address),
+        }, timed(signal, 3000), { requireJson: true });
+        if (signal.aborted || document.hidden || !Array.isArray(result?.available) ||
+            !Array.isArray(result.cross_pairs) || result.cross_pairs.length > 24) return;
+        const cross = result.cross_pairs.filter(offer => {
+          const scope = offer?.address?.selection;
+          return scope?.dataset === selection.dataset && scope.repertoire === selection.repertoire &&
+            scope.color === selection.color && typeof offer.address.contrast_id === "string" &&
+            (offer.other_label == null || typeof offer.other_label === "string");
+        });
+        const eligible = new Set(result.available.filter(Number.isInteger).map(index => pairs[index]));
+        setOffers({ report, eligible, cross });
+      } catch {
+        // Missing practice never withholds the authored comparison or its actions.
+      }
+    });
+  }, [report]);
+  return offers?.report === report ? offers : null;
 }
 
 export function RepertoireConsistency({ renderEditor } = {}) {
@@ -321,6 +352,8 @@ export function RepertoireConsistency({ renderEditor } = {}) {
   const current = currentCandidate?.address.basis.selection.dataset === dataset ? currentCandidate : null;
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
   const authorized = contextFresh && !document.hidden && (!resuming || verified?.pair === current);
+  const offers = usePracticeOffers(authorized && !practice && !authorEditor &&
+    report?.selection.dataset === dataset ? report : null);
   useEffect(() => {
     if (practice || !resuming || !contextFresh || document.hidden) return;
     if (!current) { clearReport(); return; }
@@ -362,11 +395,12 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     setError("");
     setScanning(true);
     try {
+      const scope = { dataset, repertoire: repertoire.id, color: repertoire.color };
       const result = await api(endpoint + "scan",
-        { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, after },
+        { selection: scope, after },
         timed(request.signal, 3000), { requireJson: true });
       if (request.signal.aborted || document.hidden) return;
-      setReport(result);
+      setReport({ ...result, selection: scope });
       setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");
     } catch (failure) {
       if (!request.signal.aborted) {
@@ -507,11 +541,11 @@ export function RepertoireConsistency({ renderEditor } = {}) {
           {analyzing ? "Checking with Stockfish…" : `Check ${Math.min(engineBatch, unchecked.length)} ${Math.min(engineBatch, unchecked.length) === 1 ? "pair" : "pairs"} with Stockfish`}
         </button>}
       </div>}
-      {authorized && !resuming && report.cross_pairs?.length > 0 && <section aria-label="Across repertoires">
+      {authorized && !resuming && offers?.cross.length > 0 && <section aria-label="Across repertoires">
         <h2>Across repertoires</h2>
         <p>Compare this repertoire with another one for the same color. Both moves stay hidden until you answer.</p>
         <div className="repertoire-review-actions">
-          {report.cross_pairs.map(({ address, other_label }, index) =>
+          {offers.cross.map(({ address, other_label }, index) =>
             <button key={address.contrast_id} disabled={saving || Boolean(pending)} onClick={() => practise(address)}>
               Practise pair {index + 1}{other_label && " · " + other_label}
             </button>)}
@@ -528,7 +562,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
             distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
           }} />}
-        <ReviewPair practise={() => practise(current.address)} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
+        <ReviewPair practise={offers?.eligible.has(current) ? () => practise(current.address) : null} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
           authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
           onDisclosureLost={() => { setVerified(null); setResuming(true); }}
           analyzing={analyzing} analyze={() => compare([current])} save={save}

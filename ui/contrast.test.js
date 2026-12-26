@@ -67,7 +67,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, boards: [{ ...boards[0], answer: answers[0] }, boards[1]] } },
       dataset, manual), /incomplete/);
     let finished = false, withhold = manual, lost = mask === 0, next = 0;
-    const calls = [], unexpected = [];
+    const calls = [], unexpected = [], offerReads = [];
+    const delayed = Promise.withResolvers();
     const http = t.mock.method(globalThis, "fetch", async (path, options) => {
       switch (new URL(path, "http://tempo.test").pathname) {
         case "/api/context": return Response.json({ dataset });
@@ -78,10 +79,16 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         case "/api/study/counts": return Response.json({ dataset, day: "2026-12-16", reviews: 2, new: 1, captured: 0, games: 0, immediate: 0 });
         case "/api/openings/repertoires": return Response.json([repertoire]);
         case "/api/openings/consistency/scan": return Response.json(cross ? {
-          positions: 2, matches: 0, pairs: [], cross_pairs: [{ address: crossAddress, other_label: "French" }],
+          positions: 2, matches: 0, pairs: [],
         } : { positions: 2, matches: 1, pairs: [
-          { address, distance: 4, practice_available: true, replies: boards.map(({ fen }, i) => ({ fen, san: i ? "d4" : "c3" })) },
+          { address, distance: 4, replies: boards.map(({ fen }, i) => ({ fen, san: i ? "d4" : "c3" })) },
         ] });
+        case "/api/openings/consistency/offers":
+          offerReads.push({ signal: options.signal, body: JSON.parse(options.body) });
+          if (offerReads.length === 1) return delayed.promise;
+          if (offerReads.length === 2) return Response.json({}, { status: 503 });
+          return Response.json({ available: cross ? [] : [0],
+            cross_pairs: cross ? [{ address: crossAddress, other_label: "French" }] : [] });
         case "/api/openings/consistency/routes": return Response.json({ lines: ["Italian", "Two Knights"],
           targets: [{ card: "a", version: "v1" }, { card: "b", version: "v2" }], limited: false });
         case "/api/study/contrast/practice":
@@ -139,6 +146,23 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         option.closest("select").dispatchEvent(new window.Event("change", { bubbles: true }));
       });
       await act(async () => button("Scan repertoire").click());
+      const assertReport = () => {
+        assert.match(document.body.textContent, cross ? /No different replies/ : /Saved reply c3/);
+        if (!cross) assert.ok(button("Keep both replies") && !button("Keep both replies").disabled);
+        assert.doesNotMatch(document.body.textContent, /Practise this pair|Across repertoires|Obsolete/);
+      };
+      assertReport();
+      assert.equal(offerReads.length, 1);
+      assert.deepEqual(offerReads[0].body, { selection: address.basis.selection, addresses: cross ? [] : [address] });
+      await act(async () => button("Scan repertoire").click());
+      assert.equal(offerReads.length, 2);
+      assert.ok(offerReads[0].signal.aborted);
+      assertReport();
+      await act(async () => delayed.resolve(Response.json({ available: [0],
+        cross_pairs: [{ address: crossAddress, other_label: "Obsolete" }] })));
+      assertReport();
+      await act(async () => button("Scan repertoire").click());
+      assert.equal(offerReads.length, 3);
       await act(async () => button(cross ? "Practise pair 1 · French" : "Practise this pair").click());
       assert.doesNotMatch(document.body.textContent, /Saved reply|Italian|Two Knights|French/);
     }
