@@ -1,23 +1,125 @@
-import React, { useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { play } from "./board.jsx";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { commandAttempt, readView } from "./api.js";
 
-export function MistakeNote({ dataset, run, revision, color, browse, reply }) {
+const Journal = createContext(null);
+
+function pendingSave(key, dataset) {
+  const command = JSON.parse(sessionStorage.getItem(key));
+  if (command === null) return null;
+  if ((command.step ?? command.browse)?.dataset !== dataset ||
+      !/^[a-f0-9]{32}$/.test(command.request) || !Number.isSafeInteger(command.expected) ||
+      command.expected < 0 || typeof command.note?.text !== "string" || !Array.isArray(command.note.shapes)) {
+    throw new Error("Invalid stored mistake request");
+  }
+  return command;
+}
+
+// One optional, dataset-scoped save survives closing the editor or advancing Study.
+export function MistakeSaveJournal({ dataset, children }) {
+  const key = "tempo.mistake-note:" + JSON.stringify(dataset);
+  const [pending, setPending] = useState(null);
+  useEffect(() => {
+    delivering.current = false;
+    setBusy(false);
+    setResult(null);
+    try {
+      setPending(dataset ? pendingSave(key, dataset) : null);
+    } catch {
+      setPending(undefined);
+    }
+  }, [dataset, key]);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const delivering = useRef(false);
+
+  async function save(input) {
+    if (!dataset || delivering.current || pending === undefined) return;
+    delivering.current = key;
+    setBusy(true);
+    setResult(null);
+    try {
+      let command = pending;
+      if (!command) {
+        command = { ...input, request: crypto.randomUUID().replaceAll("-", "") };
+        sessionStorage.setItem(key, JSON.stringify(command));
+        setPending(command);
+      }
+      const reply = await commandAttempt("study/mistake", command);
+      const conflict = reply?.status === "conflict" && Number.isSafeInteger(reply.revision) &&
+        typeof reply.note?.text === "string" && Array.isArray(reply.note.shapes);
+      if (reply?.request !== command.request || (!conflict && reply.status !== "unavailable" &&
+          (reply.status !== undefined || reply.revision !== command.expected + 1))) {
+        throw new Error("Unconfirmed note save");
+      }
+      if (pendingSave(key, dataset)?.request === command.request) sessionStorage.removeItem(key);
+      if (delivering.current === key) {
+        setPending(null);
+        setResult({ command, reply });
+      }
+    } catch {
+      if (delivering.current === key) setResult({ error: true });
+    } finally {
+      if (delivering.current === key) {
+        delivering.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
+  return <Journal.Provider value={{ pending, busy, result, save }}>
+    {children}
+    {dataset && pending === undefined && <p role="alert">Mistake note recovery is unavailable.</p>}
+    {dataset && pending && <div role="status">
+      {busy ? "Saving mistake note…" : <button onClick={() => save()}>Retry mistake note save</button>}
+    </div>}
+    {result?.error && !pending && <p role="alert">Couldn’t store the note request. Try again.</p>}
+    {result?.reply?.status === "unavailable" && <p role="alert">The mistake is no longer available. The note was not saved.</p>}
+    {result?.reply?.status === "conflict" && <p role="alert">The saved note changed. Compare it with your draft before saving.</p>}
+  </Journal.Provider>;
+}
+
+export function MistakeNote({ dataset, run, revision, color, browse }) {
   const [saved, setSaved] = useState(null);
   const [draft, setDraft] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { busy, pending, save, result } = useContext(Journal);
+  const [conflict, setConflict] = useState(false);
   const [error, setError] = useState("");
   const step = browse ? undefined : { dataset, run, revision };
+  const address = JSON.stringify(browse ?? step);
+  const matches = command => command && JSON.stringify(command.browse ?? command.step) === address;
+  const locked = busy || pending !== null;
+  useEffect(() => {
+    if (!matches(result?.command)) return;
+    const { reply, command } = result;
+    if (reply.status === "unavailable") {
+      setSaved(null);
+      setDraft(null);
+      setError("Mistake note unavailable");
+    } else if (reply.status === "conflict") {
+      setSaved(old => old && { ...old, note: reply.note, revision: reply.revision });
+      setDraft(command.note);
+      setConflict(true);
+    } else {
+      setSaved(old => old && old.revision <= reply.revision
+        ? { ...old, note: command.note, revision: reply.revision } : old);
+      setDraft(null);
+    }
+  }, [result, address]);
   useEffect(() => {
     const controller = new AbortController();
     readView((browse ? "openings/mistake?" : "study/mistake?") + new URLSearchParams(browse ?? step), controller.signal)
-      .then(setSaved).catch(() => {
+      .then(value => {
+        if (controller.signal.aborted) return;
+        setSaved(value);
+        if (matches(pending)) setDraft(pending.note);
+      }).catch(() => {
         if (!controller.signal.aborted) setError("Mistake note unavailable");
       });
     return () => controller.abort();
-  }, [dataset, run, revision]);
+  }, [address]);
   if (!saved) return error && <p role="status">{error}</p>;
   const { movement, fen, note } = saved;
   const san = play(new Chess(fen), movement).san;
@@ -25,75 +127,26 @@ export function MistakeNote({ dataset, run, revision, color, browse, reply }) {
   const hasNote = Boolean(note.text || note.shapes.length);
   const board = <AnnotationBoard route={{ fen, moves: [movement] }} color={color}
     ply={1} onPly={() => {}} shapes={shown.shapes.map(([orig, dest]) => ({ orig, dest, ply: 1 }))}
-    editing={Boolean(draft)} onDrawingChange={draft && !busy ? shapes => {
+    editing={Boolean(draft)} onDrawingChange={draft && !locked && !conflict ? shapes => {
       if (shapes.length <= 32) setDraft({ ...draft, shapes: shapes.map(({ orig, dest }) => [orig, dest ?? null]) });
     } : undefined} />;
-  async function save(next) {
-    setBusy(true);
-    setError("");
-    try {
-      const result = await commandAttempt("study/mistake", { step, browse, expected: saved.revision, note: next });
-      setSaved({ ...saved, note: next, revision: result.revision });
-      setDraft(null);
-    } catch {
-      setError("Couldn’t confirm save. Retry or reload to check the saved note.");
-    } finally {
-      setBusy(false);
-    }
-  }
+  const submit = next => save({ step, browse, expected: saved.revision, note: next });
   return <section aria-label="Mistake note">
     {hasNote && !draft && <><strong>Why {san} is wrong</strong><p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p>
       {note.shapes.length > 0 && <details><summary>Show arrows</summary>{board}</details>}</>}
-    {draft ? <fieldset disabled={busy}>
+    {conflict && <div role="alert">
+      <strong>Saved note</strong><p style={{ whiteSpace: "pre-wrap" }}>{note.text}</p>
+      <p>{note.shapes.map(([from, to]) => to ? from + " → " + to : from).join(", ")}</p>
+      <button onClick={() => setConflict(false)}>Keep my draft</button>
+      <button onClick={() => { setConflict(false); setDraft(null); }}>Use saved note</button>
+    </div>}
+    {draft ? <fieldset disabled={locked || conflict}>
       <label>Why is {san} wrong?<textarea value={draft.text} onChange={event => setDraft({ ...draft, text: event.target.value })} /></label>
       {board}
-      <button disabled={new TextEncoder().encode(draft.text).length > 4096} onClick={() => save(draft)}>Save</button>
+      <button disabled={new TextEncoder().encode(draft.text).length > 4096} onClick={() => submit(draft)}>Save</button>
       <button onClick={() => setDraft(null)}>Cancel</button>
-      {hasNote && <button onClick={() => save({ text: "", shapes: [] })}>Delete</button>}
-    </fieldset> : <button onClick={() => setDraft(note)}>{hasNote ? "Edit note" : "Add note for " + san}</button>}
-    {browse && !draft && <Transfer saved={saved} reply={reply} onImport={setDraft} />}
+      {hasNote && <button onClick={() => submit({ text: "", shapes: [] })}>Delete</button>}
+    </fieldset> : <button disabled={locked} onClick={() => setDraft(note)}>{hasNote ? "Edit note" : "Add note for " + san}</button>}
     {error && <p role="alert">{error}</p>}
   </section>;
-}
-
-function Transfer({ saved, reply, onImport }) {
-  const [error, setError] = useState(false);
-  const { fen, movement, note } = saved;
-  const game = new Chess(fen);
-  play(game, reply);
-  const arrows = note.shapes.filter(([,to]) => to).map(([from,to]) => "R" + from + to);
-  const circles = note.shapes.filter(([,to]) => !to).map(([from]) => "R" + from);
-  const text = note.text.replaceAll("%", "%25").replaceAll("{", "%7B").replaceAll("}", "%7D")
-    .replaceAll("[", "%5B").replaceAll("\n", "%0A");
-  game.setComment(`[%tempo_mistake ${movement}] ${text || "%00"}` +
-    (arrows.length ? ` [%cal ${arrows}]` : "") + (circles.length ? ` [%csl ${circles}]` : ""));
-  function importNote(value) {
-    try {
-      const parsed = new Chess();
-      parsed.loadPgn(value);
-      const move = parsed.history({ verbose: true }).at(-1);
-      const comment = parsed.getComment();
-      const match = comment.match(/^\[%tempo_mistake (\w+)\] (.*?)(?: \[%cal ([^\]]+)\])?(?: \[%csl ([^\]]+)\])?$/);
-      if (match[1] !== movement || new Chess(move.before).fen().split(" ").slice(0,4).join(" ") !== new Chess(fen).fen().split(" ").slice(0,4).join(" ")) throw Error();
-      const shapes = [];
-      for (const arrow of match[3]?.split(",") ?? []) {
-        if (!/^R([a-h][1-8]){2}$/.test(arrow)) throw Error();
-        shapes.push([arrow.slice(1,3),arrow.slice(3)]);
-      }
-      for (const square of match[4]?.split(",") ?? []) {
-        if (!/^R[a-h][1-8]$/.test(square)) throw Error();
-        shapes.push([square.slice(1),null]);
-      }
-      if (shapes.length > 32) throw Error();
-      onImport({ text: match[2] === "%00" ? "" : decodeURIComponent(match[2]), shapes });
-      setError(false);
-    } catch {
-      setError(true);
-    }
-  }
-  return <details><summary>Transfer note as PGN</summary>
-    {(note.text || note.shapes.length > 0) && <a download="mistake.pgn" href={"data:application/x-chess-pgn;charset=utf-8," + encodeURIComponent(game.pgn())}>Download annotated position</a>}
-    <label>Paste PGN to preview<textarea maxLength={16384} onChange={event => importNote(event.target.value)} /></label>
-    {error && <p role="alert">Expected an annotated PGN for this position and move.</p>}
-  </details>;
 }

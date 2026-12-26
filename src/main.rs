@@ -49,6 +49,7 @@ mod opening_engine;
 mod threat_analysis;
 mod opening_line;
 mod repertoire_notes;
+mod mistake_notes;
 mod opening_retry;
 mod capture_recall;
 mod opening_learning_store;
@@ -1433,7 +1434,7 @@ async fn opening_handoff(
 }
 async fn save_mistake(
     State(api): State<application::SaveMistake>,
-    Json(input): Json<crate::opening_line::SaveMistake>,
+    Json(input): Json<crate::mistake_notes::SaveMistake>,
 ) -> ApiResult {
     api.apply(input).await
 }
@@ -7824,7 +7825,7 @@ async fn mistake(State(api): State<application::Mistake>, Query(query): Query<op
     api.read(query).await
 }
 
-async fn browse_mistake(State(api): State<application::BrowseMistake>, Query(query): Query<opening_line::BrowseMistake>) -> ViewResult {
+async fn browse_mistake(State(api): State<application::BrowseMistake>, Query(query): Query<mistake_notes::BrowseMistake>) -> ViewResult {
     api.read(query).await
 }
 

@@ -662,7 +662,7 @@ pub(crate) fn label_address(db: &Connection, query: RunQuery) -> Result<Option<(
         .optional()?)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct StepQuery {
     pub dataset: String,
     pub run: i64,
@@ -1501,25 +1501,14 @@ pub(crate) fn glyph_move(
         }))
 }
 
-#[derive(Deserialize, Serialize, PartialEq, Default)]
-pub struct MistakeNote {
-    text: String,
-    shapes: Vec<(String, Option<String>)>,
-}
-
-#[derive(Deserialize)]
-pub struct SaveMistake {
-    step: Option<StepQuery>,
-    browse: Option<BrowseMistake>,
-    expected: i64,
-    note: MistakeNote,
-}
-
-fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Option<([String; 4], String)>> {
+pub(crate) fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Option<([String; 4], String)>> {
     let Some(run) = load(db, false)? else { return Ok(None) };
     let state = &run.state;
     if step.dataset != db::dataset(db)? || step.run != run.id || step.revision != state.revision
         || state.phase != Phase::Correction || !state.feedback.as_ref().is_some_and(|f| !f.correct) {
+        return Ok(None);
+    }
+    if run.day != learning::day_at(chrono::Utc::now().timestamp())? || !content_current(db, &run, state.index)? {
         return Ok(None);
     }
     let action: String = db.query_row(
@@ -1531,73 +1520,4 @@ fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Option<([String;
     let movement = chess::uci(chess::parse_move(&board, &movement)?);
     if issued.answers.contains(&movement) { return Ok(None) }
     Ok(Some(([run.exercise.repertoire, run.exercise.color, chess::position_id(&board), movement], issued.fen.clone())))
-}
-
-fn saved_mistake(db: &Connection, key: &[String; 4]) -> Result<(i64, MistakeNote)> {
-    let row: Option<(i64,String)> = db.query_row(
-        "SELECT revision,note FROM mistake_notes WHERE repertoire=?1 AND color=?2 AND position=?3 AND movement=?4",
-        (&key[0], &key[1], &key[2], &key[3]), |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-    match row {
-        Some((rev,note)) => Ok((rev,serde_json::from_str(&note)?)),
-        None => Ok((0,MistakeNote::default())),
-    }
-}
-
-pub fn mistake(db: &mut Connection, step: StepQuery) -> Result<Value> {
-    let Some((key,fen)) = mistake_address(db,&step)? else { return Ok(Value::Null) };
-    let (revision,note) = saved_mistake(db,&key)?;
-    Ok(serde_json::json!({"movement":key[3],"fen":fen,"revision":revision,"note":note}))
-}
-
-pub fn save_mistake(db: &mut Connection, input: SaveMistake) -> Result<Value> {
-    let valid = |s: &String| matches!(s.as_bytes(), [b'a'..=b'h', b'1'..=b'8']);
-    ensure!(input.note.text.len() <= 4096 && input.note.shapes.len() <= 32 &&
-        input.note.shapes.iter().all(|(a,b)| valid(a) && b.as_ref().is_none_or(valid)), "Invalid mistake note");
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let key = match (input.step,input.browse) {
-        (Some(step),None) => mistake_address(&tx,&step)?.context("Correction changed")?.0,
-        (None,Some(browse)) => browse_address(&tx,&browse)?,
-        _ => anyhow::bail!("Choose one mistake"),
-    };
-    let (revision,note) = saved_mistake(&tx,&key)?;
-    if revision == input.expected {
-        tx.execute("INSERT INTO mistake_notes VALUES(?1,?2,?3,?4,?5,?6)
-            ON CONFLICT(repertoire,color,position,movement) DO UPDATE SET revision=excluded.revision,note=excluded.note",
-            (&key[0],&key[1],&key[2],&key[3],revision+1,serde_json::to_string(&input.note)?))?;
-        tx.commit()?;
-    } else {
-        ensure!(revision == input.expected.saturating_add(1) && note == input.note, "Note changed. Reload before editing.");
-    }
-    Ok(serde_json::json!({"revision":input.expected+1}))
-}
-
-#[derive(Deserialize)]
-pub struct BrowseMistake {
-    dataset: String,
-    repertoire: String,
-    color: String,
-    fen: String,
-    movement: String,
-}
-
-fn browse_address(db: &Connection, input: &BrowseMistake) -> Result<[String;4]> {
-    ensure!(input.dataset == db::dataset(db)? && input.fen.len() <= 128 && input.repertoire.len() <= 128
-        && input.movement.len() <= 5, "Invalid address");
-    let board = chess::position(&input.fen)?;
-    let position = chess::position_id(&board);
-    ensure!(!crate::study_disclosure::withheld_opening_positions(db)?.contains(&position),
-        crate::study_disclosure::OpeningAnswerWithheld);
-    let movement = chess::uci(chess::parse_move(&board,&input.movement)?);
-    let answers: String = db.query_row(
-        "SELECT answers FROM active_opening_position WHERE repertoire_id=?1 AND color=?2 AND position_id=?3",
-        (&input.repertoire,&input.color,&position), |r| r.get(0))?;
-    ensure!(!serde_json::from_str::<Vec<String>>(&answers)?.contains(&movement), "Accepted move");
-    Ok([input.repertoire.clone(),input.color.clone(),position,movement])
-}
-
-pub fn browse_mistake(db: &mut Connection, input: BrowseMistake) -> Result<Value> {
-    let tx = db.unchecked_transaction()?;
-    let key = browse_address(&tx,&input)?;
-    let (revision,note) = saved_mistake(&tx,&key)?;
-    Ok(serde_json::json!({"movement":key[3],"fen":input.fen,"revision":revision,"note":note}))
 }

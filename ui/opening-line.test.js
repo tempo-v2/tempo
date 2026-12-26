@@ -135,12 +135,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
   window.matchMedia = () => ({ matches: desktop });
   window.HTMLElement.prototype.showModal = function () { this.open = true; this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.open = false; this.removeAttribute("open"); };
+  const noteJournal = new Map();
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
-    openingJournal: null, sessionStorage: { getItem: () => null },
+    openingJournal: null, sessionStorage: {
+      getItem: key => noteJournal.get(key) ?? null,
+      setItem: (key, value) => noteJournal.set(key, value),
+      removeItem: key => noteJournal.delete(key),
+    },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
@@ -246,6 +251,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
+        const noteSaves = [];
         const probeMenu = !preparingAdvance && !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
@@ -308,6 +314,20 @@ test("mounted Study delivers the same opening commands and effects for every tit
               return Response.json({ target: { version: 57 }, saved_notes: {
                 notes: { explanation: "Saved opening note", annotation: "", shapes: [] },
               } });
+            case "/api/study/mistake": {
+              if (!options.body) {
+                assert.equal(current.opening.phase, "correction");
+                return Response.json(miss === "wrong" ? {movement: "h2h3", fen: current.fen,
+                  revision: 0, note: { text: "", shapes: [] }} : null);
+              }
+              const command = JSON.parse(options.body);
+              noteSaves.push(command);
+              assert.equal(command.step.dataset, dataset);
+              assert.equal(command.step.revision, 7);
+              assert.match(command.request, /^[a-f0-9]{32}$/);
+              if (noteSaves.length === 1) return loseDelivery(5000)();
+              return Response.json({request: command.request, revision: 1});
+            }
             case "/api/study/game-departure": return Response.json(null);
             case "/api/study/next": {
               const next = JSON.parse(options.body);
@@ -505,11 +525,25 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(button("Leave line"), undefined);
             assert.match(document.querySelector("main").textContent, /Correct the move: c3/);
             assert.equal(document.querySelector(".learning-feedback")?.getAttribute("aria-label"), "Incorrect");
+            if (miss === "wrong") {
+              await until(() => button("Add note for h3"), "accepted Play exposes the note editor");
+              await act(async () => click("Add note for h3"));
+              await act(async () => click("Save"));
+              await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
+              assert.equal(noteJournal.size, 1);
+              assert.ok(document.querySelector("fieldset").hasAttribute("disabled"));
+            }
             await openMenu();
             assert.equal(button("Play shown move"), undefined);
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
             await move("c2c3");
             await until(() => !document.querySelector(".learning-feedback-wrong"), "the displayed correction settles");
+            if (miss === "wrong") {
+              assert.equal(button("Add note for h3"), undefined);
+              await act(async () => click("Retry mistake note save"));
+              assert.deepEqual(noteSaves, [noteSaves[0], noteSaves[0]]);
+              assert.equal(noteJournal.size, 0);
+            }
           } else {
             if (nudge) {
               await move("d2d4");

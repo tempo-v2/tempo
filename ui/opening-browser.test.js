@@ -103,6 +103,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
     { label: "idle board cannot resume another dataset", dataset: "B", moves: [], san: [], selected: false },
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
+    { label: "mistake notes mount for an exact selected reply", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: ["f1c4"] },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
     { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
@@ -179,6 +181,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         sessionStorage: {
           getItem: key => { reads.push(key); return values.get(key) ?? null; },
           setItem: (key, value) => { writes.push(key); values.set(key, value); },
+          removeItem: key => values.delete(key),
         },
       };
       const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -201,6 +204,17 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
+        if (path.startsWith("/api/openings/mistake?")) {
+          const query = Object.fromEntries(new URL(path, "https://tempo.test").searchParams);
+          return Response.json({ ...query, revision: 0, note: { text: "", shapes: [] } });
+        }
+        if (path === "/api/study/mistake") {
+          const command = JSON.parse(request.body);
+          assert.equal(command.browse.movement, "g1f3");
+          assert.match(command.request, /^[a-f0-9]{32}$/);
+          return Response.json({request: command.request, status: "conflict", revision: 1,
+            note: {text: "Another note", shapes: [["f3", null]]}});
+        }
         if (path === "/api/openings/browse") {
           const input = JSON.parse(request.body);
           bookReads.push(input);
@@ -302,7 +316,25 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
+        if (label.startsWith("mistake notes")) {
+          const summaries = [...document.querySelectorAll("summary")];
+          assert.ok(summaries.some(node => node.textContent === "Mistake notes"));
+          assert.ok(summaries.some(node => node.textContent === "Repertoire PGN and mistake notes"));
+          const details = summaries.find(node => node.textContent === "Nf3").parentNode;
+          await act(async () => {
+            details.open = true;
+            details.dispatchEvent(new window.Event("toggle"));
+          });
+          await act(async () => click("Add note for Nf3"));
+          await act(async () => click("Save"));
+          assert.match(document.body.textContent, /Another note/);
+          assert.ok(document.querySelector("fieldset").hasAttribute("disabled"));
+          await act(async () => click("Use saved note"));
+          assert.ok(button("Edit note"));
+          return;
+        }
         if (repliesWithheld) {
+          assert.doesNotMatch(document.body.textContent, /mistake notes/i);
           await act(async () => click("Save as Spar line"));
           assert.deepEqual(sparStarts, [{dataset,repertoire:savedBook.id,color:savedBook.color,moves}]);
           assert.equal(persisted.analysis, null, "a previously viewed server example needs a fresh disclosed read");

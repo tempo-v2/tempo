@@ -1776,9 +1776,9 @@ impl Current {
 
 use crate::study_card_actions as card_actions;
 
-store_capability!(SaveMistake, study_storage::Command<crate::opening_line::SaveMistake, serde_json::Value>, study_storage::save_mistake, writer);
+store_capability!(SaveMistake, study_storage::Command<crate::mistake_notes::SaveMistake, serde_json::Value>, study_storage::save_mistake, writer);
 impl SaveMistake {
-    pub(super) async fn apply(&self, input: crate::opening_line::SaveMistake) -> ApiResult {
+    pub(super) async fn apply(&self, input: crate::mistake_notes::SaveMistake) -> ApiResult {
         command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
@@ -2413,9 +2413,9 @@ impl Mistake {
     }
 }
 
-store_capability!(BrowseMistake, study_storage::Query<crate::opening_line::BrowseMistake, serde_json::Value>, study_storage::browse_mistake, database);
+store_capability!(BrowseMistake, study_storage::Query<crate::mistake_notes::BrowseMistake, serde_json::Value>, study_storage::browse_mistake, database);
 impl BrowseMistake {
-    pub(super) async fn read(&self, input: crate::opening_line::BrowseMistake) -> ViewResult {
+    pub(super) async fn read(&self, input: crate::mistake_notes::BrowseMistake) -> ViewResult {
         self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }

@@ -2,7 +2,8 @@ import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
-import { MistakeNote } from "./mistake_note.jsx";
+import { MistakeNote, MistakeSaveJournal } from "./mistake_note.jsx";
+import { RepertoireNotes } from "./repertoire_notes.jsx";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
@@ -159,7 +160,6 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
 }
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
-  const [noteKey, setNoteKey] = useState(null);
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -172,10 +172,12 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
       if (!signal.aborted) setContext({ error: error.message });
     }
   }, undefined, { refreshOnReturn: true }), [retry]);
-  return <OpeningBoard dataset={context?.dataset}
+  return <MistakeSaveJournal dataset={context?.dataset}>
+    <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
+    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />
+  </MistakeSaveJournal>;
 }
 
 function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
@@ -251,6 +253,7 @@ function DeleteLineMoves({ dataset, target, busy, onCancel, onConfirm }) {
 
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
+  const [noteKey, setNoteKey] = useState(null);
   const [parkedTape, setParkedTape] = useState(null);
   const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
   const externalTape = useRef(null);
@@ -632,6 +635,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
+        {dataset && selected && chosen && !current?.error && !replyWithheld &&
+          <RepertoireNotes dataset={dataset} selected={selected} />}
         {next.length > 0 && selected?.color?.[0] === game.turn() && <details>
           <summary>Mistake notes</summary>
           {legalMoves.filter(move => !next.includes(move)).map(move => {
@@ -641,7 +646,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               if (event.currentTarget.open) setNoteKey(key);
               else setNoteKey(old => old === key ? null : old);
             }}><summary>{play(position(route), move).san}</summary>
-              {noteKey === key && <MistakeNote browse={browse} color={selected.color} reply={next[0]} />}
+              {noteKey === key && <MistakeNote browse={browse} color={selected.color} />}
             </details>;
           })}
         </details>}
