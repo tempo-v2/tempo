@@ -335,16 +335,11 @@ pub(crate) fn accept_material_mate(
     Ok(())
 }
 
-/// Current mate publication uses the same exercise intake for scheduled and
-/// on-demand practice, including when the learner played a shortest mate.
+/// Accepted game observations are immutable. The earliest missed ply wins even
+/// if an older sealed batch arrives after a later observation for the game.
 pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
     use crate::game_tactic_publication::{QualifiedGameTactic, publish_qualified_game_tactic};
-    let accepted: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2
-            AND (outcome='covered' OR card IS NOT NULL))",
-        params![game, finding.ply], |row| row.get(0),
-    )?;
-    if accepted {
+    if has_accepted_mate(tx, game, finding.ply)? {
         return Ok(0);
     }
     let board = chess::position(&finding.fen)?;
@@ -359,18 +354,36 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
     );
     let predecessor_card = catalog_card(tx, game, finding.ply)?;
     let played = proof.accepts(&finding.played);
-    let day = crate::games::archived_source_day(tx, game)?;
     let theme = if proof.distance == 1 { chess::PuzzleTheme::MateInOne } else { chess::PuzzleTheme::MateInTwo };
     let label = theme.label();
-    let existing: Option<String> = tx.query_row(
-        "SELECT card FROM game_mate_cards WHERE position_id=?1", [&finding.position], |row| row.get(0),
-    ).optional()?;
-    let (outcome, card) = if finding.covered && !played {
+    let eligible = !played && crate::game_puzzles::eligible_mate(tx, game, finding.ply)?;
+    let (outcome, card) = if !eligible {
         crate::games::missed_tactics::withdraw_material_review(tx, game, finding.ply)?;
-        catalog::withdraw_game_material_at(tx, game, finding.ply)?;
-        crate::game_puzzles::withdraw_material(tx, game, finding.ply)?;
-        ("covered", None)
+        crate::game_tactic_publication::exclude_material(tx, game, finding.ply)?;
+        if !played {
+            crate::games::missed_tactics::publish(tx, crate::games::missed_tactics::Finding {
+                game, ply: finding.ply, played: &finding.played, motif: label,
+                continuation: &proof.routes[0],
+            }, crate::games::missed_tactics::Verdict::Mate)?;
+        }
+        (if played { "played" } else { "covered" }, None)
     } else {
+        let day = crate::games::archived_source_day(tx, game)?;
+        let superseded: Option<usize> = tx.query_row(
+            "SELECT ply FROM game_mate_findings WHERE game_id=?1 AND ply>?2
+             AND outcome IN ('published','duplicate') ORDER BY ply LIMIT 1",
+            params![game, finding.ply], |row| row.get(0),
+        ).optional()?;
+        if let Some(later) = superseded {
+            crate::game_tactic_publication::exclude_training(tx, game, later)?;
+            tx.execute(
+                "UPDATE game_mate_findings SET outcome='covered',card=NULL WHERE game_id=?1 AND ply=?2",
+                params![game, later],
+            )?;
+        }
+        let existing: Option<String> = tx.query_row(
+            "SELECT card FROM game_mate_cards WHERE position_id=?1", [&finding.position], |row| row.get(0),
+        ).optional()?;
         let card = existing.clone().unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &finding.ply.to_string()]));
         let exercise = if existing.is_some() {
             crate::full_line_store::game_exercise_for_card(tx, &card)?.context("Missing deduplicated mate solution")?
@@ -384,10 +397,11 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
             }).collect())?
         };
         crate::games::reconcile_material_review(tx, game, finding.ply, None, None)?;
-        publish_qualified_game_tactic(tx, QualifiedGameTactic {
+        let collected = publish_qualified_game_tactic(tx, QualifiedGameTactic {
             game, ply: finding.ply, played: &finding.played, label, theme, day, exercise: &exercise,
             demonstration: &proof.routes[0], material_gain: None, verdict: crate::games::missed_tactics::Verdict::Mate, existing_study_card: existing.as_deref(),
         })?;
+        ensure!(collected, "Mate proof and published exercise disagree");
         if existing.is_none() {
             tx.execute(
                 "INSERT INTO game_mate_cards(position_id,card,distance) VALUES (?1,?2,?3)",
@@ -396,20 +410,16 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         } else {
             catalog::withdraw_game_material_at(tx, game, finding.ply)?;
         }
-        let outcome = if played { "played" } else if existing.is_none() { "published" } else { "duplicate" };
+        let outcome = if existing.is_none() { "published" } else { "duplicate" };
         (outcome, Some(card))
     };
     if let Some(predecessor) = predecessor_card {
-        let replaced = existing.is_none() && matches!(outcome, "published" | "played");
+        let replaced = outcome == "published";
         settle_material_audit(tx, &predecessor, if replaced { "replaced" } else { "withdrawn" })?;
     }
     tx.execute(
         "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)
-         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(game_id,ply) DO UPDATE SET card=excluded.card
-         WHERE game_mate_findings.outcome='played' AND game_mate_findings.card IS NULL
-           AND excluded.outcome='played' AND excluded.card IS NOT NULL
-           AND game_mate_findings.position_id=excluded.position_id
-           AND game_mate_findings.distance=excluded.distance",
+         VALUES (?1,?2,?3,?4,?5,?6)",
         params![game, finding.ply, finding.position, proof.distance, outcome, card],
     )?;
     Ok(1)
@@ -420,16 +430,18 @@ pub(crate) fn record_reconciled_mate(
     exercise: &PublishedExercise,
 ) -> Result<()> {
     let position = chess::position_id(&chess::position(&exercise.route().fen)?);
-    let found = exercise.branches().iter().any(|branch| branch.moves[0] == played);
+    let missed = crate::game_puzzles::missed(exercise, played);
+    let (outcome, card) = if !missed {
+        ("played", None)
+    } else if !crate::game_puzzles::eligible_mate(tx, game, ply)? {
+        ("covered", None)
+    } else {
+        ("published", Some(card))
+    };
     tx.execute(
         "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)
-         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(game_id,ply) DO UPDATE SET card=excluded.card
-         WHERE game_mate_findings.outcome='played' AND game_mate_findings.card IS NULL
-           AND excluded.outcome='played' AND excluded.card IS NOT NULL
-           AND game_mate_findings.position_id=excluded.position_id
-           AND game_mate_findings.distance=excluded.distance",
-        params![game, ply, position, exercise.route().moves.len().div_ceil(2),
-            if found { "played" } else { "published" }, card],
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(game_id,ply) DO NOTHING",
+        params![game, ply, position, exercise.route().moves.len().div_ceil(2), outcome, card],
     )?;
     Ok(())
 }

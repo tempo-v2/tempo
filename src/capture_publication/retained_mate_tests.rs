@@ -345,12 +345,13 @@ fn accepted_exact_mate_replays_without_practice_reads() -> Result<()> {
         ply: 0, fen: fen.into(), played: "f7g7".into(), position: chess::position_id(&board), proof, covered: false,
     };
     let tx = db.transaction()?;
-    tx.execute("INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome)
-        VALUES (?1,0,?2,1,'played')", params![game, finding.position])?;
     assert_eq!(game_mates::publish_shared(&tx, &game, &finding)?, 1);
-    assert!(game_puzzles::has_mate_occurrence(&tx, &game, 0)?);
-    assert_eq!(tx.query_row("SELECT card FROM game_mate_findings WHERE game_id=?1 AND ply=0", [&game],
-        |row| row.get::<_, String>(0))?, chess::id(&["game-puzzle-v1", &game, "0"]));
+    assert!(!game_puzzles::has_mate_occurrence(&tx, &game, 0)?);
+    assert!(tx.query_row("SELECT outcome='played' AND card IS NULL FROM game_mate_findings WHERE game_id=?1 AND ply=0", [&game],
+        |row| row.get::<_, bool>(0))?);
+    for table in ["tactics", "cards", "game_mate_cards", "prepared_queue", "learning"] {
+        assert_eq!(tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, 0, "{table}");
+    }
     tx.commit()?;
     db.flush_prepared_statement_cache();
     db.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -566,12 +567,17 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
             continue;
         }
         let card = chess::id(&["game-puzzle-v1", &game, "0"]);
-        let (puzzle, version, saved_found, theme, piece): (String, String, bool, String, String) = db.query_row(
-            "SELECT c.puzzle,c.version,c.found,c.verified_motif,c.first_piece FROM game_puzzle_collection c
+        if found {
+            assert!(!game_puzzles::has_occurrence(&db, &game, 0)?);
+            assert!(!catalog::active_game_material(&db, &game, 0)?);
+            assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics WHERE game_id=?1", [&game], |r| r.get::<_, i64>(0))?, 0);
+            continue;
+        }
+        let (puzzle, version, theme, piece): (String, String, String, String) = db.query_row(
+            "SELECT c.puzzle,c.version,c.verified_motif,c.first_piece FROM game_puzzle_collection c
              JOIN lichess_cards s USING(puzzle,version) WHERE c.game=?1 AND c.ply=0 AND s.card=?2",
-            params![game, card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            params![game, card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        assert_eq!(saved_found, found);
         assert_eq!(theme, "Winning exchange");
         assert_eq!(piece, if best == "d1d5" { "rook" } else { "pawn" });
         let exercise = full_line_store::game_exercise(&db, &puzzle, &version)?.context("shared exercise")?;

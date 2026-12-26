@@ -1323,11 +1323,11 @@ fn finish_retained_collection(
         chess::id(&["retained-collection", &serde_json::to_string(&lesson.branches)?]),
         chess::Route { fen: fen.clone(), moves: lesson.branches[0].moves.clone() },
     )?.with_branches(lesson.branches.clone())?;
-    crate::game_tactic_publication::publish_saved_material(
+    let published = crate::game_tactic_publication::publish_saved_material(
         tx, game, *ply, &found.played, lesson.theme.label(), Some(lesson.theme), &exercise,
     )?;
     catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
-    Ok("published")
+    Ok(if published { "published" } else { "kept" })
 }
 
 fn review_marks(board: &Chess, candidates: &Candidates, lines: &[Root], played: &str) -> Result<Review> {
@@ -1399,13 +1399,21 @@ fn finish_shared(
     let exercise = PublishedExercise::from_source(namespace, id, version, route)?
         .with_branches(lesson.branches.clone())?;
     let day = games::archived_source_day(tx, game)?;
-    publish_qualified_game_tactic(tx, QualifiedGameTactic {
+    let published = publish_qualified_game_tactic(tx, QualifiedGameTactic {
         game, ply: *ply, played: &found.played, label: lesson.theme.label(), theme: lesson.theme, day, exercise: &exercise,
         demonstration: demonstration.map_or(&[], |proof| proof.moves.as_slice()),
         material_gain: demonstration.map(|proof| proof.gain),
         existing_study_card: None,
         verdict: games::missed_tactics::Verdict::Material { revision: found.revision, scores: None },
     })?;
+    if !published {
+        catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
+        if !found.review_saved {
+            games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
+        }
+        game_mates::settle_material_audit(tx, &card, "withdrawn")?;
+        return Ok("kept");
+    }
     if !lesson.demonstrations.is_empty() {
         game_tactic_feedback::publish_demonstrations(tx, &exercise, &lesson.demonstrations)?;
     }
@@ -1453,6 +1461,11 @@ fn finish(
         "kept"
     } else {
         match lesson {
+            Some(Lesson::Capture { answers, .. }) if answers.contains(&found.played) => {
+                permit.require()?;
+                crate::game_tactic_publication::exclude_material(tx, game, *ply)?;
+                "kept"
+            }
             Some(Lesson::Capture { answers, evidence }) => {
                 permit.require()?;
                 catalog::apply_simple_game_capture(tx, game, *ply, fen, &found.played, answers)?;
@@ -1814,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn collection_qualifies_found_and_missed_with_exact_score_resume() -> Result<()> {
+    fn collection_excludes_found_and_collects_missed_with_exact_score_resume() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("material.sqlite3");
         let mut db = db::Database::init(&path)?;
@@ -1874,11 +1887,13 @@ mod tests {
                     db.execute("UPDATE game_puzzle_archive SET paused=0", [])?;
                 }
             }
-            assert!(completed);
-            assert_eq!(db.query_row("SELECT found FROM game_puzzle_collection WHERE game=?1", [name], |r| r.get::<_, bool>(0))?, found);
+            assert_eq!(completed, !found);
+            assert_eq!(game_puzzles::has_occurrence(&db, name, 0)?, !found);
+            assert_eq!(catalog::active_game_material(&db, name, 0)?, !found);
+            assert_eq!(catalog::material_verdict_revision(&db, name, 0)?, 1);
         }
         for (table, expected) in [
-            ("tactics", 2), ("cards", 2), ("learning", 0), ("prepared_queue", 2),
+            ("tactics", 1), ("cards", 1), ("learning", 0), ("prepared_queue", 1),
             ("attempts", 0), ("missed_game_tactics", 1),
         ] {
             assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, expected, "{table}");
@@ -2035,10 +2050,11 @@ mod tests {
             params![id, frame.len(), serde_json::to_string(&frame)?])?;
         let pending = occurrence(&tx, id)?.context("Rescored Study work")?.work;
         let prepared = prepare(&tx, &pending, &Evidence::Terminal, &[], deadline)?;
-        assert_eq!(apply(&tx, &pending, &prepared, PublicationPermit::Granted, 0)?, "published");
+        assert_eq!(apply(&tx, &pending, &prepared, PublicationPermit::Granted, 0)?, "kept");
         assert_eq!(miss_count()?, 0);
-        assert!(tx.query_row("SELECT found FROM game_puzzle_collection WHERE game=?1 AND ply=0",
-            [game], |row| row.get::<_, bool>(0))?);
+        assert!(!game_puzzles::has_occurrence(&tx, game, 0)?);
+        assert!(!catalog::active_game_material(&tx, game, 0)?);
+        assert_eq!(catalog::material_verdict_revision(&tx, game, 0)?, 2);
         tx.commit()?;
         Ok(())
     }
