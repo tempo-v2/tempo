@@ -531,7 +531,10 @@ position after the alternative.
 1. e4 {[%tempo_mistake d2d4] Remember the e-pawn first. [%cal Rd4e5]} *
 ```
 
-The importer reads conditional comments across games and variations. Ordinary
+The importer reads conditional comments across games and variations. Preview
+reads only the supplied position and move pairs, independently of export size.
+An explicit annotation download reads notes for the uploaded PGN's parent
+positions, then inserts comments into the original document in the browser. Ordinary
 comments and branches remain in the source PGN. Preview compares addressed
 notes in the chosen existing repertoire. A confirmed import applies all changes
 and the request receipt in one transaction. A stale revision, illegal move,

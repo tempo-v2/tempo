@@ -5,14 +5,14 @@ import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn
 const endpoint = "openings/mistake-notes";
 const live = note => Boolean(note?.text || note?.shapes.length);
 
-export function RepertoireNotes({ dataset, selected }) {
+export function RepertoireNotes({ dataset, selected, active = true }) {
   if (!dataset || !selected) return null;
   const scope = { dataset, repertoire: selected.id, color: selected.color };
   const key = "tempo.mistake-import:" + JSON.stringify(scope);
-  return <Transfer key={key} journal={key} scope={scope} />;
+  return <Transfer key={key} journal={key} scope={scope} active={active} />;
 }
 
-function Transfer({ journal, scope }) {
+function Transfer({ journal, scope, active }) {
   const [pending, setPending] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem(journal));
@@ -24,10 +24,18 @@ function Transfer({ journal, scope }) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const request = useRef(null);
-  useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    const cancel = () => { if (document.hidden) request.current?.abort(); };
+    if (!active) request.current?.abort();
+    document.addEventListener("visibilitychange", cancel);
+    return () => {
+      document.removeEventListener("visibilitychange", cancel);
+      request.current?.abort();
+    };
+  }, [active]);
 
   async function prepare(file, annotate = false) {
-    if (request.current || pending) return;
+    if (!active || document.hidden || request.current || pending) return;
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
@@ -115,7 +123,7 @@ function Transfer({ journal, scope }) {
   }
 
   const conflicts = preview.filter(row => live(row.previous));
-  return <details>
+  return <details onToggle={event => { if (!event.currentTarget.open) request.current?.abort(); }}>
     <summary>Repertoire PGN and mistake notes</summary>
     <fieldset disabled={busy}>
       {pending === undefined ? <p>Import recovery is unavailable. Check browser storage.</p> : pending ? <button type="button" onClick={save}>Retry note import</button> : <>
