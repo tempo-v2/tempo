@@ -19,6 +19,16 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
+/// Compose the qualification-owned projection repair with the Runner's bounded
+/// assignment page. Neither work owner reads the other's private lifecycle.
+pub(crate) fn advance_tactic_scope(tx:&rusqlite::Transaction<'_>)->Result<()> {
+    if let Some(repair)=crate::game_tactics_cutoff::advance(tx)? {
+        let next=job_store::repair_cutoff_page(tx,&repair.game,repair.after_job,repair.target)?;
+        crate::game_tactics_cutoff::save_runner_repair(tx,&repair,next)?;
+    }
+    Ok(())
+}
+
 pub fn archive_staged_record(
     db: &mut Connection,
     game: &Candidate,
@@ -147,6 +157,8 @@ fn collect_proofs(
 /// Finite recovery of a Games display projection from an already accepted mate.
 pub(super) struct MateReviewRecovery {
     before: Option<String>,
+    scope_revision: i64,
+    last: Option<(String,usize)>,
     findings: Vec<(String, scanner::MateFinding)>,
 }
 
@@ -158,26 +170,31 @@ pub(super) fn prepare_mate_review_recovery(
     let (before, through) = job_store::mate_recovery_window(db, job)?;
     let after = before.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
     let through = serde_json::from_str(&through)?;
+    let scope_revision=crate::game_tactics_cutoff::revision(db)?;
     let mut findings = Vec::new();
+    let mut last=None;
     for (game, ply, position, distance) in game_mates::retained_misses(db, &after, &through)? {
+        last=Some((game.clone(),ply));
+        if crate::game_tactics_cutoff::excluded(db,&game)? { continue; }
         let (mainline, learner) = games::book_game(db, &game)?;
         let finding = scanner::reprove_retained_mate(&mainline, learner, ply, &position, distance, deadline)?;
         findings.push((game, finding));
     }
-    Ok(MateReviewRecovery { before, findings })
+    Ok(MateReviewRecovery { before, scope_revision, last, findings })
 }
 
 impl MateReviewRecovery {
     pub(super) fn apply(self, tx: &rusqlite::Transaction<'_>, job: i64) -> Result<()> {
         job_store::check_mate_recovery(tx, job, self.before.as_deref())?;
-        let Some((game, finding)) = self.findings.last() else {
+        ensure!(crate::game_tactics_cutoff::revision(tx)?==self.scope_revision,crate::writer::Unavailable);
+        let Some(last) = &self.last else {
             return job_store::complete_in(tx, job, "archive", "", None);
         };
         let mut restored = 0;
         for (game, finding) in &self.findings {
             restored += game_mates::publish_missed_review(tx, game, finding)?;
         }
-        let next = serde_json::to_string(&(game, finding.ply))?;
+        let next = serde_json::to_string(last)?;
         job_store::advance_mate_recovery(tx, job, &next, restored)
     }
 }
@@ -269,7 +286,7 @@ pub(crate) fn apply_prepared_detector(
     audits: &MaterialAudits,
 ) -> Result<QueueAdmissions> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let admissions = apply_detector_in(&tx, batch, audits)?;
+    let admissions = apply_detector_window(&tx, batch, audits, false)?;
     tx.commit()?;
     Ok(admissions)
 }
@@ -279,6 +296,15 @@ pub(crate) fn apply_detector_in(
     batch: &DetectorBatch,
     audits: &MaterialAudits,
 ) -> Result<QueueAdmissions> {
+    apply_detector_window(tx, batch, audits, true)
+}
+
+fn apply_detector_window(
+    tx: &rusqlite::Transaction<'_>,
+    batch: &DetectorBatch,
+    audits: &MaterialAudits,
+    paced: bool,
+) -> Result<QueueAdmissions> {
     ensure!(
         batch.findings.len() <= max_findings_per_apply(batch.detector),
         "scan batch exceeds row budget"
@@ -287,9 +313,25 @@ pub(crate) fn apply_detector_in(
         batch.file.is_some() || (batch.finished && batch.findings.is_empty()),
         "only empty work can skip sealing"
     );
+    let excluded = batch.detector != scanner::Detector::Repertoire
+        && crate::game_tactics_cutoff::excluded(tx, &batch.game)?;
+    // Chronology can change after sizing an ordinary batch. Retry from the
+    // intact seal so the runner selects the paced writer and window.
+    ensure!(!excluded || paced, crate::writer::Unavailable);
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
+    if excluded {
+        // These bytes were produced before the cutoff. Archive the sealed
+        // observations without invoking publication or changing saved findings.
+        for observation in &batch.findings {
+            ensure!(batch.detector.accepts(batch.version, observation), "unexpected detector observation");
+        }
+        job_store::archive_cutoff_seal(tx,&checkpoint,&serde_json::to_string(&batch.findings)?)?;
+        job_store::settle_detector_window(tx,&checkpoint,0,batch.cursor.as_deref(),true)?;
+        ensure!(tx.total_changes()-before<=MAX_APPLY_ROWS,"scan apply exceeds row budget");
+        return Ok(QueueAdmissions::default());
+    }
     let collection_scope = job_store::collection_scan_scope(tx, batch.job)?;
     let collection_only = collection_scope.is_some();
     let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
@@ -409,7 +451,7 @@ pub(crate) fn apply_detector_in(
             }
         }
     }
-    job_store::settle_detector_window(tx, &checkpoint, found, batch.cursor.as_deref())?;
+    job_store::settle_detector_window(tx, &checkpoint, found, batch.cursor.as_deref(), false)?;
     ensure!(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "scan apply exceeds row budget"
@@ -590,7 +632,7 @@ pub(crate) mod tests {
             [],
         )?;
         let import = db.last_insert_rowid();
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let game = archived.game.id.clone();
         archive_upload(&mut db, &archived, import, pgn.len() as u64)?;
@@ -726,7 +768,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained-seal.sqlite3");
         let mut db = Database::predecessor(&path, 88)?;
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 Kf7 2. Ke1 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 Kf7 2. Ke1 1/2-1/2";
         let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
             panic!("fixture game should be added")
@@ -811,7 +853,7 @@ pub(crate) mod tests {
             [],
         )?;
         let job = db.last_insert_rowid();
-        let text = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let text = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         let counts = |db: &Connection| -> Result<(u64, u64, u64, u64, u64, Option<String>)> {
             Ok(db.query_row(
@@ -860,7 +902,7 @@ pub(crate) mod tests {
         let db = Database::predecessor(&path, 46)?;
         let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
         let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ke2 1/2-1/2"
+            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ke2 1/2-1/2"
         );
         let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         let game_id = game.game.id.clone();
@@ -1068,6 +1110,133 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retained_unknown_assignment_reopens_the_same_child_after_date_enrichment() -> Result<()> {
+        use crate::db::Database;
+        let folder=tempfile::tempdir()?;
+        let path=folder.path().join("same-parent");
+        let mut db=Database::predecessor(&path,109)?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES('pgn','Learner','upload','running')",[])?;
+        let parent=db.last_insert_rowid();
+        let candidate=|day:&str| games::archive_game(chess::parse_pgn(&format!("[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"{day}\"]\n\n1. e4 e5 1-0"),false,1)?.remove(0)?,"Learner");
+        let old=candidate("????.??.??")?;
+        archive_upload(&mut db,&old,parent,60)?;
+        let game: String=db.query_row("SELECT game_id FROM job_games WHERE job_id=?1",[parent],|r|r.get(0))?;
+        let child:i64=db.query_row("SELECT id FROM jobs WHERE parent_id=?1 AND operation='mate_new'",[parent],|r|r.get(0))?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db=Database::init(&path)?;
+        assert!(job_store::pending_tactic_game(&db,child)?.is_none());
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1",[child])?;
+        job_store::complete(&mut db,child,"archive","",None)?;
+        assert_eq!(db.execute("INSERT OR IGNORE INTO job_games(job_id,game_id) VALUES(?1,?2)",rusqlite::params![child,game])?,0);
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1",[parent])?;
+        archive_upload(&mut db,&candidate("2026.09.01")?,parent,120)?;
+        assert_eq!(db.query_row("SELECT status,deferred_intake FROM jobs WHERE id=?1",[child],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?,("queued".into(),Some("detector".into())));
+        assert_eq!(job_store::pending_tactic_game(&db,child)?.as_deref(),Some(game.as_str()));
+        assert_eq!(db.query_row("SELECT count(*) FROM jobs WHERE parent_id=?1 AND operation='mate_new'",[parent],|r|r.get::<_,u64>(0))?,1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_mate_recovery_skips_excluded_proofs_and_advances_their_exact_address() -> Result<()> {
+        use anyhow::Context;
+        use crate::db::Database;
+        use rusqlite::hooks::{AuthAction,AuthContext,Authorization};
+        let folder=tempfile::tempdir()?;
+        let mut db=Database::init(&folder.path().join("mate-scope"))?;
+        for ordinal in 0..4 {
+            let game=format!("!old{ordinal}");
+            games::test_puzzle_game(&db,&game,Some("2026.08.31"))?;
+            db.execute("INSERT INTO game_tactic_cutoff_exclusions VALUES(?1)",[&game])?;
+            db.execute("INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome) VALUES(?1,0,'old-proof',2,'published')",[&game])?;
+        }
+        let fen="4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let pgn=format!("[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"2026.09.01\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2");
+        let candidate=games::archive_game(chess::parse_pgn(&pgn,false,1)?.remove(0)?,"Learner")?;
+        let Acceptance::Added(game)=games::accept_game(&db,&candidate)? else {panic!("fixture");};
+        let bytes=prepare_tactics(&db,&game,Detector::Mate,Detector::Mate.current_version(),Instant::now()+std::time::Duration::from_secs(5))?;
+        let finding=serde_json::Deserializer::from_slice(&bytes).into_iter::<Observation>().filter_map(|r|match r.ok()?{Observation::Mate(m) if m.ply==0=>Some(m),_=>None}).next().context("eligible mate fixture")?;
+        db.execute("INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome) VALUES(?1,0,?2,?3,'published')",rusqlite::params![game,finding.position,finding.proof.distance])?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status,payload) VALUES('archive','','mate_review_recovery','running',?1)",[serde_json::to_string(&(game.clone(),0))?])?;
+        let job=db.last_insert_rowid();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context:AuthContext<'_>|match context.action{AuthAction::Read{table_name:"games",column_name:"game_ir",..}=>Authorization::Deny,_=>Authorization::Allow}));
+        assert!(games::book_game(&db,"!old0").is_err());
+        let page=prepare_mate_review_recovery(&db,job,Instant::now()+std::time::Duration::from_secs(5))?;
+        assert!(page.findings.is_empty());
+        let tx=db.transaction()?;page.apply(&tx,job)?;tx.commit()?;
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        assert_eq!(db.query_row("SELECT status,cursor FROM jobs WHERE id=?1",[job],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?,("queued".into(),serde_json::to_string(&("!old3",0))?));
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1",[job])?;
+        let page=prepare_mate_review_recovery(&db,job,Instant::now()+std::time::Duration::from_secs(5))?;
+        assert_eq!(page.findings.len(),1);
+        db.execute("UPDATE game_tactic_cutoff_revision SET revision=revision+1",[])?;
+        let tx=db.transaction()?;assert!(page.apply(&tx,job).unwrap_err().is::<crate::writer::Unavailable>());tx.rollback()?;
+        let page=prepare_mate_review_recovery(&db,job,Instant::now()+std::time::Duration::from_secs(5))?;
+        let tx=db.transaction()?;page.apply(&tx,job)?;tx.commit()?;
+        assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics WHERE game_id=?1",[game],|r|r.get::<_,u64>(0))?,1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings WHERE game_id LIKE '!old%'",[],|r|r.get::<_,u64>(0))?,4);
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_sealed_mate_archives_observations_without_changing_published_material() -> Result<()> {
+        use crate::{db::Database, game_payload_store::{self,Kind}};
+        use rusqlite::hooks::{AuthAction,AuthContext,Authorization};
+        let folder=tempfile::tempdir()?;
+        let path=folder.path().join("retired-mate");
+        let mut db=Database::predecessor(&path,109)?;
+        let fen="4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let pgn=format!("[White \"Learner\"]\n[Date \"2026.08.31\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2");
+        let candidate=games::archive_game(chess::parse_pgn(&pgn,false,1)?.remove(0)?,"Learner")?;
+        let Acceptance::Added(game)=games::accept_game(&db,&candidate)? else { panic!("fixture game"); };
+        let answer="d6e6";
+        let plan=catalog::prepare_tactic(catalog::TacticInput{name:"Earlier material",route:&chess::Route{fen:fen.into(),moves:vec![answer.into()]},answers:&[answer.into()],source:Some((&game,0,"d6c6"))})?;
+        let card=catalog::apply_tactic(&db,&plan)?;
+        db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1",[&card])?;
+        let prior=|db:&Connection| db.query_row("SELECT t.name,t.route,t.retired,c.answers,c.retired FROM tactics t JOIN cards c ON c.id=t.id WHERE t.id=?1",[&card],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,bool>(2)?,r.get::<_,String>(3)?,r.get::<_,bool>(4)?)));
+        let saved=prior(&db)?;
+        let revision=Detector::Mate.current_version();
+        let bytes=prepare_tactics(&db,&game,Detector::Mate,revision,Instant::now()+std::time::Duration::from_secs(5))?;
+        let findings=serde_json::Deserializer::from_slice(&bytes).into_iter::<Observation>().collect::<std::result::Result<Vec<_>,_>>()?;
+        assert!(findings.iter().any(|finding| matches!(finding,Observation::Mate(m) if m.ply==0)));
+        db.execute("INSERT INTO jobs(provider,username,operation,status,tactic_detector,detector_version) VALUES ('archive','','mate_new','running','mate',?1)",[revision])?;
+        let job=db.last_insert_rowid();
+        db.execute("INSERT INTO job_games(job_id,game_id) VALUES (?1,?2)",rusqlite::params![job,game])?;
+        let file="sealed-retired-mate";
+        game_payload_store::stage_fixture(&mut db,file,Kind::Detector,&bytes)?;
+        seal_detector(&mut db,job,&game,file)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db=Database::init(&path)?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1",[job])?;
+        let batch=DetectorBatch{job,detector:Detector::Mate,version:revision,game:game.clone(),file:Some(file.into()),before:0,after:bytes.len() as u64,findings,finished:true,cursor:None,prefixes:Default::default()};
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context:AuthContext<'_>| match context.action {
+            AuthAction::Read{table_name:"tactics"|"cards"|"learning",..} | AuthAction::Update{table_name:"tactics"|"cards"|"learning",..} => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        // Former publication path crosses this boundary for the same address.
+        let tx=db.transaction()?;
+        let mate=batch.findings.iter().find_map(|finding|match finding {Observation::Mate(m) if m.ply==0=>Some(m),_=>None}).unwrap();
+        assert!(game_mates::publish_shared(&tx,&game,mate).is_err());
+        tx.rollback()?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        apply_detector_in(&tx, &batch, &MaterialAudits::new())?;
+        tx.commit()?;
+        db.authorizer(None::<fn(AuthContext<'_>)->Authorization>);
+        assert_eq!(prior(&db)?,saved);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings WHERE game_id=?1",[&game],|r|r.get::<_,u64>(0))?,0);
+        let archived:String=db.query_row("SELECT observations FROM game_tactic_cutoff_retired_seals WHERE job=?1 AND payload=?2 AND before_offset=0",rusqlite::params![job,file],|r|r.get(0))?;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&archived)?,serde_json::to_value(&batch.findings)?);
+        let tx = db.transaction_with_behavior(Immediate)?;
+        assert!(apply_detector_in(&tx, &batch, &MaterialAudits::new()).is_err());
+        tx.rollback()?;
+        assert_eq!(prior(&db)?,saved);
+        Ok(())
+    }
+
+    #[test]
     fn retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two() -> Result<()> {
         use crate::{
             db::Database,
@@ -1082,7 +1251,7 @@ pub(crate) mod tests {
             let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
             let old_answer = "d6e6";
             let pgn = format!(
-                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
+                "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kc6 Kd8 2. Qf5 1/2-1/2"
             );
             let game =
                 games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
@@ -1231,7 +1400,7 @@ pub(crate) mod tests {
             "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')",
             [],
         )?;
-        let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n1. Ra2 1/2-1/2");
+        let pgn = format!("[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n1. Ra2 1/2-1/2");
         let saved = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         let address = &saved.game.id;
@@ -1267,7 +1436,7 @@ pub(crate) mod tests {
         let path = directory.path().join("sealed-fork.sqlite3");
         let mut db = crate::db::Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         let mut batch = fork_batch(&mut db, &saved.game.id, 1, false)?;
@@ -1312,6 +1481,7 @@ pub(crate) mod tests {
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
         let pgn = r#"[White "Learner"]
+[Date "2026.12.01"]
 [Black "Opponent"]
 [Result "1/2-1/2"]
 [SetUp "1"]
@@ -1464,7 +1634,7 @@ pub(crate) mod tests {
         let path = dir.path().join("db");
         let mut db = Database::init(&path)?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[WhiteElo \"1250\"]\n[TimeControl \"300+3\"]\n[Site \"https://lichess.org/fixture\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
         let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &saved, 1, 50)?;
         let batch = fork_batch(&mut db, &saved.game.id, 1, false)?;
@@ -1616,7 +1786,7 @@ pub(crate) mod tests {
         let mut db = crate::db::Database::init(&directory.path().join("row-budget.sqlite3"))?;
         let game = games::archive_game(
             chess::parse_pgn(
-                "[White \"Learner\"]\n[Black \"Opponent\"]\n\n1. e4 e5 1-0",
+                "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n\n1. e4 e5 1-0",
                 false,
                 1,
             )?
@@ -1686,7 +1856,7 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("tempo.sqlite3"))?;
         db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
-        let text = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let text = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
         archive_upload(&mut db, &game, 1, 10)?;
         archive_upload(&mut db, &game, 1, 20)?;

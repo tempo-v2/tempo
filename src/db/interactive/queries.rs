@@ -555,7 +555,28 @@ mod tests {
         )?;
         assert_eq!(status().await?.1["phase"], "qualifying");
         setup.execute("UPDATE simple_game_tactic_work SET outcome='rejected' WHERE archive=1", [])?;
-        assert_eq!(status().await?.1["phase"], "previous");
+        // An unrelated game date repair has no authority to invent retained
+        // collection controls or imply material qualification.
+        crate::games::test_puzzle_game(&setup,"unrelated-chronology",Some("2026.09.01"))?;
+        setup.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES ('unrelated-chronology')",[])?;
+        let previous=status().await?.1;
+        assert_eq!(previous["phase"], "previous");
+        assert_eq!(previous["retained_controls"],false);
+        setup.execute("INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,review_saved,position_id,played,fen,candidates,legal,collection_detector_revision,cutoff_excluded)
+            VALUES('unrelated-chronology',0,9223372036854775807,1,1,'unused','unused','unused','[]','[]',1,1)",[])?;
+        let hidden=status().await?.1;
+        assert_eq!(hidden["phase"],"qualifying");
+        assert_eq!(hidden["retained_controls"],true);
+        setup.execute("UPDATE simple_game_tactic_work SET outcome='rejected' WHERE game_id='unrelated-chronology'",[])?;
+        setup.execute("INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,review_saved,position_id,played,fen,candidates,legal,cutoff_excluded,outcome)
+            VALUES('unrelated-chronology',0,1,1,0,'unused','unused','unused','[]','[]',1,'kept')",[])?;
+        let reuse=setup.last_insert_rowid();
+        setup.execute("INSERT INTO game_puzzle_reuse_pending(work,archive,cutoff_excluded) VALUES(?1,1,1)",[reuse])?;
+        let hidden_reuse=status().await?.1;
+        assert_eq!(hidden_reuse["phase"],"qualifying");
+        assert_eq!(hidden_reuse["retained_controls"],true);
+        setup.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1",[reuse])?;
+        assert_eq!(status().await?.1["phase"],"previous");
 
         let scan = job_store::start(&mut setup, job_store::NewJob::Command(job_store::StartJob {
             provider: "archive".into(), operation: "scan".into(),
@@ -567,11 +588,12 @@ mod tests {
         job_store::start_archive_scan(&tx, scan, "fixture")?;
         tx.execute("UPDATE jobs SET status='done' WHERE id=?1 OR parent_id=?1", [scan])?;
         tx.execute(
-            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,review_saved,position_id,played,fen,candidates,legal)
-             VALUES ('scanned-game',0,?1,1,1,'unused','unused','unused','[]','[]')",
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,review_saved,position_id,played,fen,candidates,legal,cutoff_excluded)
+             VALUES ('unrelated-chronology',0,?1,1,0,'unused','unused','unused','[]','[]',1)",
             [crate::scanner::SHARED_MATERIAL_VERSION],
         )?;
         tx.commit()?;
+        assert!(crate::capture_publication::simplest::review_pending(&setup)?);
         let current = status().await?.1;
         assert_eq!(current["phase"], "qualifying");
         assert_eq!(current["retained_controls"], false);

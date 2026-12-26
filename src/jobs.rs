@@ -133,6 +133,8 @@ pub fn worker(
     let mut next_mate_seed = Some(Instant::now());
     let mut next_collection_scan = Instant::now();
     let mut next_collection_reuse = next_collection_scan;
+    let mut next_cutoff_repair = next_collection_scan;
+    let mut next_cutoff_reuse = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
@@ -178,6 +180,26 @@ pub fn worker(
                 Err(error) => eprintln!("Could not admit puzzle collection scans: {error:#}"),
             }
             next_collection_scan = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+        }
+        if Instant::now() >= next_cutoff_repair {
+            next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+            if db.cutoff_repair_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now() + CLAIM_WAIT,crate::game_pipeline::advance_tactic_scope) {
+                    Ok(()) => {},
+                    Err(error) if turn_can_resume(&error) => {},
+                    Err(error) => eprintln!("Could not repair game tactic scope: {error:#}"),
+                }
+            }
+        }
+        if Instant::now() >= next_cutoff_reuse {
+            next_cutoff_reuse=Instant::now()+COLLECTION_INTAKE_INTERVAL;
+            if db.cutoff_reuse_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now()+CLAIM_WAIT,crate::game_tactics_cutoff::advance_reuse) {
+                    Ok(())=>{},
+                    Err(error) if turn_can_resume(&error)=>{},
+                    Err(error)=>eprintln!("Could not repair retained collection scope: {error:#}"),
+                }
+            }
         }
         if Instant::now() >= next_collection_reuse {
             match writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
@@ -388,15 +410,12 @@ fn detector_turn(
         None
     };
     if let Some((game, file)) = sealed {
+        let excluded = detector != Detector::Repertoire && db.cutoff_excluded(&game)?;
         let (findings, after, finished) = read_detector_batch(
             db,
             &file,
             job.window_offset,
-            if paced_writer {
-                ARCHIVE_APPLY_FINDINGS.min(game_pipeline::max_findings_per_apply(detector))
-            } else {
-                game_pipeline::max_findings_per_apply(detector)
-            },
+            detector_batch_limit(detector,paced_writer,excluded),
             deadline,
         )?;
         let cursor = cursor
@@ -431,14 +450,21 @@ fn detector_turn(
                 .transpose()?,
         };
         let released = batch.finished;
-        let audits = if job_store::collection_op(&job.operation) {
+        let audits = if excluded || job_store::collection_op(&job.operation) {
             game_pipeline::MaterialAudits::new()
         } else {
             db.prepare_material_audits(&batch, deadline)?
         };
         let pace_mate = mate_maintenance_job && !batch.findings.is_empty();
-        let admissions = if paced_writer {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?
+        let admissions = if paced_writer || excluded {
+            writer.archive_write(deadline, move |tx| {
+                // An enriched date may have made previously retired work
+                // eligible after its audit preparation was skipped.
+                if excluded {
+                    ensure!(crate::game_tactics_cutoff::excluded(tx, &batch.game)?, crate::writer::Unavailable);
+                }
+                game_pipeline::apply_detector_in(tx, &batch, &audits)
+            })?
         } else {
             writer.background_until(deadline, move |db| game_pipeline::apply_prepared_detector(db, &batch, &audits))?
         };
@@ -451,8 +477,19 @@ fn detector_turn(
         }
         return Ok(true);
     }
+    if detector != Detector::Repertoire
+        && let Some(game) = db.output_basis(id)?
+        && db.cutoff_excluded(&game)?
+    {
+        // Reuse completely written pre-cutoff detector bytes; retire a torn
+        // disposable proposal without repeating any discovery search.
+        writer.archive_write(deadline, move |tx| job_store::settle_cutoff_proposal(tx, id, &game))?;
+        staging.request_reclaim();
+        return Ok(true);
+    }
+    let cutoff_revision = if detector != Detector::Repertoire { db.cutoff_revision()? } else { 0 };
     let (game, next_cursor) = match cursor {
-        Some(ArchiveCheckpoint::Ordinal { mut v2 }) => match v2.next(db)? {
+        Some(ArchiveCheckpoint::Ordinal { mut v2 }) => match v2.next(db, detector != Detector::Repertoire)? {
             ArchiveStep::Game(game) => {
                 v2.after_ordinal = game.ordinal;
                 (Some(game.id), Some(ArchiveCheckpoint::Ordinal { v2 }))
@@ -460,7 +497,11 @@ fn detector_turn(
             ArchiveStep::SkipTo(ordinal) => {
                 v2.after_ordinal = ordinal;
                 let saved = serde_json::to_string(&ArchiveCheckpoint::Ordinal { v2 })?;
-                yield_archive_turn(writer, deadline, id, Some(saved))?;
+                if detector != Detector::Repertoire {
+                    writer.archive_write(deadline, move |tx| job_store::skip_cutoff_page(tx, id, &saved, cutoff_revision))?;
+                } else {
+                    yield_archive_turn(writer, deadline, id, Some(saved))?;
+                }
                 return Ok(true);
             }
             ArchiveStep::Complete => (None, None),
@@ -475,7 +516,7 @@ fn detector_turn(
             } else {
                 match db.output_basis(id)? {
                     Some(game) => Some(game),
-                    None => db.pending_game(id)?,
+                    None => db.pending_tactic_game(id)?,
                 }
             };
             (game, None)
@@ -486,6 +527,12 @@ fn detector_turn(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    if detector != Detector::Repertoire && db.cutoff_excluded(&game)? {
+        let skip = move |tx: &rusqlite::Transaction<'_>| job_store::skip_cutoff_game(tx, id, &game, next_cursor.as_deref());
+        writer.archive_write(deadline, skip)?;
+        staging.request_reclaim();
+        return Ok(true);
+    }
     if detector == Detector::Repertoire {
         let started = Instant::now();
         let result = if paced_writer {
@@ -627,6 +674,11 @@ pub(crate) fn run_feedback_turn_for_test(
         }
         feedback_turn(&reads, writer, &Staging::default(), job, deadline)
     })
+}
+
+fn detector_batch_limit(detector: Detector, paced: bool, excluded: bool) -> usize {
+    let limit = game_pipeline::max_findings_per_apply(detector);
+    if paced || excluded { limit.min(ARCHIVE_APPLY_FINDINGS) } else { limit }
 }
 
 fn read_detector_batch(
@@ -886,20 +938,20 @@ impl ArchiveCursor {
             .is_none_or(|after| id > after)
     }
 
-    fn next(&self, db: &JobReads) -> Result<ArchiveStep> {
-        let limit = if self.legacy_after_id.is_some() {
+    fn next(&self, db: &JobReads, tactics: bool) -> Result<ArchiveStep> {
+        let limit = if tactics || self.legacy_after_id.is_some() {
             ARCHIVE_RESUME_PAGE
         } else {
             1
         };
         let page = db.archive_page(self.after_ordinal, self.through, limit)?;
         let last = page.last().map(|game| game.ordinal);
-        Ok(
-            match page.into_iter().find(|game| self.includes_id(&game.id)) {
-                Some(game) => ArchiveStep::Game(game),
-                None => last.map_or(ArchiveStep::Complete, ArchiveStep::SkipTo),
-            },
-        )
+        for game in page {
+            if self.includes_id(&game.id) && (!tactics || !db.cutoff_excluded(&game.id)?) {
+                return Ok(ArchiveStep::Game(game));
+            }
+        }
+        Ok(last.map_or(ArchiveStep::Complete, ArchiveStep::SkipTo))
     }
 }
 
@@ -1067,7 +1119,7 @@ mod tests {
         let path = directory.path().join("retained-comparison.sqlite3");
         let mut predecessor = Database::predecessor(&path, 88)?;
         let pgn =
-            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0";
+            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0";
         let candidate =
             games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let games::Acceptance::Added(game) = games::accept_game(&predecessor, &candidate)? else {
@@ -1237,7 +1289,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("archive-scope.sqlite3");
         let predecessor = Database::predecessor(&database, crate::db::PREPARED_OPENING_SCHEMA)?;
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
         let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         assert!(matches!(games::accept_game(&predecessor, &game)?, games::Acceptance::Added(_)));
         // Schema 89 durably acknowledged the command before the worker created its lanes.
@@ -1331,6 +1383,80 @@ mod tests {
     }
 
     #[test]
+    fn excluded_paced_seals_keep_the_four_observation_apply_budget() -> Result<()> {
+        use crate::{Database,game_payload_store::{self,Kind}};
+        let folder=tempfile::tempdir()?;
+        let path=folder.path().join("sealed-budget");
+        let mut db=Database::init(&path)?;
+        let finding=Observation::Simple(crate::scanner::SimpleFinding{ply:0,position:"fixture".into(),fen:"fixture".into(),played:"e2e4".into(),legal:vec![],captures:vec![],forks:vec![],lines:vec![],exchange:None});
+        let mut line=serde_json::to_vec(&finding)?;line.push(b'\n');
+        let candidate = |extra: &str| {
+            let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[Date \"2026.09.01\"]\n{extra}\n1. e4 e5 1-0");
+            crate::games::archive_game(crate::chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")
+        };
+        let crate::games::Acceptance::Added(game) = crate::games::accept_game(&db, &candidate("")?)? else {
+            panic!("expected a new game");
+        };
+        let version = Detector::Simple.current_version();
+        db.execute("INSERT INTO jobs(provider,username,operation,status,tactic_detector,detector_version) VALUES('archive','','simple_tactics_new','running','simple',?1)",[version])?;
+        let job=db.last_insert_rowid();
+        db.execute("INSERT INTO job_games(job_id,game_id) VALUES(?1,?2)", rusqlite::params![job,game])?;
+        game_payload_store::stage_fixture(&mut db,"old-batch",Kind::Detector,&line.repeat(9))?;
+        game_pipeline::seal_detector(&mut db,job,&game,"old-batch")?;
+        let claimed = job_store::next(&mut db, None, true)?.context("missing sealed detector")?;
+        assert_eq!(claimed.id, job);
+        let read=JobReads::open(&path)?;
+        let deadline=Instant::now()+Duration::from_secs(5);
+        let excluded = read.cutoff_excluded(&game)?;
+        assert!(!excluded);
+        let (findings, after, finished) = read_detector_batch(
+            &read, "old-batch", 0, detector_batch_limit(Detector::Simple, false, excluded), deadline,
+        )?;
+        assert_eq!((findings.len(), after, finished), (9, (9 * line.len()) as u64, true));
+        let batch = game_pipeline::DetectorBatch {
+            job, detector: Detector::Simple, version, game: game.clone(), file: Some("old-batch".into()),
+            before: 0, after, findings, finished, cursor: None, prefixes: Default::default(),
+        };
+        let audits = read.prepare_material_audits(&batch, deadline)?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        let enriched = candidate("[UTCDate \"2026.08.31\"]\n")?;
+        writer.background_until(deadline, move |db| {
+            db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES('pgn','Learner','upload','running')", [])?;
+            let parent = db.last_insert_rowid();
+            game_pipeline::archive_upload(db, &enriched, parent, 120)?;
+            let upload = job_store::next(db, None, true)?.context("missing upload completion")?;
+            assert_eq!(upload.id, parent);
+            job_store::complete(db, parent, "pgn", "Learner", None)
+        })?;
+        assert!(read.cutoff_excluded(&game)?);
+        let stale = writer.background_until(deadline, move |db| {
+            game_pipeline::apply_prepared_detector(db, &batch, &audits)
+        });
+        assert!(matches!(stale, Err(ref error) if error.is::<crate::writer::Unavailable>() && turn_can_resume(error)),
+            "ordinary apply must defer a newly excluded seal");
+        let checkpoint = |db: &Connection| -> Result<(u64, usize)> {
+            Ok(db.query_row("SELECT window_offset,(SELECT count(*) FROM game_tactic_cutoff_retired_seals WHERE job=?1)
+                FROM jobs WHERE id=?1", [job], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        assert_eq!(checkpoint(&db)?, (0, 0));
+        assert_eq!(read.detector_checkpoint(job)?, (version, Some((game.clone(), "old-batch".into()))));
+        yield_turn(&writer, deadline, job, None, 0)?;
+        let retry = job_store::next(&mut db, None, true)?.context("missing deferred seal")?;
+        assert_eq!(retry.id, job);
+        assert!(read.within_turn(deadline, || detector_turn(
+            &read, &writer, &Staging::default(), &retry, Detector::Simple, false, deadline, &mut None,
+        ))?);
+        writer.close();
+        assert_eq!(checkpoint(&db)?, ((4 * line.len()) as u64, 1));
+        let archived: String = db.query_row("SELECT observations FROM game_tactic_cutoff_retired_seals
+            WHERE job=?1 AND before_offset=0 AND payload='old-batch'", [job], |r| r.get(0))?;
+        assert_eq!(serde_json::from_str::<Vec<Observation>>(&archived)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn archive_comparison_waits_behind_foreground_with_its_checkpoint_intact() -> Result<()> {
         use crate::{Database, catalog, chess, games};
         use std::sync::mpsc;
@@ -1338,7 +1464,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("archive-comparison.sqlite3");
         let mut db = Database::init(&database)?;
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n\n\
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n\n\
                    1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. Nf3 Nf6 6. Ng1 Ng8 1/2-1/2";
         let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
@@ -1501,7 +1627,7 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let database = directory.path().join("archive-cursor.sqlite3");
             let mut db = Database::init(&database)?;
-            let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+            let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
             let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
             let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
                 bail!("fixture game was not accepted");
@@ -1625,8 +1751,8 @@ mod tests {
     fn archive_rotates_detector_capacity_after_each_game() -> Result<()> {
         use crate::{chess, game_payload_store, games};
 
-        let material = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
-        let opening = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let material = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let opening = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
         for (first, second, sealed) in [(material, opening, true), (opening, material, false)] {
             let directory = tempfile::tempdir()?;
             let database = directory.path().join("rotation.sqlite3");
@@ -1698,7 +1824,7 @@ mod tests {
     fn sealed_maintenance_batch(db: &mut Connection) -> Result<game_pipeline::DetectorBatch> {
         use crate::{chess, games};
 
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n\
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n\
                    [FEN \"5k2/8/3K4/2Q5/8/8/8/8 b - - 0 1\"]\n\n1... Ke8 2. Kc6 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         games::accept_game(db, &game)?;
@@ -1746,6 +1872,7 @@ mod tests {
         let admit_game = |db: &Connection, moves: &str| -> Result<String> {
             let pgn = format!(
                 r#"[White "Learner"]
+[Date "2026.12.01"]
 [Black "Other"]
 [Result "1-0"]
 [SetUp "1"]
@@ -2309,7 +2436,7 @@ mod tests {
         let path = directory.path().join("feedback-contention.sqlite3");
         let mut db = Database::init(&path)?;
         db.pragma_update(None, "journal_mode", "DELETE")?;
-        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let pgn = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
         let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
             bail!("fixture game was not accepted");
@@ -2513,7 +2640,7 @@ mod tests {
             let mut bytes = [0; 4096];
             let count = request.read(&mut bytes)?;
             ensure!(bytes[..count].starts_with(b"GET /pgn "));
-            let pgn = b"[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
+            let pgn = b"[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
             write!(request, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pgn.len())?;
             request.write_all(pgn)?;
             Ok(())

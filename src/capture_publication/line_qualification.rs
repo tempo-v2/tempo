@@ -40,10 +40,10 @@ pub(super) fn head(db: &Connection, now: i64) -> Result<Option<ReadyFinding>> {
     if db::Database::version(db)? < TACTIC_DETECTOR_SCHEMA {
         return Ok(None);
     }
-    Ok(db
+    let head: Option<((i64,String,usize),FindingKind)> = db
         .query_row(
-            "SELECT retry_at,game_id,ply,id FROM line_tactic_findings
-         WHERE outcome IS NULL AND retry_at<=?1 ORDER BY retry_at,game_id,ply,id LIMIT 1",
+            &crate::game_tactics_cutoff::query(db, "SELECT retry_at,game_id,ply,id FROM line_tactic_findings
+         WHERE cutoff_excluded=0 AND outcome IS NULL AND retry_at<=?1 ORDER BY retry_at,game_id,ply,id LIMIT 1")?,
             [now],
             |row| {
                 Ok((
@@ -52,7 +52,11 @@ pub(super) fn head(db: &Connection, now: i64) -> Result<Option<ReadyFinding>> {
                 ))
             },
         )
-        .optional()?)
+        .optional()?;
+    if let Some(((_,game,_),_)) = &head && crate::game_tactics_cutoff::excluded(db, game)? {
+        return Ok(None);
+    }
+    Ok(head)
 }
 
 pub(super) fn candidate(db: &Connection, id: i64) -> Result<Option<Candidate>> {

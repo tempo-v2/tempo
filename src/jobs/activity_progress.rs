@@ -68,7 +68,12 @@ impl Observer {
                     if let Some(mut scan) = work.pop_front() {
                         let deadline = began + Duration::from_millis(100);
                         db.progress_handler(100, Some(move || Instant::now() >= deadline));
-                        let finished = scan.observe(&db).unwrap_or(false);
+                        let finished = (|| -> anyhow::Result<bool> {
+                            let snapshot=db.unchecked_transaction()?;
+                            let result=scan.observe(&snapshot)?;
+                            snapshot.commit()?;
+                            Ok(result)
+                        })().unwrap_or(false);
                         db.progress_handler(0, None::<fn() -> bool>);
                         if !finished {
                             work.push_back(scan);
@@ -150,15 +155,22 @@ impl Count {
         db: &Connection,
         target: i64,
         legacy_after: Option<&str>,
+        tactics: bool,
+        receipt_job: Option<i64>,
     ) -> anyhow::Result<()> {
         if self.through >= target {
             return Ok(());
         }
         let page = games::archive_page(db, self.through, target, PAGE)?;
-        self.games += page
-            .iter()
-            .filter(|game| legacy_after.is_none_or(|after| game.id.as_str() > after))
-            .count() as u64;
+        let mut games = 0;
+        for game in &page {
+            if legacy_after.is_none_or(|after| game.id.as_str() > after)
+                && (!tactics || !crate::game_tactics_cutoff::excluded(db, &game.id)?) {
+                if let Some(job) = receipt_job && !crate::job_store::has_scan_receipt(db, job,&game.id)? { continue; }
+                games += 1;
+            }
+        }
+        self.games += games;
         self.through = if page.len() < usize::from(PAGE) {
             target
         } else {
@@ -174,7 +186,7 @@ struct Scan {
     total: Count,
     completed: Count,
     last_terminal: Option<u64>,
-    scope: Option<(i64, Option<String>)>,
+    scope: Option<(i64, Option<String>, i64)>,
     last_report: Option<(u64, Option<u64>, ProgressState)>,
     ordinary: OrdinaryCount,
     archive_baseline: bool,
@@ -224,6 +236,11 @@ impl Scan {
             _ => ProgressState::Running,
         };
         if !self.address.whole_archive {
+            let tactics = self.address.operation != Operation::OpeningScan;
+            if tactics && self.ordinary.scope_revision != crate::game_tactics_cutoff::revision(db)? {
+                self.last_terminal=None;
+                self.last_report=None;
+            }
             if let Some(report) = self.last_report
                 && self.last_terminal.is_some()
                 && report.2 == state
@@ -232,7 +249,7 @@ impl Scan {
             }
             let report = self
                 .ordinary
-                .advance(db, self.address.id, parent_done, state)?;
+                .advance(db, self.address.id, parent_done, state, self.address.operation != Operation::OpeningScan)?;
             return Ok(report.is_some_and(|report| self.publish(version, 0, report)));
         }
         let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(cursor.as_deref())?
@@ -241,27 +258,29 @@ impl Scan {
         };
         // Report the remaining legacy scope if a retained ID cursor was converted.
         let legacy = v2.legacy_after_id.as_deref();
+        let tactics = self.address.operation != Operation::OpeningScan;
+        let revision = if tactics { crate::game_tactics_cutoff::revision(db)? } else { 0 };
         if !self
             .scope
             .as_ref()
-            .is_some_and(|(through, after)| *through == v2.through && after.as_deref() == legacy)
+            .is_some_and(|(through, after, seen)| *through == v2.through && after.as_deref() == legacy && *seen == revision)
         {
-            self.scope = Some((v2.through, v2.legacy_after_id.clone()));
+            self.scope = Some((v2.through, v2.legacy_after_id.clone(), revision));
             self.total = Count::default();
             self.completed = Count::default();
             self.last_report = None;
             self.archive_baseline = false;
         }
         if self.total.through < v2.through {
-            self.total.advance(db, v2.through, legacy)?;
+            self.total.advance(db, v2.through, legacy, tactics, None)?;
         } else {
-            self.completed.advance(db, v2.after_ordinal, legacy)?;
+            self.completed.advance(db, v2.after_ordinal, legacy, tactics, tactics.then_some(self.address.id))?;
         }
         let caught_up =
             self.total.through >= v2.through && self.completed.through >= v2.after_ordinal;
         self.archive_baseline |= caught_up;
         let total = self.archive_baseline.then_some(self.total.games);
-        let completed = if state == ProgressState::Done && caught_up {
+        let completed = if !tactics && state == ProgressState::Done && caught_up {
             total.unwrap_or(self.completed.games)
         } else {
             self.completed.games
@@ -320,6 +339,7 @@ struct OrdinaryCount {
     frozen: bool,
     seen_completed: u64,
     exact_total: Option<u64>,
+    scope_revision: i64,
 }
 
 impl OrdinaryCount {
@@ -329,7 +349,14 @@ impl OrdinaryCount {
         id: i64,
         frozen: bool,
         state: ProgressState,
+        tactics: bool,
     ) -> anyhow::Result<Option<(u64, Option<u64>, ProgressState)>> {
+        if tactics {
+            let revision = crate::game_tactics_cutoff::revision(db)?;
+            if self.scope_revision != revision {
+                *self = Self { scope_revision: revision, ..Self::default() };
+            }
+        }
         if frozen != self.frozen {
             self.after.clear();
             self.scanned = 0;
@@ -337,16 +364,19 @@ impl OrdinaryCount {
             self.frozen = frozen;
             self.exact_total = None;
         }
-        let mut query = db.prepare_cached(
-            "SELECT game_id,scanned FROM job_games WHERE job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3",
-        )?;
+        let mut query = db.prepare_cached("SELECT game_id,scanned FROM job_games WHERE job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3")?;
         let mut rows = query.query((id, &self.after, PAGE))?;
         let mut count = 0;
+        let mut eligible = 0;
         let mut scanned = 0;
         let mut last = None;
         while let Some(row) = rows.next()? {
-            last = Some(row.get::<_, String>(0)?);
-            scanned += u64::from(row.get::<_, bool>(1)?);
+            let game: String = row.get(0)?;
+            if !tactics || !crate::game_tactics_cutoff::excluded(db,&game)? {
+                scanned += u64::from(row.get::<_,bool>(1)?);
+                eligible += 1;
+            }
+            last=Some(game);
             count += 1;
         }
         // A preparation/step failure discards the entire page, including its cursor.
@@ -354,7 +384,7 @@ impl OrdinaryCount {
             self.after = last;
         }
         self.scanned += scanned;
-        self.total += u64::from(count);
+        self.total += eligible;
         self.seen_completed = self.seen_completed.max(self.scanned);
         if count == PAGE {
             return Ok(Some((
@@ -369,7 +399,7 @@ impl OrdinaryCount {
         }
         let total = frozen.then_some(self.total);
         self.exact_total = total;
-        let completed = if frozen && state == ProgressState::Done {
+        let completed = if !tactics && frozen && state == ProgressState::Done {
             self.total
         } else {
             self.seen_completed
@@ -394,6 +424,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_tactic_progress_keeps_its_terminal_state_during_other_repairs() -> anyhow::Result<()> {
+        let dir=tempfile::tempdir()?;
+        let db=Database::init(&dir.path().join("ordinary-scope"))?;
+        games::test_puzzle_game(&db,"eligible",Some("2026.09.01"))?;
+        games::test_puzzle_game(&db,"older",Some("2026.08.31"))?;
+        games::test_puzzle_game(&db,"unrelated",Some("2026.09.01"))?;
+        db.execute("INSERT INTO game_tactic_cutoff_exclusions VALUES('older')",[])?;
+        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES('unrelated')",[])?;
+        db.execute_batch("INSERT INTO jobs(id,provider,username,operation,status) VALUES(1,'archive','','mate_new','done'),(2,'archive','','mate_new','failed');
+            INSERT INTO job_games(job_id,game_id,scanned,cutoff_excluded) VALUES(1,'eligible',1,1),(1,'older',0,0),(2,'eligible',0,1),(2,'older',0,0);")?;
+        for (job,state,completed) in [(1,ProgressState::Done,1),(2,ProgressState::Failed,0)] {
+            let mut scan=Scan::new(Address{id:job,operation:Operation::MateScan,whole_archive:false,collection:false});
+            scan.observe(&db)?;
+            assert_eq!(scan.last_report,Some((completed,Some(1),state)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tactic_archive_progress_never_treats_newly_eligible_skipped_game_as_scanned() -> anyhow::Result<()> {
+        let dir=tempfile::tempdir()?;
+        let mut db=Database::init(&dir.path().join("scope-progress"))?;
+        games::test_puzzle_game(&db,"scanned",Some("2026.09.01"))?;
+        games::test_puzzle_game(&db,"skipped",Some("2026.08.31"))?;
+        db.execute("INSERT INTO game_tactic_cutoff_exclusions VALUES('skipped')",[])?;
+        db.execute("INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor) VALUES(1,'archive','','mate_all','done',2,'{\"v2\":{\"through\":2,\"after_ordinal\":2,\"legacy_after_id\":null}}')",[])?;
+        db.execute("INSERT INTO job_games(job_id,game_id,scanned) VALUES(1,'scanned',1)",[])?;
+        let mut scan=Scan::new(Address{id:1,operation:Operation::MateScan,whole_archive:true,collection:false});
+        scan.observe(&db)?;scan.observe(&db)?;
+        assert_eq!(scan.last_report,Some((1,Some(1),ProgressState::Done)));
+        let tx=db.transaction()?;
+        tx.execute("UPDATE games SET played_on='2026.09.01' WHERE id='skipped'",[])?;
+        assert!(crate::game_tactics_cutoff::refresh(&tx,"skipped",false)?);
+        tx.commit()?;
+        scan.observe(&db)?;scan.observe(&db)?;
+        assert_eq!(scan.last_report,Some((1,Some(2),ProgressState::Done)));
+        assert!(!crate::job_store::has_scan_receipt(&db,1,"skipped")?);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_scan_completion_ignores_dirty_tactic_scope() -> anyhow::Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let folder=tempfile::tempdir()?;
+        let mut db=Database::init(&folder.path().join("comparison"))?;
+        games::test_puzzle_game(&db,"older",Some("2026.08.31"))?;
+        db.execute("INSERT INTO game_tactic_cutoff_exclusions(game_id) VALUES ('older')",[])?;
+        db.execute("INSERT INTO game_tactic_cutoff_repair(game_id) VALUES ('older')",[])?;
+        db.execute("INSERT INTO jobs(id,provider,username,operation,status) VALUES (1,'archive','','compare_new','running')",[])?;
+        db.execute("INSERT INTO job_games(job_id,game_id) VALUES (1,'older')",[])?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context:AuthContext<'_>| match context.action {
+            AuthAction::Read{table_name,..} if table_name.starts_with("game_tactic_cutoff_") => Authorization::Deny,
+            _=>Authorization::Allow,
+        }));
+        assert!(crate::game_tactics_cutoff::revision(&db).is_err());
+        let tx=db.transaction()?;
+        crate::job_store::complete_scan_game(&tx,1,"older",false)?;
+        crate::job_store::complete_in(&tx,1,"archive","",None)?;
+        tx.commit()?;
+        let mut scan=Scan::new(Address{id:1,operation:Operation::OpeningScan,whole_archive:false,collection:false});
+        for _ in 0..16 { if scan.observe(&db)? { break; } }
+        assert_eq!(scan.last_report,Some((1,Some(1),ProgressState::Done)));
+        Ok(())
+    }
+
+    #[test]
     fn archive_progress_counts_committed_games_across_ordinal_gaps() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("progress.sqlite3");
@@ -406,7 +503,8 @@ mod tests {
                       (11,'unrelated','w','b','white',zeroblob(8),'[]','*');
              INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor)
                VALUES (1,'archive','','fork_all','running',1,
-                '{\"v2\":{\"through\":9,\"after_ordinal\":1,\"legacy_after_id\":null}}');",
+                '{\"v2\":{\"through\":9,\"after_ordinal\":1,\"legacy_after_id\":null}}');
+             INSERT INTO job_games(job_id,game_id,scanned) VALUES(1,'a',1);",
         )?;
         let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -415,6 +513,10 @@ mod tests {
             | AuthAction::Read {
                 table_name: "jobs", ..
             }
+            | AuthAction::Read { table_name:"job_games",column_name:"job_id"|"game_id"|"scanned",.. }
+            | AuthAction::Read { table_name:"game_tactic_cutoff_exclusions", column_name:"game_id",.. }
+            | AuthAction::Read { table_name:"game_tactic_cutoff_revision", column_name:"singleton"|"revision",.. }
+            | AuthAction::Pragma { pragma_name:"user_version",.. }
             | AuthAction::Read {
                 table_name: "games",
                 column_name: "id" | "ordinal",
@@ -445,6 +547,7 @@ mod tests {
             rejected.rollback()?;
         }
         let advance = writer.transaction()?;
+        crate::job_store::mark_scanned(&advance,1,"b")?;
         crate::job_store::yield_turn(
             &advance,
             1,
@@ -468,12 +571,12 @@ mod tests {
         let mut paused_count = OrdinaryCount::default();
         for _ in 0..4 {
             assert!(matches!(
-                paused_count.advance(&db, 1, true, ProgressState::Paused)?,
+                paused_count.advance(&db, 1, true, ProgressState::Paused, true)?,
                 Some((_, _, ProgressState::Paused))
             ));
         }
         let mut count = OrdinaryCount::default();
-        count.advance(&db, 1, true, ProgressState::Running)?;
+        count.advance(&db, 1, true, ProgressState::Running, true)?;
         assert_eq!(
             (count.after.as_str(), count.total, count.scanned),
             ("064", 64, 32)
@@ -487,16 +590,16 @@ mod tests {
                 steps > 40
             }),
         );
-        let interrupted = count.advance(&db, 1, true, ProgressState::Running);
+        let interrupted = count.advance(&db, 1, true, ProgressState::Running, true);
         db.progress_handler(0, None::<fn() -> bool>);
         assert!(interrupted.is_err());
         assert_eq!(
             (count.after.as_str(), count.total, count.scanned),
             ("064", 64, 32)
         );
-        count.advance(&db, 1, true, ProgressState::Running)?;
+        count.advance(&db, 1, true, ProgressState::Running, true)?;
         assert_eq!(
-            count.advance(&db, 1, true, ProgressState::Running)?,
+            count.advance(&db, 1, true, ProgressState::Running, true)?,
             Some((65, Some(130), ProgressState::Running))
         );
         Ok(())

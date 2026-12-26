@@ -36,7 +36,8 @@ case "${1:-develop}" in
     fi
     check_boundary preview_tests::mistake_save_body_budget
     check_boundary repertoire_notes::tests::transfer_is_atomic_addressed_replayable_and_respects_disclosure
-    check_boundary db::tests::mistake_notes_refuse_uncombined_cutoff_schema
+    check_boundary db::tests::mistake_notes_preserve_schema_110_cutoff
+    check_boundary db::tests::mistake_notes_reject_incomplete_current_schema
     check_boundary db::tests::mistake_notes_preserve_schema_109_study
     check_boundary opening_line::tests::mistake_note_requires_accepted_play
     check_boundary opening_line::tests::mistake_replay_never_reauthorizes_or_rewrites_after_advancement
@@ -126,6 +127,16 @@ case "${1:-develop}" in
     check_boundary stockfish_cache::tests::partition_eviction_and_disk_caps_are_independent
     check_boundary db::tests::stockfish_cache_upgrade_preserves_malformed_retained_qualification
     check_boundary db::tests::stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes
+    check_boundary game_tactics_cutoff::tests::repair_pages_ignore_unrelated_jobs_and_bound_same_game_assignments
+    check_boundary game_tactics_cutoff::tests::repair_qualification_updates_seek_exact_keys_and_reuse_failure_cannot_undo_repair
+    check_boundary jobs::activity_progress::tests::ordinary_tactic_progress_keeps_its_terminal_state_during_other_repairs
+    check_boundary jobs::activity_progress::tests::tactic_archive_progress_never_treats_newly_eligible_skipped_game_as_scanned
+    check_boundary jobs::activity_progress::tests::opening_scan_completion_ignores_dirty_tactic_scope
+    check_boundary game_pipeline::tests::retained_unknown_assignment_reopens_the_same_child_after_date_enrichment
+    check_boundary game_pipeline::tests::retained_mate_recovery_skips_excluded_proofs_and_advances_their_exact_address
+    check_boundary game_pipeline::tests::excluded_sealed_mate_archives_observations_without_changing_published_material
+    check_boundary jobs::tests::excluded_paced_seals_keep_the_four_observation_apply_budget
+    check_boundary capture_publication::tests::cutoff_migration_and_import_preserve_evidence_and_offer_only_eligible_work
     check_boundary capture_publication::tests::stockfish_census_walks_retained_pages_without_gating_qualification
     check_boundary history_tests::analysis_address_is_stable_across_root_order_and_distinguishes_search_inputs -p tempo-stockfish-analysis --lib
     time cargo test --locked -p tempo-activity-wire

@@ -27,6 +27,7 @@ mod game_opening_review;
 mod game_payload_migration;
 mod game_payload_store;
 mod game_pipeline;
+mod game_tactics_cutoff;
 mod games;
 mod gap_edit;
 mod gap_pgn;

@@ -92,14 +92,134 @@ pub(crate) fn record_collection(
 }
 
 /// Whether the archive still has a material verdict or shared score receipt to settle.
+/// The indexed projection may be temporarily stale during a date correction.
+/// A stale head is unavailable, never evidence of a qualification backlog.
+fn pending_head(db: &Connection, sql: &str) -> Result<Option<bool>> {
+    let game: Option<String> = db
+        .query_row(&crate::game_tactics_cutoff::query(db, sql)?, [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    game.map(|game| crate::game_tactics_cutoff::excluded(db, &game).map(|excluded| !excluded))
+        .transpose()
+}
+
+#[derive(Clone, Copy)]
+enum PendingScope {
+    Review,
+    Archive,
+    Collection,
+}
+
+/// During an eligible date correction the old flag can hide real work. Inspect
+/// only addressed dirty eligible games and bounded unfinished-row pages. More
+/// unexplored addresses mean the exact optional status is unavailable.
+fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
+    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    let games = cutoff::dirty_eligible(db, false)?;
+    let mut incomplete = games.len() > PAGE;
+    for (game, _) in games.iter().take(PAGE) {
+        if cutoff::excluded(db, game)? {
+            continue;
+        }
+        let mut query = db.prepare_cached(
+            "SELECT archive,review_saved,collection_detector_revision IS NOT NULL
+            FROM simple_game_tactic_work INDEXED BY simple_tactic_hidden_scope
+            WHERE game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2",
+        )?;
+        let rows = query
+            .query_map(params![game, PAGE + 1], |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for &(archive, reviewed, collection) in rows.iter().take(PAGE) {
+            let relevant = match scope {
+                PendingScope::Review => !reviewed,
+                PendingScope::Archive => archive,
+                PendingScope::Collection => archive && collection,
+            };
+            if relevant {
+                return Ok(true);
+            }
+        }
+        incomplete |= rows.len() > PAGE;
+    }
+    ensure!(!incomplete, Unavailable);
+    Ok(false)
+}
+
+fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
+    use crate::game_tactics_cutoff::{self as cutoff, STATUS_REPAIR_PAGE as PAGE};
+    let games = cutoff::dirty_eligible(db, true)?;
+    if games.is_empty() {
+        return Ok(false);
+    }
+    let any:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_reuse_pending INDEXED BY reuse_hidden_archive WHERE cutoff_excluded=1 AND archive=1)",[],|r|r.get(0))?;
+    if !any {
+        return Ok(false);
+    }
+    let mut incomplete = games.len() > PAGE;
+    for (game, after_work) in games.iter().take(PAGE) {
+        if cutoff::excluded(db, game)? {
+            continue;
+        }
+        let mut query=db.prepare_cached("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
+        let work = query
+            .query_map(params![game, after_work, PAGE + 1], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in work.iter().take(PAGE) {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_reuse_pending WHERE work=?1 AND cutoff_excluded=1 AND archive=1)",[id],|r|r.get::<_,bool>(0))? {return Ok(true);}
+        }
+        incomplete |= work.len() > PAGE;
+    }
+    ensure!(!incomplete, Unavailable);
+    Ok(false)
+}
+
+fn pending_heads(db: &Connection, queries: &[&str], scope: PendingScope) -> Result<bool> {
+    let mut stale = false;
+    for sql in queries {
+        match pending_head(db, sql)? {
+            Some(true) => return Ok(true),
+            Some(false) => stale = true,
+            None => {}
+        }
+    }
+    if hidden_core_pending(db, scope)? {
+        return Ok(true);
+    }
+    ensure!(!stale, Unavailable);
+    Ok(false)
+}
+
 pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
-          WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL)
-          OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE archive=1)",
-        [],
-        |row| row.get(0),
-    )?)
+    let simple=pending_head(db,"SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
+        WHERE cutoff_excluded=0 AND collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL LIMIT 1")?;
+    if simple == Some(true) {
+        return Ok(true);
+    }
+    let work:Option<i64>=db.query_row(&crate::game_tactics_cutoff::query(db,"SELECT work FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE cutoff_excluded=0 AND archive=1 LIMIT 1")?,[],|r|r.get(0)).optional()?;
+    let mut stale = simple == Some(false);
+    if let Some(work) = work {
+        let game: String = db.query_row(
+            "SELECT game_id FROM simple_game_tactic_work WHERE id=?1",
+            [work],
+            |r| r.get(0),
+        )?;
+        if !crate::game_tactics_cutoff::excluded(db, &game)? {
+            return Ok(true);
+        }
+        stale = true;
+    }
+    if hidden_core_pending(db, PendingScope::Collection)? || hidden_reuse_pending(db)? {
+        return Ok(true);
+    }
+    ensure!(!stale, Unavailable);
+    Ok(false)
 }
 
 /// Resolve retained reuse requests from a complete score receipt, or let
@@ -116,12 +236,14 @@ pub(crate) fn advance_collection_reuse(
     };
     for &archive in origins {
         let mut query = tx.prepare(
-            "SELECT work FROM game_puzzle_reuse_pending
-             WHERE archive=?1 AND retry_at<=?2 ORDER BY retry_at,work LIMIT 2",
+            &crate::game_tactics_cutoff::query(tx, "SELECT work FROM game_puzzle_reuse_pending
+             WHERE cutoff_excluded=0 AND archive=?1 AND retry_at<=?2 ORDER BY retry_at,work LIMIT 2")?,
         )?;
         let work = query.query_map(params![archive, now], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in work {
+            let game: String = tx.query_row("SELECT game_id FROM simple_game_tactic_work WHERE id=?1",[id],|r|r.get(0))?;
+            if crate::game_tactics_cutoff::excluded(tx,&game)? { continue; }
             if reuse_shared_frame(tx, id, archive)? == 0 {
                 let inserted = tx.execute(
                     "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
@@ -324,12 +446,12 @@ pub(super) fn search_backlog(
                 backlog.status_partial = true;
                 break 'lanes;
             }
-            let mut query = db.prepare_cached(&format!(
+            let mut query = db.prepare_cached(&crate::game_tactics_cutoff::query(db, &format!(
                 "SELECT legal,cursor,exchange_progress,
                         retry_at,collection_detector_revision IS NOT NULL
                  FROM simple_game_tactic_work INDEXED BY {index}
-                 WHERE outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id LIMIT ?2"
-            ))?;
+                 WHERE cutoff_excluded=0 AND outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id LIMIT ?2"
+            ))?)?;
             let mut rows = query.query((archive, STATUS_SAMPLE + 1))?;
             for offset in 0..=STATUS_SAMPLE {
                 let row = match rows.next() {
@@ -431,34 +553,34 @@ fn next_id(
         )?;
         let archive_first = deferred_archive.map_or(fresh_turns >= FRESH_TURNS, |archive| !archive);
         let queries: &[&str] = if reviewed {
-            &["SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
-               WHERE outcome IS NULL AND review_saved=1 AND archive=?1 AND retry_at<=?2
+            &["SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
+               WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=?1 AND retry_at<=?2
                ORDER BY retry_at,id LIMIT 1"]
         } else {
             &[
-                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
-                 WHERE outcome IS NULL AND review_saved=0 AND cursor>0 AND archive=?1 AND retry_at<=?2
+                "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
+                 WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0 AND archive=?1 AND retry_at<=?2
                  ORDER BY retry_at,id LIMIT 1",
-                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
-                 WHERE outcome IS NULL AND review_saved=0 AND cursor=0 AND archive=?1 AND retry_at<=?2
+                "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
+                 WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0 AND archive=?1 AND retry_at<=?2
                  ORDER BY retry_at,id LIMIT 1",
             ]
         };
         for archive in [archive_first, !archive_first] {
             for sql in queries {
                 let archive_unavailable = reviewed && archive && exclude_collection_archive;
-                let head = if archive_unavailable {
+                let head: Option<(i64,String)> = if archive_unavailable {
                     db.query_row(
-                        "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
-                         WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
-                         ORDER BY retry_at,id LIMIT 1",
-                        [now], |row| row.get(0),
+                        &crate::game_tactics_cutoff::query(db, "SELECT id,game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
+                         WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
+                         ORDER BY retry_at,id LIMIT 1")?,
+                        [now], |row| Ok((row.get(0)?,row.get(1)?)),
                     ).optional()?
                 } else {
-                    db.query_row(sql, params![archive, now], |row| row.get(0)).optional()?
+                    db.query_row(&crate::game_tactics_cutoff::query(db, sql)?, params![archive, now], |row| Ok((row.get(0)?,row.get(1)?))).optional()?
                 };
-                if head.is_some() {
-                    return Ok(head);
+                if let Some((id,game))=head && !crate::game_tactics_cutoff::excluded(db,&game)? {
+                    return Ok(Some(id));
                 }
             }
         }
@@ -506,6 +628,7 @@ fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
 pub(crate) fn retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> Result<()> {
     let (found, id, _) = addressed(tx, work)?;
     if found.outcome.is_none() && work.kind == found.work.kind {
+        ensure!(!crate::game_tactics_cutoff::excluded(tx, &work.game)?, StaleWork);
         // Busy turns yield without counting against the engine failure backoff.
         let failed = !matches!(error, Failure::Busy | Failure::Cancelled);
         let postponed = tx.execute(
@@ -693,6 +816,7 @@ pub(crate) fn prepare(
     if let Some(outcome) = found.outcome {
         return Ok(Prepared::Replay(outcome));
     }
+    ensure!(!crate::game_tactics_cutoff::excluded(db, &work.game)?, StaleWork);
     let cursor = found.cursor;
     let shared = found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection;
     let progress = if shared && cursor >= found.legal.len() {
@@ -1030,6 +1154,7 @@ pub(crate) fn apply(
     if let Some(outcome) = &found.outcome {
         return Ok((outcome.clone(), admissions));
     }
+    ensure!(!crate::game_tactics_cutoff::excluded(tx, &work.game)?, StaleWork);
     let outcome = match prepared {
         Prepared::Score { engine, scores, variations } => {
             tx.execute(
@@ -2706,24 +2831,16 @@ mod retained_mate_tests;
 
 /// Games review finishes when the verdict is saved. Study work can continue afterward.
 pub(crate) fn review_pending(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
-          WHERE outcome IS NULL AND review_saved=0 AND cursor=0)
-         OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
-          WHERE outcome IS NULL AND review_saved=0 AND cursor>0)",
-        [], |row| row.get(0),
-    )?)
+    pending_heads(db,&[
+        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0 LIMIT 1",
+        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0 LIMIT 1",
+    ],PendingScope::Review)
 }
 
-
 pub(crate) fn archive_shared_pending(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
-          WHERE archive=1 AND outcome IS NULL AND review_saved=0 AND cursor=0)
-         OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
-          WHERE archive=1 AND outcome IS NULL AND review_saved=0 AND cursor>0)
-         OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
-          WHERE archive=1 AND outcome IS NULL AND review_saved=1)",
-        [], |row| row.get(0),
-    )?)
+    pending_heads(db,&[
+        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=0 AND cursor=0 LIMIT 1",
+        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=0 AND cursor>0 LIMIT 1",
+        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=1 LIMIT 1",
+    ],PendingScope::Archive)
 }

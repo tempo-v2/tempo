@@ -81,6 +81,17 @@ impl JobReads {
         games::archive_page(&self.0, after, through, limit)
     }
 
+    pub fn cutoff_repair_pending(&self)->Result<bool> {crate::game_tactics_cutoff::pending(&self.0)}
+    pub fn cutoff_reuse_pending(&self)->Result<bool> {crate::game_tactics_cutoff::reuse_pending(&self.0)}
+
+    pub fn cutoff_revision(&self) -> Result<i64> {
+        crate::game_tactics_cutoff::revision(&self.0)
+    }
+
+    pub fn cutoff_excluded(&self, game: &str) -> Result<bool> {
+        crate::game_tactics_cutoff::excluded(&self.0, game)
+    }
+
     pub fn archive_ordinal(&self, id: &str) -> Result<i64> {
         games::archive_ordinal(&self.0, id)
     }
@@ -160,6 +171,10 @@ impl JobReads {
 
     pub fn detector_checkpoint(&self, job: i64) -> Result<(i64, Option<(String, String)>)> {
         job_store::detector_checkpoint(&self.0, job)
+    }
+
+    pub fn pending_tactic_game(&self, job:i64) -> Result<Option<String>> {
+        job_store::pending_tactic_game(&self.0,job)
     }
 
     pub fn pending_game(&self, job: i64) -> Result<Option<String>> {

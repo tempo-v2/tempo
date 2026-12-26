@@ -479,7 +479,7 @@ mod tests {
         let path = directory.path().join("db");
         let db = Database::predecessor(&path, 71)?;
         let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[FEN \"{POSITION}\"]\n\n1. Kf2 1/2-1/2"
+            "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Opponent\"]\n[FEN \"{POSITION}\"]\n\n1. Kf2 1/2-1/2"
         );
         let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         games::accept_game(&db, &game)?;

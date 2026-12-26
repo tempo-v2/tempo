@@ -1508,9 +1508,8 @@ pub(crate) fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Optio
         || state.phase != Phase::Correction || !state.feedback.as_ref().is_some_and(|f| !f.correct) {
         return Ok(None);
     }
-    if run.day != learning::day_at(chrono::Utc::now().timestamp())? || !content_current(db, &run, state.index)? {
-        return Ok(None);
-    }
+    // An accepted correction survives day and route changes. Its receipt
+    // identifies the miss; the note owner checks the current published reply.
     let action: String = db.query_row(
         "SELECT action FROM opening_session_receipt WHERE run=?1 AND revision=?2",
         (run.id, state.revision - 1), |row| row.get(0))?;

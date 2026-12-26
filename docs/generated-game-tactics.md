@@ -3,9 +3,9 @@
 Games → Missed tactics lists confirmed misses from imported games. Select a
 finding to open the replay before your move. The played continuation and
 proved tactic use the same replay controls. Scan archive submits an explicit
-background scan of older games. The revision-aware progress read distinguishes an
+background scan of eligible archived games. The revision-aware progress read distinguishes an
 older scan, current candidate scanning, a finished candidate scan and a failed
-scan. Qualification pending covers all unfinished Games verdicts in the active
+scan. Qualification pending covers all eligible unfinished Games verdicts in the active
 dataset. Game Puzzles identifies an earlier detector after its retained work
 settles. A failed progress read leaves confirmed results usable.
 
@@ -464,3 +464,37 @@ the existing addressed issuance path. Explicit Game backlog selection probes
 at most 90 date buckets per lane, preserving due-review priority. Neither
 consumer reads the game archive, launches analysis, or changes a Learning
 schedule to enforce this rule. A stale Daily head follows normal preparation.
+
+## Historical discovery scope
+
+Automated discovery and qualification use the archived source day supplied by
+Games, beginning on September 1, 2026 (inclusive). An unknown day is outside
+this fixed scope. The original game, completed detector results, score frames,
+accepted review and Catalog verdicts, issued exercises and Learning remain
+available. An explicitly requested archive scan and a newly imported older game
+both respect this rule; opening comparisons and game replay retain their full
+archive scope.
+
+Schema 110 projects the excluded source games into indexed Runner and
+qualification readiness rows. Exclusion is separate from a completed verdict:
+no evidence or cursor is replaced, and an exact accepted submission still
+replays. A newly offered or retried excluded occurrence cannot advance its
+score or publication cursor. The Activity census and sampled readiness use the
+same eligible unfinished rows. Old archive cursor spans are passed in pages of
+at most 64 headers without invoking Chess. Completely written retained detector payloads preserve their saved observations
+in an addressable evidence archive without publishing new verdicts or withdrawing
+existing material; partial disposable output is reclaimed through the staging
+owner. Previously accepted mate-review findings remain saved. Recovery only reproves eligible occurrences; excluded old addresses advance the retained cursor without a proof search or new verdict.
+
+When a duplicate import supplies a more precise archived date that changes the
+scope, the Games import commits the new eligibility fact and an addressed
+repair marker. The Runner repairs up to 24 readiness rows per turn. Each indexed qualification
+lane validates its addressed head against the current scope, allowing clean
+lanes to continue while stale heads are repaired. Exact progress totals wait
+for the relevant projection to become coherent while Games import and Study
+acceptance remain available. The retained collection repairs its own scope
+cursor in a separate transaction. An unrelated repair marker never implies
+collection control authority or a qualification backlog. The qualification writer fences obsolete receipts against the authoritative scope.
+An import that establishes a previously unknown eligible date admits the usual
+current tactic lanes. The Activity census resets when the scope revision
+changes.

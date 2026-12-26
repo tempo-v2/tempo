@@ -730,17 +730,21 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
             "",
         ),
     };
-    let columns = if pattern.is_some() {
-        "day,source,played,reference,label,ply,fen,occurrence"
+    let (game_columns, study_columns) = if pattern.is_some() {
+        let examples = "day,source,played,reference,label,ply,fen,occurrence";
+        (examples, examples)
     } else {
-        "pattern,kind,expected,played,source,day"
+        (
+            "pattern,kind,expected,played,1 AS game,day",
+            "pattern,kind,expected,played,0 AS game,day",
+        )
     };
     let selected = format!("WITH selected AS NOT MATERIALIZED (
-        SELECT {columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
+        SELECT {game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
           AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
           AND kind!='none' AND {provider_clause} {match_clause}
         UNION ALL
-        SELECT {columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
+        SELECT {study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
           AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 AND kind!='none' {match_clause}
         )");
     if pattern.is_some() {
@@ -815,10 +819,10 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
     )?;
     let mut statement = tx.prepare(&format!(
         "{selected}
-         SELECT pattern,kind,min(expected),min(played),count(DISTINCT played),sum(source='games'),sum(source='study'),max(day)
+         SELECT pattern,kind,min(expected),min(played),count(DISTINCT played),sum(game),count(*)-sum(game),max(day)
          FROM selected
-         GROUP BY pattern,kind ORDER BY max(sum(source='games'),sum(source='study')) DESC,
-          (sum(source='games')>0 AND sum(source='study')>0) DESC,max(day) DESC,pattern
+         GROUP BY pattern,kind ORDER BY max(sum(game),count(*)-sum(game)) DESC,
+          min(sum(game),count(*)-sum(game))>0 DESC,max(day) DESC,pattern
          LIMIT {} OFFSET ?8", PAGE + 1))?;
     let rows = statement
         .query_map(
