@@ -1782,7 +1782,15 @@ pub(super) fn insert_line_payload(
         )?;
         return Ok(());
     }
-    crate::opening_edges::write(db, repertoire, &plan.color, id, &plan.edges, 0)?;
+    // The writer serializes this generation's contiguous prefix with
+    // publication. Replacement already checked its edges and cleared the plan.
+    if !plan.edges.is_empty() {
+        let indexed = crate::opening_edges::count(db, repertoire, &plan.color, id)?;
+        let suffix = plan.edges.get(indexed..).ok_or(RouteUnavailable)?;
+        if !suffix.is_empty() {
+            crate::opening_edges::write(db, repertoire, &plan.color, id, suffix, indexed)?;
+        }
+    }
     let restoring = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1)
            AND NOT EXISTS(SELECT 1 FROM authored_openings WHERE id=?1)",

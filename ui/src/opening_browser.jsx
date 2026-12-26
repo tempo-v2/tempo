@@ -540,7 +540,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
         <div className="book-actions">
         {selected && !replyWithheld && chosen && <>
           {options.length > 0 && <div role="group" className="controls book-options" aria-label="Repertoire moves">
-            {options.map(({ uci, san }) => <button key={uci} type="button" onClick={() => enter(uci)}>{san}</button>)}
+            {options.map(({ uci, san }) => <button key={uci} type="button" disabled={ply >= MAX_PLIES} onClick={() => enter(uci)}>{san}</button>)}
           </div>}
           {!options.length && inBook && <small>Book ends here.</small>}
           {!analysis && departed && <div className="controls">
@@ -558,6 +558,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           allowContinuation={!analysis} compact={!analysis} retainedDraft={primaryPgn} initialOpen={Boolean(analysis?.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         </div>
+        {ply >= MAX_PLIES && <small role="status">Move limit reached. Step back to play another move.</small>}
         <details open={analysis || !selected ? true : undefined} className="book-input">
           <summary>Type a move</summary>
         <form onSubmit={enterNotation} className="controls">

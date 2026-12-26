@@ -2564,6 +2564,14 @@ mod tests {
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
+        // BEFORE INSERT also sees attempts suppressed by ON CONFLICT. A
+        // total_changes check alone cannot detect replaying a staged prefix.
+        db.execute_batch(
+            "CREATE TEMP TRIGGER reject_repeated_edge BEFORE INSERT ON main.opening_line_edge
+             WHEN EXISTS(SELECT 1 FROM opening_line_edge
+                         WHERE (line,generation,ply)=(NEW.line,NEW.generation,NEW.ply))
+             BEGIN SELECT RAISE(ABORT, 'reinserted a staged position edge'); END;"
+        )?;
         let mut turns = Vec::new();
         let mut checkpoints = Vec::new();
         let receipt = loop {
@@ -2585,6 +2593,16 @@ mod tests {
         let before = db.total_changes();
         assert_eq!(batch_turn(&mut db, &edit, &[], |_| Ok(()))?, Some(receipt));
         assert_eq!(db.total_changes(), before);
+
+        // Ordinary publication must continue an incomplete checkpoint too.
+        let partial = catalog::prepare_opening(&opening("", "g1f3 g8f6 g2g3"))?;
+        let (id, _) = catalog::opening_destination(&db, &partial, Some(&edit.repertoire))?;
+        let tx = db.transaction()?;
+        assert!(crate::opening_edges::reserve(&tx, &edit.repertoire, &partial.color, &id)?);
+        crate::opening_edges::write(&tx, &edit.repertoire, &partial.color, &id, &partial.edges[..2], 0)?;
+        assert_eq!(catalog::apply_opening(&tx, &partial, Some(&edit.repertoire), true)?, id);
+        assert_eq!(crate::opening_edges::count(&tx, &edit.repertoire, &partial.color, &id)?, partial.edges.len());
+        tx.commit()?;
         Ok(())
     }
 

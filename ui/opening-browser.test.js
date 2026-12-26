@@ -133,6 +133,10 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], deleteAnalysis: true },
     { label: "saved move arrows disappear when Study becomes active while hidden", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], hiddenOptions: true },
+    { label: "SAN buttons respect the route limit after a transposition", dataset: "A",
+      moves: Array(256).fill(["g1f3", "g8f6", "f3g1", "f6g8"]).flat(),
+      san: Array.from({ length: 512 }, (_, i) => [`${i+1}. ${i%2 ? "Ng1" : "Nf3"}`, `${i+1}… ${i%2 ? "Ng8" : "Nf6"}`]).flat(),
+      selected: true, matched: 1024, next: ["e2e4"] },
     { label: "SAN plays the move and seeking back restores the position lookup", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], seekHistory: true },
     { label: "a transposed position shows SAN moves and studies the browsed route", dataset: "A",
@@ -426,6 +430,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Use saved note"));
           assert.equal(values.has(recovery), false);
           assert.ok(button("Edit note"));
+          return;
+        }
+        if (moves.length === 1024) {
+          assert.equal(document.querySelector(".book-options button").disabled, true);
+          assert.match(document.body.textContent, /Move limit reached/);
           return;
         }
         if (repliesWithheld) {
