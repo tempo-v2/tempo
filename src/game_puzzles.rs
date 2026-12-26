@@ -132,6 +132,14 @@ pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Re
     )?)
 }
 
+/// The surviving training occurrence can predate the Games finding ledger.
+pub(crate) fn mate_source(db: &Connection, game: &str) -> Result<Option<usize>> {
+    Ok(db.query_row(
+        "SELECT ply FROM game_puzzle_collection WHERE game=?1 AND mate=1 ORDER BY ply LIMIT 1",
+        [game], |row| row.get(0),
+    ).optional()?)
+}
+
 /// Remove one training source. Keep the exact card and version for replay
 /// and for a later qualifying miss at the same position.
 pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {

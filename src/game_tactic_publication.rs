@@ -67,13 +67,8 @@ pub(crate) fn publish_qualified_game_tactic(
         exclude_material(tx, game, ply)?;
         return Ok(false);
     }
-    if mate && !crate::games::missed_tactics::eligible_mate(tx, game, ply)? {
-        missed_tactics::publish(tx, missed_tactics::Finding {
-            game, ply, played, motif: label, continuation: demonstration,
-        }, Verdict::Mate)?;
-        exclude_material(tx, game, ply)?;
-        return Ok(false);
-    }
+    // Games already selected the first missed mate before constructing this
+    // qualified input. Only the original-move test is shared with material.
     let card = existing_study_card
         .map(str::to_owned)
         .unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &ply.to_string()]));

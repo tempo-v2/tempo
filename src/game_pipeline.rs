@@ -1018,10 +1018,35 @@ pub(crate) mod tests {
         let [Observation::Mate(earlier), Observation::Mate(later)] = observations.as_slice() else {
             anyhow::bail!("expected two mate misses");
         };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let probes = Arc::new(AtomicUsize::new(0));
+        let observed = probes.clone();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read { table_name: "game_mate_findings", column_name: "outcome", .. } = context.action {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
         let tx = db.transaction()?;
         assert_eq!(game_mates::publish_shared(&tx, &game, later)?, 1);
         assert!(crate::game_puzzles::has_mate_occurrence(&tx, &game, later.ply)?);
         tx.commit()?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(probes.load(Ordering::Relaxed), 1, "one prior-miss lookup per published mate");
+        // A retained collection winner can predate the Games finding ledger.
+        // Exercise both delivery directions, then roll back to the normal ledger.
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM game_mate_findings WHERE game_id=?1", [&game])?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, earlier)?, 1);
+        assert!(crate::game_puzzles::has_mate_occurrence(&tx, &game, earlier.ply)?);
+        tx.execute("DELETE FROM game_mate_findings WHERE game_id=?1", [&game])?;
+        assert_eq!(game_mates::publish_shared(&tx, &game, later)?, 1);
+        assert!(!crate::game_puzzles::has_mate_occurrence(&tx, &game, later.ply)?);
+        assert_eq!(tx.query_row("SELECT outcome FROM game_mate_findings WHERE game_id=?1 AND ply=?2",
+            params![game, later.ply], |row| row.get::<_,String>(0))?, "covered");
+        tx.rollback()?;
         // Losing an eligible occurrence and replacing it is one indivisible change.
         let tx = db.transaction()?;
         assert_eq!(game_mates::publish_shared(&tx, &game, earlier)?, 1);
