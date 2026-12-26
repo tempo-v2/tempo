@@ -13,11 +13,28 @@ CREATE TABLE contrast_learning(
 CREATE TABLE contrast_slot(
  generation INTEGER NOT NULL, id TEXT NOT NULL, rank INTEGER NOT NULL,
  kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 3), due TEXT NOT NULL,
+ gap_before INTEGER NOT NULL DEFAULT 0 CHECK(gap_before IN (0,1)),
  PRIMARY KEY(generation,id),
  FOREIGN KEY(generation,id) REFERENCES contrast_pair(generation,id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX contrast_ready ON contrast_slot(generation,kind,due,rank);
-CREATE INDEX contrast_delta ON contrast_slot(id);
+CREATE UNIQUE INDEX contrast_slot_rank ON contrast_slot(generation,rank);
+CREATE INDEX contrast_slot_gap ON contrast_slot(generation,rank) WHERE gap_before=1;
+
+-- The first surviving row after a deletion marks a break in the prefix.
+-- Each mutation touches at most its own row and the immediate successor.
+CREATE TRIGGER contrast_slot_missing AFTER DELETE ON contrast_slot BEGIN
+ UPDATE contrast_slot SET gap_before=1
+ WHERE generation=old.generation AND rank=old.rank+1 AND gap_before=0;
+END;
+CREATE TRIGGER contrast_slot_restored AFTER INSERT ON contrast_slot BEGIN
+ UPDATE contrast_slot SET gap_before=1
+ WHERE generation=new.generation AND rank=new.rank AND new.rank>1
+   AND NOT EXISTS(SELECT 1 FROM contrast_slot WHERE generation=new.generation AND rank=new.rank-1);
+ UPDATE contrast_slot SET gap_before=0
+ WHERE generation=new.generation AND rank=new.rank+1 AND gap_before=1;
+END;
+
 CREATE TABLE contrast_pace(
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  last_offer INTEGER NOT NULL, day TEXT NOT NULL, introduced INTEGER NOT NULL
