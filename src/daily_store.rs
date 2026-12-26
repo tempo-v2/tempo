@@ -199,8 +199,10 @@ pub(crate) fn tactic_holds_need_release(db: &Connection, day: &str) -> Result<bo
 }
 
 /// The day worker refreshes only the Queue projection, in bounded writes.
-pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
-    let released = db.execute(
+/// Expiry and its trigger effects must roll back if the revision cannot advance.
+pub(crate) fn release_tactic_holds(db: &mut Connection, day: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let released = tx.execute(
         "UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id IN (
             SELECT card_id FROM prepared_queue INDEXED BY prepared_tactic_backlog_expiry
             WHERE tactic_hold_until<=?1 ORDER BY tactic_hold_until,card_id LIMIT 32
@@ -208,11 +210,14 @@ pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
         [day],
     )?;
     if released != 0 {
-        db.execute(
-            "UPDATE daily_clock SET personal_tactics=personal_tactics+1 WHERE singleton=1",
+        // daily_clock has a single key constrained to 1 by daily_queue.sql.
+        let revised = tx.execute(
+            "UPDATE daily_clock SET personal_tactics=personal_tactics+1",
             [],
         )?;
+        ensure!(revised == 1, "Missing daily Queue revision");
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -3327,6 +3332,14 @@ mod tests {
             let production = source.split_once(end).expect("missing fixture boundary").0;
             assert!(!production.contains("queue_store"), "{path} imports the selector");
         }
+        for (path, source) in [
+            ("opening_rank", include_str!("opening_rank.rs")),
+            ("focus", include_str!("daily_store/focus.rs")),
+            ("forecast", include_str!("daily_store/forecast.rs")),
+            ("correction_count", include_str!("daily_store/game_openings/correction_count.rs")),
+        ] {
+            assert!(!source.contains("queue_store"), "{path} imports the selector");
+        }
         for leaf in [include_str!("queue.rs"), include_str!("queue_projection.rs")] {
             assert!(!leaf.contains("crate::"), "Queue value and seeding contracts must stay independent");
         }
@@ -3354,11 +3367,26 @@ mod tests {
             };
             queue_store::hold_card(&db, &format!("held-{n:02}"), "tactic", until)?;
         }
+        db.execute_batch(
+            "CREATE TRIGGER reject_revision BEFORE UPDATE OF personal_tactics ON daily_clock
+             BEGIN SELECT RAISE(ABORT, 'injected revision failure'); END;",
+        )?;
         let writer = Writer::start(db, None)?;
         let db = Database::read(&path)?;
         let revision = || db.query_row("SELECT personal_tactics FROM daily_clock WHERE singleton=1",
             [], |r| r.get::<_, i64>(0));
         let initial = revision()?;
+        let failure = tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Day, &mut None))
+            .expect_err("the expiry revision must fail");
+        assert!(format!("{failure:#}").contains("injected revision failure"), "{failure:#}");
+        assert_eq!(revision()?, initial);
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM prepared_queue WHERE tactic_hold_until=?1",
+            [&today], |r| r.get::<_, i64>(0))?, 33, "expiry must roll back with its revision");
+        writer.submit_before(false, Instant::now() + Duration::from_secs(2), None, |db| {
+            db.execute_batch("DROP TRIGGER reject_revision")?;
+            Ok(())
+        })?.wait().await?;
         let guard = WorkerSqlGuard::default();
         for (worked, released, delta) in [(true, 32, 1), (true, 33, 2), (false, 33, 2)] {
             let changed = guarded_worker_turn(&path, &writer, now, Lane::Day, &mut None, &guard).await?;

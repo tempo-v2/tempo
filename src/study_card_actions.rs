@@ -1193,7 +1193,7 @@ mod tests {
             })?;
             assert_eq!(saved["id"], card);
         }
-        crate::daily_store::release_tactic_holds(&db, &daily_store::day_at(today)?)?;
+        crate::daily_store::release_tactic_holds(&mut db, &daily_store::day_at(today)?)?;
         prepare(&mut db, today).context("prepare after hold expiry")?;
         let regular = next(&mut db, today).context("issue ordinary review after expiry")?.unwrap();
         assert_ne!(regular.attempt, attempt.attempt);

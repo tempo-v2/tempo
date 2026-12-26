@@ -417,7 +417,7 @@ mod tests {
         .err()
         .expect("expired hold waits for its prepared projection");
         assert!(preparing.is::<crate::queue::Preparing>());
-        crate::daily_store::release_tactic_holds(&db, &day)?;
+        crate::daily_store::release_tactic_holds(&mut db, &day)?;
         assert!(!crate::daily_store::tactic_holds_need_release(&db, &day)?);
         db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT)", [])?;

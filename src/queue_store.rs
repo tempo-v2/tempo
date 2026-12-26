@@ -2340,7 +2340,7 @@ mod tests {
         assert_eq!(tx.query_row("SELECT available_after FROM queue_pending WHERE card_id='b-retained-00001'",
             [], |row| row.get::<_,i64>(0))?, 0);
         tx.commit()?;
-        daily_store::release_tactic_holds(&db, &next_day)?;
+        daily_store::release_tactic_holds(&mut db, &next_day)?;
         assert!(crate::capture_recall::waiting(&db, "b-retained-00001")?);
         measure(&mut db, "zz")?;
         // A previously held marker can also lack its pending row. On release,
