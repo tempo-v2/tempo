@@ -968,7 +968,7 @@ mod tests {
         let tx = db.transaction()?;
         game_puzzles::publish_mate(&tx, "game", Some(day.parse()?), &MateFinding {
             ply: 7, position: chess::position_id(&board), fen: fen.into(),
-            played: solution[0].clone(), covered: false, proof,
+            played: "d6c6".into(), covered: false, proof,
         })?;
         assert!(game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?);
         tx.commit()?;
@@ -1046,7 +1046,7 @@ mod tests {
         full_line_store::bind_existing_card(&tx, &legacy, &card)?;
         game_puzzles::publish(
             &tx, "bury", 7, Some(day.parse()?), chess::PuzzleTheme::Unclassified,
-            first, fen, vec![branch(0)], false,
+            "g6h6", fen, vec![branch(0)], false,
         )?;
         let (puzzle, version): (String, String) = tx.query_row(
             "SELECT puzzle,version FROM game_puzzle_collection WHERE (game,ply)=('bury',7)",
