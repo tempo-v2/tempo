@@ -147,11 +147,24 @@ pub(crate) fn load(db: &Connection, id: &str) -> Result<Option<Pair>> {
     Ok(Some(pair))
 }
 
-#[derive(Clone, Default, Ord, PartialOrd, Eq, PartialEq)]
+#[derive(Clone)]
+enum Observation {
+    Game(i64),
+    Study(i64),
+}
+
+#[derive(Clone)]
 struct Event {
     day: String,
-    source: u8,
-    occurrence: i64,
+    observation: Observation,
+}
+
+#[derive(Default)]
+struct Substitutions {
+    count: u32,
+    last: String,
+    game: Option<i64>,
+    study: Option<i64>,
 }
 
 #[derive(Default)]
@@ -159,7 +172,7 @@ struct Stats {
     total: u32,
     misses: u32,
     last: String,
-    wrong: BTreeMap<String, (u32, Event)>,
+    wrong: BTreeMap<String, Substitutions>,
 }
 
 impl Stats {
@@ -172,10 +185,14 @@ impl Stats {
         if self.last < event.day {
             self.last = event.day.clone();
         }
-        let (count, latest) = self.wrong.entry(played.to_owned()).or_default();
-        *count += 1;
-        if *latest < event {
-            *latest = event;
+        let seen = self.wrong.entry(played.to_owned()).or_default();
+        seen.count += 1;
+        if seen.last < event.day {
+            seen.last = event.day;
+        }
+        match event.observation {
+            Observation::Game(ordinal) => seen.game = seen.game.max(Some(ordinal)),
+            Observation::Study(receipt) => seen.study = seen.study.max(Some(receipt)),
         }
     }
 }
@@ -246,16 +263,22 @@ fn compare(a: &Candidate, b: &Candidate) -> Option<Ranked> {
     boards[1].confused = ba.is_some();
     let mut pair = Pair::new(chess::color_name(a.chess.turn()), boards);
     let events = [ab, ba].into_iter().flatten();
-    let instances = events.clone().map(|(count, _)| *count).sum();
-    let latest = events.map(|(_, event)| event).max();
-    let evidence = latest
-        .map(|e| chess::id(&[&e.day, &e.source.to_string(), &e.occurrence.to_string()]))
-        .unwrap_or_default();
+    let instances = events.clone().map(|e| e.count).sum();
+    // Each source orders only its own events. The calendar day ranks
+    // observations but cannot suppress a new substitution in either source.
+    let game = events.clone().filter_map(|e| e.game).max();
+    let study = events.clone().filter_map(|e| e.study).max();
+    let evidence = if instances == 0 {
+        String::new()
+    } else {
+        serde_json::json!([game, study]).to_string()
+    };
     pair.evidence = evidence.clone();
-    let last = latest.map_or_else(
-        || std::cmp::max(&a.stats.last, &b.stats.last).clone(),
-        |e| e.day.clone(),
-    );
+    let last = events
+        .map(|e| &e.last)
+        .max()
+        .unwrap_or_else(|| std::cmp::max(&a.stats.last, &b.stats.last))
+        .clone();
     let miss_rate = u64::from(a.stats.misses + b.stats.misses) * 1_000_000
         / u64::from((a.stats.total + b.stats.total).max(1));
     Some(Ranked {
@@ -405,8 +428,7 @@ impl History {
                             played,
                             Event {
                                 day: day.clone(),
-                                source: 1,
-                                occurrence: game.ordinal,
+                                observation: Observation::Game(game.ordinal),
                             },
                         ));
                     }
@@ -465,8 +487,7 @@ fn capture(
                 &g.played,
                 Event {
                     day: g.day.clone(),
-                    source: 2,
-                    occurrence: g.occurrence,
+                    observation: Observation::Study(g.occurrence),
                 },
             );
         }
@@ -612,6 +633,41 @@ fn reclaim(
     Ok(())
 }
 
+fn worker_turn(
+    path: &std::path::Path,
+    writer: &writer::Writer,
+    history: &mut History,
+    stage: Stage,
+    prepare: fn(&Connection, i64) -> Result<()>,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<()> {
+    let cancelled = shutdown.clone();
+    let work = db::Database::read_with_busy_timeout(path, Duration::ZERO).and_then(|db| {
+        db.progress_handler(
+            1000,
+            Some(move || *cancelled.borrow() || Instant::now() >= deadline),
+        );
+        let work = reclaim(&db, writer, shutdown, deadline)
+            .and_then(|_| turn(&db, writer, history, stage, shutdown, deadline))
+            .and_then(|_| reclaim(&db, writer, shutdown, deadline));
+        db.progress_handler(0, None::<fn() -> bool>);
+        work
+    });
+    // An incomplete discovery turn leaves the previous publication
+    // usable. Prepare an addressed priority update independently.
+    if !*shutdown.borrow() {
+        let queue_deadline = Instant::now() + Duration::from_millis(500);
+        if let Err(error) = write(writer, queue_deadline, move |db| {
+            prepare(db, chrono::Utc::now().timestamp())
+        }) {
+            eprintln!("Contrast priority unavailable: {error:#}");
+        }
+    }
+
+    work
+}
+
 pub(crate) fn start(
     path: PathBuf,
     writer: writer::Writer,
@@ -627,30 +683,15 @@ pub(crate) fn start(
             let mut history = History::default();
             while !*shutdown.borrow() {
                 let deadline = Instant::now() + Duration::from_secs(15);
-                let cancelled = shutdown.clone();
-                let work =
-                    db::Database::read_with_busy_timeout(&path, Duration::ZERO).and_then(|db| {
-                        db.progress_handler(
-                            1000,
-                            Some(move || *cancelled.borrow() || Instant::now() >= deadline),
-                        );
-                        let work = reclaim(&db, &writer, &shutdown, deadline)
-                            .and_then(|_| {
-                                turn(&db, &writer, &mut history, stage, &shutdown, deadline)
-                            })
-                            .and_then(|_| reclaim(&db, &writer, &shutdown, deadline));
-                        db.progress_handler(0, None::<fn() -> bool>);
-                        work
-                    });
-                // An incomplete discovery turn leaves the previous publication
-                // usable. Prepare an addressed priority update independently.
-                if !*shutdown.borrow() && Instant::now() < deadline {
-                    if let Err(error) = write(&writer, deadline, move |db| {
-                        prepare(db, chrono::Utc::now().timestamp())
-                    }) {
-                        eprintln!("Contrast priority unavailable: {error:#}");
-                    }
-                }
+                let work = worker_turn(
+                    &path,
+                    &writer,
+                    &mut history,
+                    stage,
+                    prepare,
+                    &shutdown,
+                    deadline,
+                );
                 if let Err(error) = work
                     && !*shutdown.borrow()
                 {
@@ -947,6 +988,122 @@ mod tests {
         review::contrast_command(&mut db, (finish, false))?;
         assert!(crate::contrast::current(&db)?.is_none());
         assert_eq!(opening_retry::completion_basis(&db)?, 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn contrast_regression_timeout_still_prepares_existing_pair() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("priority.sqlite");
+        let db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let shutdown = writer.stopping();
+            let mut history = History::default();
+            let mut cycle = |deadline| {
+                worker_turn(
+                    &path,
+                    &writer,
+                    &mut history,
+                    crate::contrast_queue::stage,
+                    crate::contrast_queue::prepare,
+                    &shutdown,
+                    deadline,
+                )
+            };
+            cycle(Instant::now() + Duration::from_secs(5))?;
+            let id: String =
+                db.query_row("SELECT id FROM contrast_pair WHERE tier=2", [], |r| {
+                    r.get(0)
+                })?;
+            for i in 0..10 {
+                crate::opening_retry::completed(&db, &format!("other-{i}"))?;
+            }
+            db.execute("INSERT INTO contrast_dirty VALUES(?1)", [&id])?;
+            game(&db, "1. e4 e6 2. Nf3")?;
+            assert!(cycle(Instant::now()).is_err());
+            writer.close();
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM contrast_dirty", [], |r| r
+                    .get::<_, usize>(0))?,
+                0
+            );
+            assert_eq!(
+                db.query_row("SELECT id FROM contrast_offer", [], |r| r
+                    .get::<_, String>(0))?,
+                id
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    #[test]
+    fn contrast_regression_graduated_pair_reopens_for_same_day_game() -> Result<()> {
+        use crate::contrast_learning as learning;
+        let dir = tempfile::tempdir()?;
+        let db = db::Database::init(&dir.path().join("graduate.sqlite"))?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        let mut history = History::default();
+        let current = || basis(&db);
+        let published = |history: &History| -> Result<Pair> {
+            Ok(
+                rank(&capture(&db, &current()?, history, &|| false)?, &|| false)?
+                    .remove(0)
+                    .pair,
+            )
+        };
+        let initial = published(&history)?;
+        let a = initial.boards.iter().find(|b| b.answer == "g1f3").unwrap();
+        let day = current()?.day;
+        history.study.push(opening_line::FirstGuess {
+            occurrence: 100,
+            day: day.clone(),
+            repertoire: a.repertoire.clone(),
+            position: a.position.clone(),
+            version: a.version.clone(),
+            epoch: a.epoch,
+            expected: a.answer.clone(),
+            played: "b1c3".into(),
+        });
+        let first = published(&history)?;
+        for clock in 0..5 {
+            learning::assess(&db, &first.id, &first.evidence, true, &day, clock)?;
+        }
+        assert!(
+            learning::active(&db, &first.id, &first.evidence)?
+                .unwrap()
+                .graduated()
+        );
+        game(&db, "1. e4 e5 2. Nc3")?;
+        let mut archive = History::default();
+        archive.capture(&db, &current()?, &|| false)?;
+        history.games = archive.games;
+        let both = published(&history)?;
+        assert_eq!(first.id, both.id);
+        assert!(learning::active(&db, &both.id, &both.evidence)?.is_none());
+        for clock in 5..10 {
+            learning::assess(&db, &both.id, &both.evidence, true, &day, clock)?;
+        }
+        history.study.clear();
+        let expired = published(&history)?;
+        assert!(
+            learning::active(&db, &expired.id, &expired.evidence)?
+                .unwrap()
+                .graduated()
+        );
         Ok(())
     }
 

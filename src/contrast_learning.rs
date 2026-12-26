@@ -45,7 +45,22 @@ pub(crate) fn read(db: &Connection, key: &str) -> Result<Option<Schedule>> {
 }
 
 pub(crate) fn active(db: &Connection, key: &str, evidence: &str) -> Result<Option<Schedule>> {
-    Ok(read(db, key)?.filter(|s| !s.graduated() || evidence.is_empty() || s.evidence == evidence))
+    let saved = read(db, key)?;
+    if let Some(schedule) = &saved
+        && schedule.graduated()
+        && !evidence.is_empty()
+    {
+        let current: [Option<u64>; 2] = serde_json::from_str(evidence)?;
+        let prior: [Option<u64>; 2] = if schedule.evidence.is_empty() {
+            [None; 2]
+        } else {
+            serde_json::from_str(&schedule.evidence)?
+        };
+        if current.into_iter().zip(prior).any(|(new, old)| new > old) {
+            return Ok(None);
+        }
+    }
+    Ok(saved)
 }
 
 pub(crate) fn assess(
@@ -87,7 +102,7 @@ mod tests {
         let path = files.path().join("pair.sqlite");
         let db = Database::init(&path)?;
         let today = "2026-12-26";
-        assess(&db, "pair", "guess-1", false, today, 0)?;
+        assess(&db, "pair", "[null,0]", false, today, 0)?;
         let spacing = read(&db, "pair")?.unwrap().spacing;
         assert!((3..=15).contains(&spacing));
         for _ in 0..18 {
@@ -104,17 +119,18 @@ mod tests {
         assert!(s.spaced(&opening_retry::recent(&db)?));
         let mut day = today.to_string();
         for days in [1, 3, 7, 21] {
-            assess(&db, "pair", "guess-1", true, &day, 30)?;
+            assess(&db, "pair", "[null,0]", true, &day, 30)?;
             let s = read(&db, "pair")?.unwrap();
             day = (day.parse::<NaiveDate>()? + Days::new(days)).to_string();
             assert_eq!(s.due, day);
             assert!(!s.retry() && !s.graduated());
         }
-        assess(&db, "pair", "guess-1", true, &day, 40)?;
-        assert!(active(&db, "pair", "guess-1")?.unwrap().graduated());
+        assess(&db, "pair", "[null,0]", true, &day, 40)?;
+        assert!(active(&db, "pair", "[null,0]")?.unwrap().graduated());
         assert!(active(&db, "pair", "")?.unwrap().graduated());
-        assert!(active(&db, "pair", "guess-2")?.is_none());
-        assess(&db, "pair", "guess-2", true, &day, 50)?;
+        assert!(active(&db, "pair", "[0,null]")?.is_none());
+        assert!(active(&db, "pair", "[null,1]")?.is_none());
+        assess(&db, "pair", "[null,1]", true, &day, 50)?;
         assert_eq!(read(&db, "pair")?.unwrap().stage, 1);
         Ok(())
     }

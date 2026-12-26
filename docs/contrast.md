@@ -22,8 +22,10 @@ identity. A move matching another answer is evidence of a possible mix-up.
 Feedback describes the move and avoids attributing motive. Remaining eligible
 pairs support practice and retained schedules.
 
-One optional worker has no request backlog and a 15-second turn followed by
-30 seconds of idle time. It retains in-memory cursors between turns. Bounds
+One optional worker has no request backlog. Each cycle reserves 15 seconds
+for discovery and a separate 500 ms for Queue preparation, then idles for
+30 seconds. Even an expired discovery turn permits Queue to repair a dirty
+slot and prepare an offer from the last valid publication. It retains in-memory cursors between turns. Bounds
 are one repertoire page per colour, 16,384 replies and pairs, 65,536
 observations per source, 16 Study receipts or 32 games per page, 32 rows per
 stage or reclaim transaction, 8 KiB per published pair. Writer admission and
@@ -55,7 +57,13 @@ Replay returns the saved command result without additional writes. Stale or
 conflicting commands return HTTP 409. Current restores unfinished daily play.
 
 Learning advances only the pair, with successive intervals of 1, 3, 7 and
-21 days, then graduation. A new verified substitution reactivates it.
+21 days, then graduation. Each pair carries the greatest verified Games
+ordinal and Study receipt number across both substitution directions as
+a JSON array in that order. A missing source is null, distinct from zero.
+With neither source the evidence string is empty. Learning only reactivates
+a graduated pair if either value increases beyond its issued value at
+graduation. Expiring observations cannot reactivate a pair. Calendar days
+order recency independently from these source-specific counters.
 A miss resets the interval and saves a random 3–15 distinct other-card
 requirement. The ten-card frequency limit still applies. Corrections are
 ungraded. Manual practice changes no schedules.
