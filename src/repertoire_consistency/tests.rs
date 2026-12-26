@@ -537,6 +537,60 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
 }
 
 #[tokio::test]
+async fn cross_offers_bound_position_lookups_in_large_repertoires() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("offers.sqlite");
+    let db = Database::init(&path)?;
+    let first = opening(&db, "First", "1. e4 a5 2. Nf3 *", None)?;
+    for reply in ["b5", "c5", "d5", "e5", "f5"] {
+        opening(&db, "First", &format!("1. e4 {reply} 2. Nf3 *"), Some(&first))?;
+    }
+    let second = opening(&db, "Second", "1. e4 Na6 2. Nc3 *", None)?;
+    for reply in ["Nc6", "Nf6", "Nh6"] {
+        opening(&db, "Second", &format!("1. e4 {reply} 2. Nc3 *"), Some(&second))?;
+    }
+    db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
+    crate::contrast_discovery::publish_without_labels(&path).await?;
+    let selection = request(&db, first.clone())?.selection;
+    let measure = || -> Result<(Value, usize)> {
+        let mut read = Database::read(&path)?;
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        read.progress_handler(1, Some(move || {
+            counter.fetch_add(1, Relaxed) >= READ_STEPS as usize
+        }));
+        let result = practice_offers(&mut read, OffersRequest {
+            selection: selection.clone(), addresses: vec![],
+        }, &|| false)?;
+        read.progress_handler(0, None::<fn() -> bool>);
+        eprintln!("offers={} steps={}", result.cross_pairs.len(), steps.load(Relaxed));
+        assert_eq!(result.cross_pairs.len(), 24);
+        assert_eq!(read.total_changes(), 0);
+        Ok((serde_json::to_value(result)?, steps.load(Relaxed)))
+    };
+    let (expected, baseline) = measure()?;
+
+    // Fill the same generation with unrelated, unintroduced reply rows.
+    // Rebuild against the new authoring clock before measuring again.
+    assert_eq!(db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version)
+         SELECT '!extra-'||i,'opening','','white',
+                'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+                '!position-'||i,'[\"e2e4\"]',?1,'unintroduced' FROM n",
+        [&first],
+    )?, 4096);
+    crate::contrast_discovery::publish_without_labels(&path).await?;
+    let (actual, grown) = measure()?;
+    assert_eq!(actual, expected);
+    eprintln!("24 cross offers, SQLite VM steps before={baseline} after={grown}");
+    assert_eq!(grown, baseline, "unrelated replies increased lookup work");
+    Ok(())
+}
+
+#[tokio::test]
 async fn comparison_offers_start_from_both_repertoires_and_respect_blind_study() -> Result<()> {
     for cross in [true, false] {
         let folder = tempfile::tempdir()?;
