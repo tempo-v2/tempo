@@ -2093,7 +2093,7 @@ async fn serve_on(
         }
     };
     let comparisons = if without_worker { None } else {
-        contrast_discovery::start(db.clone(), writer.clone(), contrast_queue::stage, contrast_queue::prepare, shutdown.subscribe())
+        contrast_discovery::start(db.clone(), writer.clone(), contrast_queue::project, contrast_queue::prepare, shutdown.subscribe())
             .map_err(|error| eprintln!("Contrast preparation unavailable: {error}")).ok()
     };
     let (patterns_wake, patterns_worker) =

@@ -34,9 +34,10 @@ Feedback describes the move and avoids attributing motive. Remaining eligible
 pairs support practice and retained schedules.
 
 One optional worker has no request backlog. Each cycle reserves 15 seconds
-for discovery and a separate 500 ms for Queue preparation, then idles for
-30 seconds. Even an expired discovery turn permits Queue to repair a dirty
-slot and prepare an offer from the last valid publication. It retains in-memory cursors between turns. Bounds
+for discovery, 5 seconds for Queue projection and 500 ms for preparing the
+next offer, then idles for 30 seconds. Each operation receives its own
+deadline even if the prior one failed. Discovery retains in-memory cursors
+between turns. Bounds
 are one repertoire page per colour, 16,384 authored replies total, 16,384
 pairs and 65,536 observations per source, 16 Study receipts or 32 games per
 page, 32 rows per
@@ -64,8 +65,12 @@ authored revision, both memberships, Learning and reset versions.
 
 ## Scheduling and commands
 
-Queue stages its indexed priority rows with each generation, repairing addressed
-rows from the marker committed with the first assessment. Losing an offer or
+Openings publishes pairs and practice membership before Queue reads the
+pair schedules. Queue projects the current publication in separate writer
+transactions of up to 32 rows, resuming at the first missing rank. A failed
+projection leaves manual practice available. Queue withholds daily comparisons
+until projection is complete, then repairs addressed rows from the marker
+committed with the first assessment. Losing an offer or
 priority row cannot invalidate a grade. Study pins comparison evidence before
 the first move. The worker prepares at most one addition
 to the daily order, considering at most eight rows in each of three lanes

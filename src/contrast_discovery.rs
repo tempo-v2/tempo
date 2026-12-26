@@ -595,7 +595,6 @@ fn rank(positions: &[Candidate], stop: &dyn Fn() -> bool) -> Result<Vec<Ranked>>
     Ok(ranked)
 }
 
-type Stage = fn(&Connection, i64, &str, i64, i64, &str) -> Result<()>;
 fn write<T: Send + 'static>(
     writer: &writer::Writer,
     deadline: Instant,
@@ -616,7 +615,6 @@ fn turn(
     db: &Connection,
     writer: &writer::Writer,
     history: &mut History,
-    stage: Stage,
     shutdown: &tokio::sync::watch::Receiver<bool>,
     deadline: Instant,
 ) -> Result<()> {
@@ -690,14 +688,6 @@ fn turn(
                     content,
                     row.evidence
                 ])?;
-                stage(
-                    db,
-                    generation,
-                    &pair.id,
-                    rank,
-                    row.rank.tier.into(),
-                    &row.evidence,
-                )?;
             }
             Ok(())
         })?;
@@ -784,7 +774,7 @@ fn worker_turn(
     path: &std::path::Path,
     writer: &writer::Writer,
     history: &mut History,
-    stage: Stage,
+    project: fn(&Connection) -> Result<bool>,
     prepare: fn(&Connection, i64) -> Result<()>,
     shutdown: &tokio::sync::watch::Receiver<bool>,
     deadline: Instant,
@@ -797,13 +787,24 @@ fn worker_turn(
         );
         let work = recover_missing_head(&db, writer, deadline)
             .and_then(|_| reclaim(&db, writer, shutdown, deadline))
-            .and_then(|_| turn(REPLY_LIMIT, &db, writer, history, stage, shutdown, deadline))
+            .and_then(|_| turn(REPLY_LIMIT, &db, writer, history, shutdown, deadline))
             .and_then(|_| reclaim(&db, writer, shutdown, deadline));
         db.progress_handler(0, None::<fn() -> bool>);
         work
     });
-    // An incomplete discovery turn leaves the previous publication
-    // usable. Prepare an addressed priority update independently.
+    // Queue projects the published head in its own writer turns. Neither
+    // publication nor the separate priority update budget depends on its success.
+    let projection_deadline = Instant::now() + Duration::from_secs(5);
+    while !*shutdown.borrow() && Instant::now() < projection_deadline {
+        match write(writer, projection_deadline, project) {
+            Ok(true) => break,
+            Ok(false) => continue,
+            Err(error) => {
+                eprintln!("Contrast projection unavailable: {error:#}");
+                break;
+            }
+        }
+    }
     if !*shutdown.borrow() {
         let queue_deadline = Instant::now() + Duration::from_millis(500);
         if let Err(error) = write(writer, queue_deadline, move |db| {
@@ -819,7 +820,7 @@ fn worker_turn(
 pub(crate) fn start(
     path: PathBuf,
     writer: writer::Writer,
-    stage: Stage,
+    project: fn(&Connection) -> Result<bool>,
     prepare: fn(&Connection, i64) -> Result<()>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
@@ -835,7 +836,7 @@ pub(crate) fn start(
                     &path,
                     &writer,
                     &mut history,
-                    stage,
+                    project,
                     prepare,
                     &shutdown,
                     deadline,
@@ -917,7 +918,7 @@ mod tests {
             let mut history = History::default();
             let mut publish = |limit| {
                 turn(
-                    limit, &db, &writer, &mut history, crate::contrast_queue::stage,
+                    limit, &db, &writer, &mut history,
                     &writer.stopping(), Instant::now()+Duration::from_secs(5),
                 )
             };
@@ -1001,6 +1002,7 @@ mod tests {
             )
         };
         assert_eq!(counts()?, (3, 1));
+        while !crate::contrast_queue::project(&db)? {}
         assert_eq!(
             db.query_row(
                 "SELECT kind FROM contrast_slot JOIN contrast_head USING(generation) WHERE id=?1",
@@ -1052,7 +1054,6 @@ mod tests {
                     &read,
                     &writer,
                     &mut history,
-                    crate::contrast_queue::stage,
                     &writer.stopping(),
                     Instant::now() + Duration::from_secs(5),
                 )
@@ -1123,7 +1124,6 @@ mod tests {
                 &read,
                 &writer,
                 &mut history,
-                crate::contrast_queue::stage,
                 &writer.stopping(),
                 Instant::now() + Duration::from_secs(5),
             );
@@ -1351,6 +1351,7 @@ mod tests {
         let mut db = db::Database::open(path)?;
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
+        while !crate::contrast_queue::project(&db)? {}
         for i in 0..9 {
             opening_retry::completed(&db, &format!("other-{i}"))?;
         }
@@ -1453,6 +1454,7 @@ mod tests {
         )?;
         game(&db, "1. e4 e5 2. Nc3")?;
         super::publish_without_labels(&path).await?;
+        while !crate::contrast_queue::project(&db)? {}
         let id: String = db.query_row("SELECT id FROM contrast_pair WHERE tier=2", [], |r| {
             r.get(0)
         })?;
@@ -1499,7 +1501,7 @@ mod tests {
                 &path,
                 &writer,
                 &mut History::default(),
-                contrast_queue::stage,
+                contrast_queue::project,
                 contrast_queue::prepare,
                 &writer.stopping(),
                 Instant::now() + Duration::from_secs(5),
@@ -1535,6 +1537,7 @@ mod tests {
             today.parse::<chrono::NaiveDate>()? - Days::new(89),
         )?;
         super::publish_without_labels(&path).await?;
+        while !crate::contrast_queue::project(&db)? {}
         let id: String = db.query_row("SELECT id FROM contrast_pair WHERE tier=2", [], |r| {
             r.get(0)
         })?;
@@ -1561,7 +1564,7 @@ mod tests {
                 &path,
                 &writer,
                 &mut History::default(),
-                contrast_queue::stage,
+                contrast_queue::project,
                 |db, now| contrast_queue::prepare(db, learning::next_study_day(now)?.0),
                 &writer.stopping(),
                 Instant::now(),
@@ -1587,6 +1590,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_publication_survives_rejected_queue_projection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("priority.sqlite");
+        let mut db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        game(&db, "1. e4 e5 2. Nc3")?;
+        for i in 0..10 {
+            crate::opening_retry::completed(&db, &format!("other-{i}"))?;
+        }
+        db.execute_batch("CREATE TRIGGER reject_slot BEFORE INSERT ON contrast_slot BEGIN SELECT RAISE(ABORT,'rejected comparison slot'); END;")?;
+        let writer = writer::Writer::start(db::Database::open(&path)?, None)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let shutdown = writer.stopping();
+            let mut history = History::default();
+            let mut cycle = |deadline| {
+                worker_turn(
+                    &path,
+                    &writer,
+                    &mut history,
+                    crate::contrast_queue::project,
+                    crate::contrast_queue::prepare,
+                    &shutdown,
+                    deadline,
+                )
+            };
+            cycle(Instant::now() + Duration::from_secs(5))?;
+            let (generation, id, repertoire): (i64, String, String) = db.query_row(
+                "SELECT generation,id,repertoire FROM contrast_cross
+                 JOIN contrast_head USING(generation) LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM contrast_offer", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+            let dataset = db::dataset(&db)?;
+            let input = serde_json::json!({
+                "dataset": dataset,
+                "request": "00000000-0000-4000-8000-000000000001",
+                "address": {
+                    "contrast_id": id,
+                    "selection": {"dataset": dataset, "repertoire": repertoire, "color": "white"}
+                }
+            });
+            let answer = crate::review::contrast_command(&mut db, (input, true))?;
+            assert!(answer["contrast"]["id"].as_i64().unwrap() < 0);
+            db.execute_batch("DROP TRIGGER reject_slot")?;
+            // Even a failed discovery can resume Queue work on this same publication.
+            game(&db, "1. e4 e6 2. Nf3")?;
+            assert!(cycle(Instant::now()).is_err());
+            writer.close();
+            let recovered: (i64, String) = db.query_row(
+                "SELECT generation,id FROM contrast_offer",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(recovered, (generation, id));
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
     async fn contrast_regression_timeout_still_prepares_existing_pair() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("priority.sqlite");
@@ -1607,7 +1679,7 @@ mod tests {
                     &path,
                     &writer,
                     &mut history,
-                    crate::contrast_queue::stage,
+                    crate::contrast_queue::project,
                     crate::contrast_queue::prepare,
                     &shutdown,
                     deadline,
