@@ -32,8 +32,15 @@ pub(super) fn check_layout(db: &Connection) -> Result<()> {
 
 impl Database {
     pub fn migrate_empty_or_current(path: &Path) -> Result<()> {
-        let db = Self::open(path)?;
-        if Self::version(&db)? < SCHEMA {
+        // A stopped retry may be at the schema-83 payload fence. Serving
+        // connections must refuse it, but the migration owner must resume it.
+        let db = Self::open_for_migration(path, Duration::from_secs(2))?;
+        let version = Self::version(&db)?;
+        ensure!(
+            version <= SCHEMA,
+            "this Tempo database requires a newer release"
+        );
+        if version < SCHEMA {
             for table in [SIMPLE, LINE] {
                 if db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
@@ -83,8 +90,9 @@ impl Database {
             "Unexpected predecessor"
         );
         let deadline = Instant::now() + Duration::from_secs(900);
-        let dir = tempfile::tempdir_in(path.parent().context("Database has no parent")?)?;
-        let mut stage = Connection::open(dir.path().join("compact.sqlite3"))?;
+        let parent = path.canonicalize()?;
+        let parent = parent.parent().context("Database has no parent")?;
+        let mut stage = anonymous_stage(parent, std::fs::metadata(path)?.len())?;
         stage.progress_handler(32768, Some(move || Instant::now() >= deadline));
         let version = || db.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
         let basis = version()?;
@@ -108,7 +116,7 @@ impl Database {
             |r| r.get::<_, u64>(0),
         )?;
         ensure!(
-            fs2::available_space(dir.path())? > 2 * bytes + (1 << 30),
+            fs2::available_space(parent)? > 2 * bytes + (1 << 30),
             "Insufficient staging space"
         );
         ensure!(basis == version()?, "Predecessor changed during compaction");
@@ -133,6 +141,24 @@ impl Database {
         );
         check_layout(&db)
     }
+}
+
+/// SQLite's Unix VFS unlinks a temporary main database as soon as it
+/// opens the file. A killed process therefore leaves no stage to discover
+/// or mistake for a resumable image. Check both storage locations because
+/// the installer can run with a temporary directory on a different volume.
+fn anonymous_stage(parent: &Path, source_bytes: u64) -> Result<Connection> {
+    let temp = std::env::var_os("SQLITE_TMPDIR")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let reserve = 1_u64 << 30;
+    ensure!(
+        fs2::available_space(parent)? > reserve
+            && fs2::available_space(temp)? > source_bytes.saturating_add(reserve),
+        "Insufficient temporary space for compact image"
+    );
+    Ok(Connection::open("")?)
 }
 
 fn verify_backup(path: &Path, backup: &Path) -> Result<()> {
@@ -278,6 +304,41 @@ fn copy_table(db: &Connection, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_stage_interruption_preserves_source_and_fences_future_schema() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("interrupted");
+        drop(Database::predecessor(&path, CAPTURE_EXPIRY_SCHEMA)?);
+        let before = std::fs::read(&path)?;
+        {
+            let mut stage = anonymous_stage(root.path(), before.len() as u64)?;
+            assert!(stage.path().unwrap_or_default().is_empty());
+            // Force a disk spill before interrupting SQLite during construction.
+            stage.execute_batch("PRAGMA cache_size=8; CREATE TABLE spill(b); INSERT INTO spill VALUES(zeroblob(1048576)); DROP TABLE spill;")?;
+            stage.progress_handler(250, Some(|| true));
+            let failure = build(&mut stage, &path).unwrap_err();
+            assert_eq!(
+                failure
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(|e| e.sqlite_error_code()),
+                Some(rusqlite::ErrorCode::OperationInterrupted)
+            );
+        }
+        assert_eq!(before, std::fs::read(&path)?);
+        assert!(
+            std::fs::read_dir(root.path())?
+                .all(|entry| entry.is_ok_and(|entry| entry.path() == path))
+        );
+        Database::migrate_empty_or_current(&path)?;
+        let db = Database::init(&path)?;
+        db.pragma_update(None, "user_version", SCHEMA + 1)?;
+        drop(db);
+        let error = Database::migrate_empty_or_current(&path).unwrap_err();
+        assert!(error.to_string().contains("requires a newer release"));
+        assert_eq!(Database::version(&Connection::open(&path)?)?, SCHEMA + 1);
+        Ok(())
+    }
 
     #[test]
     fn archive_fence_survivors_and_nonreusable_addresses() -> Result<()> {

@@ -348,7 +348,7 @@ mod tests {
              VALUES (42,'pgn','Learner','upload','failed','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',4);",
         )?;
         drop(db);
-        let lost = Database::migrate_games(&path).unwrap_err();
+        let lost = Database::migrate_empty_or_current(&path).unwrap_err();
         assert!(lost.to_string().contains("job 42"));
         assert!(
             Database::init(&path)
@@ -403,11 +403,11 @@ mod tests {
         let mut altered = bytes.clone();
         altered[CHUNK] = b'x';
         fs::write(&sidecar, &altered)?;
-        let changed = Database::migrate_games(&path).unwrap_err();
+        let changed = Database::migrate_empty_or_current(&path).unwrap_err();
         assert!(format!("{changed:#}").contains("source changed after migration began"));
         assert_eq!(fs::read(&sidecar)?, altered);
         fs::write(&sidecar, &bytes)?;
-        let corrupted = Database::migrate_games(&path).unwrap_err();
+        let corrupted = Database::migrate_empty_or_current(&path).unwrap_err();
         assert!(format!("{corrupted:#}").contains("copy differs from its source"));
         assert!(Database::init(&path).is_err());
 
@@ -417,7 +417,7 @@ mod tests {
             [&bytes[..CHUNK]],
         )?;
         drop(repair_fixture);
-        let mismatched_digest = Database::migrate_games(&path).unwrap_err();
+        let mismatched_digest = Database::migrate_empty_or_current(&path).unwrap_err();
         assert!(format!("{mismatched_digest:#}").contains("chunk digest does not match"));
         assert!(Database::init(&path).is_err());
 
@@ -437,7 +437,7 @@ mod tests {
             params![&extra[..], &extra_digest[..]],
         )?;
         drop(repair_fixture);
-        let extra_chunk = Database::migrate_games(&path).unwrap_err();
+        let extra_chunk = Database::migrate_empty_or_current(&path).unwrap_err();
         assert!(format!("{extra_chunk:#}").contains("chunk beyond the source length"));
         assert!(Database::init(&path).is_err());
         let fenced = Connection::open(&path)?;
@@ -462,7 +462,7 @@ mod tests {
         // Job 41 was completed before the first stop. The resumed copy loop
         // never visits it again, so only the final fence can catch this row.
         for _ in 0..2 {
-            let prior_copy = Database::migrate_games(&path).unwrap_err();
+            let prior_copy = Database::migrate_empty_or_current(&path).unwrap_err();
             let error = format!("{prior_copy:#}");
             assert!(error.contains("migrated Games payload for job 41"));
             assert!(error.contains("chunk beyond the source length"));
@@ -483,7 +483,7 @@ mod tests {
             params![&altered[..], &altered_digest[..]],
         )?;
         drop(fenced);
-        let prior_copy = Database::migrate_games(&path).unwrap_err();
+        let prior_copy = Database::migrate_empty_or_current(&path).unwrap_err();
         assert!(format!("{prior_copy:#}").contains("migrated Games payload differs from its archived digest"));
         let fenced = Connection::open(&path)?;
         let original = b"1. e4 *";
@@ -493,8 +493,8 @@ mod tests {
             params![&original[..], &original_digest[..]],
         )?;
         drop(fenced);
-        Database::migrate_games(&path)?;
-        Database::migrate_games(&path)?;
+        Database::migrate_empty_or_current(&path)?;
+        Database::migrate_empty_or_current(&path)?;
         let db = Database::init(&path)?;
         assert!(ready(&db)?);
         assert_eq!(fs::read(sidecar)?, bytes);
