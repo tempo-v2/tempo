@@ -24,6 +24,11 @@ each named Rust case to execute and pass:
   reservations and candidates, invalidates the current order and advances the
   personal tactics revision once. Future, permanent and authoritative holds remain
   unchanged. An injected revision failure must roll back the entire batch for retry.
+- Schema 112 changes the unhold trigger. An active captured card with an
+  outstanding confirmation and no issued work must regain its reservation
+  on expiry even if it became ready during the hold. Learning owns readiness.
+  A future review date cannot hide that confirmation from Captured practice.
+  Verify the upgrade preserves existing reservations and accepted history.
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
 - Queue planning and selection cannot read Study state.
 - Answer stays bounded with 10,000 unpublished Queue slots.
