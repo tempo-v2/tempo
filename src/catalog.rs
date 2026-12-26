@@ -625,10 +625,10 @@ pub(crate) fn opening_comparison_target(
 ) -> Result<Option<OpeningReplyTarget>> {
     let row: Option<(String, i64, String)> = db.query_row(
         "SELECT c.id,r.epoch,c.answer_version FROM opening_catalog_head h
-         CROSS JOIN opening_catalog_reply r
+         CROSS JOIN opening_catalog_reply r INDEXED BY opening_catalog_reply_position
          ON (r.repertoire,r.color,r.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN cards c ON c.id=r.card
-         WHERE (h.repertoire,h.color,r.position)=(?1,?2,?3) AND r.quarantined=0",
+         WHERE (h.repertoire,h.color,r.position)=(?1,?2,?3) AND r.quarantined=0 AND r.repertoire<>''",
         (scope.0, scope.1, position),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
