@@ -34,6 +34,9 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary db::tactic_storage::contrast_upgrade::schema_114_pending_answers_survive_contrast_upgrade
+    check_boundary contrast_discovery::tests::contrast_regression_timeout_still_prepares_existing_pair
+    check_boundary contrast_discovery::tests::contrast_regression_graduated_pair_reopens_for_same_day_game
     check_boundary contrast::tests::both_orders_grade_once_and_replay_blind_receipts
     check_boundary contrast_discovery::tests::same_day_membership_rebuilds_without_new_plays
     check_boundary repertoire_consistency::tests::comparison_offers_start_from_both_repertoires_and_respect_blind_study
