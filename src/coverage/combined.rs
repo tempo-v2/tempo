@@ -754,9 +754,11 @@ impl Archive {
         let mut proof = Vec::new();
         let mut previous = Contributors::new();
         let mut declined = false;
-        let departure = book.opponent_departure(&board, learner, game.moves().take(20));
+        use crate::opening_book::CoverageDeparture;
+        let departure = book.coverage_departure(&board, learner, game.moves().take(20));
         for next in game.moves().map(Some).chain(std::iter::once(None)).take(20) {
-            let opponent_first = departure.as_ref().is_some_and(|d| d.ply < route.len());
+            ensure!(!stopped(), optional_read::Unavailable);
+            let opponent_first = matches!(&departure, Some(CoverageDeparture::Opponent { ply, .. }) if *ply < route.len());
             // The game can stop immediately after the opponent creates a gap.
             if next.is_none()
                 && (!opponent_first || board.turn() != learner || board.is_game_over())
@@ -787,7 +789,8 @@ impl Archive {
                         count.totals.outside += 1;
                         return Ok(());
                     }
-                    if let Some(owners) = departure.as_ref().and_then(|d| d.setup.get(&route.len()))
+                    if let Some(CoverageDeparture::Opponent { setup: history, .. }) = &departure
+                        && let Some(owners) = history.get(&route.len())
                     {
                         setup.extend(active.iter().copied().filter(|&id| {
                             owners.contains(&side.targets[id].id)
@@ -797,12 +800,7 @@ impl Archive {
                             count.totals.outside += 1;
                             return Ok(());
                         }
-                    } else if departure.is_none()
-                        && matches!(
-                            book.evaluate(game, learner, stopped)?,
-                            crate::opening_book::Decision::Miss { .. }
-                        )
-                    {
+                    } else if matches!(departure, Some(CoverageDeparture::LearnerMiss)) {
                         count.deviated += 1;
                         return Ok(());
                     } else {
@@ -1219,6 +1217,19 @@ mod tests {
             )?,
             crate::opening_book::Decision::Miss { ply: 3, .. }
         ));
+        let mut followed = Archive::default();
+        let line = chess::parse_gap_pgn("1. d4 d5 2. c4 c6")?.main;
+        followed.observe(
+            &side,
+            &crate::game_ir::Mainline::validate(&line)?,
+            today(),
+            book,
+            &|| false,
+        )?;
+        assert_eq!(followed.evidence.gaps.len(), 1);
+        let fallback = followed.evidence.gaps.values().next().unwrap();
+        assert_eq!(fallback.games, 1);
+        assert_eq!(fallback.weighted, 0.);
         let through = games::pattern_high_water(&db)?;
         let observed = archive(
             &mut db,

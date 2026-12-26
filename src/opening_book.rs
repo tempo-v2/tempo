@@ -39,9 +39,16 @@ pub struct Book {
     setup: HashMap<usize, HashSet<String>>,
 }
 
-pub(crate) struct OpponentDeparture<'a> {
-    pub ply: usize,
-    pub setup: HashMap<usize, &'a HashSet<String>>,
+pub(crate) enum CoverageDeparture<'a> {
+    LearnerMiss,
+    Opponent {
+        ply: usize,
+        setup: HashMap<usize, &'a HashSet<String>>,
+    },
+}
+
+fn sole_owner(edges: &HashMap<String, Edge>) -> Option<&Owner> {
+    (edges.len() == 1).then(|| &edges.values().next().expect("singleton reply").owner)
 }
 
 struct Edge {
@@ -224,19 +231,24 @@ impl Book {
 
     /// First missing edge in this validated game, including a move past
     /// the end of a line. Only the exact path supplies setup contributors.
-    pub(crate) fn opponent_departure(
+    pub(crate) fn coverage_departure(
         &self,
         start: &Chess,
         learner: Color,
         moves: impl Iterator<Item = String>,
-    ) -> Option<OpponentDeparture<'_>> {
+    ) -> Option<CoverageDeparture<'_>> {
         let key = (chess::color_name(learner).to_owned(), chess::position_id(start));
         let mut node = *self.roots.get(&key)?;
         let mut turn = start.turn();
         let mut setup = HashMap::new();
         for (ply, movement) in moves.enumerate() {
-            let Some(edge) = self.nodes[node].get(&movement) else {
-                return (turn != learner).then_some(OpponentDeparture { ply, setup });
+            let edges = &self.nodes[node];
+            let Some(edge) = edges.get(&movement) else {
+                if turn != learner {
+                    return Some(CoverageDeparture::Opponent { ply, setup });
+                }
+                return matches!(sole_owner(edges), Some(Owner::Card(..)))
+                    .then_some(CoverageDeparture::LearnerMiss);
             };
             node = edge.next;
             if let Some(owners) = self.setup.get(&node) {
@@ -278,8 +290,8 @@ impl Book {
                         ply: Some(ply),
                     });
                 }
-                if edges.len() == 1 {
-                    match &edges.values().next().expect("singleton reply").owner {
+                if let Some(owner) = sole_owner(edges) {
+                    match owner {
                         Owner::Card(target, line) => {
                             return Ok(Decision::Miss {
                                 ply,
