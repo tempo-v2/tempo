@@ -1023,6 +1023,10 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .opening-browser .book-input { margin: .75rem 0; }
 .opening-browser .opening-workspace-controls { gap: .35rem; margin: .4rem 0; }
 .opening-browser .book-options { gap: .35rem; }
+.opening-browser .book-actions { margin-top: 0; }
+@media (max-width: 899px) {
+  .opening-browser .analysis-workspace { row-gap: .35rem; }
+}
 @media (max-width: 540px) {
   .opening-browser .book-options button { min-width: 3rem; padding-inline: .55rem; }
 }

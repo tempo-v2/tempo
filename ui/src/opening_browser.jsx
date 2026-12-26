@@ -535,6 +535,9 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
+      </div>
+      <div>
+        <div inert={comparingEdit || undefined}>
         <div className="book-actions">
         {selected && !replyWithheld && chosen && <>
           {options.length > 0 && <div role="group" className="controls book-options" aria-label="Repertoire moves">
@@ -572,9 +575,6 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             : <button type="button" disabled={!entered.length} onClick={() =>
               setSession(prior => ({ ...prior, game: [], gamePly: 0 }))}>Start over</button>}
         </div>
-      </div>
-      <div>
-        <div inert={comparingEdit || undefined}>
         {deleteNotice && <p role="status">{deleteNotice}</p>}
         {deletable && !activeDeletion && <button className="branch-delete" onClick={requestDeletion}>Delete from here…</button>}
         {dataset && <BranchDelete key={dataset + ":" + (activeDeletion?.label ?? "recovery")} dataset={dataset}
