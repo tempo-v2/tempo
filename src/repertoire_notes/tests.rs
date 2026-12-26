@@ -49,7 +49,7 @@ fn transfer_is_atomic_addressed_replayable_and_respects_disclosure() -> Result<(
     let mut other = Database::init(&dir.path().join("other.sqlite3"))?;
     assert_ne!(db::dataset(&other)?, dataset);
     let other_writes = other.total_changes();
-    let missing = || -> Result<Import> { Ok(command(9, vec![change(0, "b2b3", 0)?])) };
+    let missing = || -> Result<Import> { Ok(command(9, vec![change(2, "b2b3", 0)?])) };
     for pending in [first()?, missing()?] {
         let error = import(&mut other, pending).unwrap_err();
         assert!(error.is::<db::DatasetMismatch>());
