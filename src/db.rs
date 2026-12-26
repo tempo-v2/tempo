@@ -273,7 +273,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
-            if version >= TACTIC_STORAGE_SCHEMA { tactic_storage::check_layout(&db)?; }
+            tactic_storage::check_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -1157,7 +1157,10 @@ impl Database {
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
-        if version >= TACTIC_STORAGE_SCHEMA { tactic_storage::check_layout(&db)?; }
+        // INCOMPLETE is an interruption marker (113000), not a newer layout.
+        if matches!(version, TACTIC_STORAGE_SCHEMA | SCHEMA) {
+            tactic_storage::check_layout(&db)?;
+        }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
             missed_only::migrate(&mut db)?;
         }
