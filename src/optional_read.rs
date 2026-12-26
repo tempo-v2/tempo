@@ -690,14 +690,28 @@ async fn run_before<T: Send + 'static>(
 }
 
 #[cfg(test)]
+async fn optional_read_fixture() -> Result<tokio::sync::MutexGuard<'static, ()>> {
+    let guard = crate::db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+    // Dropping a fixture signals its workers. Wait for both physical permits
+    // before the next fixture makes assertions about immediate admission.
+    let workers = OPTIONAL_READS.running.acquire_many(2);
+    drop(tokio::time::timeout(Duration::from_secs(1), workers).await??);
+    Ok(guard)
+}
+
+#[cfg(test)]
 pub(crate) async fn hold_optional_projections(
     database: &std::path::Path,
 ) -> Result<Vec<tokio::sync::oneshot::Sender<()>>> {
+    let guard = Arc::new(optional_read_fixture().await?);
     let mut releases = Vec::new();
     for reader in [Reader::OpeningLabel, Reader::CoverageStudied] {
         let (started, running) = tokio::sync::oneshot::channel();
         let (release, held) = tokio::sync::oneshot::channel();
-        tokio::spawn(project_before(
+        // Keep test ownership through physical completion, even after the
+        // caller drops the senders and the blocking reads start to return.
+        let ownership = guard.clone();
+        let read = project_before(
             reader,
             database.to_owned(),
             Instant::now() + Duration::from_secs(6),
@@ -708,7 +722,11 @@ pub(crate) async fn hold_optional_projections(
                 Ok(())
             },
             |value, _, _| Ok(value),
-        ));
+        );
+        tokio::spawn(async move {
+            let _ownership = ownership;
+            read.await
+        });
         tokio::time::timeout(Duration::from_secs(1), running).await??;
         releases.push(release);
     }
@@ -841,7 +859,7 @@ mod tests {
         use crate::db::interactive::{queries, study};
         use futures_util::FutureExt;
 
-        let _admission = study::CURRENT_STUDY_TEST.lock().await;
+        let _admission = optional_read_fixture().await?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("delivery.sqlite3");
         let dataset = crate::db::dataset(&Database::init(&path)?)?;
