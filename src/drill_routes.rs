@@ -191,8 +191,8 @@ pub(crate) fn exact_path(
     Ok(Some((fen, path)))
 }
 
-/// A position review must be able to replay the prefix and reach the
-/// next learner decision, or the selected endpoint if this is a leaf.
+/// Recall reaches the position after an introduced learner move. To play
+/// a nonterminal opponent move it also needs the following learner reply.
 pub(crate) fn review_reaches(
     db: &Connection,
     repertoire: &str,
@@ -215,7 +215,7 @@ pub(crate) fn review_reaches(
                 return Ok(false);
             }
             any = true;
-            if ply >= anchor {
+            if ply + 1 >= anchor {
                 return Ok(true);
             }
         }

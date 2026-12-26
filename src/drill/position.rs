@@ -739,8 +739,20 @@ mod tests {
         assert_eq!(select(&request, "")?, Some(a.clone().min(b.clone())));
         request.mode = Mode::Review;
         assert_eq!(select(&request, "")?, None);
+        // Recall can reach the board just after the last introduced move.
+        // It cannot play a nonterminal opponent move without a learned reply.
+        assert_eq!(writer.execute(
+            "INSERT INTO learning SELECT card,1,1,1,2 FROM opening_catalog_reply
+             WHERE repertoire='routes' AND position=?1",
+            [chess::position_id(&Chess::default())],
+        )?, 1);
+        assert_eq!(select(&request, "d7d5")?, Some(a.clone()));
+        request.moves.push("d7d5".into());
+        assert_eq!(select(&request, "")?, None);
+        request.moves.push("b1c3".into());
+        assert_eq!(select(&request, "")?, None);
         writer.execute(
-            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening' AND id NOT IN (SELECT card_id FROM learning)",
             [],
         )?;
         request.moves = ["e2e4", "d7d5", "b1c3", "g8f6", "f1c4"]

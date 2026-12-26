@@ -68,8 +68,9 @@ the client resumes that session and incarnation after pending work settles.
 A withheld answer clears the presentation until a successful retry.
 A final opponent move is playback only. A line may end on a
 protected board without exposing any response from that position.
-Use introduced replies for Review and existing focused introduction
-eligibility for Learn. Prefer the entered order, then compare opponent Maia
+Review can end on the last introduced move even when the saved line
+continues. A nonterminal opponent move needs its next learned reply.
+Learn uses existing focused introduction eligibility. Prefer the entered order, then compare opponent Maia
 probabilities after the anchor in sequence. A missing cache entry contributes
 zero and ties keep stable route order. Neither Games data nor model execution
 is required. The browser keeps one read outstanding for at most 30 seconds
