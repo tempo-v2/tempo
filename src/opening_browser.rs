@@ -620,6 +620,30 @@ mod tests {
           INSERT INTO opening_catalog_line SELECT repertoire,color,generation,'!'||printf('%07d',i)||'b',drill_root,json_array('e2e4')
           FROM opening_catalog_line,n WHERE line=?1", [&book])?;
         assert_eq!(lookup(&path_a, &[], true)?["books"][0]["next"], json!(["f8g7"]));
+        // Lose a full set of staging turns in the current generation. A
+        // repeated position may occupy many plies but only one ID per draft.
+        let (at, movement):(String,String)=writer.query_row(
+            "SELECT position,movement FROM opening_line_edge WHERE line=?1 AND ply=5",
+            [&book], |row|Ok((row.get(0)?,row.get(1)?)))?;
+        for i in 0..64 {
+            let line=format!("!{i:07}c");
+            crate::opening_edges::reserve(&writer,&book,"white",&line)?;
+            for start in [0, 120, 240] {
+                crate::opening_edges::write(&writer,&book,"white",&line,
+                    &vec![(at.clone(),movement.clone());120],start)?;
+            }
+        }
+        assert!(crate::opening_edges::reserve(&writer,&book,"white","overflow").is_err());
+        assert_eq!(lookup(&path_a,&[],true)?["books"][0]["next"], json!(["f8g7"]));
+        writer.execute("UPDATE opening_edge_pending SET expires=0",[])?;
+        for _ in 0..192 {
+            if !crate::opening_edges::expired(&writer)? {break;}
+            let before=writer.total_changes();
+            crate::opening_edges::reclaim(&writer)?;
+            assert!(writer.total_changes()-before<=127);
+        }
+        assert!(!crate::opening_edges::expired(&writer)?);
+        assert_eq!(lookup(&path_a,&[],true)?["books"][0]["next"], json!(["f8g7"]));
         let sibling = save(&[&path_b[..], &["d7d5"]].concat(), Some(&book))?;
         let result = lookup(&path_a, &[], true)?;
         let facts = &result["books"][0];

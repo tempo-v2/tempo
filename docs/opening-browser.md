@@ -24,7 +24,14 @@ prefix range. For a selected repertoire, the position projection checks the
 current publication's indexed moves, including terminal positions. Both
 the position and move indexes begin with repertoire, color and generation.
 Seek directly within the current generation and check line membership to
-exclude any partial gap preparation. An archive removes that line's edges.
+exclude any partial gap preparation. An ordinary archive removes that line's edges.
+Gap saves reserve at most 64 temporary line IDs per repertoire, color and
+generation before staging edges or deferring a large archive. Reject excess
+work before accepting a new command. Seek past all plies of a nonmember in
+one step. After 120 seconds the existing publication worker checks membership
+again, reclaiming up to 126 unpublished edges from the end per writer turn
+and releasing the reservation. A resumed batch checks the remaining prefix.
+An expired replacement with an incomplete index cannot publish.
 A replacement stages retained and rewritten edges in groups of four before
 the head switch. Reclaim up to 126 old references per cleanup transaction.
 Exact prefix membership remains separate for Spar. Starting at

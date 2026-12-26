@@ -51,6 +51,7 @@ pub struct Replacement {
     pub line_revision: i64,
     pub impact: Vec<ChangedLine>,
     pub(crate) base_writes: usize,
+    archived_edges: usize,
     pub(crate) archived: Vec<String>,
     pub(crate) retired: Vec<String>,
     pub(crate) publications: Vec<(String, catalog::ReplyPublication)>,
@@ -62,7 +63,7 @@ impl Replacement {
     /// Ordinary inline authoring continues to pay their full cost at commit.
     pub(crate) fn reserve_edge_staging(&mut self, incoming: &[catalog::OpeningPlan]) -> Result<()> {
         let staged: usize = self.rewritten.iter().chain(incoming).map(|plan| plan.edges.len()).sum();
-        self.base_writes = self.base_writes.checked_sub(staged).ok_or(OverBudget)?;
+        self.base_writes = self.base_writes.checked_sub(staged+self.archived_edges).ok_or(OverBudget)? + self.archived.len();
         Ok(())
     }
 }
@@ -599,6 +600,7 @@ fn plan_changes(
         line_revision: revision(db, repertoire)?,
         impact,
         base_writes: writes,
+        archived_edges,
         archived,
         rewritten,
         retired,

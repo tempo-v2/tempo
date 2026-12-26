@@ -1047,6 +1047,9 @@ impl Database {
         db.execute_batch("COMMIT;")?;
         #[cfg(test)]
         if version < OPENING_EDGE_SCHEMA {
+            if version < 50 {
+                db.execute_batch("CREATE TEMP TABLE opening_catalog_head(repertoire TEXT,color TEXT,generation INTEGER)")?;
+            }
             db.execute_batch(&crate::opening_edges::INSTALL.split("CREATE TRIGGER").next().unwrap().replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         }
         // Current test consumers can seed real historical files without adding

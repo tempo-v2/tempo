@@ -105,6 +105,62 @@ pub(crate) fn count(db: &Connection, repertoire: &str, color: &str, line: &str) 
     )?)
 }
 
+// Serialize reservation, checkpoint and publication on the owning writer.
+// At most 64 unpublished lines can precede a published move. Even a route
+// repeating the same position is skipped in one seek.
+pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str, line: &str) -> Result<()> {
+    let generation = current(db, repertoire, color)?;
+    let changed = db.execute(
+        "INSERT INTO opening_edge_pending
+        SELECT ?1,?2,?3,?4,unixepoch()+120
+        WHERE (SELECT count(*) FROM opening_edge_pending
+          WHERE (repertoire,color,generation)=(?1,?2,?3) AND line<>?4)<64
+        ON CONFLICT(repertoire,color,generation,line) DO UPDATE SET expires=excluded.expires",
+        (repertoire, color, generation, line),
+    )?;
+    ensure!(changed == 1, crate::writer::Unavailable);
+    Ok(())
+}
+
+pub(crate) fn expired(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_edge_pending WHERE expires<=unixepoch())",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn reclaim(db: &Connection) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let Some((rep,color,generation,line))=db.query_row(
+        "SELECT repertoire,color,generation,line FROM opening_edge_pending WHERE expires<=unixepoch() ORDER BY expires LIMIT 1",[],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?))).optional()? else {return Ok(())};
+    let key = (&rep, &color, generation, &line);
+    let published: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_catalog_line
+        WHERE (repertoire,color,generation,line)=(?1,?2,?3,?4))",
+        key,
+        |r| r.get(0),
+    )?;
+    // Keep a contiguous prefix for a later resume. A concurrent reactivation
+    // is serialized by this transaction and preserves the entire live line.
+    if !published
+        && db.execute(
+            "DELETE FROM opening_line_edge WHERE (line,generation,ply) IN (
+        SELECT line,generation,ply FROM opening_line_edge WHERE line=?1 AND generation=?2
+        ORDER BY ply DESC LIMIT 126)",
+            (&line, generation),
+        )? == 126
+    {
+        return Ok(());
+    }
+    db.execute(
+        "DELETE FROM opening_edge_pending WHERE (repertoire,color,generation,line)=(?1,?2,?3,?4)",
+        key,
+    )?;
+    Ok(())
+}
+
 fn published(
     db: &Connection,
     repertoire: &str,
@@ -118,15 +174,17 @@ fn published(
     use rusqlite::OptionalExtension;
     let generation = current(db, repertoire, color)?;
     let mut edge = db.prepare_cached(if movement.is_some() {
-        "SELECT e.line,e.ply FROM opening_line_edge e INDEXED BY opening_edge_move
-         CROSS JOIN opening_catalog_line m USING(repertoire,color,generation,line)
+        "SELECT e.line,e.ply,EXISTS(SELECT 1 FROM opening_catalog_line m
+         WHERE (m.repertoire,m.color,m.generation,m.line)=(?1,?2,?3,e.line)
+           AND m.drill_path IS NOT NULL) FROM opening_line_edge e INDEXED BY opening_edge_move
          WHERE (e.repertoire,e.color,e.generation,e.position,e.movement)=(?1,?2,?3,?4,?6)
-           AND e.line>?5 AND m.drill_path IS NOT NULL ORDER BY e.line,e.ply"
+           AND e.line>?5 ORDER BY e.line,e.ply LIMIT 1"
     } else {
-        "SELECT e.line,e.ply FROM opening_line_edge e INDEXED BY opening_edge_at
-         CROSS JOIN opening_catalog_line m USING(repertoire,color,generation,line)
+        "SELECT e.line,e.ply,EXISTS(SELECT 1 FROM opening_catalog_line m
+         WHERE (m.repertoire,m.color,m.generation,m.line)=(?1,?2,?3,e.line)
+           AND m.drill_path IS NOT NULL) FROM opening_line_edge e INDEXED BY opening_edge_at
          WHERE (e.repertoire,e.color,e.generation,e.position)=(?1,?2,?3,?4)
-           AND e.line>?5 AND m.drill_path IS NOT NULL ORDER BY e.line,e.ply"
+           AND e.line>?5 ORDER BY e.line,e.ply LIMIT 1"
     })?;
     let mut protected = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM opening_line_edge INDEXED BY opening_edge_at
@@ -137,15 +195,18 @@ fn published(
     let mut lower = after.to_owned();
     while found.len() < limit {
         let args = rusqlite::params![repertoire, color, generation, position, lower, movement];
-        let Some((id, ply)) = edge
+        let Some((id, ply, active)) = edge
             .query_row(&args[..bindings], |r| {
-                Ok((r.get::<_, String>(0)?, r.get(1)?))
+                Ok((r.get::<_, String>(0)?, r.get(1)?, r.get::<_, bool>(2)?))
             })
             .optional()?
         else {
             break;
         };
         lower = id.clone();
+        if !active {
+            continue;
+        }
         let mut hidden = false;
         for blocked in withheld {
             if protected.query_row((repertoire, color, generation, blocked, &id), |r| {

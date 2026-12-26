@@ -231,6 +231,7 @@ pub(crate) fn apply_opening_batch(
     plan: &OpeningPlan,
     repertoire: &str,
     offset: usize,
+    used: usize,
 ) -> Result<OpeningBatch> {
     ensure!(
         offset < plan.cards.len(),
@@ -239,7 +240,7 @@ pub(crate) fn apply_opening_batch(
     // Reserve the line, optional repertoire choice, final receipt and checkpoint effects.
     const RESPONSES_PER_TURN: usize =
         (ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 1 - 2) / (OPENING_REPLY_WRITES + 1);
-    let mut remaining = ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 2;
+    let mut remaining = ONLINE_WRITE_LIMIT - OPENING_LINE_WRITES - 2 - used;
     let mut end = offset;
     for card in plan.cards[offset..].iter().take(RESPONSES_PER_TURN) {
         let writes = 1 + publication_writes(db, &card.id(repertoire), remaining)?;
@@ -249,13 +250,18 @@ pub(crate) fn apply_opening_batch(
         remaining -= writes;
         end += 1;
     }
+    // A restored reply may need more than the space left by this turn's
+    // edge writes. Their checkpoint is progress. Retry on a fresh turn.
+    if end == offset && used != 0 {
+        return Ok(OpeningBatch::More(offset));
+    }
     ensure!(end > offset, OverBudget);
     let next = (end < plan.cards.len()).then_some(end);
     let saved = apply_cards(
         db,
         plan,
         Some(repertoire),
-        Some(ONLINE_WRITE_LIMIT - 2),
+        Some(ONLINE_WRITE_LIMIT - 2 - used),
         &plan.cards[offset..end],
         next.is_none(),
     )?;
@@ -575,7 +581,7 @@ mod tests {
                     | Update { table_name: "study_order_state", column_name: "revision" }
             ),
             Some("opening_edge_archive") => matches!(context.action,
-                Read { table_name: "opening_line_edge" | "opening_catalog_line", column_name: "line" | "generation" }
+                Select | Read { table_name: "opening_line_edge" | "opening_edge_pending" | "opening_catalog_line", column_name: "line" | "generation" | "color" | "repertoire" }
                 | Delete {table_name:"opening_line_edge"}),
             Some(trigger) => {
                 let tables: &[&str] = match trigger {

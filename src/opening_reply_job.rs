@@ -748,7 +748,14 @@ fn cleanup(read: &Connection, writer: &Writer, shutdown: &watch::Receiver<bool>)
         )
         .optional()?;
     let Some((command, rep, color, generation, saved)) = job else {
-        return Ok(false);
+        if !crate::opening_edges::expired(read)? {return Ok(false);}
+        writer.recovery_until(Instant::now()+Duration::from_secs(2),shutdown,move |db| {
+            let tx=db.transaction_with_behavior(Immediate)?;
+            crate::opening_edges::reclaim(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        return Ok(true);
     };
     writer.recovery_until(
         Instant::now() + Duration::from_secs(2),
