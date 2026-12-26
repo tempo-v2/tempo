@@ -62,7 +62,10 @@ fn install_contrast(db: &Connection) -> Result<()> {
     check_contrast(db)
 }
 
-fn check_contrast(db: &Connection) -> Result<()> {
+// Serving requires the storage contract. A missing disposable generation is
+// rebuilt by the comparison preparer, never by startup or a Study read.
+fn check_contrast_layout(db: &Connection) -> Result<()> {
+    db.prepare("SELECT singleton,generation,authored,introduced,basis,day FROM main.contrast_head")?;
     db.prepare("SELECT comparison FROM main.study")?;
     db.prepare("SELECT generation,id,is_new,day FROM main.contrast_offer")?;
     db.prepare(
@@ -75,6 +78,13 @@ fn check_contrast(db: &Connection) -> Result<()> {
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
     db.prepare("SELECT id FROM main.contrast_dirty")?;
     db.prepare("SELECT introduced,last_offer,day FROM main.contrast_pace")?;
+    Ok(())
+}
+
+// Fresh installs and stopped migration verification must prove that the
+// migration created its initial head before advancing the schema version.
+fn check_contrast(db: &Connection) -> Result<()> {
+    check_contrast_layout(db)?;
     ensure!(
         db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
             .get::<_, i64>(0))?
@@ -301,7 +311,7 @@ impl Database {
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
-            if version == SCHEMA { tactic_storage::check_layout(&db)?; check_contrast(&db)?; }
+            if version == SCHEMA { tactic_storage::check_layout(&db)?; check_contrast_layout(&db)?; }
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;

@@ -136,6 +136,63 @@ mod tests {
     }
 
     #[test]
+    fn missing_comparison_head_keeps_startup_and_next_available() -> Result<()> {
+        use crate::{catalog, chess, daily_store, db, queue_store, review, study::Next};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("missing-head.sqlite");
+        let mut db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Ordinary".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. Nf3 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?2 FROM active_cards",
+            (now - 86_400, now - 1),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(db.execute("DELETE FROM contrast_head", [])?, 1);
+        drop(db);
+
+        let mut db = Database::init(&path)?;
+        assert_eq!(db::dataset(&db)?, dataset);
+        assert_eq!(db.total_changes(), 0);
+        let next = Next {
+            after: None,
+            dataset: Some(dataset),
+        };
+        let issued = serde_json::to_value(review::next_at(&mut db, next, now)?.unwrap())?;
+        assert_eq!(issued["kind"], "opening");
+        assert_eq!(issued["opening"]["role"], "scheduled");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM contrast_head", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        drop(db);
+
+        // Stopped migration verification still requires its installed singleton.
+        let error = Database::migrate_games(&path).unwrap_err();
+        assert!(error.to_string().contains("Incomplete comparison state"));
+        let db = Database::open(&path)?;
+        db.execute_batch(
+            "INSERT INTO contrast_head(singleton,generation) VALUES(1,0);
+                          ALTER TABLE contrast_head DROP COLUMN day",
+        )?;
+        drop(db);
+        assert!(Database::init(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn contrast_upgrade_preserves_114_and_is_atomic() -> Result<()> {
         let files = tempfile::tempdir()?;
         let path = files.path().join("predecessor.sqlite");
