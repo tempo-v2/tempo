@@ -1031,7 +1031,11 @@ mod tests {
         db.execute("DELETE FROM contrast_head", [])?;
         // Controlled negative: without the durable preference the old
         // selector picks the earlier book and loses the graduated identity.
-        db.execute_batch("SAVEPOINT old_selector; DELETE FROM contrast_binding;")?;
+        db.execute_batch(
+            "SAVEPOINT old_selector;
+             DELETE FROM contrast_binding;
+             INSERT INTO contrast_head(singleton,generation) VALUES(1,0);",
+        )?;
         let [a, b] = &pair.boards;
         let wrong = manual(&db, "white", &a.position, &b.position)?.unwrap();
         assert_ne!(wrong.id, id);
