@@ -833,6 +833,12 @@ async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<
                 if let Some(expected) = &session.source.dataset {
                     crate::db::check_dataset(&tx, expected)?;
                 }
+                // Resume is read-only. Refuse a stale presentation without
+                // replacing the cursor needed to stop the old repetition.
+                if let Some(root) = &session.root {
+                    let read = Read { db: &tx, draw: rand::random };
+                    ensure!(read.current(session, root)?, Conflict::Expired);
+                }
                 let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 session.check_disclosure(&withheld, stopped)?;
                 Ok(session.view.clone())
@@ -1190,6 +1196,15 @@ mod tests {
             let mut view = response("start", selection.clone()).await?;
             view = play(&view, "e2e4").await?;
             assert_eq!(view["last_move"], "e7e5");
+            let mut parallel = selection.clone();
+            parallel["session_id"] = json!("4".repeat(32));
+            let before = response("start", parallel).await?;
+            let before = play(&before, "e2e4").await?;
+            let reveal = response("reveal", json!({
+                "session_id":before["session_id"],"incarnation":before["incarnation"],"revision":before["revision"]
+            })).await?;
+            assert_eq!(reveal["revealed_uci"], "g1f3");
+            let resume_address = json!({"session_id":reveal["session_id"],"incarnation":reveal["incarnation"]});
             let book_for_save = book.clone();
             writer.foreground(move |db| {
                 let tx = db.transaction()?;
@@ -1197,6 +1212,7 @@ mod tests {
                 tx.commit()?;
                 Ok(())
             }).await?;
+            assert_eq!(response("resume", resume_address.clone()).await?, reveal);
             view = play(&view, "g1f3").await?;
             assert_eq!(view["last_move"], "b8c6");
             assert_eq!(response("start", selection.clone()).await?, view);
@@ -1229,6 +1245,12 @@ mod tests {
                 crate::opening_catalog::set_test_canonical_route(db, &unavailable_line, None)?;
                 Ok(canonical)
             }).await?;
+            let refused = post("resume", resume_address).await?;
+            assert_eq!(refused.status(), reqwest::StatusCode::CONFLICT);
+            let error = refused.json::<Value>().await?;
+            assert_eq!(error["code"], "drill_session_expired");
+            assert!(!error.to_string().contains("g1f3"));
+            assert_eq!(response("stop", cursor(&reveal)).await?["stopped"], true);
             view = response("restart", cursor(&view)).await?;
             assert_eq!(view["status"], "empty");
             let restored_line = line.clone();
