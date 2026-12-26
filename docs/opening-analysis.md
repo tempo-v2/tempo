@@ -19,7 +19,9 @@ moves. Games covers the latest 30 local Study days.
 Priority Gaps ranks actual opponent-first departures ahead of every other
 gap. An opponent move beyond the last saved learner move counts. A setup move
 still in the authored line does not. When an uncovered setup position leads
-to a verified learner miss, only the correction is eligible. Automatic
+to a verified learner miss, only the correction is eligible. Follow matching
+setup moves to a later opponent departure. A game ending on that opponent
+move counts if the learner has a legal decision to make. Automatic
 corrections still follow the saved recovery setting and existing eligibility
 rules. Coverage never reads or writes correction, Learning or Queue state.
 
