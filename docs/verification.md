@@ -29,6 +29,10 @@ each named Rust case to execute and pass:
   on expiry even if it became ready during the hold. Learning owns readiness.
   A future review date cannot hide that confirmation from Captured practice.
   Verify the upgrade preserves existing reservations and accepted history.
+  If the old trigger already cleared a dated hold and left an outstanding
+  future-due capture without pending or issued work, the stopped upgrade
+  must report ambiguity and roll back. Hold history alone cannot tell us
+  whether the learner later abandoned an offer.
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
 - Queue planning and selection cannot read Study state.
 - Answer stays bounded with 10,000 unpublished Queue slots.
