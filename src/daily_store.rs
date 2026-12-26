@@ -3324,18 +3324,25 @@ mod tests {
 
     #[test]
     fn daily_preparation_does_not_depend_on_selection() {
-        // The test fixtures exercise the selector, but production must be able to
-        // refresh projections and check the seeding fence without calling it.
-        for (path, source, end) in [
-            ("daily_store", include_str!("daily_store.rs"), "mod tests {"),
-            ("order", include_str!("daily_store/order.rs"), "mod tests {"),
-            ("add_new", include_str!("daily_store/add_new.rs"), "mod tests {"),
-            ("game_openings", include_str!("daily_store/game_openings.rs"), "mod tests {"),
-            ("opening_pass", include_str!("daily_store/opening_pass.rs"), "mod tests {"),
-            ("priority", include_str!("daily_store/priority.rs"), "mod tests {"),
-            ("rebuild", include_str!("daily_store/rebuild.rs"), "pub(crate) fn fixture("),
+        // Only skip an explicitly test-only item, up to its unindented
+        // closing brace. Production can follow it (opening_pass::member_current).
+        fn without_test_item(source: &str, item: &str) -> String {
+            let marker = format!("\n#[cfg(test)]\n{item}");
+            let (before, body) = source.split_once(&marker).expect("missing test-only item");
+            let (_, after) = body.split_once("\n}\n").expect("missing test item terminator");
+            format!("{before}\n{after}")
+        }
+        let rebuild = without_test_item(include_str!("daily_store/rebuild.rs"), "fn fixture_with_slots(");
+        for (path, source) in [
+            ("daily_store", include_str!("daily_store.rs")),
+            ("order", include_str!("daily_store/order.rs")),
+            ("add_new", include_str!("daily_store/add_new.rs")),
+            ("game_openings", include_str!("daily_store/game_openings.rs")),
+            ("opening_pass", include_str!("daily_store/opening_pass.rs")),
+            ("priority", include_str!("daily_store/priority.rs")),
+            ("rebuild", rebuild.as_str()),
         ] {
-            let production = source.split_once(end).expect("missing fixture boundary").0;
+            let production = without_test_item(source, "mod tests {");
             assert!(!production.contains("queue_store"), "{path} imports the selector");
         }
         for (path, source) in [
@@ -3346,11 +3353,27 @@ mod tests {
         ] {
             assert!(!source.contains("queue_store"), "{path} imports the selector");
         }
-        for leaf in [include_str!("queue.rs"), include_str!("queue_projection.rs")] {
-            assert!(!leaf.contains("crate::"), "Queue value and seeding contracts must stay independent");
+        // Require explicit paths to the named Queue contracts. Grouped root
+        // imports and parent aliases would hide the owner from this check.
+        fn check_dependencies(path: &str, source: &str, owners: &[&str], imports: &[&str]) {
+            let compact = source.split_whitespace().collect::<String>();
+            assert!(!compact.contains("super::"), "{path} imports its parent");
+            for reference in compact.split("crate::").skip(1) {
+                let owner = reference.split("::").next().unwrap();
+                assert!(owners.contains(&owner), "{path} depends on unauthorized owner {owner}");
+            }
+            for line in source.lines() {
+                if let Some(import) = line.trim_start().strip_prefix("use ") {
+                    let root = import.split("::").next().unwrap();
+                    assert!(imports.contains(&root), "{path} imports {root}");
+                }
+            }
         }
-        let priority = include_str!("opening_priority.rs").split_once("mod tests {").unwrap().0;
-        assert!(!priority.contains("daily_store"), "priority proof depends on daily preparation");
+        check_dependencies("queue", include_str!("queue.rs"), &[], &["rand", "serde"]);
+        check_dependencies("queue_projection", include_str!("queue_projection.rs"), &[], &["anyhow", "rusqlite"]);
+        let priority = without_test_item(include_str!("opening_priority.rs"), "mod tests {");
+        check_dependencies("opening_priority", &priority, &["daily_plan", "daily_openings", "queue"],
+            &["crate", "anyhow", "rusqlite", "serde", "serde_json", "std"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
