@@ -903,6 +903,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unreadable_opening_history_preserves_ranked_later_guess() -> Result<()> {
+        use crate::{daily_store, queue_store, review, study::Next};
+        use serde_json::json;
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("history.sqlite");
+        let mut db = db::Database::init(&path)?;
+        for (name, pgn) in [
+            ("Tested", "1. e4 e5 2. Nf3 Nc6 3. Bc4"),
+            ("Other", "1. e4 e5 2. Nf3 Nf6 3. d4"),
+        ] {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn(pgn)?.main,
+                start_at: 0,
+            }, None)?;
+        }
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,
+             CASE WHEN json_extract(answers,'$[0]')='f1c4' THEN ?2 ELSE ?3 END
+             FROM active_cards",
+            (now - 86400, now - 1, now + 86400),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let next = Next { after: None, dataset: None };
+        let mut view = serde_json::to_value(review::next_at(&mut db, next, now)?.unwrap())?;
+        let run = view["opening"]["run"].as_i64().unwrap();
+        for action in [
+            json!({"kind":"play","movement":"e2e4"}),
+            json!({"kind":"advance"}),
+            json!({"kind":"play","movement":"g1f3"}),
+            json!({"kind":"advance"}),
+            json!({"kind":"play","movement":"d2d4"}),
+        ] {
+            let input = serde_json::from_value(json!({
+                "dataset":view["dataset"], "run":run,
+                "revision":view["opening"]["revision"], "action":action,
+            }))?;
+            view = review::opening_command_at(&mut db, input, now)?["view"].clone();
+        }
+        assert_eq!(view["opening"]["feedback"]["rating"], "Again");
+        let through = opening_line::guess_high_water(&db)?;
+        let read = |after| -> Result<Vec<String>> {
+            let (end, guesses) = opening_line::first_guesses(&db, after, through, "2000-01-01")?;
+            assert_eq!(end, through);
+            Ok(guesses.into_iter().map(|g| g.played).collect())
+        };
+        assert_eq!(read(0)?, ["e2e4", "g1f3", "d2d4"]);
+        // The invalid Advance is both a page member and a prior receipt of
+        // the middle decision. Reading after it still needs the prior check.
+        db.execute("UPDATE opening_session_receipt SET reply='{' WHERE run=?1 AND revision=1", [run])?;
+        assert_eq!(read(0)?, ["e2e4", "d2d4"]);
+        assert_eq!(read(through - 3)?, ["d2d4"]);
+        db.execute("UPDATE opening_session_receipt SET reply=json_set(reply,'$.view.opening.index',-1)
+                    WHERE run=?1 AND revision=2", [run])?;
+        assert_eq!(read(0)?, ["e2e4", "d2d4"]);
+        // The persisted exercise column enforces json_valid. Model an
+        // unreadable source without weakening its constraint.
+        db.execute_batch("CREATE TEMP VIEW opening_session_run AS
+            SELECT id,day,'{' AS exercise FROM main.opening_session_run")?;
+        assert!(read(0)?.is_empty());
+        db.execute_batch("DROP VIEW temp.opening_session_run")?;
+        publish_without_labels(&path, History::default()).await?;
+        let (id,tier) = db.query_row(
+            "SELECT id,tier FROM contrast_pair ORDER BY rank LIMIT 1",
+            [], |r| Ok((r.get::<_,String>(0)?, r.get::<_,i64>(1)?)),
+        )?;
+        assert_eq!(tier, 2);
+        let pair = load(&db, &id)?.unwrap();
+        assert!(pair.boards.iter().any(|b| b.answer == "f1c4" && b.confused));
+        assert!(pair.boards.iter().any(|b| b.answer == "d2d4"));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn contrast_discovery_ranks_cross_repertoire_games_and_fences_ambiguity() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("test.sqlite");

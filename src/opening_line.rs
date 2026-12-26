@@ -1554,15 +1554,21 @@ pub(crate) fn first_guesses(
     // proves that this first blind decision was actually played. Correct
     // contextual recalls settle without an assessment.
     let mut query = db.prepare_cached(
-        "SELECT q.rowid,q.action,s.day,json_extract(s.exercise,'$.repertoire'),
-            json_extract(s.exercise,'$.content[' || q.idx || ']'),
-            json_extract(s.exercise,'$.steps[' || q.idx || '].fen')
-         FROM (SELECT rowid,run,revision,action,reply,
-                   CASE WHEN json_type(reply,'$.view.opening.index')='integer'
-                       AND json_extract(reply,'$.view.opening.index')>=0
+        "WITH page AS MATERIALIZED (
+             SELECT rowid AS occurrence,run,revision,action,
+                    CASE WHEN json_valid(reply) THEN reply END AS reply
+             FROM opening_session_receipt
+             WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 16
+         )
+         SELECT q.occurrence,q.action,s.day,
+            CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.repertoire') END,
+            CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.content[' || q.idx || ']') END,
+            CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.steps[' || q.idx || '].fen') END
+         FROM (SELECT occurrence,run,revision,action,reply,
+                   CASE WHEN typeof(json_extract(reply,'$.view.opening.index'))='integer'
+                       AND json_extract(reply,'$.view.opening.index') BETWEEN 0 AND ?4
                      THEN json_extract(reply,'$.view.opening.index') END AS idx
-               FROM opening_session_receipt
-               WHERE rowid>?1 AND rowid<=?2 ORDER BY rowid LIMIT 16) q
+               FROM page) q
          LEFT JOIN opening_session_receipt p ON p.run=q.run AND p.revision=q.revision-1
          LEFT JOIN opening_session_run s ON s.id=q.run AND s.day>=?3
            AND json_extract(CASE WHEN json_valid(q.action) THEN q.action END,'$.kind')='play'
@@ -1574,19 +1580,21 @@ pub(crate) fn first_guesses(
              OR (json_extract(q.reply,'$.view.opening.phase') IN ('accepted','complete','correction')
              AND json_type(q.reply,'$.view.opening.feedback.correct') IN ('true','false')
              AND json_extract(q.reply,'$.view.opening.feedback.before')=
-                json_extract(s.exercise,'$.steps[' || q.idx || '].fen')))
+                CASE WHEN json_valid(s.exercise) THEN json_extract(s.exercise,'$.steps[' || q.idx || '].fen') END))
            AND ((q.revision=0 AND q.idx=0)
               OR (json_extract(CASE WHEN json_valid(p.action) THEN p.action END,'$.kind')='advance'
-              AND json_extract(p.reply,'$.view.opening.phase')='prompt'
-              AND json_extract(p.reply,'$.view.opening.index')=q.idx
-              AND json_extract(p.reply,'$.view.opening.role') IN ('scheduled','recall')))
-         ORDER BY q.rowid")?;
-    let mut rows = query.query((after, through, floor))?;
+              AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.phase')='prompt'
+              AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.index')=q.idx
+              AND json_extract(CASE WHEN json_valid(p.reply) THEN p.reply END,'$.view.opening.role') IN ('scheduled','recall')))
+         ORDER BY q.occurrence")?;
+    let mut rows = query.query((after, through, floor, chess::MAX_PLIES))?;
     let mut end = through;
     let mut guesses = Vec::new();
     while let Some(row) = rows.next()? {
         end = row.get(0)?;
-        let (Ok(repertoire), Ok(content), Ok(fen)) = (
+        let (Ok(action), Ok(day), Ok(repertoire), Ok(content), Ok(fen)) = (
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
             row.get::<_, String>(3),
             row.get::<_, String>(4),
             row.get::<_, String>(5),
@@ -1599,7 +1607,7 @@ pub(crate) fn first_guesses(
         let [expected] = issued.answers.as_slice() else {
             continue;
         };
-        let Ok(Action::Play { movement, .. }) = serde_json::from_str(&row.get::<_, String>(1)?)
+        let Ok(Action::Play { movement, .. }) = serde_json::from_str(&action)
         else {
             continue;
         };
@@ -1617,7 +1625,7 @@ pub(crate) fn first_guesses(
         }
         guesses.push(FirstGuess {
             occurrence: end,
-            day: row.get(2)?,
+            day,
             repertoire,
             position: issued.position,
             version: issued.version,
