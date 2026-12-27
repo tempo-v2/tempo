@@ -74,7 +74,7 @@ pub(crate) fn redate(tx: &Transaction<'_>) -> Result<()> {
 
 pub(crate) fn incomplete(tx: &Transaction<'_>, game: &str) -> Result<()> {
     tx.execute(
-        "UPDATE trend_game SET failed=1,complete=0 WHERE game=?1",
+        "UPDATE trend_game SET failed=1,complete=0 WHERE game=?1 AND (failed=0 OR complete<>0)",
         [game],
     )?;
     Ok(())
