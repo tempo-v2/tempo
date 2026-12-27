@@ -23,6 +23,17 @@ pub(crate) struct Input {
     color: String,
     fen: String,
     moves: Vec<String>,
+    practice: Option<Practice>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Practice {
+    revision: String,
+    ply: usize,
+    // Explicit null means reveal. A missing field is never a reveal.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    movement: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -306,6 +317,25 @@ fn compare(
         }
         Ok(())
     })?;
+    match input.practice {
+        None => result.answers.clear(),
+        Some(practice)
+            if practice.revision != result.revision
+                || practice.ply != result.ply
+                || result.kind != Kind::Miss =>
+        {
+            result.kind = Kind::Unavailable;
+            result.answers.clear();
+            result.ply = 0;
+        }
+        Some(practice) => {
+            if let Some(attempt) = practice.movement
+                && !result.answers.contains(&attempt)
+            {
+                result.answers.clear();
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -322,6 +352,7 @@ mod tests {
             color: color.into(),
             fen: route.fen,
             moves: route.moves,
+            practice: None,
         })
     }
 
@@ -396,7 +427,7 @@ mod tests {
         let miss = lookup("1. d4 g6 2. c4 Nf6 3. Nc3 Bg7 4. Nf3 d6", &[], false)?;
         assert_eq!(
             (miss.kind, miss.ply, miss.answers),
-            (Kind::Miss, 6, vec!["e2e4".into()])
+            (Kind::Miss, 6, Vec::<String>::new())
         );
         for (pgn, ply) in [
             ("1. d4 d5 2. c4", 1),
@@ -419,19 +450,23 @@ mod tests {
         let path = dir.path().join("linked.sqlite");
         let db = Database::init(&path)?;
         let base = save(&db, "black", "Sicilian", "1. e4 c5", None)?;
-        let lookup = |pgn: &str| {
+        let request = |pgn: &str, practice: Option<Practice>| {
             let path = path.clone();
             let game = input(&db, "black", pgn);
             async move {
-                let response = read(path, game?).await.map_err(|error| error.0)?;
+                let mut game = game?;
+                game.practice = practice;
+                let response = read(path, game).await.map_err(|error| error.0)?;
                 let bytes = to_bytes(response.into_body(), 16_384).await?;
                 Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }
         };
+        let lookup = |pgn: &str| request(pgn, None);
         let held = Reader::PasteBranches.slot().try_acquire()?;
         let first = lookup("1. e4 e5").await?;
         drop(held);
-        assert_eq!(first["answers"], json!(["c7c5"]));
+        assert_eq!(first["answers"], json!([]));
+        assert_eq!(first["kind"], "miss");
         db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",[&base])?;
         opening_variants::insert_line(
             &db,
@@ -447,7 +482,34 @@ mod tests {
         assert_eq!(next["kind"], "covered");
         let _busy = Reader::PasteBranches.slot().try_acquire()?;
         let alternatives = lookup("1. e4 c6").await?;
-        assert_eq!(alternatives["answers"], json!(["c7c5", "e7e5"]));
+        assert_eq!(alternatives["answers"], json!([]));
+        let practice = |basis: &Value, ply: usize, movement: Option<&str>| {
+            request(
+                "1. e4 c6",
+                Some(Practice {
+                    revision: basis["revision"].as_str().unwrap().into(),
+                    ply,
+                    movement: movement.map(str::to_owned),
+                }),
+            )
+        };
+        let wrong = practice(&alternatives, 1, Some("c7c6")).await?;
+        assert_eq!(wrong["kind"], "miss");
+        assert_eq!(wrong["answers"], json!([]));
+        for movement in [Some("e7e5"), Some("c7c5"), None] {
+            let shown = practice(&alternatives, 1, movement).await?;
+            assert_eq!(shown["answers"], json!(["c7c5", "e7e5"]));
+        }
+        for (basis, ply) in [(&first, 1), (&alternatives, 0)] {
+            let stale = practice(basis, ply, None).await?;
+            assert_eq!(stale["kind"], "unavailable");
+            assert_eq!(stale["answers"], json!([]));
+        }
+        assert!(serde_json::from_value::<Practice>(json!({"revision":"1","ply":1})).is_err());
+        assert!(
+            serde_json::from_value::<Practice>(json!({"revision":"1","ply":1,"movement":null}))
+                .is_ok()
+        );
         let gap = lookup("1. e4 c5 2. Nf3").await?;
         assert_eq!(gap["kind"], "gap");
         assert_eq!(gap["ply"], 2);

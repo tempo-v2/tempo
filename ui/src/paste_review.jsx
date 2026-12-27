@@ -1,6 +1,6 @@
 import { score } from "./opening_analysis.jsx";
 import { Chess } from "chess.js";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { api, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
@@ -150,7 +150,52 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
     position({ fen: route.fen, moves: branch }).history({ verbose: true }), [branch, route, history]);
   const active = analysisOpen && !blind && !save;
   const analysis = useWorkspaceAnalysis({ game, route: path, book: null, dataset, active });
-  const answers = hit ? [hit.best] : book.answers;
+  const [revealed, reveal] = useState([]);
+  const checking = useRef(null);
+  const answers = hit ? [hit.best] : revealed;
+  useLayoutEffect(() => {
+    if (!miss) return;
+    function conceal() {
+      if (!document.hidden) return;
+      checking.current?.abort();
+      checking.current = null;
+      reveal([]); hide(true); analyze(false); say("");
+      setBranch(route.moves); seek(start);
+    }
+    document.addEventListener("visibilitychange", conceal);
+    return () => {
+      document.removeEventListener("visibilitychange", conceal);
+      checking.current?.abort();
+    };
+  }, [miss, route, start]);
+
+  async function practice(movement, openAnalysis = false) {
+    if (document.hidden || checking.current) return;
+    const controller = new AbortController();
+    checking.current = controller;
+    say("Checking repertoire…");
+    try {
+      const result = await api("games/preview", { dataset, color, ...route,
+        practice: { revision: book.revision, ply: start, movement } },
+        AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]), { requireJson: true });
+      if (controller.signal.aborted || document.hidden) return;
+      if (result.kind !== "miss" || result.revision !== book.revision || result.ply !== start) {
+        throw new Error("Unavailable");
+      }
+      if (movement && !result.answers.includes(movement)) {
+        say("Try another move. This review is ungraded.");
+        return;
+      }
+      if (!result.answers.length) throw new Error("Unavailable");
+      reveal(result.answers);
+      say(movement ? "Correct. No grade recorded." : "");
+      hide(false); analyze(openAnalysis);
+    } catch {
+      if (!controller.signal.aborted) say("Answer unavailable. Check the current repertoire or finish any blind exercise.");
+    } finally {
+      if (checking.current === controller) checking.current = null;
+    }
+  }
   const played = route.moves[start];
   const atStart = ply === start && path.moves.every((move, index) => move === route.moves[index]);
   const prefix = route.moves.slice(0, start);
@@ -161,9 +206,11 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
   const terminal = useMemo(() => gap && terminalGap(startGame, history, start), [gap, startGame, history, start]);
   const san = move => play(new Chess(startGame.fen()), move).san;
   function reset(practice) {
+    if (practice) reveal([]);
     setBranch(route.moves); seek(start); hide(practice); say(""); analyze(false);
   }
   function move(uci) {
+    if (blind && miss) return void practice(uci);
     if (blind) {
       if (!answers.includes(uci)) { say("Try another move. This review is ungraded."); return; }
       say("Correct. No grade recorded."); hide(false); return;
@@ -196,12 +243,12 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
       {margin !== null && margin < 50 && " Several moves are close. A single-answer card may be too strict."}</p>}
     {gap && <p>{terminal ? "The position ends the game." : "Play your preferred response on the board. You can extend the line before saving."}</p>}
     <div className="controls">
-      {blind ? <button onClick={() => { say(""); hide(false); }}>Reveal answer</button> :
+      {blind ? <button onClick={() => { if (miss) return void practice(null); say(""); hide(false); }}>Reveal answer</button> :
         <>{(miss || hit) && <button onClick={() => reset(true)}>Try again</button>}
           <button onClick={() => reset(false)}>Return to position</button>
           {gap && !terminal && <button disabled={!line.length} onClick={() => setSave("gap")}>Add to repertoire</button>}
           {hit && <button onClick={() => setSave("card")}>Create card</button>}</>}
-      <button onClick={() => { hide(false); say(""); analyze(!analysisOpen); }}>{active ? "Hide analysis" : "Analyze"}</button>
+      <button onClick={() => { if (blind && miss) return void practice(null, true); hide(false); say(""); analyze(!analysisOpen); }}>{active ? "Hide analysis" : "Analyze"}</button>
     </div>
     {save && <PasteSave mode={save} dataset={dataset} fen={route.fen} moves={prefix} color={color}
       line={suggested} onClose={() => setSave(null)} />}

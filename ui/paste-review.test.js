@@ -67,7 +67,7 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   t.after(async()=>{await act(async()=>root.unmount());});
   const Component = await reviewComponent();
   const calls = [];
-  let release, repeated;
+  let release, repeated, withheld = false;
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/context") return Response.json({dataset:"demo"});
@@ -79,7 +79,12 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
       if (path === "/api/games/evaluate") return Response.json({ loss: 0 });
     }
     if(path==="/api/games/preview-pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
-    if(path==="/api/games/preview") return Response.json({ply:0,kind:"miss",answers:["e2e4"]});
+    if(path==="/api/games/preview") {
+      const { practice } = JSON.parse(options.body);
+      if (practice) assert.deepEqual(practice, { revision: "v1", ply: 0, movement: null });
+      if (withheld) return Response.json({ kind: "unavailable" });
+      return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: practice ? ["e2e4"] : [] });
+    }
     if(path==="/api/games/evaluate") {
       assert.equal(JSON.parse(options.body).played,"c2c4");
       return new Promise(resolve=>{release=resolve;});
@@ -96,10 +101,20 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   assert.doesNotMatch(document.body.textContent,/In book e4/);
   await tap("Reveal answer");
   assert.match(document.body.textContent,/In book e4/);
-  await tap("Try again");
+  withheld = true;
+  await act(async () => {
+    Object.defineProperty(document, "hidden", {value:true, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", {value:false, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  await tap("Reveal answer");
+  assert.match(document.body.textContent, /unavailable/i);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release(Response.json({loss:130})));
-  assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate"]);
+  assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate","/api/games/preview","/api/games/preview"]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
   // Two knight cycles leave a claimable draw, but White continued with e4.
