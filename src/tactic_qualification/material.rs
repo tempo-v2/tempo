@@ -111,6 +111,31 @@ pub(crate) fn best_material(
     allow_found: bool,
     deadline: Instant,
 ) -> Result<Option<(Choice, i64, i64)>> {
+    select_material(board, candidates, lines, played, allow_found, false, deadline)
+}
+
+/// Use the same full score frame and proof rules, but require the witness
+/// at the played root. The preferred lesson can be a different material win.
+pub(crate) fn played_material(
+    board: &Chess,
+    candidates: CandidateView<'_>,
+    lines: &[Root],
+    played: &str,
+    deadline: Instant,
+) -> Result<Option<Motif>> {
+    Ok(select_material(board, candidates, lines, played, true, true, deadline)?
+        .map(|(choice, _, _)| choice.motif))
+}
+
+fn select_material(
+    board: &Chess,
+    candidates: CandidateView<'_>,
+    lines: &[Root],
+    played: &str,
+    allow_found: bool,
+    played_only: bool,
+    deadline: Instant,
+) -> Result<Option<(Choice, i64, i64)>> {
     let side = if board.turn() == Color::White {
         Side::White
     } else {
@@ -145,6 +170,7 @@ pub(crate) fn best_material(
         }
     };
     let eligible = lines.iter().filter_map(|line| {
+        if played_only && line.first_move != played { return None; }
         cp(line.score)
             .filter(|score| best - score <= tactic_qualification::EQUIVALENT_CP)
             .map(|score| (&line.first_move, score))

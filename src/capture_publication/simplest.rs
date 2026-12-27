@@ -19,7 +19,7 @@ use std::time::Instant;
 mod recheck;
 #[cfg(test)]
 mod trend_tests;
-pub(crate) use recheck::record_recheck;
+pub(crate) use recheck::{RECHECK_INSTALL, admit_rechecks, rechecks_pending, stage_recheck};
 
 const DEPTH: u8 = crate::tactic_worker_protocol::FORK_COMPARISON_DEPTH;
 const FRESH_TURNS: u8 = 8;
@@ -724,7 +724,7 @@ pub(crate) struct Review {
     learner_mate: bool,
     opportunity: Option<Opportunity>,
     unresolved: bool,
-    defer_exchange: bool,
+    defer_alternative: bool,
     missed: Option<Missed>,
     verified_fork: Option<forks::ForkRoot>,
     better_capture: Option<String>,
@@ -1041,9 +1041,65 @@ pub(crate) fn prepare(
     } else {
         None
     };
+    let near_played = played.is_some_and(|root|
+        lines[0].score.order(side).1 - root.score.order(side).1 <= tactic_qualification::EQUIVALENT_CP);
+    let alternate_material = near_played && (candidates.captures.contains(&found.played)
+        || candidates.forks.iter().any(|f| f.movement == found.played)
+        || candidates.lines.iter().any(|l| l.movement == found.played))
+        && review.as_ref().and_then(|r| r.opportunity.as_ref())
+            .is_some_and(|o| o.outcome == Outcome::Equivalent);
+    if alternate_material && (rechecking || reviewing) {
+        let actual = material::played_material(&board, CandidateView {
+            captures: &candidates.captures, forks: &candidates.forks, lines: &candidates.lines,
+        }, lines, &found.played, deadline).map_err(|error| {
+            if error.is::<material::ProofUnavailable>() { anyhow::Error::new(Unavailable) } else { error }
+        })?;
+        if let Some(actual) = actual && let Some(review) = &mut review {
+            review.opportunity = Some(Opportunity::classify(
+                family(&actual), &found.played, &found.played, true, false,
+            ));
+        }
+    } else if alternate_material && let Some(review) = &mut review {
+        // The Games verdict is ready. Proving another root belongs to a separate
+        // receipt and never postpones acceptance of that verdict.
+        review.defer_alternative = true;
+    }
     let safe_capture = chosen.as_ref().is_some_and(|(choice, _, _)|
         choice.payoff.forced_plies == 1 && candidates.captures.contains(&choice.payoff.movements[0])
     );
+    // A preferred immediate win suppresses exchange lesson construction.
+    // It does not disprove a different exchange actually played in the game.
+    if shared && safe_capture && !found.review_saved && near_played
+        && let Some(exchange) = &candidates.exchange
+        && exchange.roots.iter().any(|candidate| candidate.gain > 0
+            && candidate.witness.first() == Some(&found.played))
+        && let Some(review) = &mut review
+        && review.opportunity.as_ref().is_some_and(|o| o.outcome == Outcome::Equivalent)
+    {
+        if rechecking {
+            let saved: Option<String> = db.query_row(
+                "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
+            )?;
+            let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+            match exchange::played_exchange(&board, exchange, &found.played, &variations, &progress.checked, deadline)? {
+                exchange::QualifiedDemo::Probe(probe) => {
+                    let mut progress = progress;
+                    progress.pending = Some(probe);
+                    return Ok(Prepared::ExchangeCheckpoint {
+                        saved: serde_json::to_string(&progress)?, queues_probe: true,
+                    });
+                }
+                exchange::QualifiedDemo::Verified(_) => {
+                    review.opportunity = Some(Opportunity::classify(
+                        Family::WinningExchange, &found.played, &found.played, true, false,
+                    ));
+                }
+                exchange::QualifiedDemo::Unresolved => review.unresolved = true,
+            }
+        } else {
+            review.defer_alternative = true;
+        }
+    }
     let check_exchange = match progress.reviewed {
         Some(exchange::ReviewedMotif::Exchange) => true,
         Some(exchange::ReviewedMotif::Ordinary | exchange::ReviewedMotif::ReviewOnly) => false,
@@ -1079,9 +1135,12 @@ pub(crate) fn prepare(
                 let check_alternate = !is_miss && demonstration.moves[0] != found.played
                     && candidates.roots.iter().any(|candidate| candidate.gain > 0
                         && candidate.witness.first() == Some(&found.played));
-                let defer_exchange = check_alternate && !rechecking;
+                let ordinary_found = review.as_ref().and_then(|r| r.opportunity.as_ref())
+                    .is_some_and(|o| o.outcome == Outcome::Found);
+                let defer_alternative = !ordinary_found && !rechecking && demonstration.moves[0] != found.played
+                    && (check_alternate || alternate_material);
                 let mut unresolved = false;
-                let alternate = if check_alternate && rechecking {
+                let alternate = if check_alternate && !ordinary_found && rechecking {
                     match exchange::played_exchange(
                         &board, candidates, &found.played, &variations, &progress.checked, deadline,
                     )? {
@@ -1096,16 +1155,20 @@ pub(crate) fn prepare(
                         exchange::QualifiedDemo::Unresolved => { unresolved = true; false }
                     }
                 } else { false };
-                let opportunity = Some(Opportunity::classify(
-                    Family::WinningExchange, &demonstration.moves[0], &found.played, alternate, is_miss,
-                ));
+                let opportunity = if ordinary_found && demonstration.moves[0] != found.played {
+                    review.as_mut().and_then(|prior| prior.opportunity.take())
+                } else {
+                    Some(Opportunity::classify(
+                        Family::WinningExchange, &demonstration.moves[0], &found.played, alternate, is_miss,
+                    ))
+                };
                 let missed = is_miss.then_some(Missed {
                         motif: "Winning exchange", moves: demonstration.moves,
                         played_cp: played, chosen_cp: chosen, best_cp: best,
                     });
                 return Ok(Prepared::SharedReview {
                     gain: missed.as_ref().map(|_| demonstration.gain),
-                    review: Review { missed, opportunity, unresolved, defer_exchange, ..review.unwrap_or_default() },
+                    review: Review { missed, opportunity, unresolved, defer_alternative, ..review.unwrap_or_default() },
                     may_enroll,
                     motif: exchange::ReviewedMotif::Exchange,
                 });
@@ -1392,8 +1455,8 @@ pub(crate) fn apply(
         Prepared::SharedReview { review, gain, may_enroll, motif } => {
             let eligible = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
-            if eligible && review.defer_exchange {
-                recheck::defer_exchange(tx, id)?;
+            if eligible && review.defer_alternative {
+                recheck::defer_alternative(tx, id)?;
             } else if eligible {
                 record_observation(tx, &found, review)?;
             } else {

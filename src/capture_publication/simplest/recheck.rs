@@ -64,51 +64,123 @@ fn reusable(
     Ok(())
 }
 
-/// Return admitted positions and new root searches. An outstanding current
-/// review already produces the observation. Settled reviews retain their
-/// exact tokens, including at the same game and ply as this distinct work.
-pub(crate) fn record_recheck(
+pub(crate) const RECHECK_INSTALL: &str = "
+CREATE TABLE IF NOT EXISTS trend_recheck_stage (
+    game TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+    ply INTEGER NOT NULL CHECK(ply BETWEEN 0 AND 1023),
+    position_id TEXT NOT NULL, played TEXT NOT NULL, fen TEXT NOT NULL,
+    candidates TEXT NOT NULL CHECK(length(candidates)<65536),
+    legal TEXT NOT NULL CHECK(length(legal)<=2048),
+    engine TEXT, scores TEXT NOT NULL CHECK(length(scores)<32768),
+    exchange_variations TEXT CHECK(length(exchange_variations)<=32768),
+    cursor INTEGER NOT NULL CHECK(cursor BETWEEN 0 AND 258),
+    PRIMARY KEY(game,ply)
+) STRICT, WITHOUT ROWID;";
+
+fn available(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
+    if crate::capture_publication::eligibility::material_excluded(tx, game)?
+        || game_mates::has_accepted_mate(tx, game, ply)?
+    {
+        return Ok(false);
+    }
+    Ok(!tx.prepare("SELECT 1 FROM simple_game_tactic_work
+        WHERE game_id=?1 AND ply=?2 AND (revision=?3 OR (revision=?4 AND review_saved=0 AND outcome IS NULL))")?
+        .exists(params![game,ply,RECHECK_SLOT,SHARED_MATERIAL_VERSION])?)
+}
+
+type Frame<'a> = (&'a str, &'a str, Option<&'a str>);
+
+/// The stopped migration may add rows only to new staging storage. Prefer
+/// compatible live evidence, then the verified backup, then fresh roots.
+pub(crate) fn stage_recheck(
     tx: &Transaction<'_>,
     game: &str,
     finding: &SimpleFinding,
-    frame: Option<(&str, &str, Option<&str>)>,
+    live: Option<Frame<'_>>,
+    prior: Option<Frame<'_>>,
 ) -> Result<(usize, usize)> {
-    if crate::capture_publication::eligibility::material_excluded(tx, game)?
-        || tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-              WHERE game_id=?1 AND ply=?2 AND revision=?3 AND review_saved=0 AND outcome IS NULL)",
-            params![game, finding.ply, SHARED_MATERIAL_VERSION],
-            |r| r.get::<_, bool>(0),
-        )?
-    {
+    if !available(tx, game, finding.ply)? {
         return Ok((0, 0));
     }
+    let frame = live
+        .into_iter()
+        .chain(prior)
+        .find(|(engine, scores, variations)| {
+            reusable(finding, engine, scores, *variations).is_ok()
+        });
     let (engine, scores, variations, cursor) = match frame {
-        Some((engine, scores, variations))
-            if reusable(finding, engine, scores, variations).is_ok() =>
-        {
+        Some((engine, scores, variations)) => {
             (Some(engine), scores, variations, finding.legal.len())
         }
-        _ => (None, "[]", None, 0),
+        None => (None, "[]", None, 0),
     };
     let changed = tx.execute(
-        "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
-                archive,engine,scores,exchange_variations,cursor)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?10,?11,?12)
-         ON CONFLICT(game_id,ply,revision) DO NOTHING",
-        params![game, finding.ply, RECHECK_SLOT, finding.position, finding.played, finding.fen,
-                encode_candidates(tx, finding)?, serde_json::to_string(&finding.legal)?,
-                engine, scores, variations, cursor],
+        "INSERT INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,legal,
+                engine,scores,exchange_variations,cursor)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(game,ply) DO NOTHING",
+        params![
+            game,
+            finding.ply,
+            finding.position,
+            finding.played,
+            finding.fen,
+            encode_candidates(tx, finding)?,
+            serde_json::to_string(&finding.legal)?,
+            engine,
+            scores,
+            variations,
+            cursor
+        ],
     )?;
     Ok((changed, changed * (finding.legal.len() - cursor)))
+}
+
+pub(crate) fn rechecks_pending(db: &Connection) -> Result<bool> {
+    if db::Database::version(db)? < 119 {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare("SELECT 1 FROM trend_recheck_stage LIMIT 1")?
+        .exists([])?)
+}
+
+/// The receipt and removal of its staged row commit in one writer turn.
+/// Eligibility can have changed between the stopped migration and this turn.
+pub(crate) fn admit_rechecks(tx: &Transaction<'_>) -> Result<tempo_activity_wire::QueueAdmissions> {
+    let mut admissions = tempo_activity_wire::QueueAdmissions::default();
+    if db::Database::version(tx)? < 119 {
+        return Ok(admissions);
+    }
+    let addresses=tx.prepare("SELECT game,ply,json_array_length(legal)-cursor FROM trend_recheck_stage ORDER BY game,ply LIMIT 8")?
+        .query_map([], |row|Ok((row.get::<_,String>(0)?,row.get::<_,usize>(1)?,row.get::<_,u64>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (game, ply, searches) in addresses {
+        if available(tx, &game, ply)? {
+            let changed = tx.execute(
+                "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
+                archive,engine,scores,exchange_variations,cursor)
+                SELECT game,ply,?3,position_id,played,fen,candidates,legal,
+                1,engine,scores,exchange_variations,cursor FROM trend_recheck_stage WHERE game=?1 AND ply=?2
+                ON CONFLICT(game_id,ply,revision) DO NOTHING",
+                params![game,ply,RECHECK_SLOT],
+            )?;
+            admissions.searches += changed as u64 * searches;
+        }
+        tx.execute(
+            "DELETE FROM trend_recheck_stage WHERE game=?1 AND ply=?2",
+            params![game, ply],
+        )?;
+    }
+    Ok(admissions)
 }
 
 /// Copy only addressed evidence for an unproved played alternative, before
 /// advancing the ordinary review cursor. Failure leaves coverage incomplete.
 /// The review never waits for this worker to score another defense.
-pub(super) fn defer_exchange(tx: &Transaction<'_>, id: i64) -> Result<()> {
-    tx.execute_batch("SAVEPOINT defer_exchange")?;
-    if let Err(error)=tx.execute(
+pub(super) fn defer_alternative(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    tx.execute_batch("SAVEPOINT defer_alternative")?;
+    if let Err(error) = tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
             archive,engine,scores,exchange_variations,cursor,exchange_progress)
          SELECT game_id,ply,?2,position_id,played,fen,candidates,legal,
@@ -117,9 +189,9 @@ pub(super) fn defer_exchange(tx: &Transaction<'_>, id: i64) -> Result<()> {
          ON CONFLICT(game_id,ply,revision) DO NOTHING",
         params![id,RECHECK_SLOT,SHARED_MATERIAL_VERSION],
     ) {
-        tx.execute_batch("ROLLBACK TO defer_exchange")?;
+        tx.execute_batch("ROLLBACK TO defer_alternative")?;
         eprintln!("Tactical alternative remains unverified: {error}");
     }
-    tx.execute_batch("RELEASE defer_exchange")?;
+    tx.execute_batch("RELEASE defer_alternative")?;
     Ok(())
 }

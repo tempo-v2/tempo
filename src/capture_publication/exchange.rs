@@ -229,7 +229,7 @@ pub(super) fn played_exchange(
         candidate.gain > 0 && candidate.witness.first().is_some_and(|movement| movement == played)
     }) else { return Ok(QualifiedDemo::Unresolved) };
     let Some(pv) = variations.get(played) else { return Ok(QualifiedDemo::Unresolved) };
-    if super::allows_short_mate(board, played, deadline)? {
+    if claimable_draw(board, candidates)? || super::allows_short_mate(board, played, deadline)? {
         return Ok(QualifiedDemo::Unresolved);
     }
     let side = if board.turn().is_white() { Side::White } else { Side::Black };
