@@ -60,7 +60,7 @@ function analysisContinuation(line, startAt, moves, variations = []) {
       example_line: line.repertoire_example ?? line.name } };
 }
 
-function analysisGameContinuation(line, startAt, moves, variations) {
+function untargetedContinuation(line, startAt, moves, variations) {
   if (!Number.isSafeInteger(startAt) || startAt < 0 ||
       [moves, ...variations].some(branch => branch.length <= startAt ||
         moves.slice(0, startAt).some((move, index) => branch[index] !== move))) {
@@ -541,7 +541,7 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
         {pgnImport}
         {onAuthor && moves.length > effectiveStart && <button type="button" disabled={stale || editing} onClick={() => {
           if (document.hidden) return;
-          try { onAuthor(authored ? analysisContinuation(line, effectiveStart, moves, variations) : analysisGameContinuation(line, effectiveStart, moves, variations)); }
+          try { onAuthor(authored ? analysisContinuation(line, effectiveStart, moves, variations) : untargetedContinuation(line, effectiveStart, moves, variations)); }
           catch (problem) { setAuthorError(problem.message); }
         }}>Add analysis line to repertoire</button>}
         {authorError && <p role="alert">{authorError}</p>}

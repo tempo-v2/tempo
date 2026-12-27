@@ -375,7 +375,7 @@ function readOpeningFocusLabel() {
   catch { return null; }
 }
 
-export function Study({ sounds, onAuthor, onAnalyzeBranch, playbackDelayMs, overlayOpen = false, onAddOpening, onLearn, onDrill, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
+export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, onAddOpening, onLearn, onDrill, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
   const desktop = useDesktopBoard();
   const [actionMenuOpen, setActionMenuOpen] = useState(false);
   const actionMenuShown = useRef(false);
@@ -1443,7 +1443,7 @@ export function Study({ sounds, onAuthor, onAnalyzeBranch, playbackDelayMs, over
     locked || pending || studyCovered || Boolean(error || queuedNext || correctiveMove.pending));
   const withNote = exercise => <>
   {analysis.opened && !overlayOpen && <CardAnalysis opened={analysis.opened} close={analysis.close} sounds={sounds}
-    onEditCard={onEditCard} onAuthor={onAuthor} external={onAnalyzeBranch} showLichess={showLichessAnalysis}
+    onEditCard={onEditCard} onAuthor={onAuthor} showLichess={showLichessAnalysis}
     onRemoved={() => { analysis.close(); void run(resumeStudy); }} />}
   {/* Core may still measure and draw the previous move after analysis opens. */}
   <div aria-hidden={analysis.opened ? true : undefined} inert={Boolean(analysis.opened)}

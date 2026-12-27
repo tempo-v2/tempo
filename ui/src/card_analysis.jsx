@@ -136,7 +136,7 @@ export function useCardAnalysis(card, dataset, stale) {
   };
 }
 
-export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved, external, showLichess }) {
+export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved, showLichess }) {
   const [view, setView] = useState(null);
   const [retry, setRetry] = useState(0);
   const [side, setSide] = useState(0);
@@ -279,7 +279,8 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
         backLabel="Back to Study"
         onBack={close}
         authored={Boolean(board.repertoire_id)}
-        onAuthor={board.repertoire_id ? onAuthor : external}
+        onAuthor={board.repertoire_id ? onAuthor : onAuthor && (route =>
+          onAuthor({ ...route, dataset, color: board.color, source: "study" }))}
         allowEndExercise={false}
         onAuthorComparison={onAuthor}
       />

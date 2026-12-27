@@ -295,7 +295,7 @@ function App({ privateAccess }) {
       saveRequest: expected.saveRequest, accepted, error });
     updateParkedContinuation(expected, current => accepted ? null : { ...current, saveRequest: null });
     if (currentEditor && accepted) {
-      if (expected.source === "game" || expected.source === "library") setCreateOpening(false);
+      if (expected.source === "game" || expected.source === "library" || expected.source === "study") setCreateOpening(false);
       if (expected.source === "browser" && originActive) openBoard();
     }
   }
@@ -326,7 +326,7 @@ function App({ privateAccess }) {
   }
   function authorSavedAnalysis(route) {
     if (readParkedDraft(route.dataset) || readContinuation(route.dataset)) throw new Error("Resume or discard the existing repertoire draft before adding these branches.");
-    openContinuation({ ...route, source: "browser", continuationId: crypto.randomUUID() });
+    openContinuation({ ...route, source: route.source === "study" ? "study" : "browser", continuationId: crypto.randomUUID() });
     setLibraryMount(value => value + 1);
     setOpeningEdit(null);
     setPage("Openings");
@@ -451,7 +451,7 @@ function App({ privateAccess }) {
         onBack={() => setMarked(null)}
         onEdit={detail => editCard({ ...detail.target, dataset: marked, kind: detail.kind })}
         onDeleteOpening={detail => editCard({ ...detail.target, dataset: marked, kind: "delete_opening", title: detail.title })} />}
-      {mountedStudy && <Study key={studyKey} onAuthor={authorSavedAnalysis} onAnalyzeBranch={route=>addOpening({...route,source:"game"})}
+      {mountedStudy && <Study key={studyKey} onAuthor={authorSavedAnalysis}
         onOpenGame={openGame} onEditCard={editCard} onMarkedCards={setMarked} openingEdited={openingEdited}
         openingFocusSelection={openingStudy} onOpeningFocusStop={openingStudy ? () => setPage("Opening study") : undefined}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
@@ -493,7 +493,7 @@ function App({ privateAccess }) {
         openGame={openGame} captured={captured}
         gamePuzzleJump={gamePuzzleJump} onGamePuzzleJump={setGamePuzzleJump}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
-        onBacklogStudy={setBacklogStudySource} onAuthor={authorSavedAnalysis} onAnalyzeBranch={route=>addOpening({...route,source:"game"})}
+        onBacklogStudy={setBacklogStudySource} onAuthor={authorSavedAnalysis}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Spar" && <Spar onOpenings={() => openSavedOpenings()} initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
