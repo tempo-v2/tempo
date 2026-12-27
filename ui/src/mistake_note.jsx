@@ -193,7 +193,7 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
             (browse && (browse.fen !== value.fen || browse.movement !== value.movement))) {
           throw new Error("Invalid mistake note");
         }
-        setSaved({ ...value, san });
+        setSaved({ note: value.note, revision: value.revision, san, route: { fen: value.fen, moves: [value.movement] } });
         setError("");
         if (matches(retained?.command)) {
           setDraft(retained.command.note);
@@ -210,13 +210,14 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
     });
   }, [address, active, saved]);
   if (!saved) return error && <p role="status">{error}</p>;
-  const { movement, fen, note, san } = saved;
+  const { route, note, san } = saved;
   const shown = draft ?? note;
   const hasNote = Boolean(note.text || note.shapes.length);
-  const board = <AnnotationBoard route={{ fen, moves: [movement] }} color={color}
+  const board = <AnnotationBoard route={route} color={color}
     ply={1} onPly={() => {}} shapes={shown.shapes.map(([orig, dest]) => ({ orig, dest, ply: 1 }))}
     editing={Boolean(draft)} onDrawingChange={draft && !locked && !conflict ? shapes => {
-      if (shapes.length <= 32) setDraft({ ...draft, shapes: shapes.map(({ orig, dest }) => [orig, dest ?? null]) });
+      if (shapes.length > 32) return false;
+      setDraft({ ...draft, shapes: shapes.map(({ orig, dest }) => [orig, dest ?? null]) });
     } : undefined} />;
   const submit = next => save({ step, browse, expected: saved.revision, note: next });
   return <section aria-label="Mistake note">
@@ -230,6 +231,7 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
     {draft ? <fieldset disabled={locked || conflict}>
       <label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>
       {board}
+      {draft.shapes.length === 32 && <p role="status">Remove a marking to add another. This note has 32 markings.</p>}
       <button disabled={bytes(draft.text) > 4096} onClick={() => submit(draft)}>Save</button>
       <button onClick={() => setDraft(null)}>Cancel</button>
       {hasNote && <button onClick={() => submit({ text: "", shapes: [] })}>Delete</button>}
