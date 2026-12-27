@@ -255,9 +255,12 @@ async fn refresh_turn(
     deadline: Instant,
 ) -> Result<bool> {
     let (finished, completion) = tokio::sync::oneshot::channel();
+    // Writer::forecast waits on the originating runtime for admitted writes.
+    let runtime = tokio::runtime::Handle::current();
     let worker = std::thread::Builder::new()
         .name("daily-encounters".into())
         .spawn(move || {
+            let _entered = runtime.enter();
             let result = refresh(&path, &writer, &stop, &day, deadline);
             let _ = finished.send(());
             result

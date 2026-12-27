@@ -7818,7 +7818,25 @@
             let work = forecast::claim_today(&file, &writer, daily_forecast::PROFILE, end, None)?.unwrap();
             let read = Database::read(&file)?;
             if personal_first {
-                assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+                // Exercise the real supervisor through admission, the writer
+                // wait on its dedicated thread, and successful activation.
+                let (shutdown, signal) = tokio::sync::watch::channel(false);
+                let worker = tokio::spawn(encounters::run(file.clone(), writer.clone(), signal));
+                let published = loop {
+                    if read.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM daily_encounter_head WHERE day=?1 AND authoring>=0)",
+                        [&key], |row| row.get::<_, bool>(0),
+                    )? {
+                        break true;
+                    }
+                    if Instant::now() >= end {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                shutdown.send_replace(true);
+                tokio::runtime::Handle::current().block_on(worker)?;
+                assert!(published, "dedicated worker never published a completed capture");
                 assert_eq!(peek(&read, now)?.unwrap().0, target);
             }
             let result = Response {
