@@ -305,6 +305,7 @@ impl Endpoint {
         self.active_address().map(|_| ())
     }
 
+    #[cfg(test)]
     fn token(&self) -> Result<Option<String>> {
         self.active_address()?.token(&self.credential_name)
     }
@@ -345,18 +346,15 @@ impl Endpoint {
         let slot = CREDENTIAL_SLOT
             .try_acquire()
             .map_err(|_| crate::optional_read::Unavailable)?;
-        let reading = command.is_none();
-        let work = tokio::task::spawn_blocking(move || {
+        if command.is_none() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let (profile, token) = isolated_read(self, slot, deadline).await?;
+            return Ok(ConnectionStatus { profile, configured: token.is_some() });
+        }
+        tokio::task::spawn_blocking(move || {
             let _slot = slot;
             self.connection_status(command)
-        });
-        if reading {
-            tokio::time::timeout(Duration::from_millis(250), work)
-                .await
-                .map_err(|_| crate::optional_read::Unavailable)??
-        } else {
-            work.await?
-        }
+        }).await?
     }
 
     pub(crate) async fn moves(self, input: Query, start: tokio::time::Instant) -> Result<View> {
@@ -366,6 +364,87 @@ impl Endpoint {
         read(self, input, start + Duration::from_secs(5)).await
     }
 }
+
+// Transfer registration facts over an inherited private socket. No path,
+// credential or result is passed in argv, the environment, stdout or logs.
+const MAX_REGISTRATION: usize = 8192;
+const MAX_CREDENTIAL_REPLY: usize = MAX_TOKEN + 128;
+
+pub(crate) fn credential_reader() -> Result<()> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    stream.peer_addr()?;
+    let mut bytes = Vec::new();
+    (&mut stream).take((MAX_REGISTRATION + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_REGISTRATION, "Invalid registration");
+    let (path, dataset, file, generation): (PathBuf, String, (u64,u64), u128) =
+        serde_json::from_slice(&bytes)?;
+    let endpoint = Endpoint::new(path, &dataset)?;
+    ensure!(endpoint.file == file, ProfileChanged);
+    let database = endpoint.active_address()?;
+    let reply = (database.profile(generation), database.token(&endpoint.credential_name)?);
+    stream.write_all(&serde_json::to_vec(&reply)?)?;
+    Ok(())
+}
+
+async fn isolated_read(
+    endpoint: Endpoint,
+    permit: tokio::sync::SemaphorePermit<'static>,
+    deadline: tokio::time::Instant,
+) -> Result<(String, Option<String>)> {
+    use std::{os::unix::net::UnixStream, process::Stdio};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bytes = serde_json::to_vec(&(
+        &endpoint.database, &endpoint.dataset, endpoint.file, endpoint.generation,
+    ))?;
+    ensure!(bytes.len() <= MAX_REGISTRATION, crate::optional_read::Unavailable);
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        let (local, remote) = UnixStream::pair()?;
+        local.set_nonblocking(true)?;
+        let mut pipe = tokio::net::UnixStream::from_std(local)?;
+        let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        #[cfg(not(test))]
+        command.arg("explorer-credential-reader");
+        // The unit-test executable enters through libtest instead of main.
+        #[cfg(test)]
+        command.args(["--exact", "explorer_provider::tests::credential_reader_entry", "--nocapture"]);
+        ensure!(tokio::time::Instant::now() < deadline, crate::optional_read::Unavailable);
+        let mut child = command.stdin(Stdio::from(OwnedFd::from(remote)))
+            .stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        drop(command);
+        #[cfg(test)]
+        if let Some(notify) = STOP_READER.lock().unwrap().take() {
+            let pid = child.id().unwrap() as i32;
+            unsafe { libc::kill(pid, libc::SIGSTOP); }
+            let _ = notify.send(pid);
+        }
+        let exchange = async {
+            pipe.write_all(&bytes).await?;
+            pipe.shutdown().await?;
+            let mut data = Vec::new();
+            pipe.take((MAX_CREDENTIAL_REPLY + 1) as u64).read_to_end(&mut data).await?;
+            ensure!(data.len() <= MAX_CREDENTIAL_REPLY, crate::optional_read::Unavailable);
+            ensure!(child.wait().await?.success(), crate::optional_read::Unavailable);
+            Ok::<(String, Option<String>), anyhow::Error>(serde_json::from_slice(&data)?)
+        };
+        match tokio::time::timeout_at(deadline, exchange).await {
+            Ok(Ok(reply)) => Ok(reply),
+            _ => {
+                let _ = child.start_kill();
+                child.wait().await?;
+                Err(crate::optional_read::Unavailable.into())
+            }
+        }
+    });
+    tokio::time::timeout_at(deadline, task).await
+        .map_err(|_| crate::optional_read::Unavailable)?
+        .map_err(|_| crate::optional_read::Unavailable)?
+        .map_err(|_| crate::optional_read::Unavailable.into())
+}
+
+#[cfg(test)]
+static STOP_READER: Mutex<Option<tokio::sync::oneshot::Sender<i32>>> = Mutex::new(None);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -437,11 +516,7 @@ async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) 
     let Ok(slot) = CREDENTIAL_SLOT.try_acquire() else {
         return Ok(View::Busy);
     };
-    let read = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        endpoint.token()
-    });
-    let Ok(Ok(Ok(credential))) = tokio::time::timeout_at(deadline, read).await else {
+    let Ok((_, credential)) = isolated_read(endpoint, slot, deadline).await else {
         return Ok(View::Unavailable);
     };
     let Some(credential) = credential else {
@@ -526,6 +601,35 @@ mod tests {
         fs,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn credential_reader_entry() -> Result<()> {
+        if std::env::args().any(|arg| arg == "--nocapture")
+            && std::env::args().any(|arg| arg == "explorer_provider::tests::credential_reader_entry") {
+            credential_reader()?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_reader_is_reaped_even_after_disconnect() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?.join("profile.db");
+        fs::write(&path, b"fixture")?;
+        let endpoint = Endpoint::new(path, "dataset")?;
+        let (notify, pid) = tokio::sync::oneshot::channel();
+        *STOP_READER.lock().unwrap() = Some(notify);
+        let request = tokio::spawn(endpoint.clone().connection(None));
+        let pid = tokio::time::timeout(Duration::from_secs(2), pid).await??;
+        request.abort();
+        assert_eq!(CREDENTIAL_SLOT.available_permits(), 0);
+        tokio::time::timeout(Duration::from_secs(2), drain_credentials()).await?;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert!(!endpoint.connection(None).await?.configured);
+        Ok(())
+    }
 
     fn save(token: &str) -> Change {
         Change::Save {

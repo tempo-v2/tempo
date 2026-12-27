@@ -447,3 +447,14 @@ five-second Explorer budgets. A receive permit covers extraction only.
 The independent physical worker and credential permits remain held by
 their owners through completion, including after HTTP disconnection.
 No intake failure schedules provider work or changes saved settings.
+
+Explorer status and move requests share one credential slot with saved token
+changes. Disposable lookups pass at most 8 KiB of registration facts over an
+inherited local socket to a child of the installed executable. Only the
+credential adapter receives the bounded private reply (384 bytes maximum).
+The child checks the same profile and file identity as the write path.
+The supervisor owns the slot through process exit, including disconnection,
+timeout, oversize and failure. It kills and reaps a stalled reader at the
+250 ms status deadline or the remaining Explorer request deadline. Durable
+token changes continue to hold the slot through the physical write, and
+shutdown waits for that write before closing the writer.

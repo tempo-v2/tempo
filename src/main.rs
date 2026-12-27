@@ -2877,6 +2877,7 @@ async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [command] if command == "explorer-credential-reader" => explorer_provider::credential_reader(),
         [command, db] if command == "serve" => serve(db.into(), 41823, false).await,
         [command, db, port] if command == "serve" => serve(db.into(), port.parse()?, false).await,
         [command, db, port, flag] if command == "serve" && flag == "--no-worker" => {
