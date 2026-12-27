@@ -34,6 +34,7 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary game_puzzles::tests::capture_confirmation_preserves_newer_game_miss
     check_boundary tactic_capture::tests::same_publication_promotion_accepts_without_using_the_earlier_review
     check_boundary db::tactic_storage::contrast_upgrade::retained_full_line_never_inherits_capture_credit
     check_boundary db::tactic_storage::contrast_upgrade::schema_116_pending_answers_survive_capture_grants

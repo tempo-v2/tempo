@@ -289,13 +289,16 @@ pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i
     Ok(())
 }
 
+// A reservation for recall shares the pending slot with explicit misses.
+// Neither restarting nor finishing recall owns an independent miss.
 pub(crate) fn enqueue_capture_recall(db: &Connection, card: &str, now: i64) -> Result<()> {
     db.execute(
         "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
          SELECT card_id,kind,availability_version,0,?2 FROM prepared_queue
          WHERE card_id=?1 AND active=1 AND kind='tactic'
          ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
-            available_after=excluded.available_after,accepted_at=excluded.accepted_at",
+            available_after=excluded.available_after,accepted_at=excluded.accepted_at
+         WHERE queue_pending.obligation IS NULL AND queue_pending.immediate=0",
         (card, now),
     )?;
     Ok(())
@@ -316,7 +319,8 @@ pub(crate) fn restore_capture_recall(db: &Connection, card: &str, now: i64) -> R
 }
 
 pub(crate) fn complete_capture_recall(db: &Connection, card: &str) -> Result<()> {
-    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    db.execute("DELETE FROM queue_pending WHERE card_id=?1
+                AND obligation IS NULL AND immediate=0", [card])?;
     Ok(())
 }
 
