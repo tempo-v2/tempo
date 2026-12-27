@@ -63,13 +63,16 @@ fn write<T: Send + 'static>(
     apply: impl FnOnce(&mut Connection) -> Result<T> + Send + Clone + 'static,
 ) -> Result<T> {
     loop {
-        match writer.forecast(deadline, Some(stop), apply.clone()) {
+        match forecast::write(writer, deadline, Some(stop), apply.clone()) {
             Err(e)
                 if e.is::<crate::writer::Unavailable>()
                     && Instant::now() < deadline
                     && !*stop.borrow() =>
             {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(
+                    Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
             result => return result,
         }
@@ -220,11 +223,13 @@ fn capture(
             Some(stop),
             forecast::Rank::Personal(&proposal),
         ) {
-            Err(error) if error.is::<crate::writer::Unavailable>() => {
-                std::thread::sleep(Duration::from_millis(100))
-            }
+            Err(error) if error.is::<crate::writer::Unavailable>() => std::thread::sleep(
+                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+            ),
             Err(error) => return Err(error),
-            Ok(Delivery::Busy) => std::thread::sleep(Duration::from_millis(150)),
+            Ok(Delivery::Busy) => std::thread::sleep(
+                Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())),
+            ),
             Ok(Delivery::Stale) => return Ok(false),
             Ok(Delivery::Published) => return Ok(true),
             _ => anyhow::bail!("Unexpected encounter delivery"),

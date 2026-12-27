@@ -3,6 +3,37 @@ use super::*;
 use crate::daily_forecast::{Claim, Delivery};
 use tokio::sync::watch;
 
+// A claimed optional callback must finish physically before a retry. The
+// writer serializes these operations. Restore its ordinary busy policy before
+// returning it to any other caller, including after a failed BEGIN.
+pub(super) fn write<T: Send + 'static>(
+    writer: &Writer,
+    deadline: Instant,
+    stop: Option<&watch::Receiver<bool>>,
+    apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let shutdown = stop.cloned();
+    writer.forecast(deadline, stop, move |db| {
+        let wait: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+        db.busy_timeout(Duration::ZERO)?;
+        let expired = move || Instant::now() >= deadline
+            || shutdown.as_ref().is_some_and(|s| *s.borrow());
+        db.progress_handler(100, Some(expired.clone()));
+        db.commit_hook(Some(expired.clone()));
+        let result = if expired() { Err(crate::writer::Unavailable.into()) } else { apply(db) };
+        db.commit_hook(None::<fn() -> bool>);
+        db.progress_handler(0, None::<fn() -> bool>);
+        db.busy_timeout(Duration::from_millis(wait))?;
+        if result.as_ref().err().and_then(|e| e.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code)
+            .is_some_and(|code| matches!(code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+        {
+            return Err(crate::writer::Unavailable.into());
+        }
+        result
+    })
+}
+
 struct Ticket {
     id: String,
     dataset: String,
@@ -108,7 +139,7 @@ pub fn claim_today(
         apply_expires: None,
         outcome: None,
     };
-    let claimed = writer.forecast(budget, stop, move |db| {
+    let claimed = write(writer, budget, stop, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if !ticket.current(&tx)? || Utc::now().timestamp() >= ticket.expires {
             return Ok(None);
@@ -130,7 +161,7 @@ pub fn claim_today(
     let result = materialize_claim(path, &ticket, budget, stop);
     if !matches!(result, Ok(Some(_))) {
         // The day stays claimed even when this optional status write cannot be admitted.
-        let _ = writer.forecast(budget, stop, move |db| {
+        let _ = write(writer, budget, stop, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ticket.finish(&tx, "without_rank")?;
             tx.commit()?;
@@ -275,7 +306,7 @@ pub fn submit(
         .any(|score| matches!(score, Score::Estimated { .. }));
     let claim_id = id.clone();
     let accepted_digest = digest.clone();
-    let accepted = writer.forecast(deadline, stop, move |db| {
+    let accepted = write(writer, deadline, stop, move |db| {
         accept_result(db, &claim_id, &accepted_digest, expiry, received, no_rank)
     })?;
     if !accepted {
@@ -293,7 +324,7 @@ pub fn submit(
         let keys = keys.to_vec();
         let id = id.clone();
         let digest = digest.clone();
-        let staged = writer.forecast(deadline, stop, move |db| {
+        let staged = write(writer, deadline, stop, move |db| {
             stage(db, &id, &digest, offset, &keys)
         })?;
         if !staged {
@@ -390,7 +421,7 @@ pub(super) fn publish(
         return Ok(Delivery::Busy);
     };
     let overlay = overlay.map(|(basis, _, revision)| (basis, revision));
-    writer.forecast(deadline, stop, move |db| {
+    write(writer, deadline, stop, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if Instant::now() >= deadline {
             return Ok(Delivery::Stale);

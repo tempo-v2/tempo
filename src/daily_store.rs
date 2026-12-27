@@ -2338,7 +2338,7 @@ impl Preparation<'_> {
         let apply = tests::guard_scheduler_write(apply);
         match self {
             Self::Required(writer, stop) => writer.recovery_until(deadline, stop, apply),
-            Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
+            Self::Forecast(writer, stop) => forecast::write(writer, deadline, stop, apply),
         }
     }
 
@@ -2351,7 +2351,7 @@ impl Preparation<'_> {
         let apply = tests::guard_scheduler_write(apply);
         match self {
             Self::Required(writer, stop) => writer.required_async(deadline, stop, apply).await,
-            Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
+            Self::Forecast(writer, stop) => forecast::write(writer, deadline, stop, apply),
         }
     }
 
@@ -11011,6 +11011,42 @@ mod tests {
         prepare_test_day(&mut db, now + 86_400)?;
         assert_eq!(peek(&db, now + 86_400)?.unwrap().0, "newly-active");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn encounter_writer_does_not_wait_on_sqlite_or_commit_late() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("busy.sqlite3");
+        let db = Database::init(&path)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        let writer = Writer::start(db, None)?;
+        tokio::task::spawn_blocking(move || {
+            let mut lock = Connection::open(&path)?;
+            let held = lock.transaction_with_behavior(Immediate)?;
+            let start = Instant::now();
+            let blocked = forecast::write(&writer, start + Duration::from_millis(400), None, |db| {
+                db.transaction_with_behavior(Immediate)?.commit()?;
+                Ok(())
+            });
+            assert!(blocked.unwrap_err().is::<crate::writer::Unavailable>());
+            assert!(start.elapsed() < Duration::from_secs(1));
+            held.rollback()?;
+            let end = Instant::now() + Duration::from_millis(100);
+            let late = forecast::write(&writer, end, None, move |db| {
+                let tx = db.transaction_with_behavior(Immediate)?;
+                tx.execute("INSERT INTO daily_encounter_head VALUES('late',1,1)", [])?;
+                std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                tx.commit()?;
+                Ok(())
+            });
+            assert!(late.is_err());
+            assert_eq!(lock.query_row("SELECT count(*) FROM daily_encounter_head", [], |r| r.get::<_,i64>(0))?, 0);
+            writer.forecast(Instant::now()+Duration::from_secs(1), None, |db| {
+                assert_eq!(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_,u64>(0))?, 2000);
+                db.execute("INSERT INTO daily_encounter_head VALUES('ready',2,2)", [])?;
+                Ok(())
+            })
+        }).await?
     }
 
     #[tokio::test]
