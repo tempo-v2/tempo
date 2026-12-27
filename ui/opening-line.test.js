@@ -1,3 +1,4 @@
+import { trackMobileViewport } from "./src/mobile_viewport.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -541,6 +542,43 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 field.value = value;
                 field.dispatchEvent(new window.Event("input", {bubbles: true}));
               });
+              const dialog = document.querySelector("dialog.move-note[open]");
+              if (desktop) {
+                assert.equal(dialog, null, "desktop keeps the inline editor");
+                assert.ok(document.querySelector('[aria-label="Mistake note"] fieldset textarea'));
+              } else {
+                assert.ok(dialog?.querySelector("textarea"));
+                assert.ok(dialog.contains(button("Save")) && dialog.contains(button("Cancel")));
+                assert.ok(dialog.querySelector(".note-preview .board-shell"));
+                await edit("Watch the diagonal");
+                const viewport = Object.assign(new window.EventTarget(), { scale: 1, height: 852, offsetTop: 0 });
+                window.visualViewport = viewport;
+                const stop = trackMobileViewport();
+                const style = document.documentElement.style;
+                try {
+                  viewport.height = 215;
+                  viewport.dispatchEvent(new window.Event("resize"));
+                  assert.equal(style.getPropertyValue("--visible-height"), "215px");
+                  viewport.offsetTop = 35;
+                  viewport.dispatchEvent(new window.Event("scroll"));
+                  assert.equal(style.getPropertyValue("--visible-top"), "35px");
+                  await act(async () => dialog.querySelector(".note-preview > button").click());
+                  assert.ok(dialog.querySelector("fieldset.drawing .note-drawing"));
+                  await act(async () => click("Write"));
+                  assert.equal(dialog.querySelector("fieldset.drawing"), null);
+                  assert.equal(dialog.querySelector("textarea").value, "Watch the diagonal");
+                  assert.equal(trace.posted.length, 2);
+                  assert.equal(trace.next.length, 0);
+                  assert.equal(noteSaves.length, 0);
+                  assert.equal(noteJournal.size, 0);
+                } finally {
+                  stop();
+                  delete window.visualViewport;
+                }
+                viewport.dispatchEvent(new window.Event("resize"));
+                viewport.dispatchEvent(new window.Event("scroll"));
+                assert.ok(!style.getPropertyValue("--visible-height") && !style.getPropertyValue("--visible-top"));
+              }
               await edit("é".repeat(2049));
               assert.ok(button("Save").disabled);
               await edit("\0".repeat(4096));
@@ -550,6 +588,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               await act(async () => click("Save"));
               assert.notEqual(noteSaves[0].request, noteSaves[1].request);
               await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
+              assert.equal(document.querySelector("dialog.move-note"), null, "pending delivery leaves Retry accessible");
               assert.equal(noteJournal.size, 1);
               assert.equal(document.querySelector('[aria-label="Mistake note conflict"]'), null);
               await act(async () => click("Retry mistake note save"));
