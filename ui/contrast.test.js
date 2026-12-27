@@ -261,12 +261,28 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
       assert.deepEqual(calls[1], calls[2]);
     }
     await until(() => document.querySelectorAll(".learning-feedback").length === 2, "joint result");
+    const proceed = () => [...document.querySelectorAll(".contrast button")].find(b => b.textContent === "Continue");
     if (mask !== 3) assert.match(document.body.textContent, /your reply in position/);
     for (const i of [0, 1]) if (!(mask & (1 << i))) {
+      assert.equal(proceed(), undefined);
       await move(i, answers[i]);
       await until(() => boards[i].corrected, "corrected");
     }
-    await until(() => manual ? finished && !document.querySelector(".contrast") : next === 1, "auto advance");
+    await until(() => pair.phase === "complete", "pair complete");
+    await act(() => new Promise(resolve => setTimeout(resolve, 1000)));
+    assert.equal(finished, false, "comparison must wait for Continue");
+    assert.equal(next, 0);
+    assert.deepEqual([...document.querySelectorAll(".contrast .feedback p")].map(p => p.textContent),
+      ["Answer: c3", "Answer: d4"]);
+    assert.deepEqual([...document.querySelectorAll(".contrast .controls strong")].map(s => s.textContent),
+      boards.map(b => b.correct ? "Correct" : "Corrected"));
+    assert.ok(proceed());
+    if (mask === 3) {
+      await render("completed pair");
+      await until(proceed, "completed comparison restored");
+    }
+    await act(async () => { proceed().click(); proceed().click(); });
+    await until(() => manual ? finished && !document.querySelector(".contrast") : next === 1, "explicit continuation");
     assert.equal(decodeContrast(view, dataset, manual), view);
     for (const practice of [undefined, !manual, "true"]) {
       assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, practice } }, dataset, manual), /incomplete/);
