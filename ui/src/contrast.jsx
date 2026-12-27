@@ -5,7 +5,6 @@ import { arrowBrush } from "./arrow_presentation.js";
 import { ChessBoard, moveSquares, play } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { useLearningFeedback } from "./learning_feedback.jsx";
-import { useSuccessContinuation } from "./success_continuation.js";
 
 const incomplete = "The comparison reply was incomplete. Retry.";
 const label = side => side === 0 ? "A" : "B";
@@ -128,8 +127,6 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
   }
   const blind = pair.phase === "prompt";
   const highlights = blind ? [] : differences(pair.boards);
-  useSuccessContinuation(pair.phase === "complete" ? pair.id : null, held || pending || Boolean(failure),
-    () => submit({ finish: true }));
   if (failure?.error.code === "opening_answer_withheld") {
     return <section aria-label="Comparison paused">
       <p role="alert">{failure.error.message}</p>
@@ -151,6 +148,9 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
       {[0, 1].map(side => <Position key={side} pair={pair} side={side} held={held}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
     </div>
+    {/* Keep both boards visible after a pass or final correction until the learner continues. */}
+    {pair.phase === "complete" && <button disabled={held || pending || Boolean(failure)}
+      onClick={() => submit({ finish: true })}>Continue</button>}
     {onLeave && <button disabled={pending || Boolean(failure && !failure.error.code)} onClick={onLeave}>Back to comparison</button>}
   </section>;
 }
