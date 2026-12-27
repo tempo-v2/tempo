@@ -22,7 +22,7 @@ each named Rust case to execute and pass:
   limit, 10 ms archive limit, zero lock wait and ordinary policy restoration.
   Delay the actual Priority Gaps head update and require rollback on expiry
   or shutdown. A stale basis must leave the previous generation available.
-  Verify interrupted nightly claims can recover after physical completion.
+  Verify interrupted nightly reads and writes allow a same-day retry after physical completion.
   Hold the shared blocking pool busy and require both Coverage preparations
   to release their permits and drain while the pool remains saturated.
   Exercise the real scheduler from its readiness check through shutdown.
