@@ -39,7 +39,14 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
         Rating::Again
     };
     let now = Utc::now().timestamp();
-    let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now)?;
+    // A single-answer attempt was issued without a full-line binding. As
+    // with a superseded full-line play, settle that attempt and its lease
+    // without grading the replacement publication or its recall obligation.
+    let repeat = if full_line_store::published_version(&tx, &issued.card)?.is_none() {
+        record_rating(&tx, &issued.card, input.attempt, None, rating, now)?.0
+    } else {
+        RepeatDisposition::None
+    };
     finish_attempt(&tx, input.attempt, now)?;
     completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;

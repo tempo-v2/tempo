@@ -158,3 +158,37 @@ Diagnostics distinguish setup steps and sampled query steps. The opening
 patterns regression keeps its 5,000-step query ceiling. A cold reader with an
 oversized schema must fail before invoking its consumer. Delivery timeout
 retains physical admission until the worker exits.
+
+### Provider inventory recovery
+
+The provider adapter supplies the registered account keys, archive provenance
+and whether an earlier window ordinal survives rediscovery. Daily sync looks
+up each registered account in lexical order. Retry checks one failed job and
+reacquires output capacity before admission. Only an unfrozen predecessor
+cursor with a nonzero ordinal and mutable inventory restarts its rejection
+count. Saved windows and offsets remain authoritative on restart. The runner
+persists the frozen inventory and checkpoints. Window spelling has no authority.
+The boundary suite exercises both order contracts, both registered providers,
+output reservation recovery and the source saved by archive acceptance.
+
+### Concurrent Capture and Study Answer
+
+Capture checks the exact receipt before checking for an overlapping review.
+For the first promotion of an ordinary card, Study supplies the unanswered
+full-line conflict for that card only (active singleton, attempt and play).
+If it exists, return HTTP 409 capture_conflict with no writes. Keep the
+editable draft. Retry after settling the review. Recapturing an existing
+capture does not create a new confirmation.
+
+A previously issued single-answer review remains answerable after promotion.
+Answer compares the current full-line binding by card key after receipt replay.
+If rebound, grade the issued answer, keep correction, completion and receipt,
+and finish its exact lease. Leave the replacement schedule, confirmation and
+pending work alone. Only the new exercise may receive credit for that work.
+
+Schema 116 cannot date an existing same-version confirmation against an
+active full-line play. Before cutover check the stopped predecessor for an
+unanswered active captured full-line review with matching card, puzzle and
+version and either outstanding recall or absent Learning. Hold cutover on
+a match until the predecessor review is reconciled. Do not infer eligibility
+from Queue reservations or rewrite history.

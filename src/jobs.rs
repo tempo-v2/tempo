@@ -972,10 +972,9 @@ struct ProviderCursor {
 }
 
 impl ProviderCursor {
-    fn freeze(&mut self, provider: Provider, windows: Vec<String>) {
-        // Schema 3 recorded an ordinal against a mutable Chess.com month list.
-        // Reconcile every current month because inserting one before that ordinal can skip a month.
-        if matches!(provider, Provider::ChessCom) && self.next != 0 {
+    fn freeze(&mut self, order: providers::InventoryOrder, windows: Vec<String>) {
+        // A predecessor ordinal is safe only if rediscovery preserves order.
+        if matches!(order, providers::InventoryOrder::Mutable) && self.next != 0 {
             self.next = 0;
             self.recounted_rejected = Some(0);
         }
@@ -1009,10 +1008,7 @@ fn provider_turn(
         let input = db.payload(file, deadline)?;
         match providers::upload_record(input, job.window_offset, &job.username)? {
             Some((Some(game), offset)) => {
-                let source = match provider {
-                    Provider::ChessCom => crate::games::ImportSource::ChessCom,
-                    Provider::Lichess => crate::games::ImportSource::Lichess,
-                };
+                let source = provider.source();
                 writer.background_until(deadline, move |db| {
                     game_pipeline::archive_staged_record(db, &game, source, id, offset)
                 })?;
@@ -1051,7 +1047,7 @@ fn provider_turn(
     };
     if cursor.windows.is_none() {
         let windows = provider.windows(feed, &user, cursor.from, cursor.through, deadline)?;
-        cursor.freeze(provider, windows);
+        cursor.freeze(provider.inventory_order(), windows);
         let saved = serde_json::to_string(&cursor)?;
         writer.background_until(deadline, move |db| {
 
@@ -2527,7 +2523,7 @@ mod tests {
         let mut saved: ProviderCursor =
             serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
         saved.freeze(
-            Provider::ChessCom,
+            Provider::named("chesscom").unwrap().inventory_order(),
             vec!["inserted".into(), "original".into(), "last".into()],
         );
         assert_eq!(saved.next, 0);
@@ -2541,9 +2537,31 @@ mod tests {
         assert_eq!(restarted.recounted_rejected, Some(5));
         let mut lichess: ProviderCursor =
             serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
-        lichess.freeze(Provider::Lichess, vec!["original".into(), "last".into()]);
+        lichess.freeze(
+            Provider::named("lichess").unwrap().inventory_order(),
+            vec!["original".into(), "last".into()],
+        );
         assert_eq!(lichess.next, 1);
         assert_eq!(lichess.advance(2), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_recovery_uses_order_not_window_names() -> Result<()> {
+        use providers::InventoryOrder::{Mutable, Stable};
+        for first in ["https://chess.com/month", "https://lichess.org/month", "other"] {
+            for (order, expected, recount) in [(Mutable, 0, Some(0)), (Stable, 1, None)] {
+                let mut cursor: ProviderCursor =
+                    serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
+                cursor.freeze(order, vec![first.into(), "last".into()]);
+                assert_eq!((cursor.next, cursor.recounted_rejected), (expected, recount));
+            }
+            let mut fresh: ProviderCursor =
+                serde_json::from_str(r#"{"from":0,"through":100,"next":0}"#)?;
+            fresh.freeze(Mutable, vec![first.into()]);
+            assert_eq!(fresh.advance(2), 2);
+            assert_eq!(fresh.recounted_rejected, None);
+        }
         Ok(())
     }
 
@@ -2601,8 +2619,9 @@ mod tests {
         let staging = Staging::start(&database)?;
         let (_feed_shutdown, feed_stop) = tokio::sync::watch::channel(false);
         let feed = Feed::new(feed_stop)?;
+        let provider = Provider::named(&job.provider).unwrap();
         for _ in 0..2 {
-            let failed = provider_turn(&read, &writer, &feed, &staging, &job, Provider::Lichess, Instant::now() + CLAIM_WAIT);
+            let failed = provider_turn(&read, &writer, &feed, &staging, &job, provider, Instant::now() + CLAIM_WAIT);
             assert!(failed.unwrap_err().is::<crate::uploads::Unavailable>());
             assert!(listener.accept().unwrap_err().kind() == ErrorKind::WouldBlock);
         }
@@ -2653,7 +2672,7 @@ mod tests {
             request.write_all(pgn)?;
             Ok(())
         });
-        provider_turn(&read, &writer, &feed, &staging, &job, Provider::Lichess, Instant::now() + Duration::from_secs(3))?;
+        provider_turn(&read, &writer, &feed, &staging, &job, provider, Instant::now() + Duration::from_secs(3))?;
         server.join().expect("fixture provider panicked")?;
         let recovered = writer.background_until(Instant::now() + CLAIM_WAIT, |db| {
             Ok(job_store::next(db, None, true)?.unwrap())
@@ -2661,7 +2680,7 @@ mod tests {
         assert_eq!(recovered.id, job.id);
         let payload = read.upload(job.id)?.unwrap();
         assert_eq!(recovered.window_offset, 0);
-        provider_turn(&read, &writer, &feed, &staging, &recovered, Provider::Lichess, Instant::now() + CLAIM_WAIT)?;
+        provider_turn(&read, &writer, &feed, &staging, &recovered, provider, Instant::now() + CLAIM_WAIT)?;
         let db = crate::Database::read(&database)?;
         let (saved, offset, added): (String, usize, usize) = db.query_row(
             "SELECT game_payload_id,window_offset,added FROM jobs WHERE id=?1",
@@ -2670,6 +2689,10 @@ mod tests {
         assert_eq!(saved, payload);
         assert!(offset > 0);
         assert_eq!(added, 1);
+        let source: String = db.query_row(
+            "SELECT source FROM game_import_details", [], |row| row.get(0),
+        )?;
+        assert_eq!(source, "lichess");
         assert_eq!(
             game_payload_store::read_chunk(&db, "paused-detector", 0)?,
             vec![b'd'; game_payload_store::CHUNK]

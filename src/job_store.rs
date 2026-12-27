@@ -595,18 +595,20 @@ pub fn admit_daily_sync(db: &mut Connection, day: chrono::NaiveDate) -> Result<(
     let mut query = tx.prepare_cached(
         "SELECT s.provider,s.username,d.job_id FROM settings s LEFT JOIN daily_game_sync d
           ON d.provider=s.provider AND d.username=s.username
-         WHERE s.provider IN ('chesscom','lichess') AND (d.study_day IS NULL OR d.study_day<?1)
-         ORDER BY s.provider",
+         WHERE s.provider=?2 AND (d.study_day IS NULL OR d.study_day<?1)",
     )?;
-    let accounts = query
-        .query_map([&day], |row| {
+    let mut accounts = Vec::new();
+    for name in Provider::names() {
+        if let Some(account) = query.query_row(params![day, name], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<i64>>(2)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        }).optional()? {
+            accounts.push(account);
+        }
+    }
     drop(query);
     for (provider, username, previous_job) in accounts {
         let job = if let Some(job) = active_user_job(&tx, &provider, "new", &username)? {
@@ -656,12 +658,11 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     if user_batch {
         check_user_job_capacity(&tx)?;
     }
-    let provider_retry: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='failed'
-                        AND provider IN ('lichess','chesscom') AND operation IN ('all','new'))",
+    let provider_retry: Option<String> = tx.query_row(
+        "SELECT provider FROM jobs WHERE id=?1 AND status='failed' AND operation IN ('all','new')",
         [id], |row| row.get(0),
-    )?;
-    if provider_retry {
+    ).optional()?;
+    if provider_retry.as_deref().and_then(Provider::named).is_some() {
         ensure!(game_payload_store::admit_output(&tx, id, "provider")?, game_payload_store::Unavailable);
     }
     let comparison_lane: Option<i64> = tx
@@ -1897,6 +1898,28 @@ mod tests {
         let jobs = views(&db)?;
         assert_eq!(jobs[0].status, "queued");
         assert_eq!(jobs.iter().filter(|job| job.status == "failed").count(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_accounts_share_sync_and_retry_admission() -> Result<()> {
+        for name in ["chesscom", "lichess"] {
+            let root = tempfile::tempdir()?;
+            let mut db = Database::init(&root.path().join("sync.sqlite3"))?;
+            save_settings(&mut db, [(name.to_owned(), "player".to_owned())].into())?;
+            save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+            admit_daily_sync(&mut db, chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap())?;
+            let jobs = views(&db)?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].provider, name);
+            let id = jobs[0].id;
+            assert!(game_payload_store::output_held(&db, id)?);
+            db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [id])?;
+            assert!(!game_payload_store::output_held(&db, id)?);
+            retry(&mut db, id)?;
+            assert!(game_payload_store::output_held(&db, id)?);
+            assert_eq!(views(&db)?[0].status, "queued");
+        }
         Ok(())
     }
 

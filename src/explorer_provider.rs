@@ -359,11 +359,11 @@ impl Endpoint {
         }
     }
 
-    pub(crate) async fn moves(self, input: Query) -> Result<View> {
+    pub(crate) async fn moves(self, input: Query, start: tokio::time::Instant) -> Result<View> {
         if input.dataset != self.dataset {
             return Ok(View::DatasetChanged);
         }
-        read(self, input).await
+        read(self, input, start + Duration::from_secs(5)).await
     }
 }
 
@@ -421,7 +421,7 @@ fn client() -> Result<&'static Client> {
     Ok(CLIENT.get_or_init(|| client))
 }
 
-async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
+async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) -> Result<View> {
     let board = crate::chess::strict_position(&input.fen)?;
     let Ok(_slot) = SLOT.try_acquire() else {
         return Ok(View::Busy);
@@ -433,7 +433,7 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
     {
         return Ok(View::RateLimited);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
     let Ok(slot) = CREDENTIAL_SLOT.try_acquire() else {
         return Ok(View::Busy);
     };
@@ -747,7 +747,7 @@ mod tests {
             all_moves: false,
         };
         assert!(matches!(
-            restored_endpoint.moves(query(&prior_dataset)).await?,
+            restored_endpoint.moves(query(&prior_dataset), tokio::time::Instant::now()).await?,
             View::Unavailable
         ));
         let next_db = crate::db::Database::open(&second)?;
@@ -758,7 +758,7 @@ mod tests {
             "the replacement dataset cannot see the prior token"
         );
         assert!(matches!(
-            next.clone().moves(query(&next_dataset)).await?,
+            next.clone().moves(query(&next_dataset), tokio::time::Instant::now()).await?,
             View::NeedsToken
         ));
         assert!(

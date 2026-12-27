@@ -436,3 +436,14 @@ against the same Study disclosure snapshot. Entered moves and accepted command
 recovery remain independent.
 
 Outside repertoire replaces one checked page on each read.
+
+### Provider request admission
+
+Maia and rated Explorer each allow one body in reception, with no waiting
+queue. A second receive on the same route returns Busy. Size limits remain
+16 KiB and 1 KiB respectively. Incomplete bodies return Unavailable at one
+second. Receipt time counts toward the existing eight-second Maia and
+five-second Explorer budgets. A receive permit covers extraction only.
+The independent physical worker and credential permits remain held by
+their owners through completion, including after HTTP disconnection.
+No intake failure schedules provider work or changes saved settings.

@@ -28,12 +28,17 @@ pub(crate) enum View {
 }
 
 pub(crate) async fn read(route: crate::chess::Route) -> Result<View> {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    read_from(route, Instant::now()).await
+}
+
+pub(crate) async fn read_from(route: crate::chess::Route, start: Instant) -> Result<View> {
+    let deadline = start + Duration::from_secs(8);
     let board = crate::chess::board_at(&route, route.moves.len())?;
     let moves = crate::chess::legal(&board);
     if moves.is_empty() {
         return Ok(View::Terminal);
     }
+    if Instant::now() >= deadline { return Ok(View::Unavailable); }
     let Ok(slot) = SLOT.try_acquire() else {
         tempo_activity_wire::timing(tempo_activity_wire::Operation::OpeningModelAdmission,
             tempo_activity_wire::Outcome::Busy, Duration::ZERO);

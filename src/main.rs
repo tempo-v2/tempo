@@ -286,7 +286,7 @@ impl IntoResponse for ApiError {
                 Invalid(_) => (StatusCode::BAD_REQUEST, "capture_invalid"),
                 Lookup(_) => (StatusCode::BAD_GATEWAY, "capture_lookup_failed"),
                 Dataset => (StatusCode::CONFLICT, "capture_dataset_changed"),
-                Conflict => (StatusCode::CONFLICT, "capture_conflict"),
+                Conflict | ActiveReview => (StatusCode::CONFLICT, "capture_conflict"),
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }

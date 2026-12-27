@@ -34,6 +34,13 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary tactic_capture::tests::same_publication_promotion_waits_for_the_addressed_review
+    check_boundary tactic_capture::tests::promotion_preserves_confirmation_across_earlier_answers
+    check_boundary jobs::tests::inventory_recovery_uses_order_not_window_names
+    check_boundary jobs::tests::predecessor_chesscom_cursor_reconciles_changed_window_inventory
+    check_boundary job_store::tests::registered_accounts_share_sync_and_retry_admission
+    check_boundary job_store::tests::daily_sync_uses_the_existing_import_slot_and_survives_restart
+    check_boundary http_analysis::tests::analysis_bounds_reception_before_provider_dispatch
     check_boundary db::tactic_storage::contrast_upgrade::schema_114_pending_answers_survive_contrast_upgrade
     check_boundary db::tactic_storage::contrast_upgrade::schema_115_pending_answers_survive_contrast_upgrade
     check_boundary contrast_discovery::tests::contrast_regression_timeout_still_prepares_existing_pair
@@ -733,7 +740,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- tactic-capture.test.js contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

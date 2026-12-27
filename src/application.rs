@@ -1427,9 +1427,10 @@ impl ExplorerProvider {
     pub(super) async fn moves(
         self,
         input: crate::explorer_provider::Query,
+        start: tokio::time::Instant,
     ) -> Result<Json<crate::explorer_provider::View>, ApiError> {
         match self.0 {
-            Some(endpoint) => endpoint.moves(input).await.map(Json).map_err(ApiError),
+            Some(endpoint) => endpoint.moves(input, start).await.map(Json).map_err(ApiError),
             None => Ok(Json(crate::explorer_provider::View::Unavailable)),
         }
     }

@@ -93,24 +93,57 @@ fn epoch(date: chrono::NaiveDate) -> i64 {
 }
 
 #[derive(Clone, Copy)]
-pub enum Provider {
+enum Backend {
     ChessCom,
     Lichess,
 }
 
+#[derive(Clone, Copy)]
+pub struct Provider(Backend);
+
+/// Whether an ordinal from before inventory persistence still names the same
+/// window when the adapter discovers the inventory again.
+pub enum InventoryOrder {
+    Stable,
+    Mutable,
+}
+
 impl Provider {
+    const SUPPORTED: [(&'static str, Backend); 2] = [
+        ("chesscom", Backend::ChessCom),
+        ("lichess", Backend::Lichess),
+    ];
+
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        let mut names = Self::SUPPORTED.map(|(name, _)| name);
+        names.sort_unstable();
+        names.into_iter()
+    }
+
     pub fn named(name: &str) -> Option<Self> {
-        match name {
-            "chesscom" => Some(Self::ChessCom),
-            "lichess" => Some(Self::Lichess),
-            _ => None,
+        Self::SUPPORTED.into_iter().find_map(|(key, backend)| (key == name).then_some(Self(backend)))
+    }
+
+    pub fn source(self) -> games::ImportSource {
+        match self.0 {
+            Backend::ChessCom => games::ImportSource::ChessCom,
+            Backend::Lichess => games::ImportSource::Lichess,
+        }
+    }
+
+    pub fn inventory_order(self) -> InventoryOrder {
+        match self.0 {
+            // The account archive can acquire an earlier month. Lichess
+            // windows are calendar intervals over the saved time bounds.
+            Backend::ChessCom => InventoryOrder::Mutable,
+            Backend::Lichess => InventoryOrder::Stable,
         }
     }
 
     pub fn first_date(self, feed: &Feed, user: &str, deadline: Instant) -> Result<i64> {
-        match self {
-            Self::ChessCom => Ok(0),
-            Self::Lichess => {
+        match self.0 {
+            Backend::ChessCom => Ok(0),
+            Backend::Lichess => {
                 let text = feed.text(
                     feed.client
                         .get(format!("https://lichess.org/api/user/{user}")),
@@ -129,7 +162,7 @@ impl Provider {
         through: i64,
         deadline: Instant,
     ) -> Result<Vec<String>> {
-        let urls = if matches!(self, Self::ChessCom) {
+        let urls = if matches!(self.0, Backend::ChessCom) {
             let root = format!("https://api.chess.com/pub/player/{user}/games/");
             let list = feed.text(feed.client.get(format!("{root}archives")), deadline)?;
             let mut months = serde_json::from_str::<ChessComArchives>(&list)?.archives;

@@ -12,6 +12,7 @@ pub enum Rejected {
     Lookup(String),
     Dataset,
     Conflict,
+    ActiveReview,
 }
 
 impl std::fmt::Display for Rejected {
@@ -20,6 +21,9 @@ impl std::fmt::Display for Rejected {
             Self::Invalid(message) | Self::Lookup(message) => f.write_str(message),
             Self::Dataset => {
                 f.write_str("This capture belongs to another Tempo library. Reopen Capture.")
+            }
+            Self::ActiveReview => {
+                f.write_str("Finish this puzzle in Study before saving it as a capture.")
             }
             Self::Conflict => {
                 f.write_str("This capture was already submitted with different content.")
@@ -149,11 +153,19 @@ impl Key {
         if let Some(reply) = self.receipt(&tx)? {
             return Ok(reply);
         }
-        let previously_reviewed_ordinary: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM cards c JOIN learning l ON l.card_id=c.id
-                WHERE c.id=?1 AND c.tactic_captured=0)",
+        let ordinary: Option<bool> = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=c.id)
+             FROM cards c WHERE c.id=?1 AND c.tactic_captured=0",
             [prepared.card_id()], |row| row.get(0),
-        )?;
+        ).optional()?;
+        // Unlike a single-answer attempt, an existing full-line play can
+        // have the identical publication before and after this promotion.
+        // Decline only that overlap before writing anything. A recapture
+        // introduces no obligation and an accepted replay returned above.
+        if ordinary.is_some() {
+            ensure!(!crate::study_store::unfinished_full_line(&tx, prepared.card_id())?,
+                Rejected::ActiveReview);
+        }
         let puzzle = prepared.publish_intake(&tx, catalog::AuthoredTacticIntake::Capture)?;
         bind_solution(&tx, &puzzle)?;
         let reply = json!({"id":puzzle.id,"puzzle":puzzle,"request":self.request});
@@ -161,7 +173,7 @@ impl Key {
             "INSERT INTO tactic_capture_receipts(command,fingerprint,card_id,reply) VALUES (?1,?2,?3,?4)",
             params![self.request, self.fingerprint, puzzle.id, serde_json::to_string(&reply)?],
         )?;
-        if previously_reviewed_ordinary {
+        if ordinary == Some(true) {
             crate::capture_recall::admit_reviewed(&tx, &puzzle.id)?;
             crate::queue_store::enqueue_capture_recall(&tx, &puzzle.id, chrono::Utc::now().timestamp())?;
         }
@@ -505,6 +517,118 @@ mod tests {
         assert!(crate::db::prior_review(&db, captured_card)?.is_none());
         assert!(crate::capture_recall::waiting(&db, captured_card)?);
         assert!(crate::db::prior_review(&db, &game_card)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn promotion_preserves_confirmation_across_earlier_answers() -> Result<()> {
+        use crate::{
+            queue_store::{self, TacticSource},
+            review,
+            study::{Activity, AnswerAction, AnswerIntentV1, Next},
+        };
+        for reveal in [false, true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("promotion.sqlite");
+            let mut db = db::Database::init(&path)?;
+            let dataset = db::dataset(&db)?;
+            let command = Command::<tactic_import::Input> {
+                dataset: dataset.clone(),
+                request: "00000000-0000-4000-8000-000000000010".into(),
+                input: serde_json::from_value(json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+            };
+            let key = command.key("capture-pgn-v1")?;
+            let prepared = tactic_import::fixture(command.input)?;
+            let card = tactic_import::apply_authored(&mut db, &prepared)?.id;
+            let now = chrono::Utc::now().timestamp();
+            db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?3)", (&card, now - 172800, now - 86400))?;
+            while !queue_store::seed_batch(&mut db)? {}
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            let next = |after| Next { after, dataset: Some(dataset.clone()) };
+            let old = review::next(&mut db, next(None))?.expect("ordinary due tactic");
+            assert!(matches!(old.activity, Activity::SingleAnswer { .. }));
+            let prior = db::learning_snapshot(&db, &card)?;
+            key.apply_with(&mut db, &prepared, |tx, id| queue_store::prepend_capture(tx, id, now))?;
+            drop(db);
+            let mut db = db::Database::init(&path)?;
+            let ready = |db: &Connection| -> Result<bool> {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM capture_recall_candidates
+                     WHERE card_id=?1 AND started_at_completion IS NULL)",
+                    [&card], |row| row.get(0),
+                )?)
+            };
+            assert!(ready(&db)?);
+            assert_eq!(review::next(&mut db, next(None))?.unwrap().attempt, old.attempt);
+            let answer = || AnswerIntentV1 {
+                attempt: old.attempt, dataset: dataset.clone(),
+                action: if reveal { AnswerAction::Reveal } else { AnswerAction::Play("e2e4".into()) },
+            };
+            let receipt = review::answer(&mut db, answer())?;
+            assert_eq!(receipt.missed(), reveal);
+            assert!(ready(&db)?, "older answer consumed or postponed the new confirmation");
+            assert_eq!(db::learning_snapshot(&db, &card)?, prior);
+            let changes = db.total_changes();
+            assert_eq!(serde_json::to_value(review::answer(&mut db, answer())?)?, serde_json::to_value(receipt)?);
+            assert_eq!(db.total_changes(), changes);
+            if reveal {
+                review::complete_test_correction(&mut db, &dataset, old.attempt)?;
+            }
+            let fresh = review::next_requested(
+                &mut db, (next(Some(old.attempt)), Some(TacticSource::Captured)),
+            )?.expect("new full-line confirmation");
+            let Activity::FullLine { puzzle, .. } = fresh.activity else { panic!("missing solution") };
+            for (step, played) in [(0, "e2e4"), (2, "g1f3")] {
+                let result = review::move_full_line(&mut db, crate::full_line::Move {
+                    dataset: dataset.clone(), play: puzzle.play, step, played: Some(played.into()),
+                }, review::FullLineSurface::Study)?;
+                assert_eq!(result.view.result.is_some(), step == 2);
+                assert_eq!(crate::capture_recall::needs_confirmation(&db, &card)?, step == 0);
+            }
+            assert_ne!(db::learning_snapshot(&db, &card)?, prior);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_publication_promotion_waits_for_the_addressed_review() -> Result<()> {
+        use crate::{queue_store, review, study::{Activity, Next}};
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("same-publication.sqlite"))?;
+        let dataset = db::dataset(&db)?;
+        let command = Command::<tactic_import::Input> {
+            dataset: dataset.clone(),
+            request: "00000000-0000-4000-8000-000000000011".into(),
+            input: serde_json::from_value(json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+        };
+        let key = command.key("capture-pgn-v1")?;
+        let prepared = tactic_import::fixture(command.input)?;
+        // The same publication made by replacing a noncaptured personal tactic.
+        let tx = db.transaction()?;
+        let puzzle = prepared.publish(&tx)?;
+        bind_solution(&tx, &puzzle)?;
+        tx.commit()?;
+        let now = chrono::Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let active = review::next(&mut db, Next { after: None, dataset: Some(dataset.clone()) })?
+            .expect("ordinary full-line review");
+        let Activity::FullLine { puzzle: issued, .. } = active.activity else { panic!("missing solution") };
+        let movement = |step, played: &str| crate::full_line::Move {
+            dataset: dataset.clone(), play: issued.play, step, played: Some(played.into()),
+        };
+        review::move_full_line(&mut db, movement(0, "e2e4"), review::FullLineSurface::Study)?;
+        let before = db.total_changes();
+        let rejection = key.apply(&mut db, &prepared).unwrap_err();
+        assert!(matches!(rejection.downcast_ref::<Rejected>(), Some(Rejected::ActiveReview)));
+        assert_eq!(db.total_changes(), before);
+        assert!(key.receipt(&db)?.is_none());
+        review::move_full_line(&mut db, movement(2, "g1f3"), review::FullLineSurface::Study)?;
+        let saved = key.apply(&mut db, &prepared)?;
+        assert!(crate::capture_recall::needs_confirmation(&db, &puzzle.id)?);
+        let changes = db.total_changes();
+        assert_eq!(key.apply(&mut db, &prepared)?, saved);
+        assert_eq!(db.total_changes(), changes);
         Ok(())
     }
 

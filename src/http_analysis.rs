@@ -320,20 +320,40 @@ pub(super) async fn opening_conflict(
     Ok(app.conflict(admission, input).await.into_response())
 }
 
-pub(super) async fn opening_maia(
-    Json(input): Json<crate::chess::Route>,
-) -> Result<Json<crate::opening_maia::View>, ApiError> {
-    crate::opening_maia::read(input)
-        .await
-        .map(Json)
-        .map_err(ApiError)
+static MAIA_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static EXPLORER_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn analysis_input<T: serde::de::DeserializeOwned, V: serde::Serialize>(
+    request: Request,
+    lane: &tokio::sync::Semaphore,
+    busy: V,
+    unavailable: V,
+) -> Result<(T, tokio::time::Instant), Response> {
+    let start = tokio::time::Instant::now();
+    let Ok(_permit) = lane.try_acquire() else {
+        return Err(Json(busy).into_response());
+    };
+    let until = start + std::time::Duration::from_secs(1);
+    match tokio::time::timeout_at(until, Json::<T>::from_request(request, &())).await {
+        Ok(Ok(Json(input))) if tokio::time::Instant::now() < until => Ok((input, start)),
+        Ok(Err(rejection)) => Err(rejection.into_response()),
+        _ => Err(Json(unavailable).into_response()),
+    }
+}
+
+pub(super) async fn opening_maia(request: Request) -> Result<Response, Response> {
+    use crate::opening_maia::View;
+    let (input, start) = analysis_input(request, &MAIA_RECEIVE, View::Busy, View::Unavailable).await?;
+    Ok(crate::opening_maia::read_from(input, start).await.map(Json).map_err(ApiError).into_response())
 }
 
 pub(super) async fn explorer_moves(
     State(app): State<application::ExplorerProvider>,
-    Json(input): Json<crate::explorer_provider::Query>,
-) -> Result<Json<crate::explorer_provider::View>, ApiError> {
-    app.moves(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    use crate::explorer_provider::View;
+    let (input, start) = analysis_input(request, &EXPLORER_RECEIVE, View::Busy, View::Unavailable).await?;
+    Ok(app.moves(input, start).await.into_response())
 }
 
 pub(super) async fn explorer_connection(
@@ -366,6 +386,52 @@ mod tests {
         body::Body,
         http::{StatusCode, header},
     };
+
+    #[tokio::test]
+    async fn analysis_bounds_reception_before_provider_dispatch() -> Result<()> {
+        use std::time::Duration;
+        async fn send<S>(mut router: S, request: Request) -> Result<Response>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            Ok(router.call(request).await?)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = crate::Database::init(&database)?;
+        let app = std::sync::Arc::new(crate::Runtime::new(
+            database,
+            crate::writer::Writer::start(db, None)?,
+            None,
+        ));
+        let router = crate::router(std::path::Path::new("."), 0, app);
+        async fn kind(response: Response) -> Result<String> {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 256).await?;
+            Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?["kind"].as_str().unwrap().to_owned())
+        }
+        for (source, other) in [("maia", "explorer"), ("explorer", "maia")] {
+            let request = |name: &str, body| {
+                Request::post(format!("/api/openings/{name}"))
+                    .header(header::HOST, "127.0.0.1:0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+            };
+            let slow = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            let mut pending = Box::pin(send(router.clone(), request(source, slow)?));
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending).await.is_err());
+            let probe = |name| send(router.clone(), request(name, Body::from("{")).unwrap());
+            assert_eq!(probe(other).await?.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(kind(probe(source).await?).await?, "busy");
+            let expired = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+            assert_eq!(kind(expired).await?, "unavailable");
+            assert_eq!(probe(source).await?.status(), StatusCode::BAD_REQUEST);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn browsing_reserves_before_receiving_and_times_out_slow_bodies() -> Result<()> {
