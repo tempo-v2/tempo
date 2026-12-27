@@ -324,12 +324,12 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Correct the move" />
-      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No learned lines match this drill. Choose Study repertoire, then Learn new moves before drilling.",
+      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No learned lines match this drill. Learn moves first, then return to practise them.",
         wrong: "Try again.", reset: "Repertoire changed. Starting again.",
         playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
       {onLearn && view?.status === "empty" && !busy && !stopping && !failure &&
-        <button onClick={onLearn}>Learn a saved opening</button>}
+        <button onClick={() => onLearn(color)}>{opening ? "Learn new moves" : "Learn a saved opening"}</button>}
       {playing && !view.revealed_uci && <button disabled={locked} onClick={() => command("reveal")}>Show move</button>}
       {view && view.status !== "preparing" && <button disabled={busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || Boolean(view.revealed_uci) || cue.waiting}
         onClick={() => command("restart")}>

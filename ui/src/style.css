@@ -1042,3 +1042,7 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 @media (max-width: 540px) {
   .opening-browser .book-options button { min-width: 3rem; padding-inline: .55rem; }
 }
+
+/* Keep the home rank within reach in a short desktop window. */
+.spar-game-board { width: min(100%, clamp(16rem, 100dvh - 15rem, 570px)); }
+.spar-guidance { margin-block: .5rem; }

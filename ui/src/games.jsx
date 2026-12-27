@@ -354,7 +354,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           receipt.request !== command.request || receipt.dataset !== command.dataset) {
         throw new Error("The games upload outcome is unknown. Retry to confirm.");
       }
-      if (uploadScope.current === scope) setAcceptedUpload(command.dataset);
+      if (uploadScope.current === scope) setAcceptedUpload(scope);
       await clearGameUpload(command);
       if (uploadScope.current === scope) {
         releaseUpload(command, true);
@@ -524,7 +524,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             <button className="primary" disabled={busy}>{pendingUpload ? "Retry PGN import" : "Import PGN"}</button>
           </form>
         </details>
-        {acceptedUpload && acceptedUpload === dataset && <p role="status">PGN upload accepted. Follow the import in Recent jobs. Imported games appear in All games.</p>}
+        {acceptedUpload && acceptedUpload === uploadScope.current && <p role="status">PGN upload accepted. Follow the import in Recent jobs. Imported games appear in All games.</p>}
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
         <div className="controls view-switch" role="group" aria-label="Archive motif">

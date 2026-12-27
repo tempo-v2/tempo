@@ -228,7 +228,7 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor, readParkedDraft,
+export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor, readParkedDraft,
   continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, onSparLine, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
@@ -241,6 +241,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       dismiss(renameToast.current);
     };
   }, [dismiss]);
+  const [sideFilter, setSideFilter] = useState(fromGame ? undefined : learnSide);
   const [selectedRepertoire, setSelectedRepertoire] = useState(() => {
     const branch = fromGame?.source === "library" && fromGame.draftBranch;
     const book = branch ? { id: branch.repertoire, color: branch.color, dataset: branch.dataset,
@@ -285,7 +286,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const matchingDraftDataset = !draftDataset || dataset === draftDataset;
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
     error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages(
-    undefined, Boolean(catalogDataset && matchingDraftDataset && list.error?.code !== "stale_dataset"), undefined, catalogDataset);
+    undefined, Boolean(catalogDataset && matchingDraftDataset && list.error?.code !== "stale_dataset"), sideFilter, catalogDataset);
   const catalogChanged = libraryProfileChanged || repertoireFailure?.code === "stale_dataset" || list.error?.code === "stale_dataset";
   useEffect(() => {
     if (catalogChanged) setLibraryProfileChanged(true);
@@ -314,7 +315,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     ? [saveDestination, ...repertoires] : repertoires;
   const [name, setName] = useState(() => fromGame?.source === "browser"
     ? fromGame.name || null : fromGame?.name ?? "");
-  const [color, setColor] = useState(fromGame?.color ?? "white");
+  const [color, setColor] = useState(fromGame?.color ?? learnSide ?? "white");
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
   const [draftError, setDraftError] = useState("");
@@ -1188,6 +1189,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       <More list={list} />
     </> : <>
       <h2>Repertoires</h2>
+      {sideFilter && <p>Showing openings for {sideFilter === "white" ? "White" : "Black"}.{" "}
+        <button onClick={() => setSideFilter(undefined)}>Show both sides</button></p>}
       {rename && <p>Renaming {rename.entry.example_line} ({rename.entry.color})</p>}
       {renameForm}
       <TempoDataTable label="Repertoires" rows={repertoires} rowKey={choiceKey} maxRows={20} sortable
@@ -1230,7 +1233,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       setName("");
       setDraftError("");
       setDestination(selectedBook ?? "new");
-      setColor(selectedBook?.color ?? "white");
+      setColor(selectedBook?.color ?? sideFilter ?? "white");
+      setSideFilter(undefined);
     }}>{selectedBook ? "Add a line" : "Create a line"}</button>}
     </>}
   </section>;

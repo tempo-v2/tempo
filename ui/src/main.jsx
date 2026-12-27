@@ -104,6 +104,7 @@ function App({ privateAccess }) {
   const [analysisStart, setAnalysisStart] = useState(null);
   const [openingTab,setOpeningTab] = useState("Browse");
   const [openingStudy, setOpeningStudy] = useState(null);
+  const [learnSide, setLearnSide] = useState();
   const [openingStudyBook, setOpeningStudyBook] = useState(null);
   const [openingStudyMode, setOpeningStudyMode] = useState(null);
   const [openingStudyError, setOpeningStudyError] = useState(null);
@@ -363,13 +364,15 @@ function App({ privateAccess }) {
     setSparRoute(route);
     setPage("Spar");
   }
-  function openSavedOpenings() {
+  function openSavedOpenings(side) {
+    setLearnSide(side);
     setCreateOpening(false);
     setOpeningStudyBook(null);
     setOpeningTab("Library");
     setPage("Openings");
   }
   function addOpening(route) {
+    setLearnSide(undefined);
     setCreateOpening(true);
     setOpeningTab("Library");
     setDraft(route?.source === "game" ? { ...route, continuationId: crypto.randomUUID() } : route);
@@ -400,7 +403,7 @@ function App({ privateAccess }) {
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
-      {Object.entries(tabs).map(([tab, label]) => <button key={tab} onClick={() => { closeNavigation(); setAnalysisStart(null); setCoverageStart(null); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
+      {Object.entries(tabs).map(([tab, label]) => <button key={tab} onClick={() => { closeNavigation(); setLearnSide(undefined); setAnalysisStart(null); setCoverageStart(null); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={(page === "Opening study" ? "Openings" : page) === tab ? "page" : undefined}>{label}</button>)}
     </nav>
@@ -408,7 +411,7 @@ function App({ privateAccess }) {
     </header>
     <ThreatVisibility value={!captureOpener}><main>
       {page === "Opening study" && openingStudy && (scopedDrill
-        ? <Drill opening={openingStudy} onExit={() => setOpeningStudyMode(null)}
+        ? <Drill opening={openingStudy} onLearn={() => startOpeningIntroductions()} onExit={() => setOpeningStudyMode(null)}
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
         : <section>
           <h1>{openingStudy.name}</h1>
@@ -450,7 +453,7 @@ function App({ privateAccess }) {
         openingFocusSelection={openingStudy} onOpeningFocusStop={openingStudy ? () => setPage("Opening study") : undefined}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         showLichessAnalysis={!privateAccess}
-        onAddOpening={() => addOpening(null)} onLearn={openSavedOpenings}
+        onAddOpening={() => addOpening(null)} onLearn={() => openSavedOpenings()}
         onDrill={scoped => {
           if (!scoped) { setPage("Drill"); return; }
           setOpeningStudyMode("recall");
@@ -475,7 +478,7 @@ function App({ privateAccess }) {
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })}
         onSettings={openExplorerSettings} onDurableDenial={onCoverageSaveDenied} />}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency onCreate={() => addOpening(null)} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
-      {page === "Openings" && openingTab==="Library" && <Openings onSparLine={prepareSpar} key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
+      {page === "Openings" && openingTab==="Library" && <Openings learnSide={learnSide} onSparLine={prepareSpar} key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinueReply={start => { openBoard(); setAnalysisStart(start); }}
         onContinuationDraft={parkDraft} readParkedDraft={readParkedDraft}
@@ -489,7 +492,7 @@ function App({ privateAccess }) {
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
         onBacklogStudy={setBacklogStudySource}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
-      {page === "Spar" && <Spar onOpenings={openSavedOpenings} initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
+      {page === "Spar" && <Spar onOpenings={() => openSavedOpenings()} initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} onPracticeTactic={practiceGameTactic} settings={() => setPage("Settings")} />}
       {page === "Activity" && <Activity />}

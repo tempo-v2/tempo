@@ -368,3 +368,22 @@ for (const lost of ["start", "move"]) {
     });
   });
 }
+
+test("empty Drill returns the selected side or exact saved line to learning without grading", async () => {
+  for (const opening of [undefined, { dataset: "A", repertoire: "italian", line: "main", color: "black" }]) {
+    const learned = [];
+    await withDrill({
+      props: { opening, onLearn: color => learned.push(color) },
+      reply: (path, body) => Response.json({ session_id: body.session_id, incarnation: "empty",
+        color: body.color, revision: 0, status: "empty", fen: "", legal_moves: [] }),
+    }, async ({ calls, click, button }) => {
+      if (!opening) await click(button("Black"));
+      assert.deepEqual(calls.map(c => c.path), ["/api/drill/start"]);
+      assert.equal(calls[0].body.color, "black");
+      assert.equal(calls[0].body.line, opening?.line);
+      await click(button(opening ? "Learn new moves" : "Learn a saved opening"));
+      assert.deepEqual(learned, ["black"]);
+      assert.equal(calls.length, 1);
+    });
+  }
+});
