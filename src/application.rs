@@ -2115,15 +2115,35 @@ fn nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_da
     Ok(())
 }
 
+// Polling readiness must not claim the manual refresh slot. One physical
+// probe reads only the current day, nightly status, Queue publication and
+// dataset identity. Its elapsed time counts toward any preparation it starts.
+static NIGHTLY_PROBE: Semaphore = Semaphore::const_new(1);
+
+async fn nightly_gap_probe(
+    path: PathBuf,
+    stop: tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<Option<(String, String)>> {
+    let Ok(permit) = NIGHTLY_PROBE.try_acquire() else { return Ok(None) };
+    let limit = deadline.min(Instant::now() + Duration::from_secs(2));
+    crate::coverage::spawn_phase("coverage-nightly-ready", permit.into(), move || {
+        queries::nightly_gaps(path, stop, limit)
+    })?.await?
+}
+
 pub(super) async fn nightly_priority_gaps(
     path: PathBuf, writer: writer::Writer, mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     while !*stop.borrow() {
-        let probe_path = path.clone();
-        let ready = tokio::task::spawn_blocking(move || queries::nightly_gaps(probe_path)).await;
-        if let Ok(Ok(Some((dataset, day)))) = ready {
-            let started = std::time::Instant::now();
-            let result = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await;
+        let started = Instant::now();
+        let deadline = started + crate::coverage::priority::WORK_LIMIT;
+        let ready = nightly_gap_probe(path.clone(), stop.clone(), deadline).await;
+        if *stop.borrow() { break; }
+        if let Ok(Some((dataset, day))) = ready {
+            let result = crate::coverage::priority::run_nightly_until(
+                path.clone(), writer.clone(), dataset, day, deadline,
+            ).await;
             use tempo_activity_wire::{timing, Operation, Outcome};
             timing(Operation::NightlyGaps, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
             if let Err(error) = result {
@@ -2137,6 +2157,53 @@ pub(super) async fn nightly_priority_gaps(
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn nightly_readiness_and_shutdown_survive_a_saturated_shared_pool() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("nightly-readiness.sqlite");
+    let mut db = db::Database::init(&path)?;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    assert!(crate::queue_store::seed_batch_until(&mut db, &shutdown)?);
+    daily_store::prepare_required_test_day(&mut db, chrono::Utc::now().timestamp())?;
+    // Stop precisely when the scheduler first reaches the real nightly claim.
+    // No model runs, and shutdown must also fence the in-flight transaction.
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "coverage_nightly" {
+            stop.send_replace(true);
+        }
+    }));
+    let (writer, thread) = writer::Writer::start_joinable(db, None, shutdown.clone())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all().max_blocking_threads(1).build()?;
+    let result = runtime.block_on(async {
+        let (release, hold) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let occupied = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        ready.await?;
+        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+            nightly_priority_gaps(path.clone(), writer.clone(), shutdown.clone()).await;
+            assert!(*shutdown.borrow());
+            crate::coverage::priority::drain().await;
+            assert_eq!(NIGHTLY_PROBE.available_permits(), 1);
+            assert!(!occupied.is_finished());
+        }).await;
+        release.send(())?;
+        occupied.await?;
+        outcome?;
+        Ok::<_, anyhow::Error>(())
+    });
+    writer.close();
+    thread.join().unwrap()?;
+    result?;
+    let db = db::Database::read(&path)?;
+    assert_eq!(db.query_row("SELECT count(*) FROM coverage_nightly", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
 }
 
 operation_state!(CoverageExclusions { database: PathBuf });

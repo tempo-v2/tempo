@@ -202,3 +202,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod optional_isolation;

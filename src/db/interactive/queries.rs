@@ -604,10 +604,27 @@ mod tests {
 }
 
 // The nightly task checks both owners against one snapshot before scheduling.
-pub(crate) fn nightly_gaps(path: PathBuf) -> anyhow::Result<Option<(String, String)>> {
-    let db = db::Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
+pub(crate) fn nightly_gaps(
+    path: PathBuf, stop: tokio::sync::watch::Receiver<bool>, limit: std::time::Instant,
+) -> anyhow::Result<Option<(String, String)>> {
+    use std::time::{Duration, Instant};
+    let stopped = move || *stop.borrow() || Instant::now() >= limit;
+    let setup = db::ReadSetup {
+        deadline: limit,
+        cancelled: Default::default(),
+        steps: Default::default(),
+    };
+    let db = db::Database::read_until(&path, Duration::ZERO, &setup, stopped.clone())?;
+    let mut steps = 0;
+    let interrupted = stopped.clone();
+    db.progress_handler(100, Some(move || {
+        steps += 100;
+        steps >= 32_768 || interrupted()
+    }));
     let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
-    nightly_gap_request(&db, day)
+    let ready = nightly_gap_request(&db, day)?;
+    anyhow::ensure!(!stopped(), crate::optional_read::Unavailable);
+    Ok::<_, anyhow::Error>(ready)
 }
 
 pub(crate) fn nightly_gap_request(db: &rusqlite::Connection, day: String) -> anyhow::Result<Option<(String, String)>> {

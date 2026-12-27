@@ -105,7 +105,7 @@ const MAX_NODES: usize = 3000;
 const MAX_PATH: usize = 100;
 
 struct Projection {
-    model: ForecastModel,
+    model: String,
     header: String,
     studied: String,
     pages: Vec<String>,
@@ -176,7 +176,7 @@ impl Projection {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            model: forecast.model,
+            model: serde_json::to_string(&forecast.model)?,
             header,
             studied,
             pages,
@@ -190,7 +190,7 @@ impl Projection {
                 id,
                 &self.header,
                 &self.studied,
-                serde_json::to_string(&self.model)?,
+                &self.model,
             ),
         )?;
         let mut insert = db.prepare_cached("INSERT INTO coverage_gap_page VALUES(?1,?2,?3)")?;
@@ -223,6 +223,30 @@ pub use catalog::authored_reply_revision as revision;
 pub use scan::{ScanFailure, start};
 #[cfg(test)]
 pub(crate) use scan::{ProcessFixture, hold_shutdown_reaper};
+
+// Only the admitted scan, readiness probe and Priority Gaps jobs dispatch a physical
+// phase. Each job runs one such thread at a time, independent of Tokio's
+// shared blocking queue. A dropped waiter cannot release an active phase.
+type PhasePermit = std::sync::Arc<tokio::sync::SemaphorePermit<'static>>;
+
+pub(crate) fn spawn_phase<T: Send + 'static>(
+    name: &'static str,
+    permit: PhasePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<impl Future<Output = Result<T>>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let physical = permit.clone();
+    let worker = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _physical = physical;
+        let _ = send.send(work());
+    })?;
+    Ok(async move {
+        let _permit = permit;
+        let outcome = receive.await;
+        worker.join().map_err(|_| anyhow::anyhow!("{name} panicked"))?;
+        Ok(outcome?)
+    })
+}
 
 #[derive(Default, Deserialize)]
 pub struct Page {
