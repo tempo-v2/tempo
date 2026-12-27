@@ -196,6 +196,109 @@ test('touch cancellation discards an in-progress drawing', async () => {
   }
 });
 
+test('two-finger marks never play a selected destination or report an illegal move', async () => {
+  const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
+    import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
+  ]);
+  const { window, document } = parseHTML('<html><body><main></main></body></html>');
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: cb => setTimeout(cb, 0), cancelAnimationFrame: clearTimeout };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  const root = createRoot(document.querySelector('main'));
+  const ref = React.createRef();
+  const moves = [];
+  const touch = (target, type, x, y, id) => {
+    const event = new window.Event(type, { bubbles: true, cancelable: true });
+    const point = { clientX: x, clientY: y, identifier: id, target };
+    const ending = type === 'touchend' || type === 'touchcancel';
+    Object.assign(event, { isTrusted: true, touches: ending ? [] : [point], targetTouches: ending ? [] : [point], changedTouches: [point] });
+    target.dispatchEvent(event);
+  };
+  const changes = [], rejected = [];
+  const frame = () => new Promise(resolve => setTimeout(resolve, 25));
+  try {
+    const mount = (extra = {}) => React.act(async () => root.render(React.createElement(Board, {
+      ref, fen: 'start', orientation: 'white', turn: 'white', check: false, mode: 'legal',
+      positionIdentity: 'play', positionRevision: 0, destinations: new Map([['e2', ['e4']]]),
+      onMove: move => moves.push(move), onRejectedMove: move => rejected.push(move),
+      onDrawingChange: event => changes.push(event.shapes.map(s => [s.orig, s.dest])), ...extra })));
+    await mount();
+    const surface = document.querySelector('cg-board');
+    const tap = y => { touch(surface, 'touchstart', 225, y, 0); touch(surface, 'touchend', 225, y, 0); };
+    const mark = async y => React.act(async () => {
+      const hold = { clientX: 225, clientY: y, identifier: 0, target: surface };
+      const pen = { clientX: 25, clientY: 375, identifier: 1, target: surface };
+      const fire = (type, point, touches) => {
+        const e = new window.Event(type, { bubbles: true, cancelable: true });
+        Object.assign(e, { isTrusted: true, changedTouches: [point], touches, targetTouches: touches });
+        surface.dispatchEvent(e);
+      };
+      fire('touchstart', hold, [hold]);
+      fire('touchstart', pen, [hold, pen]);
+      fire('touchend', { ...pen, clientY: 275 }, [hold]);
+      fire('touchend', hold, []);
+      await frame();
+    });
+    await React.act(async () => { tap(325); await frame(); });
+    await React.act(async () => {
+      touch(surface, 'touchstart', 225, 225, 0);
+      touch(surface, 'touchmove', 225, 175, 0);
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+    });
+    assert.deepEqual(moves, [], 'sliding off a legal destination cancels the tap');
+    await React.act(async () => {
+      touch(surface, 'touchstart', 225, 225, 0);
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+    });
+    assert.deepEqual(moves, [], 'a coalesced slide also cancels the tap');
+    let top = 0;
+    surface.getBoundingClientRect = () => ({ x: 0, y: top, left: 0, top, right: 400, bottom: top + 400, width: 400, height: 400 });
+    await React.act(async () => {
+      touch(surface, 'touchstart', 225, 175, 0); // e5
+      top = -50; // e4 moves under the stationary finger
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+    });
+    assert.deepEqual(moves, [], 'a pending tap cannot retarget a legal destination');
+    await React.act(async () => {
+      top = 0;
+      touch(surface, 'touchstart', 225, 275, 0); // e3
+      top = -50; // e2 moves under the press before drag initiation
+      touch(surface, 'touchmove', 225, 175, 0);
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+      top = 0;
+    });
+    assert.deepEqual(moves, [], 'a pending press cannot pick up a newly translated piece');
+    assert.deepEqual(rejected, []);
+    await mark(225);
+    await mark(175);
+    assert.deepEqual(moves, []);
+    assert.deepEqual(rejected, []);
+    assert.deepEqual(changes, [[['a1', 'a3']], []]);
+    await React.act(async () => { tap(225); await frame(); });
+    assert.equal(moves.length, 1, 'the original selection still accepts a single-finger tap');
+    await mount({ readOnly: true });
+    await mark(325);
+    assert.deepEqual(changes.at(-1), [['a1', 'a3']]);
+    await mount({ readOnly: true, drawingEnabled: false });
+    await mark(325);
+    assert.equal(changes.length, 3);
+    assert.equal(moves.length, 1);
+  } finally {
+    await React.act(async () => root.unmount());
+    restoreGeometry();
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
 test('document releases affect only the active Board input session', async () => {
   const [{ parseHTML }, React, { createRoot }, { Board }, { installBoardGeometry }] = await Promise.all([
     import('linkedom'), import('react'), import('react-dom/client'), import('@tempo-v2/core-components'), import('./board-fixture.js'),
@@ -472,7 +575,7 @@ test('unrelated touch cannot steer the active touch gesture', async () => {
       destinations: new Map([['e2', ['e4']]]), onMove: move => moves.push(move) })));
     const surface = document.querySelector('cg-board');
     await React.act(async () => { touch(surface, 'touchstart', 225, 325, 17); touch(surface, 'touchmove', 225, 225, 18); await frame(); });
-    assert.deepEqual(ref.current.readInputSnapshot()?.piecePosition, [200, 300], 'another touch cannot steer the held piece');
+    assert.equal(ref.current.readInputSnapshot(), null, 'another touch cannot turn a pending press into a drag');
     await React.act(async () => { touch(surface, 'touchmove', 225, 225, 17); await frame(); });
     assert.equal(ref.current.readInputSnapshot()?.started, true);
     await React.act(async () => { touch(document, 'touchend', 20, 20, 18); mouse(surface, 'mouseup', 225, 225); await frame(); });

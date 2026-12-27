@@ -261,7 +261,6 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
       orientation={displayOrientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={visibleShapes}
       drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? arrowBrush.annotation : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
-      drawingWhileLocked={Boolean(onDrawingChange)}
       onDrawingChange={onDrawingChange ? event => {
         if (event.positionIdentity === key && onDrawingChange(event.shapes) === false)
           ref.current?.restoreDrawnShapes();
