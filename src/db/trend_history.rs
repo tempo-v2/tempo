@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Position};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Read, os::unix::fs::OpenOptionsExt, time::Instant};
 
@@ -134,6 +134,38 @@ fn defer_material(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     Ok(())
 }
 
+// Some revision-one reviews saved a display title in place of a motif.
+// The verified result can classify an already proven miss only at the exact
+// Games occurrence and version. Its title and practice status are irrelevant.
+fn retained_family(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    board: &Chess,
+    played: &str,
+    solution: &str,
+) -> Result<&'static str> {
+    let proof: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT e.puzzle,e.version,p.verified_motif
+         FROM game_review_exercise e JOIN game_puzzle_collection p USING(game,ply,puzzle,version)
+         WHERE e.game=?1 AND e.ply=?2 AND p.mate=0",
+            params![game, ply],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    if let Some((puzzle, version, verified)) = proof
+        && !matches!(games::trends::family(&verified), "Unclassified" | "Mate")
+        && let Some(exercise) = full_line_store::game_exercise(tx, &puzzle, &version)?
+        && chess::position_key(&exercise.route().fen) == chess::position_key(&chess::fen(board))
+        && exercise.route().moves.first().map(String::as_str) == Some(solution)
+        && game_puzzles::missed(&exercise, played)
+    {
+        return Ok(games::trends::family(&verified));
+    }
+    Ok("Unclassified")
+}
+
 fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
     // Reprove exact mates, including the later "covered" chances which have
     // no lesson. A training demotion says nothing about the played move.
@@ -206,13 +238,17 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
             defer_material(tx, &game, ply)?;
             continue;
         }
+        let mut motif = games::trends::family(&row.get::<_, String>(5)?);
+        if revision == 1 && motif == "Unclassified" {
+            motif = retained_family(tx, &game, ply, &board, &played, &solution)?;
+        }
         games::trends::record(
             tx,
             &game,
             ply,
             revision,
             &played,
-            Some((&row.get::<_, String>(5)?, "missed", &solution)),
+            Some((motif, "missed", &solution)),
         )?;
     }
     // One-time use of the pre-missed-only archive. Require the exact saved
@@ -472,9 +508,43 @@ mod tests {
         }
         tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,best_cp)
             VALUES(?1,0,2,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]',69,100)",[&miss])?;
+        let renamed = archive(&tx, fen, "1. Kd1")?;
+        let stale = archive(&tx, fen, "1. Kf1")?;
+        for (id, played, title, version) in [
+            (&renamed, "e1d1", "An arbitrary title", "1"),
+            (&stale, "e1f1", "Missed capture · move 1", "2"),
+        ] {
+            tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,best_cp)
+                VALUES(?1,0,1,0,?2,'a1a5',?3,'[\"a1a5\"]',69,100)",params![id,played,title])?;
+            games::missed_tactics::attach_exercise(
+                &tx,
+                id,
+                0,
+                "game-puzzle:history",
+                version,
+                None,
+            )?;
+        }
+        games::missed_tactics::attach_exercise(&tx, &miss, 0, "game-puzzle:history", "1", None)?;
+        for (id, verified) in [
+            (&renamed, "Hanging piece"),
+            (&stale, "Hanging piece"),
+            (&miss, "Pin"),
+        ] {
+            tx.execute("INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
+                VALUES(?1,0,'game-puzzle:history','1','2026-09-01','Different title',0,?2)",params![id,verified])?;
+        }
         // Explicitly deny reads/writes to training during the conversion.
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let guard = |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "game_review_exercise" | "game_puzzle_collection",
+                column_name: "game" | "ply" | "puzzle" | "version",
+            }
+            | AuthAction::Read {
+                table_name: "game_puzzle_collection",
+                column_name: "verified_motif" | "mate",
+            } => Authorization::Allow,
             AuthAction::Read { table_name, .. }
                 if !matches!(
                     table_name,
@@ -512,6 +582,14 @@ mod tests {
         tx.execute_batch("CREATE TEMP VIEW game_mate_findings AS SELECT id AS game_id,0 AS ply,id AS position_id,1 AS distance FROM cards")?;
         tx.flush_prepared_statement_cache();
         tx.authorizer(Some(guard));
+        assert!(
+            tx.prepare("SELECT motif FROM game_puzzle_collection")
+                .is_err()
+        );
+        assert!(
+            tx.prepare("SELECT material_gain FROM game_review_exercise")
+                .is_err()
+        );
         let error = import(&tx, deadline).expect_err("No training reads allowed");
         assert!(error.to_string().contains("cards"), "{error:#}");
         tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
@@ -544,8 +622,20 @@ mod tests {
                     r.get::<_, usize>(2)?
                 ))
             )?,
-            (5, 4, 1)
+            (7, 6, 1)
         );
+        for (id, motif) in [
+            (&renamed, "Hanging piece"),
+            (&stale, "Unclassified"),
+            (&miss, "Hanging piece"),
+        ] {
+            assert!(
+                tx.prepare(
+                    "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='missed' AND motif=?2"
+                )?
+                .exists(params![id, motif])?
+            );
+        }
         assert!(
             tx.prepare(
                 "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='missed'

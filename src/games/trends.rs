@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 pub(crate) const INSTALL: &str = include_str!("trends.sql");
 const HISTORY_PAGE_DAYS: u64 = 1095;
 
-fn family(label: &str) -> &'static str {
+pub(crate) fn family(label: &str) -> &'static str {
     match label {
         "Mate in 1" | "Mate in 2" | "Mate" => "Mate",
         "Fork" | "Bishop fork" | "Knight fork" | "Rook fork" | "Queen fork" | "Pawn fork"
