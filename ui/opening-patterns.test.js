@@ -275,11 +275,14 @@ test("creating from empty Black patterns preserves the chosen color", async t =>
   });
   try {
     await act(async () => root.render(createElement(OpeningPatterns, { onCreate: side => { color = side; } })));
+    assert.match(document.body.textContent, /No saved openings yet/);
+    assert.doesNotMatch(document.body.textContent, /Choose another color/);
     const black = document.querySelector('option[value="black"]');
     await act(async () => {
       black.selected = true;
       black.closest("select").dispatchEvent(new window.Event("change", { bubbles: true }));
     });
+    assert.match(document.body.textContent, /No saved repertoire for this color/);
     await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent === "Create a line").click());
     assert.equal(typeof color, "string");
     assert.equal(color, "black");
