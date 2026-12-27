@@ -98,7 +98,7 @@ mod tests {
         Database::migrate_empty_or_current(&path)?;
         Database::migrate_empty_or_current(&path)?;
         let conn = Database::init(&path)?;
-        assert_eq!(Database::version(&conn)?, 117);
+        assert_eq!(Database::version(&conn)?, crate::db::SCHEMA);
         assert!(crate::contrast::current(&conn)?.is_none());
         let start = chess::position_id(&chess::position("")?);
         assert_eq!(

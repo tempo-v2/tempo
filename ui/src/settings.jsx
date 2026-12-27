@@ -480,11 +480,11 @@ function DailyQueueSettings() {
       <label>New opening order
         <select value={settings.ordering} disabled={saving}
           onChange={(event) => edit({ ...settings, ordering: event.target.value })}>
-          <option value="maia">Maia · likelihood of seeing the opening in a game</option>
+          <option value="maia">Personalized · recent games first, Maia for ties and unseen positions</option>
           <option value="standard">Standard · Tempo’s built-in order</option>
         </select>
       </label>
-      <small>Daily targets and opening order apply to the next study day. When saved, pausing stops daily introductions of that type immediately while reviews continue.</small>
+      <small>Personalized counts positions you reached on your turn, even if you played a different move. Games carry half as much weight every 14 days. Daily targets and opening order apply to the next study day. When saved, pausing stops daily introductions of that type immediately while reviews continue.</small>
       <button className="primary" disabled={saving}>Save daily queue settings</button>
     </form>}
     <QueueRebuild />
@@ -493,7 +493,7 @@ function DailyQueueSettings() {
     {error && <p className="error" role="alert">{error}</p>}
     {conflict && <div><p>Current settings: openings {conflict.opening_limit}, tactics {conflict.tactic_limit},
       openings {conflict.paused ? "paused" : "active"}, tactics {conflict.tactics_paused ? "paused" : "active"},
-      order {conflict.ordering}.</p>
+      order {conflict.ordering === "maia" ? "Personalized" : "Standard"}.</p>
       {conflict.dataset === settings?.dataset && <button type="button" onClick={() => {
         setSettings(draft => ({ ...draft, revision: conflict.revision })); setConflict(null); setError("");
       }}>Keep my draft and review before saving</button>}

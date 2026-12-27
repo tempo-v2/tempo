@@ -3,7 +3,7 @@
 //! A failed stage never advances the source. SQLite rolls back an interrupted
 //! backup on the registered inode. The managed installer owns archive readback.
 use super::{
-    Database, CONTRAST_SCHEMA, MISSED_ONLY_SCHEMA, OPENING_EDGE_SCHEMA, SCHEMA, TACTIC_STORAGE_SCHEMA, missed_only,
+    Database, CAPTURE_GRANT_SCHEMA, CONTRAST_SCHEMA, MISSED_ONLY_SCHEMA, OPENING_EDGE_SCHEMA, SCHEMA, TACTIC_STORAGE_SCHEMA, missed_only,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{
@@ -52,13 +52,24 @@ fn upgrade_study_storage(db: &mut Connection) -> Result<()> {
     if Database::version(&tx)? == TACTIC_STORAGE_SCHEMA {
         super::opening_edge_upgrade::upgrade(&tx)?;
     }
-    match Database::version(&tx)? {
+    let version = Database::version(&tx)?;
+    match version {
         OPENING_EDGE_SCHEMA => super::install_contrast(&tx)?,
-        CONTRAST_SCHEMA => super::check_contrast_layout(&tx)?,
-        _ => anyhow::bail!("Expected schema 115 or 116"),
+        CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA => super::check_contrast_layout(&tx)?,
+        _ => anyhow::bail!("Expected schema 115 through 117"),
     }
-    tx.execute_batch(super::CAPTURE_GRANT)?;
+    if version < CAPTURE_GRANT_SCHEMA {
+        tx.execute_batch(super::CAPTURE_GRANT)?;
+    }
     super::check_capture_grant(&tx)?;
+    tx.execute_batch(super::DAILY_ENCOUNTER)?;
+    // The current Study day may not have opened yet on this installation.
+    // Suppress personalization on the local cutover date, even with a stale clock.
+    tx.execute(
+        "INSERT INTO daily_encounter_head(day,authoring,revision) VALUES(?1,-1,-1)",
+        [chrono::Local::now().date_naive().to_string()],
+    )?;
+    super::check_daily_encounter(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())
@@ -97,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -106,6 +117,7 @@ impl Database {
             missed_only::require_layout(&db)?;
             check_layout(&db)?;
             super::check_capture_grant(&db)?;
+            super::check_daily_encounter(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -129,12 +141,13 @@ impl Database {
         let mut db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA
         ) {
             return upgrade_study_storage(&mut db);
         }
         if Self::version(&db)? == SCHEMA {
             super::check_capture_grant(&db)?;
+            super::check_daily_encounter(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(

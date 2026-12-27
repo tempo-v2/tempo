@@ -180,6 +180,14 @@ introductions stay available outside the daily new count. Confirmed counts for
 the same dataset and day remain visible while incomplete totals update. Counts
 and Study continuation have separate readiness.
 
+Personalized new opening order prioritizes positions reached on your turn
+in the first 15 moves of your standard-start games over the previous 450
+completed days. Each game contributes once per position, even for a missed
+reply. Weight halves every 14 days. Colours and repertoires compete together.
+Prerequisites, explicit priorities and committed slots still apply. The daily
+background calculation can publish independently of Maia. With no evidence,
+the existing Maia or saved order applies, with Standard as the final fallback.
+
 A separate process estimates opening encounters with the same provisioned
 Maia runtime as Coverage. For a local checkout, run it alongside the serving
 command:
@@ -375,7 +383,7 @@ After a scan, **Apply to opening order** ranks reached opening cards by their
 estimated chance of occurring. An older Maia-2 report can still be read and
 its PGN edits retried. Rescan before applying its order. New cards use the saved
 order when Settings →
-New openings uses Maia. Within an applied group, the due selector chooses the
+New opening order is Personalized. Within an applied group, the due selector chooses the
 highest-ranked eligible review when the next due opening belongs to that
 group. The command preserves committed attempts, Again placement and FSRS due
 times. Rank preparation runs outside the writer and activates in one commit

@@ -82,6 +82,35 @@ pub enum Prerequisites {
     Unknown,
 }
 
+/// Rank only ordinary introductions. Keep the supplied base order intact on
+/// ties, including all unseen cards. Yield throughout large preparations.
+pub(crate) async fn encounter_order<'a>(
+    base: &'a [String],
+    scores: &std::collections::HashMap<String, f64>,
+    stopped: &impl AsyncFn() -> bool,
+) -> Option<std::borrow::Cow<'a, [String]>> {
+    if scores.is_empty() {
+        return Some(std::borrow::Cow::Borrowed(base));
+    }
+    let mut ranked = std::collections::BTreeSet::new();
+    for (ordinal, card) in base.iter().enumerate() {
+        if stopped().await {
+            return None;
+        }
+        // Positive finite IEEE-754 values have monotone unsigned encodings.
+        let score = scores.get(card).copied().filter(|s| s.is_finite() && *s > 0.).unwrap_or(0.);
+        ranked.insert((std::cmp::Reverse(score.to_bits()), ordinal));
+    }
+    let mut order = Vec::with_capacity(base.len());
+    for (_, ordinal) in ranked {
+        if stopped().await {
+            return None;
+        }
+        order.push(base[ordinal].clone());
+    }
+    Some(std::borrow::Cow::Owned(order))
+}
+
 pub struct Candidate {
     pub card: String,
     pub prerequisites: Prerequisites,
