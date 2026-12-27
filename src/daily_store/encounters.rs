@@ -238,6 +238,34 @@ fn capture(
     anyhow::bail!("Encounter publication timed out")
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISPATCHED: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>> = const { std::cell::Cell::new(None) };
+}
+
+// The supervisor permits only one live capture. Do not enqueue behind
+// unrelated blocking jobs, even when the original budget has nearly expired.
+// The completion channel wakes the supervisor without tying up a runtime
+// worker. Keep ownership through the physical join, including after shutdown.
+async fn refresh_turn(
+    path: PathBuf,
+    writer: Writer,
+    stop: watch::Receiver<bool>,
+    day: String,
+    deadline: Instant,
+) -> Result<bool> {
+    let (finished, completion) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new()
+        .name("daily-encounters".into())
+        .spawn(move || {
+            let result = refresh(&path, &writer, &stop, &day, deadline);
+            let _ = finished.send(());
+            result
+        })?;
+    let _ = completion.await;
+    worker.join().map_err(|_| anyhow::anyhow!("Encounter capture panicked"))?
+}
+
 pub(crate) async fn run(path: PathBuf, writer: Writer, mut stop: watch::Receiver<bool>) {
     let mut finished = None;
     let mut limit = None;
@@ -254,18 +282,19 @@ pub(crate) async fn run(path: PathBuf, writer: Writer, mut stop: watch::Receiver
         }
         let (db, owner, cancel, today) = (path.clone(), writer.clone(), stop.clone(), key.clone());
         let deadline = limit.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-        let result =
-            tokio::task::spawn_blocking(move || refresh(&db, &owner, &cancel, &today, deadline))
-                .await;
-        match result {
-            Ok(Ok(true)) => {
+        #[cfg(test)]
+        if let Some(signal) = DISPATCHED.take() {
+            let _ = signal.send(());
+        }
+        match refresh_turn(db, owner, cancel, today, deadline).await {
+            Ok(true) => {
                 finished = Some(key);
                 limit = None;
             }
-            Ok(Ok(false)) => {
+            Ok(false) => {
                 limit = None;
             }
-            error => {
+            Err(error) => {
                 eprintln!("Daily encounter ranking unavailable: {error:?}");
                 if Instant::now() >= deadline {
                     finished = Some(key);

@@ -7677,6 +7677,46 @@
     }
 
     #[test]
+    fn encounter_shutdown_does_not_queue_behind_blocking_work() -> Result<()> {
+        use tokio::{runtime::Builder, sync::{oneshot, watch}, time::timeout};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("pool.sqlite3");
+        let writer = Writer::start(Database::init(&path)?, None)?;
+        Builder::new_current_thread().max_blocking_threads(1).enable_time().build()?.block_on(async {
+            let (release, hold) = std::sync::mpsc::channel();
+            let (entered, occupied) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(15));
+            });
+            occupied.await?;
+
+            // Controlled negative: the old shared-pool delivery cannot start
+            // or observe shutdown while another operation holds its only slot.
+            let (cancel, stop) = watch::channel(false);
+            let (old_path, old_writer, old_stop) = (path.clone(), writer.clone(), stop.clone());
+            let end = Instant::now() + Duration::from_secs(10);
+            let day = day_at(Utc::now().timestamp())?;
+            let mut queued = tokio::task::spawn_blocking(move || {
+                encounters::refresh(&old_path, &old_writer, &old_stop, &day, end)
+            });
+            let (notify, dispatched) = oneshot::channel();
+            encounters::DISPATCHED.set(Some(notify));
+            let live = tokio::spawn(encounters::run(path, writer, stop));
+            timeout(Duration::from_secs(5), dispatched).await??;
+            cancel.send_replace(true);
+            assert!(timeout(Duration::from_millis(100), &mut queued).await.is_err());
+            timeout(Duration::from_secs(1), live).await.context("shutdown waited for the blocking pool")??;
+            assert!(!blocker.is_finished());
+            release.send(())?;
+            blocker.await?;
+            assert!(queued.await?.is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn encounter_capture_bounds_schema_resolution_by_original_deadline_and_stop() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("setup.sqlite3");
