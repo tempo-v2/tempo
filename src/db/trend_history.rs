@@ -300,13 +300,19 @@ fn recheck(tx: &Transaction<'_>, mut frames: Frames, deadline: Instant) -> Resul
                     && f.finding.fen == fen
                     && f.finding.legal == finding.legal
             });
-            let scores = live.or_else(|| prior.map(|f| (f.engine, f.scores, f.variations)));
-            let (added, roots) = simplest::record_recheck(
+            let (added, roots) = simplest::stage_recheck(
                 tx,
                 &game,
                 &finding,
-                scores.as_ref().map(|(engine, scores, variations)| {
+                live.as_ref().map(|(engine, scores, variations)| {
                     (engine.as_str(), scores.as_str(), variations.as_deref())
+                }),
+                prior.as_ref().map(|f| {
+                    (
+                        f.engine.as_str(),
+                        f.scores.as_str(),
+                        f.variations.as_deref(),
+                    )
                 }),
             )?;
             admitted += added;
@@ -317,7 +323,7 @@ fn recheck(tx: &Transaction<'_>, mut frames: Frames, deadline: Instant) -> Resul
         ensure!(needs.is_empty(), "Missing tactical recovery decision");
     }
     eprintln!(
-        "Tactical history: {admitted} positions admitted, {reused} score frames reused, {searches} root searches queued"
+        "Tactical history: {admitted} positions staged, {reused} score frames reused, {searches} root searches required"
     );
     Ok(())
 }
@@ -455,6 +461,77 @@ mod tests {
         std::fs::write(&sidecar, br#"["wrong-dataset",0,"bad-digest"]"#)?;
         assert!(import(&tx, deadline).is_err());
         assert_eq!(writes, tx.total_changes());
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_live_frame_uses_matching_archive_without_reopening_work() -> Result<()> {
+        use crate::tactic_qualification::{Root, Score};
+        let dir = tempfile::tempdir()?;
+        let mut db = Database::init(&dir.path().join("replay.sqlite3"))?;
+        let tx = db.transaction()?;
+        tx.pragma_update(None, "user_version", 118)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let id = archive(&tx, fen, "1. Ke2")?;
+        let (line, color) = games::book_game(&tx, &id)?;
+        let mut sidecar = vec![];
+        scanner::tactic_program(Detector::Simple, 2)?(
+            &scanner::decisions(&line, color)?,
+            deadline,
+            &mut |item| {
+                let Observation::Simple(finding) = item else {
+                    anyhow::bail!("missing material candidate")
+                };
+                simplest::record(&tx, 2, &id, &finding, true)?;
+                let scores = serde_json::to_string(
+                    &finding
+                        .legal
+                        .iter()
+                        .map(|m| Root {
+                            first_move: m.clone(),
+                            score: Score::Centipawns { white: 1 },
+                        })
+                        .collect::<Vec<_>>(),
+                )?;
+                serde_json::to_writer(
+                    &mut sidecar,
+                    &(&id, &finding, "archive", scores, None::<String>),
+                )?;
+                sidecar.push(b'\n');
+                Ok(())
+            },
+        )?;
+        let hash = format!("{:x}", Sha256::digest(&sidecar));
+        serde_json::to_writer(&mut sidecar, &(crate::db::dataset(&tx)?, 1, hash))?;
+        std::fs::write(dir.path().join("replay.sqlite3.trend-history"), sidecar)?;
+        tx.execute(
+            "UPDATE simple_game_tactic_work SET engine='incomplete',review_saved=1,outcome='kept'
+           WHERE game_id=?1",
+            [&id],
+        )?;
+        import(&tx, deadline)?;
+        import(&tx, deadline)?;
+        assert!(
+            tx.prepare(
+                "SELECT 1 FROM trend_recheck_stage WHERE game=?1 AND ply=0 AND engine='archive'
+            AND cursor=json_array_length(legal) AND cursor>0"
+            )?
+            .exists([&id])?
+        );
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM simple_game_tactic_work", [], |row| {
+                row.get::<_, usize>(0)
+            })?,
+            1
+        );
+        assert!(
+            tx.prepare(
+                "SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND engine='incomplete'
+            AND revision=2 AND outcome='kept' AND scores='[]'"
+            )?
+            .exists([&id])?
+        );
         Ok(())
     }
 }
