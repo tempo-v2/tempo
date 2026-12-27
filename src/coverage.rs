@@ -104,7 +104,7 @@ const MAX_NODES: usize = 3000;
 const MAX_PATH: usize = 100;
 
 struct Projection {
-    model: ForecastModel,
+    model: String,
     header: String,
     studied: String,
     pages: Vec<String>,
@@ -175,7 +175,7 @@ impl Projection {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
-            model: forecast.model,
+            model: serde_json::to_string(&forecast.model)?,
             header,
             studied,
             pages,
@@ -189,7 +189,7 @@ impl Projection {
                 id,
                 &self.header,
                 &self.studied,
-                serde_json::to_string(&self.model)?,
+                &self.model,
             ),
         )?;
         let mut insert = db.prepare_cached("INSERT INTO coverage_gap_page VALUES(?1,?2,?3)")?;
