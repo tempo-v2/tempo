@@ -241,6 +241,9 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
   view.current = { dataset, color, game: game?.id, revision:game?.revision };
   const journal = dataset && "tempo-spar-command:" + dataset;
   const visibleLines = catalog.lines.filter(line=>line.color===color);
+  const existingLine = picker && routeBasis && draft?.revision === 0 && visibleLines.find(line =>
+    line.repertoire === draft.repertoire && line.name === draft.name.trim() &&
+    line.moves.length === routeMoves.length && line.moves.every((move, index) => routeMoves[index] === move));
   const selectedLine = visibleLines.find(line=>line.id===selected);
   const route = reviewRoute ?? game?.route ?? { fen: "", moves: [] };
   const displayedPly = ply ?? route.moves.length;
@@ -510,7 +513,12 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         <button onClick={()=>edit(blank(color))}>Create custom line</button>
       </details>}
       {draft && <div>
-        <p>{draft.name.trim() && draft.repertoire ? "Save this line, then choose Start game." : "Enter a name and choose a repertoire to enable saving."}</p>
+        {existingLine ? <p>This line is already saved. <button className="primary" disabled={busy || Boolean(pending)}
+          onClick={() => { setSelected(existingLine.id); setDraft(null); }}>Use existing Spar line</button></p> : <>
+          <p>{draft.name.trim() && draft.repertoire ? "Save this line for computer games, then choose Start game." : "Enter a name and choose a repertoire to enable saving."}</p>
+          {picker && <button className="primary" disabled={!routeBasis || !draft.name.trim() || !routeMoves.length || busy || Boolean(pending)}
+            onClick={()=>send({kind:"save_line",route_basis:routeBasis,line:{...draft,moves:routeMoves}})}>Save as Spar line</button>}
+        </>}
         <label>Name <input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
         <RepertoireChoices key={JSON.stringify([dataset,draft.color])} dataset={dataset} color={draft.color}
           value={draft.repertoire} onChange={repertoire=>{setDraft({...draft,repertoire}); if(picker)chooseRouteMoves([]);}}/>
@@ -518,8 +526,6 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
           <p>You can adjust the line by playing both sides or using the move buttons below the board.</p>
           <RoutePicker dataset={dataset} draft={draft} moves={routeMoves} onMoves={chooseRouteMoves}
             onBasis={setRouteBasis} refresh={routeRefresh} onManual={()=>{setPicker(false);setText("");setRouteBasis(null);}}/>
-          <button disabled={!routeBasis || !draft.name.trim() || !routeMoves.length || busy || Boolean(pending)}
-            onClick={()=>send({kind:"save_line",route_basis:routeBasis,line:{...draft,moves:routeMoves}})}>Save as Spar line</button>
         </> : <>
         <label>Play both sides on the board or enter moves as coordinates (e.g. e2e4 e7e5) <input value={text} onChange={e=>setText(e.target.value)}/></label>
         {preview ? <ChessBoard game={preview} orientation={color} learnerColor={color} identity="spar-preview" lastMove={moveSquares(text.trim().split(/\s+/).at(-1))}
