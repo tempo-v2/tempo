@@ -171,7 +171,7 @@ persists the frozen inventory and checkpoints. Window spelling has no authority.
 The boundary suite exercises both order contracts, both registered providers,
 output reservation recovery and the source saved by archive acceptance.
 
-### Concurrent Capture and Study Answer on schema 117
+### Concurrent Capture and Study Answer on schema 118
 
 Capture remains independent of active Study. It replays a known receipt
 before publishing the addressed tactic, binding its full solution and
@@ -199,7 +199,7 @@ confirmation an active review was issued for. Finish that attempt and
 preserve its receipt, then require a newly issued visit for credit. Never
 reconstruct authority from reservation history or rewrite past answers.
 
-On schemas 116 and 117 the Store checks the installed comparison layout
+On schemas 116 through 118 the Store checks the installed comparison layout
 without requiring its optional publication row. Replay both stopped commands
 with the head missing and verify that pending answers and prior receipts
 survive unchanged. Suppressing the initial head insert during the 114 or

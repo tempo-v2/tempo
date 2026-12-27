@@ -347,6 +347,8 @@
             };
         }
         match (lane, writer, table) {
+            (Lane::Openings | Lane::AddNew, false, "daily_encounter_head") => &["day", "authoring"],
+            (Lane::Openings | Lane::AddNew, false, "daily_encounter") => &["day", "position", "score"],
             (Lane::AddNew, true, "study_add_new") => &["day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
             (Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
@@ -416,7 +418,7 @@
             // Catalog views. Even tactic staging prepares the same statement.
             (Lane::AddNew, false, "cards") | (Lane::AddNew | Lane::TacticAddNew, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
             (Lane::AddNew, false, "catalog_visible_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
-            (Lane::AddNew, false, "active_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
             (Lane::AddNew, false, "opening_catalog_head") | (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
             (Lane::AddNew, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
@@ -508,7 +510,7 @@
             (Lane::Due, true, "study_order_entry") => &["generation"],
             (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "rebuild_stage", "required_stage", "revision", "singleton", "size"],
             (Lane::Due, true, "study_order_witness_progress") => &["generation", "singleton"],
-            (Lane::Openings, false, "active_cards") => &["id"],
+            (Lane::Openings | Lane::AddNew, false, "active_cards") => &["id", "position_id"],
             (Lane::Openings, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Openings, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::Openings, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
@@ -721,6 +723,11 @@
                 table_name,
                 column_name,
             } => {
+                if matches!(table_name, "daily_encounter" | "daily_encounter_head") {
+                    return preparing_encounters()
+                        && event.accessor == Some("published_encounters")
+                        && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name);
+                }
                 // Queue consumes the Learning-owned readiness projection, not
                 // the capture confirmation table or its spacing policy.
                 if matches!(lane, Lane::Due | Lane::Order) && !writer {
@@ -7671,6 +7678,410 @@
         assert!(peek(&db, now + 120)?.is_none());
         prepare_test_day(&mut db, now + 86_400)?;
         assert_eq!(peek(&db, now + 86_400)?.unwrap().0, "newly-active");
+        Ok(())
+    }
+
+    #[test]
+    fn encounter_shutdown_does_not_queue_behind_blocking_work() -> Result<()> {
+        use tokio::{runtime::Builder, sync::{oneshot, watch}, time::timeout};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("pool.sqlite3");
+        let writer = Writer::start(Database::init(&path)?, None)?;
+        Builder::new_current_thread().max_blocking_threads(1).enable_time().build()?.block_on(async {
+            let (release, hold) = std::sync::mpsc::channel();
+            let (entered, occupied) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(15));
+            });
+            occupied.await?;
+
+            // Controlled negative: the old shared-pool delivery cannot start
+            // or observe shutdown while another operation holds its only slot.
+            let (cancel, stop) = watch::channel(false);
+            let (old_path, old_writer, old_stop) = (path.clone(), writer.clone(), stop.clone());
+            let end = Instant::now() + Duration::from_secs(10);
+            let day = day_at(Utc::now().timestamp())?;
+            let mut queued = tokio::task::spawn_blocking(move || {
+                encounters::refresh(&old_path, &old_writer, &old_stop, &day, end)
+            });
+            let (notify, dispatched) = oneshot::channel();
+            encounters::DISPATCHED.set(Some(notify));
+            let live = tokio::spawn(encounters::run(path, writer, stop));
+            timeout(Duration::from_secs(5), dispatched).await??;
+            cancel.send_replace(true);
+            assert!(timeout(Duration::from_millis(100), &mut queued).await.is_err());
+            timeout(Duration::from_secs(1), live).await.context("shutdown waited for the blocking pool")??;
+            assert!(!blocker.is_finished());
+            release.send(())?;
+            blocker.await?;
+            assert!(queued.await?.is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn encounter_capture_bounds_schema_resolution_by_original_deadline_and_stop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("setup.sqlite3");
+        Database::init(&path)?;
+        let end = Instant::now() + Duration::from_millis(100);
+        db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        })));
+        assert!(capture_before(&path, end, None).is_err());
+        assert!(db::FIRST_SETUP_STEP.take().is_none());
+
+        let (cancel, stop) = tokio::sync::watch::channel(false);
+        db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
+            cancel.send_replace(true);
+        })));
+        assert!(capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop)).is_err());
+        assert!(*stop.borrow());
+        capture_before(&path, Instant::now() + READ_BUDGET, None)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn encounter_writer_does_not_wait_on_sqlite_or_commit_late() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("busy.sqlite3");
+        let db = Database::init(&path)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        let writer = Writer::start(db, None)?;
+        tokio::task::spawn_blocking(move || {
+            let mut lock = Connection::open(&path)?;
+            let held = lock.transaction_with_behavior(Immediate)?;
+            let start = Instant::now();
+            let blocked = forecast::write(&writer, start + Duration::from_millis(400), None, |db| {
+                db.transaction_with_behavior(Immediate)?.commit()?;
+                Ok(())
+            });
+            assert!(blocked.unwrap_err().is::<crate::writer::Unavailable>());
+            assert!(start.elapsed() < Duration::from_secs(1));
+            held.rollback()?;
+            let end = Instant::now() + Duration::from_millis(100);
+            let late = forecast::write(&writer, end, None, move |db| {
+                let tx = db.transaction_with_behavior(Immediate)?;
+                tx.execute("INSERT INTO daily_encounter_head VALUES('late',1,1)", [])?;
+                std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                tx.commit()?;
+                Ok(())
+            });
+            assert!(late.is_err());
+            assert_eq!(lock.query_row("SELECT count(*) FROM daily_encounter_head", [], |r| r.get::<_,i64>(0))?, 0);
+            writer.forecast(Instant::now()+Duration::from_secs(1), None, |db| {
+                assert_eq!(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_,u64>(0))?, 2000);
+                db.execute("INSERT INTO daily_encounter_head VALUES('ready',2,2)", [])?;
+                Ok(())
+            })
+        }).await?
+    }
+
+    #[tokio::test]
+    async fn encounter_publication_survives_late_maia() -> Result<()> {
+        for personal_first in [true, false] {
+            encounter_delivery_order(personal_first, false, false).await?;
+            encounter_delivery_order(personal_first, true, false).await?;
+            encounter_delivery_order(personal_first, true, true).await?;
+            encounter_delivery_order(personal_first, false, true).await?;
+        }
+        Ok(())
+    }
+
+    async fn encounter_delivery_order(personal_first: bool, tight: bool, with_priority: bool) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("personal.sqlite3");
+        let mut db = Database::init(&file)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=1,ordering='maia'", [])?;
+        save_test_opening(&db, "white", "d2d4")?;
+        if with_priority {
+            db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
+            save_test_opening(&db, "priority", "g1f3")?;
+        }
+        let black = catalog::prepare_opening(&catalog::OpeningInput {
+            name: "Caro-Kann".into(), color: "black".into(), start_at: 1,
+            route: chess::Route { fen: chess::fen(&chess::position("")?),
+                moves: vec!["e2e4".into(), "c7c6".into()] },
+        })?;
+        catalog::apply_opening(&db, &black, None, false)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let yesterday = key.parse::<NaiveDate>()?.pred_opt().unwrap().to_string();
+        let wrong = crate::game_ir::Mainline::validate(&chess::Route {
+            fen: String::new(), moves: vec!["e2e4".into(), "e7e5".into()],
+        })?.encode();
+        db.execute("INSERT INTO games(id,white,black,learner_color,game_ir,played_on,occurrence,outcome)
+            VALUES ('personal','opponent','learner','black',?1,?2,'[null,null,null]','*')",
+            (&wrong, yesterday))?;
+        // Correct the date after staging on the first capture only. A stale
+        // proposal must never publish its old score.
+        db.execute_batch("CREATE TRIGGER correct_during_encounter AFTER INSERT ON daily_encounter
+            WHEN NEW.score > 0.9 BEGIN
+            UPDATE games SET played_on=date(played_on,'-14 days') WHERE id='personal'; END;")?;
+        prepare_test_day(&mut db, now)?;
+        let target: String = db.query_row("SELECT id FROM active_cards WHERE color='black'", [], |r| r.get(0))?;
+        let ordinary: String = db.query_row("SELECT id FROM active_cards WHERE answers=json_array('d2d4')", [], |r| r.get(0))?;
+        let explicit = if with_priority {
+            let card: String = db.query_row("SELECT id FROM active_cards WHERE answers=json_array('g1f3')", [], |r| r.get(0))?;
+            db.execute("UPDATE daily_clock SET priority=1", [])?;
+            let basis = crate::opening_priority::Basis::current(&db)?.context("priority basis")?;
+            let prefix = serde_json::to_string(&[crate::opening_priority::Proof {
+                card: card.clone(), parents: Vec::new(),
+            }])?;
+            crate::opening_priority::publish_prefix(&db, &basis, &prefix, 0, 1)?;
+            Some(card)
+        } else {
+            None
+        };
+        let writer = Writer::start(db, None)?;
+        tokio::task::spawn_blocking(move || {
+            let (_sender, stop) = tokio::sync::watch::channel(false);
+            let end = Instant::now() + Duration::from_secs(10);
+            let work = forecast::claim_today(&file, &writer, daily_forecast::PROFILE, end, None)?.unwrap();
+            let read = Database::read(&file)?;
+            struct ResetLimit;
+            impl Drop for ResetLimit {
+                fn drop(&mut self) {
+                    ENCOUNTER_TEST_CAP.set(None);
+                }
+            }
+            let _reset = ResetLimit;
+            if tight || with_priority {
+                let today = day(&read, &key)?.unwrap();
+                let (rows, mandatory) = daily_plan::complete_inline(capture_opening_input(
+                    &read, &today, &clock(&read)?, false, 0, async || false,
+                ))?;
+                assert!(rows.saved_order.is_empty());
+                let full = work.request.cards.iter().map(|id| ordinal_bytes(id)).sum::<usize>();
+                let evidence = encounter_bytes(&target);
+                assert!(full >= evidence);
+                // Reserve the rebuild's membership and proof even before Maia arrives.
+                // Compare an exact fit with one byte short.
+                let proof = if with_priority { priority::PREFIX_WINDOW_BYTES } else { 0 };
+                let spare = evidence - usize::from(tight);
+                ENCOUNTER_TEST_CAP.set(Some(mandatory + 3 * full + proof + full + spare));
+                assert_eq!(rows.score_capacity(mandatory), spare);
+            }
+            let reject_personal = || {
+                let err = encounters::refresh(&file, &writer, &stop, &key, end).unwrap_err();
+                assert!(err.to_string().contains("Encounter draft exceeds capture budget"), "{err}");
+            };
+            if personal_first && tight {
+                reject_personal();
+            } else if personal_first && with_priority {
+                assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+            } else if personal_first {
+                // Exercise the real supervisor through admission, the writer
+                // wait on its dedicated thread, and successful activation.
+                let (shutdown, signal) = tokio::sync::watch::channel(false);
+                let worker = tokio::spawn(encounters::run(file.clone(), writer.clone(), signal));
+                let published = loop {
+                    if read.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM daily_encounter_head WHERE day=?1 AND authoring>=0)",
+                        [&key], |row| row.get::<_, bool>(0),
+                    )? {
+                        break true;
+                    }
+                    if Instant::now() >= end {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                shutdown.send_replace(true);
+                tokio::runtime::Handle::current().block_on(worker)?;
+                assert!(published, "dedicated worker never published a completed capture");
+                assert_eq!(peek(&read, now)?.unwrap().0, target);
+            }
+            let result = Response {
+                profile: work.request.profile, basis: work.request.basis, succeeded: true,
+                scores: work.request.cards.into_iter().map(|id| {
+                    let probability = if id == target { 0.01 } else { 0.99 };
+                    (id, Score::Estimated { probability })
+                }).collect(),
+            };
+            assert_eq!(forecast::submit(&file, &writer, work.ticket, result, now, None)?,
+                daily_forecast::Delivery::Published);
+            if tight || with_priority {
+                if !personal_first {
+                    if tight {
+                        reject_personal();
+                    } else {
+                        assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+                    }
+                }
+                let slots = || -> Result<Vec<String>> {
+                    let mut stmt = read.prepare("SELECT card_id FROM daily_new WHERE day=?1 AND kind='opening'
+                        AND generation=(SELECT opening_new_head FROM daily_day WHERE day=?1) ORDER BY ordinal")?;
+                    Ok(stmt.query_map([&key], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+                };
+                let mut expected: Vec<_> = explicit.into_iter().collect();
+                expected.push(if tight { ordinary } else { target.clone() });
+                assert_eq!(slots()?, expected);
+                let today = day(&read, &key)?.unwrap();
+                let (rows, charged) = daily_plan::complete_inline(capture_opening_input(
+                    &read, &today, &clock(&read)?, false, 0, async || false,
+                ))?;
+                assert_eq!(rows.saved_order.len(), 2 + usize::from(with_priority));
+                assert_eq!(rows.score_capacity(charged), if tight { encounter_bytes(&target) - 1 } else { 0 });
+                let command = serde_json::from_value(json!({
+                    "dataset": db::dataset(&read)?, "day": key,
+                    "request": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                }))?;
+                tokio::runtime::Handle::current().block_on(writer.foreground(move |db| {
+                    rebuild::submit(db, command, true).map(|_| ())
+                }))?;
+                assert!(turn(&file, &writer, now, Lane::Rebuild, &mut None)?);
+                assert_eq!(read.query_row("SELECT state FROM queue_rebuild", [], |r| r.get::<_, String>(0))?, "rebuilt");
+                assert_eq!(slots()?, expected);
+                return Ok(());
+            }
+            if !personal_first {
+                assert_ne!(peek(&read, now)?.unwrap().0, target);
+                assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+            }
+            assert_eq!(peek(&read, now)?.unwrap().0, target);
+            assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+            assert_eq!(read.query_row("SELECT count(*) FROM daily_encounter WHERE score BETWEEN 0.47 AND 0.48", [], |r| r.get::<_, i64>(0))?, 1);
+            Ok::<_, anyhow::Error>(())
+        }).await?
+    }
+
+    #[test]
+    fn encounter_order_reaches_study_without_interactive_score_reads() -> Result<()> {
+        for prefer_black in [true, false] {
+            let root = tempfile::tempdir()?;
+            let file = root.path().join("encounters.sqlite3");
+            let mut db = Database::init(&file)?;
+            db.execute("UPDATE new_opening_settings SET opening_limit=1,ordering='maia'", [])?;
+            save_test_opening(&db, "white", "d2d4")?;
+            let black = catalog::prepare_opening(&catalog::OpeningInput {
+                name: "Caro-Kann".into(),
+                color: "black".into(),
+                start_at: 1,
+                route: chess::Route {
+                    fen: chess::fen(&chess::position("")?),
+                    moves: vec!["e2e4".into(), "c7c6".into()],
+                },
+            })?;
+            catalog::apply_opening(&db, &black, None, false)?;
+            while !queue_store::seed_batch(&mut db)? {}
+            let now = Utc::now().timestamp();
+            let key = day_at(now)?;
+            open_day(&mut db, &key, now)?;
+            let desired = if prefer_black { "black" } else { "white" };
+            let expected: String = db.query_row(
+                "SELECT id FROM active_cards WHERE color=?1", [desired], |r| r.get(0),
+            )?;
+            // The published base order deliberately prefers the other colour.
+            db.execute(
+                "INSERT INTO daily_opening_order(day,card_id,ordinal)
+                 SELECT ?1,id,color=?2 FROM active_cards", (&key, desired),
+            )?;
+            db.execute("UPDATE daily_clock SET last_order_day=?1", [&key])?;
+            db.execute("UPDATE daily_day SET order_profile=?1", [daily_forecast::PROFILE])?;
+            db.execute(
+                "INSERT INTO daily_encounter(day,position,score)
+                 SELECT ?1,position_id,1.0+(color=?2) FROM active_cards", (&key, desired),
+            )?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read { table_name: "cards", column_name: "position_id", .. }
+                    if event.accessor.is_none() => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            let fallback: String = db.query_row(
+                "SELECT id FROM active_cards WHERE color<>?1", [desired], |r| r.get(0),
+            )?;
+            let capture = |db: &Connection| -> Result<_> {
+                let today = day(db, &key)?.unwrap();
+                let clock = clock(db)?;
+                let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
+                    db, &today, &clock, true, 0, async || false,
+                ))?;
+                assert_eq!(input.saved_order.len(), 2);
+                Ok((input.encounters, bytes))
+            };
+            let (scores, unscored) = capture(&db)?;
+            assert!(scores.is_empty());
+            let check_fallback = |db: &mut Connection| -> Result<()> {
+                let (scores, bytes) = capture(db)?;
+                assert!(scores.is_empty());
+                assert_eq!(bytes, unscored);
+                prepare_test_day(db, now)?;
+                assert_eq!(peek(db, now)?.unwrap().0, fallback);
+                Ok(())
+            };
+            check_fallback(&mut db)?; // Staged rows without a head.
+            // Yesterday's complete, current-authoring map conflicts with today's scores.
+            db.execute(
+                "INSERT INTO daily_encounter(day,position,score)
+                 SELECT date(?1,'-1 day'),position_id,3.0+(color<>?2) FROM active_cards", (&key, desired),
+            )?;
+            db.execute(
+                "INSERT INTO daily_encounter_head(day,authoring,revision)
+                 SELECT date(?1,'-1 day'),authoring,1 FROM daily_clock", [&key],
+            )?;
+            check_fallback(&mut db)?;
+            db.execute("INSERT INTO daily_encounter_head VALUES(?1,-2,-1)", [&key])?;
+            check_fallback(&mut db)?;
+            db.execute(
+                "UPDATE daily_encounter_head SET authoring=(SELECT authoring-1 FROM daily_clock),revision=1
+                 WHERE day=?1", [&key],
+            )?;
+            check_fallback(&mut db)?;
+
+            // Controlled negative probe on this fixture only. Omitting the
+            // authoring join feeds stale evidence to the actual Queue draft.
+            let today = day(&db, &key)?.unwrap();
+            let snapshot = clock(&db)?;
+            let mut invalid = openings(&db, &today, &snapshot)?;
+            assert!(invalid.encounters.is_empty());
+            invalid.encounters = db.prepare(
+                "SELECT c.id,e.score FROM daily_encounter_head h
+                 CROSS JOIN active_cards c
+                 CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
+                 WHERE h.day=?1 AND e.score>0",
+            )?.query_map([&key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let wrong = invalid.draft(snapshot.openings, &invalid.ordered(None), "standard");
+            activate_new(&mut db, &today, &wrong)?;
+            assert_eq!(peek(&db, now)?.unwrap().0, expected);
+            check_fallback(&mut db)?;
+
+            db.execute(
+                "UPDATE daily_encounter_head SET authoring=(SELECT authoring FROM daily_clock) WHERE day=?1",
+                [&key],
+            )?;
+            let (scores, bytes) = capture(&db)?;
+            assert_eq!(scores.len(), 2);
+            assert_eq!(scores[&expected], 2.0);
+            assert_eq!(scores[&fallback], 1.0);
+            assert_eq!(bytes, unscored + encounter_bytes(&expected) + encounter_bytes(&fallback));
+            let today = day(&db, &key)?.unwrap();
+            let (mut rows, _) = daily_plan::complete_inline(capture_opening_input(
+                &db, &today, &clock(&db)?, true, 0, async || false,
+            ))?;
+            rows.encounters.clear();
+            let mut bytes = CAPTURE_BYTES - encounter_bytes(&expected);
+            daily_plan::complete_inline(rows.capture_scores(&db, &today, &mut bytes, &async || false))?;
+            assert!(rows.encounters.is_empty());
+            assert_eq!(bytes, CAPTURE_BYTES - encounter_bytes(&expected));
+            assert_eq!(rows.saved_order.len(), 2);
+            prepare_test_day(&mut db, now)?;
+            drop(db);
+            let mut db = Database::init(&file)?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read { table_name: "daily_encounter" | "daily_encounter_head" | "games", .. } =>
+                    Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            open_study(&mut db)?.context("No opening introduction")?;
+            assert_eq!(crate::study_store::unanswered_card(&db)?, Some(expected));
+        }
         Ok(())
     }
 

@@ -3,6 +3,37 @@ use super::*;
 use crate::daily_forecast::{Claim, Delivery};
 use tokio::sync::watch;
 
+// A claimed optional callback must finish physically before a retry. The
+// writer serializes these operations. Restore its ordinary busy policy before
+// returning it to any other caller, including after a failed BEGIN.
+pub(super) fn write<T: Send + 'static>(
+    writer: &Writer,
+    deadline: Instant,
+    stop: Option<&watch::Receiver<bool>>,
+    apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let shutdown = stop.cloned();
+    writer.forecast(deadline, stop, move |db| {
+        let wait: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+        db.busy_timeout(Duration::ZERO)?;
+        let expired = move || Instant::now() >= deadline
+            || shutdown.as_ref().is_some_and(|s| *s.borrow());
+        db.progress_handler(100, Some(expired.clone()));
+        db.commit_hook(Some(expired.clone()));
+        let result = if expired() { Err(crate::writer::Unavailable.into()) } else { apply(db) };
+        db.commit_hook(None::<fn() -> bool>);
+        db.progress_handler(0, None::<fn() -> bool>);
+        db.busy_timeout(Duration::from_millis(wait))?;
+        if result.as_ref().err().and_then(|e| e.downcast_ref::<rusqlite::Error>())
+            .and_then(rusqlite::Error::sqlite_error_code)
+            .is_some_and(|code| matches!(code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+        {
+            return Err(crate::writer::Unavailable.into());
+        }
+        result
+    })
+}
+
 struct Ticket {
     id: String,
     dataset: String,
@@ -108,7 +139,7 @@ pub fn claim_today(
         apply_expires: None,
         outcome: None,
     };
-    let claimed = writer.forecast(budget, stop, move |db| {
+    let claimed = write(writer, budget, stop, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if !ticket.current(&tx)? || Utc::now().timestamp() >= ticket.expires {
             return Ok(None);
@@ -130,7 +161,7 @@ pub fn claim_today(
     let result = materialize_claim(path, &ticket, budget, stop);
     if !matches!(result, Ok(Some(_))) {
         // The day stays claimed even when this optional status write cannot be admitted.
-        let _ = writer.forecast(budget, stop, move |db| {
+        let _ = write(writer, budget, stop, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ticket.finish(&tx, "without_rank")?;
             tx.commit()?;
@@ -275,7 +306,7 @@ pub fn submit(
         .any(|score| matches!(score, Score::Estimated { .. }));
     let claim_id = id.clone();
     let accepted_digest = digest.clone();
-    let accepted = writer.forecast(deadline, stop, move |db| {
+    let accepted = write(writer, deadline, stop, move |db| {
         accept_result(db, &claim_id, &accepted_digest, expiry, received, no_rank)
     })?;
     if !accepted {
@@ -293,7 +324,7 @@ pub fn submit(
         let keys = keys.to_vec();
         let id = id.clone();
         let digest = digest.clone();
-        let staged = writer.forecast(deadline, stop, move |db| {
+        let staged = write(writer, deadline, stop, move |db| {
             stage(db, &id, &digest, offset, &keys)
         })?;
         if !staged {
@@ -302,12 +333,28 @@ pub fn submit(
         offset += BATCH.min(total - offset);
     }
 
+    publish(path, writer, &ticket.day, deadline, stop, Rank::Maia { id, digest, ordered })
+}
+
+pub(super) enum Rank<'a> {
+    Maia { id: String, digest: String, ordered: Vec<String> },
+    Personal(&'a super::encounters::Proposal),
+}
+
+pub(super) fn publish(
+    path: &Path,
+    writer: &Writer,
+    key: &str,
+    deadline: Instant,
+    stop: Option<&watch::Receiver<bool>>,
+    rank: Rank<'_>,
+) -> Result<Delivery> {
     // Re-capture readiness and commitments after staging. A racing ordinary write
     // leaves the rank staged and lets the worker redeliver within the original lease.
     let db = capture_before(path, deadline, stop)?;
     let tx = db.unchecked_transaction()?;
     let clock = clock(&tx)?;
-    let Some(day) = day(&tx, &ticket.day)? else {
+    let Some(day) = day(&tx, key)? else {
         return Ok(Delivery::Stale);
     };
     if focus::scope(&tx, &day.key)?.is_some() || !day.openings_ready(&clock) {
@@ -325,13 +372,39 @@ pub fn submit(
             .context("Missing opening priority revision")?;
         Some((basis, prefix, revision))
     };
-    let input = opening_rows(&tx, &day, &clock)?;
+    let prefix_bytes = overlay.as_ref().map_or(0, |(_, prefix, _)| {
+        prefix.iter().map(|entry| entry.decoded_bytes()).sum()
+    });
+    let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
+        &tx, &day, &clock, false, prefix_bytes, async || Instant::now() >= deadline,
+    ))?;
+    if let Rank::Personal(proposal) = &rank {
+        let retained = proposal.cards.keys().map(|card| encounter_bytes(card)).sum::<usize>();
+        ensure!(retained <= input.score_capacity(bytes), "Encounter draft exceeds capture budget");
+    }
     tx.commit()?;
     let stopped = || Instant::now() >= deadline || stop.is_some_and(|s| *s.borrow());
-    let draft = input.compile(stopped)?.draft_until(
+    let mut input = input.compile(stopped)?;
+    let (ordered, source, maia, personal) = match rank {
+        Rank::Maia { id, digest, ordered } => {
+            let total = ordered.len();
+            (ordered, "maia", Some((id, digest, total)), None)
+        }
+        Rank::Personal(proposal) => {
+            if clock.authoring != proposal.basis.authoring {
+                return Ok(Delivery::Stale);
+            }
+            input.encounters.clone_from(&proposal.cards);
+            let Some(order) = daily_plan::complete_inline(input.saved_order_resumable(async || stopped())) else {
+                return Ok(Delivery::Busy);
+            };
+            (order, input.source(&day), None, Some(proposal.basis.clone()))
+        }
+    };
+    let draft = input.draft_until(
         clock.openings,
         &ordered,
-        "maia",
+        source,
         overlay
             .as_ref()
             .map_or(&[], |(_, prefix, _)| prefix.as_slice()),
@@ -357,12 +430,9 @@ pub fn submit(
         return Ok(Delivery::Busy);
     };
     let overlay = overlay.map(|(basis, _, revision)| (basis, revision));
-    writer.forecast(deadline, stop, move |db| {
+    write(writer, deadline, stop, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
-        let Some(ticket) = Ticket::load(&tx, &id)? else {
-            return Ok(Delivery::Stale);
-        };
-        if !ticket.applying(&tx, &digest)? {
+        if Instant::now() >= deadline {
             return Ok(Delivery::Stale);
         }
         if let Some((basis, revision)) = &overlay
@@ -371,11 +441,30 @@ pub fn submit(
         {
             return Ok(Delivery::Busy);
         }
-        if !order.current(&tx, &day.key)? || !publish_fresh_order(&tx, &day, &draft, total)? {
+        if !order.current(&tx, &day.key)? {
             return Ok(Delivery::Busy);
         }
+        if let Some((id, digest, total)) = maia {
+            let Some(ticket) = Ticket::load(&tx, &id)? else {
+                return Ok(Delivery::Stale);
+            };
+            if !ticket.applying(&tx, &digest)? {
+                return Ok(Delivery::Stale);
+            }
+            if !publish_fresh_order(&tx, &day, &draft, total)? {
+                return Ok(Delivery::Busy);
+            }
+            ticket.finish(&tx, "published")?;
+        } else {
+            let basis = personal.context("Missing encounter basis")?;
+            if !basis.activate(&tx)? {
+                return Ok(Delivery::Stale);
+            }
+            if !publish_slots(&tx, &day, &draft)? {
+                return Ok(Delivery::Busy);
+            }
+        }
         order.activate(&tx, &day.key)?;
-        ticket.finish(&tx, "published")?;
         tx.commit()?;
         Ok(Delivery::Published)
     })

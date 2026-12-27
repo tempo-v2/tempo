@@ -1,5 +1,7 @@
 //! Persisted daily membership. The serving reader only sees prepared work.
 
+mod encounter_policy;
+pub(crate) mod encounters;
 pub(crate) mod add_new;
 pub(crate) mod focus;
 pub(crate) mod game_openings;
@@ -1371,6 +1373,9 @@ struct AuthoredRows {
     forecast_replies: Vec<ForecastReply>,
     keys: Vec<String>,
     projection: Projection,
+    // Full authored ordinal cost, less any already charged saved order.
+    // Reserved only when deciding whether optional encounter scores fit.
+    rank_reserve: usize,
     bytes: usize,
 }
 
@@ -1564,6 +1569,7 @@ async fn capture_authored_rows(
         forecast_replies,
         keys,
         projection,
+        rank_reserve: 0,
         bytes,
     })
 }
@@ -1601,6 +1607,7 @@ impl PrerequisiteCapture {
                 forecast_replies: Vec::new(),
                 keys: Vec::new(),
                 projection: Projection::Prerequisites,
+                rank_reserve: 0,
                 bytes: 0,
             }),
             scopes: scope.map(|scope| (scope.repertoire.clone(), scope.color.clone())).into_iter().collect(),
@@ -1684,6 +1691,7 @@ impl PrerequisiteCapture {
                         answers,
                     });
                 }
+                result.rank_reserve += ordinal_bytes(&row.card);
                 result.keys.push(row.card);
             }
         }
@@ -1699,10 +1707,12 @@ struct Openings<T = Authored> {
     lifecycles: HashMap<String, i64>,
     schedule_held: HashSet<String>,
     priority_generation: i64,
+    rebuild_reserve: usize,
     introduced: HashSet<String>,
     pinned: HashSet<String>,
     limit: usize,
     saved_order: HashMap<String, usize>,
+    encounters: HashMap<String, f64>,
 }
 
 impl Openings<AuthoredRows> {
@@ -1715,10 +1725,12 @@ impl Openings<AuthoredRows> {
             lifecycles: self.lifecycles,
             schedule_held: self.schedule_held,
             priority_generation: self.priority_generation,
+            rebuild_reserve: self.rebuild_reserve,
             introduced: self.introduced,
             pinned: self.pinned,
             limit: self.limit,
             saved_order: self.saved_order,
+            encounters: self.encounters,
         })
     }
 
@@ -1739,10 +1751,12 @@ impl Openings<AuthoredRows> {
             lifecycles: self.lifecycles,
             schedule_held: self.schedule_held,
             priority_generation: self.priority_generation,
+            rebuild_reserve: self.rebuild_reserve,
             introduced: self.introduced,
             pinned: self.pinned,
             limit: self.limit,
             saved_order: self.saved_order,
+            encounters: self.encounters,
         })
     }
 
@@ -1753,6 +1767,7 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
     opening_rows(db, day, clock)?.compile(|| false)
 }
 
+#[cfg(test)]
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
     daily_plan::complete_inline(capture_opening_rows(
         db, day, clock, async || false,
@@ -1765,7 +1780,7 @@ async fn capture_opening_rows(
     clock: &Clock,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<Openings<AuthoredRows>> {
-    Ok(capture_opening_input(db, day, clock, false, stopped).await?.0)
+    Ok(capture_opening_input(db, day, clock, false, 0, stopped).await?.0)
 }
 
 /// An indexed page may reach the worker quantum before it finishes. Resume
@@ -1787,6 +1802,7 @@ async fn capture_opening_input(
     day: &Day,
     clock: &Clock,
     manual_rebuild: bool,
+    prefix_bytes: usize,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<(Openings<AuthoredRows>, usize)> {
     let mut focus = match focus::scope(db, &day.key)? {
@@ -1825,6 +1841,7 @@ async fn capture_opening_input(
     };
     let priority = focus.is_none() && clock.priority != 0;
     let mut input = Openings::new_capture(clock);
+    input.rebuild_reserve = input.rebuild_reserve.max(prefix_bytes);
     let mut bytes = authored.as_ref().map_or(0, |rows| rows.bytes);
     // Queue leases and released targets protect pending introductions during replanning.
     let mut members = Vec::new();
@@ -1865,9 +1882,62 @@ async fn capture_opening_input(
     input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
     input.authored = authored;
     input.focus = focus;
-    bytes += saved_order.keys().map(|key| key.len() + size_of::<(String, usize)>()).sum::<usize>();
+    let saved_bytes = saved_order.keys().map(|key| ordinal_bytes(key)).sum::<usize>();
+    bytes += saved_bytes;
+    input.credit_saved_order(saved_bytes);
     input.saved_order = saved_order;
+    // Manual rebuild must capture its mandatory priority proof first.
+    if !manual_rebuild || !priority {
+        input.capture_scores(db, day, &mut bytes, &stopped).await?;
+    }
     Ok((input, bytes))
+}
+
+fn ordinal_bytes(key: &str) -> usize {
+    key.len() + size_of::<(String, usize)>()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENCOUNTER_TEST_CAP: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+// SQLite reports the innermost CTE name, which a different query can
+// reuse. Instrument the single fixed statement as well for SQL guard tests.
+#[cfg(test)]
+thread_local! {
+    static PREPARING_ENCOUNTERS: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn preparing_encounters() -> bool {
+    PREPARING_ENCOUNTERS.get()
+}
+
+fn published_encounters(db: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+    #[cfg(test)]
+    let _probe = {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { PREPARING_ENCOUNTERS.set(false); }
+        }
+        PREPARING_ENCOUNTERS.set(true);
+        Reset
+    };
+    db.prepare_cached(
+        "WITH published_encounters AS (
+         SELECT c.id,e.score FROM daily_encounter_head h
+         CROSS JOIN daily_clock d ON d.authoring=h.authoring
+         CROSS JOIN json_each(?2) member
+         CROSS JOIN active_cards c ON c.id=member.value
+         CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
+         WHERE h.day=?1 AND e.score>0)
+         SELECT id,score FROM published_encounters",
+    )
+}
+
+fn encounter_bytes(key: &str) -> usize {
+    key.len() + size_of::<(String, f64)>()
 }
 
 impl Openings<AuthoredRows> {
@@ -1880,11 +1950,80 @@ impl Openings<AuthoredRows> {
             lifecycles: HashMap::new(),
             schedule_held: HashSet::new(),
             priority_generation: clock.priority,
+            rebuild_reserve: if clock.priority == 0 { 0 } else { priority::PREFIX_WINDOW_BYTES },
             introduced: HashSet::new(),
             pinned: HashSet::new(),
             limit: 0,
             saved_order: HashMap::new(),
+            encounters: HashMap::new(),
         }
+    }
+
+    fn credit_saved_order(&mut self, bytes: usize) {
+        if let Some(rows) = &mut self.authored {
+            rows.rank_reserve = rows.rank_reserve.saturating_sub(bytes);
+        }
+    }
+
+    // Account for max(saved ordinal map, complete current ordinal map) even
+    // when personal evidence arrives first. Never spend this reservation on
+    // mandatory eligibility, priority proofs or actual saved-rank capture.
+    fn score_capacity(&self, used: usize) -> usize {
+        let cap = CAPTURE_BYTES;
+        #[cfg(test)]
+        let cap = ENCOUNTER_TEST_CAP.get().unwrap_or(cap).min(cap);
+        let reserve = self.authored.as_ref().map_or(0, |rows| rows.rank_reserve);
+        // A rebuild also retains membership and a priority proof. Hold the
+        // same room on ordinary captures, solely for optional score admission.
+        cap.saturating_sub(used).saturating_sub(reserve).saturating_sub(self.rebuild_reserve)
+    }
+
+    async fn capture_scores(
+        &mut self, db: &Connection, day: &Day, bytes: &mut usize, stopped: &impl AsyncFn() -> bool,
+    ) -> Result<()> {
+        let mut cursor = 0;
+        loop {
+            match self.resume_scores(db, day, bytes, &mut cursor, stopped).await {
+                Err(error) if interrupted(&error) => ensure!(!stopped().await, OpeningProjectionExpired),
+                result => { ensure!(result?, OpeningProjectionExpired); return Ok(()); }
+            }
+        }
+    }
+
+    // Only spare capacity may be used by the optional ranking. Never keep
+    // part of a day, even if an earlier page fit before a worker yield.
+    async fn resume_scores(
+        &mut self, db: &Connection, day: &Day, bytes: &mut usize, cursor: &mut usize,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<bool> {
+        if self.focus.is_some() || day.mode != "maia" {
+            return Ok(true);
+        }
+        let keys = &self.authored.as_ref().expect("ordinary opening projection").keys;
+        while *cursor < keys.len() {
+            if stopped().await {
+                return Ok(false);
+            }
+            let end = (*cursor + BATCH).min(keys.len());
+            let page = serde_json::to_string(&keys[*cursor..end])?;
+            let mut scores = published_encounters(db)?;
+            let batch = scores.query_map((&day.key, &page), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Charge only after the entire page has returned. An interrupted
+            // resumable query must not charge its retry twice.
+            let retained = batch.iter().map(|(key, _)| encounter_bytes(key)).sum::<usize>();
+            if retained > self.score_capacity(*bytes) {
+                *bytes -= self.encounters.keys().map(|key| encounter_bytes(key)).sum::<usize>();
+                self.encounters = HashMap::new();
+                *cursor = keys.len();
+                break;
+            }
+            *bytes += retained;
+            self.encounters.extend(batch);
+            *cursor = end;
+        }
+        Ok(true)
     }
 
     fn read_member_page(
@@ -1907,7 +2046,7 @@ impl Openings<AuthoredRows> {
             WHERE p.kind='opening' AND p.active=1
               AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)")?;
         let page = serde_json::to_string(members)?;
-        let rows = stmt.query_map((&day.key, page), |row| {
+        let rows = stmt.query_map((&day.key, &page), |row| {
             Ok((
                 row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
                 row.get::<_, bool>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?,
@@ -1915,9 +2054,12 @@ impl Openings<AuthoredRows> {
             ))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
+            let membership = 3 * (card.len() + size_of::<(String, i64)>());
             if scoped || manual_rebuild {
-                *bytes += 3 * (card.len() + size_of::<(String, i64)>());
+                *bytes += membership;
                 ensure!(*bytes <= CAPTURE_BYTES, Preparing);
+            } else {
+                self.rebuild_reserve += membership;
             }
             if learned {
                 self.introduced.insert(card.clone());
@@ -1991,7 +2133,7 @@ async fn capture_saved_order(
     let mut bytes = 0;
     let mut after = String::new();
     let mut insert = |key: String, ordinal: usize| -> Result<()> {
-        bytes += key.len() + size_of::<(String, usize)>();
+        bytes += ordinal_bytes(&key);
         ensure!(bytes <= budget, Preparing);
         saved_order.insert(key, ordinal);
         Ok(())
@@ -2228,7 +2370,10 @@ impl Openings {
                 card: proof.card.clone(),
                 prerequisites: Prerequisites::Routes(vec![proof.parents.clone()]),
             }));
-            for card in ordered {
+            // Apply the same personal order to fresh Maia delivery, saved ranks,
+            // rebuild and Add New, without reordering the explicit priority prefix.
+            let personal = daily_plan::encounter_order(ordered, &self.encounters, &expired).await?;
+            for card in personal.iter() {
                 if expired().await {
                     return None;
                 }
@@ -2313,7 +2458,7 @@ impl Preparation<'_> {
         let apply = tests::guard_scheduler_write(apply);
         match self {
             Self::Required(writer, stop) => writer.recovery_until(deadline, stop, apply),
-            Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
+            Self::Forecast(writer, stop) => forecast::write(writer, deadline, stop, apply),
         }
     }
 
@@ -2326,7 +2471,7 @@ impl Preparation<'_> {
         let apply = tests::guard_scheduler_write(apply);
         match self {
             Self::Required(writer, stop) => writer.required_async(deadline, stop, apply).await,
-            Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
+            Self::Forecast(writer, stop) => forecast::write(writer, deadline, stop, apply),
         }
     }
 
@@ -2624,7 +2769,15 @@ fn capture_before(
         Instant::now() < deadline && !stop.is_some_and(|stop| *stop.borrow()),
         crate::writer::Unavailable
     );
-    let db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    let setup = db::ReadSetup {
+        deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
+        cancelled: Arc::default(),
+        steps: Arc::default(),
+    };
+    let shutdown = stop.cloned();
+    let db = Database::read_until(path, Duration::ZERO, &setup, move || {
+        shutdown.as_ref().is_some_and(|stop| *stop.borrow())
+    })?;
     limit_capture(&db, deadline, stop);
     #[cfg(test)]
     tests::install_worker_read_guard(&db);

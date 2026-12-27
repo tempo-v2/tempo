@@ -29,6 +29,11 @@ fn schema_116_pending_answers_survive_capture_grants() -> Result<()> {
     pending_answers_survive(116, true)
 }
 
+#[test]
+fn schema_117_pending_answers_survive_personal_order() -> Result<()> {
+    pending_answers_survive(117, false)
+}
+
 fn pending_answers_survive(version: i32, missing_head: bool) -> Result<()> {
     // Run the current client's actual journal decoder on the predecessor entry.
     let decoded = std::process::Command::new("node")
@@ -96,7 +101,7 @@ fn pending_answers_survive(version: i32, missing_head: bool) -> Result<()> {
         let mut upgraded = Database::init(&path)?;
         let heads: i64 = upgraded.query_row("SELECT count(*) FROM contrast_head", [], |r| r.get(0))?;
         assert_eq!(heads, if missing_head { 0 } else { 1 });
-        assert_eq!(Database::version(&upgraded)?, 117);
+        assert_eq!(Database::version(&upgraded)?, crate::db::SCHEMA);
         assert_eq!(result(&upgraded)?, before);
         let active = serde_json::to_value(study_store::current(&upgraded)?.unwrap())?;
         assert_eq!(active["activity_mode"], "single_answer");

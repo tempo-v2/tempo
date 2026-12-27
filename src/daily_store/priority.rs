@@ -23,7 +23,7 @@ use std::{
 // Count the serialized array and the decoded proof together. Reserving half
 // the capture budget covers spare vector capacity and per-entry scratch space
 // while the worker retains a window (one goal's witness is separately bounded).
-const PREFIX_WINDOW_BYTES: usize = CAPTURE_BYTES / 2;
+pub(super) const PREFIX_WINDOW_BYTES: usize = CAPTURE_BYTES / 2;
 
 #[cfg(test)]
 thread_local! {
@@ -787,6 +787,8 @@ pub(super) struct InitialInput {
     member: usize,
     bytes: usize,
     rank_after: String,
+    score_cursor: usize,
+    score_bytes: Option<usize>,
     rank_bytes: usize,
     compile: Option<CompileWork>,
     combined_budget: bool,
@@ -826,6 +828,8 @@ impl InitialInput {
             member: 0,
             bytes: 0,
             rank_after: String::new(),
+            score_cursor: 0,
+            score_bytes: None,
             rank_bytes: 0,
             compile: None,
             combined_budget: false,
@@ -952,6 +956,10 @@ impl InitialInput {
                     }
                 }
             }
+            let bytes = self.score_bytes.get_or_insert(self.bytes + self.rank_bytes);
+            if !input.resume_scores(db, day, bytes, &mut self.score_cursor, stopped).await? {
+                return Ok(false);
+            }
             input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
             let mut input = self.rows.take().unwrap();
             self.compile = Some(Box::pin(async move {
@@ -991,8 +999,10 @@ fn capture_ranks(
     budget: usize,
 ) -> Result<()> {
     for (card, ordinal) in page {
-        *bytes += card.len() + size_of::<(String, usize)>();
+        let cost = super::ordinal_bytes(&card);
+        *bytes += cost;
         ensure!(*bytes <= budget, Preparing);
+        input.credit_saved_order(cost);
         input.saved_order.insert(card, ordinal);
     }
     Ok(())

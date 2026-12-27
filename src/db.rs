@@ -55,7 +55,16 @@ const MISSED_ONLY_SCHEMA: i32 = 113;
 pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
 pub(crate) const CONTRAST_SCHEMA: i32 = 116;
-pub(crate) const SCHEMA: i32 = 117;
+const CAPTURE_GRANT_SCHEMA: i32 = 117;
+pub(crate) const SCHEMA: i32 = 118;
+const DAILY_ENCOUNTER: &str = include_str!("daily_encounter.sql");
+
+fn check_daily_encounter(db: &Connection) -> Result<()> {
+    db.prepare("SELECT day,position,score FROM main.daily_encounter")?;
+    db.prepare("SELECT day,authoring,revision FROM main.daily_encounter_head")?;
+    Ok(())
+}
+
 const CAPTURE_GRANT: &str = include_str!("capture_grant.sql");
 
 fn check_capture_grant(db: &Connection) -> Result<()> {
@@ -239,6 +248,11 @@ pub(crate) struct ReadSetup {
     pub(crate) steps: Arc<AtomicU32>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_SETUP_STEP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 impl ReadSetup {
     fn check(&self) -> Result<()> {
         ensure!(Instant::now() < self.deadline && !self.cancelled.load(Ordering::Relaxed),
@@ -247,17 +261,28 @@ impl ReadSetup {
     }
 
     pub(crate) fn resolve(&self, db: &Connection) -> Result<()> {
+        self.resolve_until(db, || false)
+    }
+
+    fn resolve_until(&self, db: &Connection, stopped: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
         self.check()?;
+        ensure!(!stopped(), "Read setup interrupted");
+        let stop = stopped.clone();
         let deadline = self.deadline;
         let cancelled = self.cancelled.clone();
         let count = self.steps.clone();
         db.progress_handler(1, Some(move || {
             let steps = count.fetch_add(1, Ordering::Relaxed) + 1;
-            steps >= READ_SETUP_STEPS || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
+            #[cfg(test)]
+            if steps == 1 && let Some(probe) = FIRST_SETUP_STEP.take() {
+                probe();
+            }
+            steps >= READ_SETUP_STEPS || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline || stop()
         }));
         let result = Database::require_complete_schema(db);
         db.progress_handler(0, None::<fn() -> bool>);
         result?;
+        ensure!(!stopped(), "Read setup interrupted");
         ensure!(self.steps.load(Ordering::Relaxed) < READ_SETUP_STEPS, "Read setup exceeded its VM budget");
         self.check()
     }
@@ -301,11 +326,21 @@ impl Database {
     }
 
     pub(crate) fn read_with_setup(path: &Path, busy_timeout: Duration, setup: &ReadSetup) -> Result<Connection> {
+        Self::read_until(path, busy_timeout, setup, || false)
+    }
+
+    pub(crate) fn read_until(
+        path: &Path,
+        busy_timeout: Duration,
+        setup: &ReadSetup,
+        stopped: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> Result<Connection> {
         setup.check()?;
+        ensure!(!stopped(), "Read setup interrupted");
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout.min(setup.deadline.saturating_duration_since(Instant::now())))?;
         Self::configure_connection_policies(&db)?;
-        setup.resolve(&db)?;
+        setup.resolve_until(&db, stopped)?;
         Ok(db)
     }
 
@@ -336,6 +371,7 @@ impl Database {
             tactic_storage::check_layout(&db)?;
             check_contrast_layout(&db)?;
             check_capture_grant(&db)?;
+            check_daily_encounter(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -424,6 +460,10 @@ impl Database {
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
         // A rewound pre-100 fixture must run the real 114 → 115 backfill,
         // with neither the newer tables nor their membership trigger present.
+        db.execute_batch(
+            "DROP TABLE IF EXISTS main.daily_encounter;
+             DROP TABLE IF EXISTS main.daily_encounter_head;",
+        )?;
         if Self::version(db)? >= OPENING_EDGE_SCHEMA {
             db.execute_batch(
                 "DROP TRIGGER main.opening_edge_archive;
@@ -1134,11 +1174,16 @@ impl Database {
             db.execute_batch(crate::opening_edges::INSTALL)?;
         }
         if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
-        if version >= SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
+        if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
+        if version >= SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         #[cfg(test)]
         if version < SCHEMA {
+            db.execute_batch(&DAILY_ENCOUNTER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        }
+        #[cfg(test)]
+        if version < CAPTURE_GRANT_SCHEMA {
             // Permit current test commands to seed a predecessor without
             // persisting any new credit or schema in the historical file.
             db.execute_batch(&CAPTURE_GRANT.split("CREATE TRIGGER").next().unwrap()
@@ -1242,14 +1287,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -2460,6 +2505,57 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daily_encounter_upgrade_freezes_only_the_existing_day() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("prior.sqlite");
+        let prior = Database::create(&path, CAPTURE_GRANT_SCHEMA)?;
+        let today = chrono::Local::now().date_naive().to_string();
+        prior.execute("UPDATE daily_clock SET current_day=?1", [&today])?;
+        prior.execute("INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+                       VALUES (?1,123,0,10,10,'maia')", [&today])?;
+        prior.execute_batch("CREATE TABLE main.daily_encounter_head(conflict INTEGER)")?;
+        drop(prior);
+        assert!(Database::migrate_empty_or_current(&path).is_err());
+        let prior = Database::open(&path)?;
+        assert_eq!(Database::version(&prior)?, CAPTURE_GRANT_SCHEMA);
+        assert!(prior.prepare("SELECT * FROM main.daily_encounter").is_err());
+        prior.execute_batch("DROP TABLE main.daily_encounter_head")?;
+        drop(prior);
+        Database::migrate_tactic_storage(&path, &files.path().join("unused"))?;
+        Database::migrate_empty_or_current(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        assert!(db.query_row(
+            "SELECT authoring=-1 AND revision=-1 AND cutoff=123
+             AND NOT EXISTS(SELECT 1 FROM daily_encounter)
+             FROM daily_encounter_head JOIN daily_day USING(day) WHERE day=?1",
+            [&today], |row| row.get::<_, bool>(0),
+        )?);
+        for previous in [None, Some("2000-01-01")] {
+            let path = files.path().join(format!("unopened-{previous:?}.sqlite"));
+            let prior = Database::create(&path, CAPTURE_GRANT_SCHEMA)?;
+            if let Some(day) = previous {
+                prior.execute("UPDATE daily_clock SET current_day=?1", [day])?;
+                prior.execute("INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+                               VALUES (?1,123,0,10,10,'maia')", [day])?;
+            }
+            drop(prior);
+            Database::migrate_empty_or_current(&path)?;
+            let db = Database::init(&path)?;
+            assert!(db.query_row(
+                "SELECT count(*)=1 AND min(day)=?1 AND min(authoring)=-1 AND min(revision)=-1
+                 FROM daily_encounter_head",
+                [&today], |row| row.get::<_, bool>(0),
+            )?);
+            assert_eq!(db.query_row("SELECT current_day FROM daily_clock", [], |row| row.get::<_, Option<String>>(0))?.as_deref(), previous);
+        }
+        let fresh = Database::init(&files.path().join("fresh.sqlite"))?;
+        check_daily_encounter(&fresh)?;
+        assert_eq!(fresh.query_row("SELECT count(*) FROM daily_encounter_head", [], |row| row.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
     #[test]
     fn capture_expiry_upgrade_preserves_reservations_and_rejects_invalid_layout() -> Result<()> {
         let files = tempfile::tempdir()?;
