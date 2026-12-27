@@ -11015,6 +11015,13 @@ mod tests {
 
     #[tokio::test]
     async fn encounter_publication_survives_late_maia() -> Result<()> {
+        for personal_first in [true, false] {
+            encounter_delivery_order(personal_first).await?;
+        }
+        Ok(())
+    }
+
+    async fn encounter_delivery_order(personal_first: bool) -> Result<()> {
         let root = tempfile::tempdir()?;
         let file = root.path().join("personal.sqlite3");
         let mut db = Database::init(&file)?;
@@ -11043,9 +11050,11 @@ mod tests {
             let (_sender, stop) = tokio::sync::watch::channel(false);
             let end = Instant::now() + Duration::from_secs(10);
             let work = forecast::claim_today(&file, &writer, daily_forecast::PROFILE, end, None)?.unwrap();
-            assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
             let read = Database::read(&file)?;
-            assert_eq!(peek(&read, now)?.unwrap().0, target);
+            if personal_first {
+                assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+                assert_eq!(peek(&read, now)?.unwrap().0, target);
+            }
             let result = Response {
                 profile: work.request.profile, basis: work.request.basis, succeeded: true,
                 scores: work.request.cards.into_iter().map(|id| {
@@ -11055,6 +11064,10 @@ mod tests {
             };
             assert_eq!(forecast::submit(&file, &writer, work.ticket, result, now, None)?,
                 daily_forecast::Delivery::Published);
+            if !personal_first {
+                assert_ne!(peek(&read, now)?.unwrap().0, target);
+                assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+            }
             assert_eq!(peek(&read, now)?.unwrap().0, target);
             assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
             assert_eq!(read.query_row("SELECT count(*) FROM daily_encounter", [], |r| r.get::<_, i64>(0))?, 1);
