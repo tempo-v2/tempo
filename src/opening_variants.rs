@@ -1,5 +1,6 @@
 //! Openings owns variant deltas. Coverage receives the resolved authored replies.
-use crate::{ApiError, catalog, chess};
+use crate::http_result::ApiError;
+use crate::{catalog, chess};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::{Connection, OptionalExtension};
@@ -1189,7 +1190,7 @@ pub struct Create {
     name: String,
 }
 
-pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiResult {
+pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::http_result::ApiResult {
     let name = catalog::name(&input.name).map_err(ApiError)?.to_owned();
     let id = chess::id(&["opening-variant-v1", &input.base, &input.color, &name]);
     writer.foreground(move |db| {
@@ -1204,7 +1205,7 @@ pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiR
         let revision = revision(&tx, &input.base, &input.color, &id)?;
         tx.commit()?;
         Ok(serde_json::json!({"id":id,"name":name,"revision":revision,"dataset":input.dataset}))
-    }).await.map(axum::Json).map_err(crate::ApiError)
+    }).await.map(axum::Json).map_err(crate::http_result::ApiError)
 }
 
 pub async fn load(
@@ -1212,7 +1213,7 @@ pub async fn load(
     base: String,
     color: String,
     query: ListQuery,
-) -> crate::ViewResult {
+) -> crate::http_result::ViewResult {
     crate::optional_read::read(
         crate::optional_read::Reader::VariantList,
         database,
@@ -1224,7 +1225,7 @@ pub async fn load(
     )
     .await
     .map(crate::json_view::json_view)
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 
 #[cfg(test)]

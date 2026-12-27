@@ -1,4 +1,5 @@
-use crate::{ApiError, ApiResult, Database, ViewResult, catalog, chess, optional_read};
+use crate::http_result::{ApiError, ApiResult, ViewResult};
+use crate::{Database, catalog, chess, optional_read};
 use anyhow::{Context, Result, ensure};
 use axum::Json;
 #[cfg(test)]
@@ -523,7 +524,7 @@ pub async fn gaps(
     })
     .await
     .map(crate::json_view::json_view)
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 
 pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
@@ -539,7 +540,7 @@ pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
     })
     .await
     .map(crate::json_view::json_view)
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 
 pub fn selected(c: &Connection, id: &str, index: usize) -> Result<(Scan, i64, Gap)> {
@@ -726,7 +727,7 @@ pub async fn apply(
     let permit = APPLY
         .try_acquire()
         .map_err(|_| ApiError(crate::writer::Unavailable.into()))?;
-    let reply = crate::dispatch_before(deadline, move || -> Result<Value> {
+    let reply = crate::command_delivery::dispatch_before(deadline, move || -> Result<Value> {
         let _permit = permit;
         let shutdown = writer.stopping();
         let stopped = move || std::time::Instant::now() >= deadline || *shutdown.borrow();

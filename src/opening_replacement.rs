@@ -714,7 +714,7 @@ mod tests {
             error.downcast_ref::<PreviewUnavailable>(),
             Some(&PreviewUnavailable::CyclicReplies)
         );
-        let response = crate::ApiError(error).into_response();
+        let response = crate::http_result::ApiError(error).into_response();
         assert_eq!(
             response.status(),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY

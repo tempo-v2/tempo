@@ -1,5 +1,6 @@
 //! HTTP extraction for optional analysis and its explicit authoring commands.
-use super::{ApiError, ApiResult, ViewResult, application, threat_analysis};
+use crate::http_result::{ApiError, ApiResult, ViewResult};
+use crate::{application, threat_analysis};
 use anyhow::Result;
 use axum::{
     Json,
@@ -117,7 +118,7 @@ pub(super) async fn save_gap(
 pub(super) async fn gap_save_progress(
     State(app): State<application::GapSaveProgress>,
     axum::extract::Path(command): axum::extract::Path<String>,
-) -> crate::ViewResult {
+) -> crate::http_result::ViewResult {
     app.call(command).await
 }
 
@@ -192,7 +193,7 @@ pub(super) async fn analyze_threat(
 pub(super) async fn browse_similar_moves(
     axum::extract::State(app): axum::extract::State<application::BrowseSimilarMoves>,
     axum::Json(request): axum::Json<crate::repertoire_similarity::BrowseRequest>,
-) -> crate::ViewResult {
+) -> crate::http_result::ViewResult {
     app.call(request).await
 }
 

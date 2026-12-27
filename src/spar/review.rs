@@ -1091,7 +1091,7 @@ pub(crate) async fn start(
     writer: writer::Writer,
     endpoint: Option<opening_engine::Endpoint>,
     input: Start,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let end = tokio::time::Instant::now() + JOB_LIMIT;
     let Ok(slot) = SLOT.clone().try_acquire_owned() else {
         return Ok(axum::Json(json!({"status":"busy"})));
@@ -1106,7 +1106,7 @@ async fn start_admitted(
     input: Start,
     slot: tokio::sync::OwnedSemaphorePermit,
     end: tokio::time::Instant,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let deadline = end - FINALIZE_RESERVE;
     let address = Address {
         dataset: input.dataset,
@@ -1126,10 +1126,10 @@ async fn start_admitted(
             Ok((game,observed,prior))
         }, |v,_,_| Ok(v))
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
     if let Some(ply) = ply {
         if ply >= game.route.moves.len() || ply >= MAX_PLIES {
-            return Err(crate::ApiError(anyhow::anyhow!("Invalid committed ply")));
+            return Err(crate::http_result::ApiError(anyhow::anyhow!("Invalid committed ply")));
         }
         if game.result.is_some()
             || observed
@@ -1140,7 +1140,7 @@ async fn start_admitted(
         }
     } else {
         if game.result.is_none() {
-            return Err(crate::ApiError(anyhow::anyhow!("Game still active")));
+            return Err(crate::http_result::ApiError(anyhow::anyhow!("Game still active")));
         }
     }
     let revision = game.revision;
@@ -1164,7 +1164,7 @@ async fn start_admitted(
                 ON CONFLICT(game,profile) DO UPDATE SET revision=excluded.revision,generation=excluded.generation,process=excluded.process,status='pending'",
                 (&game.id, PROFILE, revision, next, PROCESS.as_str()))?;
             Ok(Ok(next))
-        }).await.map_err(crate::ApiError)?;
+        }).await.map_err(crate::http_result::ApiError)?;
         match admitted {
             Ok(generation) => Some(generation),
             Err((status, generation)) => {
@@ -1340,13 +1340,13 @@ async fn start_admitted(
     ))
 }
 
-pub(crate) async fn status(path: PathBuf, input: Address) -> crate::ViewResult {
+pub(crate) async fn status(path: PathBuf, input: Address) -> crate::http_result::ViewResult {
     optional_read::read_value(Reader::SparReport, path, move |db, _| {
         db::Database::with_read_snapshot(db, |tx| report(tx, &input))
     })
     .await
     .map(|value| axum::response::IntoResponse::into_response(axum::Json(value)))
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 
 #[cfg(test)]

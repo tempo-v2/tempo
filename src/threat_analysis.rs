@@ -1,5 +1,6 @@
 //! Disposable Stockfish evidence for consecutive hypothetical opposing turns.
-use crate::{ApiError, ViewResult, chess, opening_engine, tactic_worker_protocol as wire};
+use crate::http_result::{ApiError, ViewResult};
+use crate::{chess, opening_engine, tactic_worker_protocol as wire};
 use axum::{Json, response::IntoResponse};
 use pgn_reader::{
     SanPlus,

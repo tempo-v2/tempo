@@ -458,20 +458,20 @@ fn browse(db: &Connection, query: Browse) -> Result<Value> {
     Ok(json!({"lines":lines,"games":games}))
 }
 
-pub(crate) async fn read(path: PathBuf, query: Browse) -> crate::ViewResult {
+pub(crate) async fn read(path: PathBuf, query: Browse) -> crate::http_result::ViewResult {
     crate::optional_read::read(crate::optional_read::Reader::Spar, path, move |db| {
         browse(db, query)
     })
     .await
     .map(crate::json_view::json_view)
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 pub(crate) async fn command(
     path: PathBuf,
     writer: writer::Writer,
     command: Command,
     authorize_prefix: PrefixAuthorization,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let mut selected = None;
     if let Action::Opponent { game: id, revision } = &command.action {
         let query = command.clone();
@@ -496,22 +496,22 @@ pub(crate) async fn command(
             },
         )
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
         if let (Some(saved), _) = prepared {
             return Ok(axum::Json(saved));
         }
         if let (_, Some(route)) = prepared {
             let legal =
-                chess::legal(&chess::board_at(&route, route.moves.len()).map_err(crate::ApiError)?);
+                chess::legal(&chess::board_at(&route, route.moves.len()).map_err(crate::http_result::ApiError)?);
             if let Ok(opening_maia::View::Ready { probabilities }) = opening_maia::read(route).await
             {
                 let draw = rand::random::<f64>();
-                let movement = sample(&probabilities, &legal, draw).map_err(crate::ApiError)?;
+                let movement = sample(&probabilities, &legal, draw).map_err(crate::http_result::ApiError)?;
                 let evidence = ModelEvidence {
                     profile: opening_maia::profile_identity(),
                     distribution: blake3::hash(
                         &serde_json::to_vec(&probabilities)
-                            .map_err(|e| crate::ApiError(e.into()))?,
+                            .map_err(|e| crate::http_result::ApiError(e.into()))?,
                     )
                     .to_hex()
                     .to_string(),
@@ -535,7 +535,7 @@ pub(crate) async fn command(
                     Err(error)
                 }
             })
-            .map_err(crate::ApiError)?,
+            .map_err(crate::http_result::ApiError)?,
     ))
 }
 
@@ -636,7 +636,7 @@ pub(crate) async fn prepare_report(
     path: PathBuf,
     writer: writer::Writer,
     input: ReportRequest,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let dataset = input.dataset.clone();
     let result = crate::optional_read::read_value(
         crate::optional_read::Reader::SparReport,
@@ -644,7 +644,7 @@ pub(crate) async fn prepare_report(
         move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped)),
     )
     .await
-    .map_err(crate::ApiError)?;
+    .map_err(crate::http_result::ApiError)?;
     let saved = result;
     let result = writer
         .submit(true, move |db| {
@@ -672,10 +672,10 @@ pub(crate) async fn prepare_report(
                 Ok(serde_json::from_str::<Value>(&persisted)?)
             })
         })
-        .map_err(crate::ApiError)?
+        .map_err(crate::http_result::ApiError)?
         .wait()
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
     Ok(axum::Json(result))
 }
 
@@ -690,7 +690,7 @@ pub(crate) async fn prepare_evidence(
     path: PathBuf,
     writer: writer::Writer,
     input: EvidenceRequest,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let dataset = input.dataset.clone();
     let id = input.game.clone();
     let evidence = crate::optional_read::read_value(
@@ -713,7 +713,7 @@ pub(crate) async fn prepare_evidence(
         },
     )
     .await
-    .map_err(crate::ApiError)?;
+    .map_err(crate::http_result::ApiError)?;
     writer
         .submit(true, move |db| {
             writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
@@ -731,10 +731,10 @@ pub(crate) async fn prepare_evidence(
                 crate::spar_analysis::publish(tx, &id, &evidence)
             })
         })
-        .map_err(crate::ApiError)?
+        .map_err(crate::http_result::ApiError)?
         .wait()
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
     Ok(axum::Json(json!({"kind":"complete"})))
 }
 

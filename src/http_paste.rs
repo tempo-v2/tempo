@@ -1,5 +1,6 @@
 //! Receive disposable pasted-game reads through separate application capabilities.
-use crate::{ViewResult, application, paste_engine::Input};
+use crate::http_result::ViewResult;
+use crate::{application, paste_engine::Input};
 use axum::{
     Json,
     extract::{FromRequest, Request, State},

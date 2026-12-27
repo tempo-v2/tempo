@@ -1,8 +1,9 @@
 use crate::catalog::Stale;
 use crate::db::interactive::opening_authoring;
 use crate::opening_replacement::receipt;
+use crate::http_result::{ApiError, ApiResult};
 use crate::{
-    ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
+    Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
 };
 use anyhow::{Context, Result, ensure};
 use axum::Json;
@@ -522,7 +523,7 @@ async fn prepare_gap<T: Send + 'static>(
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     work: impl FnOnce(&Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
-    crate::prepare_before(
+    crate::command_delivery::prepare_before(
         slots,
         || ApiError(writer::Unavailable.into()),
         deadline,
@@ -1088,7 +1089,7 @@ pub async fn save(
     let permit = BATCH_SLOT
         .try_acquire()
         .map_err(|_| ApiError(writer::Unavailable.into()))?;
-    let reply = crate::dispatch_before(deadline, move || {
+    let reply = crate::command_delivery::dispatch_before(deadline, move || {
         let _permit = permit;
         apply_batches(&writer, &database, edit, deadline, authorize)
     })
@@ -1393,7 +1394,7 @@ fn batch_turn(
     Ok(result)
 }
 
-pub async fn progress(database: std::path::PathBuf, command: String) -> crate::ViewResult {
+pub async fn progress(database: std::path::PathBuf, command: String) -> crate::http_result::ViewResult {
     crate::optional_read::read(crate::optional_read::Reader::Coverage, database, move |c| {
         Ok(c.query_row(
             "SELECT line,total FROM gap_batch WHERE command=?1",
@@ -1404,7 +1405,7 @@ pub async fn progress(database: std::path::PathBuf, command: String) -> crate::V
     })
     .await
     .map(crate::json_view::json_view)
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 
 #[cfg(test)]

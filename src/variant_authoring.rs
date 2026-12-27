@@ -1,6 +1,7 @@
 //! Application workflow for previewing and saving variant and shared gap edits.
+use crate::http_result::ApiError;
 use crate::{
-    ApiError, catalog, chess,
+    catalog, chess,
     db::interactive::opening_authoring,
     opening_variants::{
         self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line_bounded,
@@ -164,7 +165,7 @@ pub async fn list_replacements(
     database: std::path::PathBuf,
     variant: String,
     query: opening_variants::ListQuery,
-) -> crate::ViewResult {
+) -> crate::http_result::ViewResult {
     optional_read::read_until(Reader::VariantReplacements, database, move |db, stopped| {
         let tx = db.transaction()?;
         let dataset = query.check_dataset(&tx)?;
@@ -409,7 +410,7 @@ async fn prepare_preview(database: std::path::PathBuf, draft: Draft, expected_da
     .await
 }
 
-pub async fn preview(database: std::path::PathBuf, input: Preview) -> crate::ApiResult {
+pub async fn preview(database: std::path::PathBuf, input: Preview) -> crate::http_result::ApiResult {
     let Preview { draft, dataset } = input;
     let draft_id = draft_identity(&draft).map_err(ApiError)?;
     let address = draft.address.clone();
@@ -446,7 +447,7 @@ pub async fn compare(
     database: std::path::PathBuf,
     opening_engine: Option<crate::opening_engine::Endpoint>,
     input: Compare,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5500);
     let edit = read_comparison(database.clone(), deadline, move |db, stopped| {
         let tx = db.transaction()?;
@@ -610,7 +611,7 @@ pub async fn save(
     database: std::path::PathBuf,
     writer: crate::writer::Writer,
     input: SaveDelivery,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let input = match input {
         SaveDelivery::Discard { discard } => {
             let draft_id = discard_identity(&discard).map_err(ApiError)?;

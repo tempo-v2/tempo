@@ -1,7 +1,8 @@
 //! Openings owns the review address, engine interpretation and confirmed edit.
 use crate::db::interactive::opening_authoring;
+use crate::http_result::{ApiError, ApiResult, ViewResult};
 use crate::{
-    ApiError, ApiResult, ViewResult, json_view::json_view, catalog, chess, db, gap_pgn,
+    json_view::json_view, catalog, chess, db, gap_pgn,
     opening_engine, opening_replacement, optional_read, repertoire_similarity as similarity,
     tactic_worker_protocol as wire, writer,
 };

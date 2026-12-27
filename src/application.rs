@@ -1,6 +1,9 @@
 //! Named application operations for the HTTP routes. Connection and writer
 //! handles stay in application composition and the persistence owners.
-use super::{ApiError, ApiResult, GamesUpload, PackCursor, Page, SaveOpening, ViewResult, prepare_before};
+pub(crate) mod requests;
+use requests::{GamesUpload, PackCursor, Page, SaveOpening};
+use crate::http_result::{ApiError, ApiResult, ViewResult};
+use crate::command_delivery::{prepare_before, prepare_controlled_before};
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
@@ -781,7 +784,7 @@ pub(super) async fn prepare_tactic<T: Send + 'static>(
         &std::sync::atomic::AtomicBool,
     ) -> Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
-    crate::prepare_controlled_before(
+    prepare_controlled_before(
         &TACTIC_PARSE,
         || {
             ApiError(
@@ -1899,15 +1902,13 @@ impl GameDeparture {
 store_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, study_storage::counts, database);
 
 impl StudyCounts {
-    pub(super) async fn study_counts(&self) -> axum::response::Response {
-        let response = self
+    pub(super) async fn study_counts(&self) -> ViewResult {
+        self
             .0
             .execute(())
             .await
             .map(json_view)
             .map_err(ApiError)
-            .into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
     }
 }
 
@@ -1919,9 +1920,8 @@ store_capability!(
 );
 
 impl OpeningCorrectionCount {
-    pub(super) async fn read(&self) -> axum::response::Response {
-        let response = self.0.execute(()).await.map(json_view).map_err(ApiError).into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    pub(super) async fn read(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -1958,9 +1958,8 @@ store_capability!(
 );
 
 impl QueueRebuildStatus {
-    pub(super) async fn read(&self, input: daily_store::rebuild::Query) -> axum::response::Response {
-        let response = self.0.execute(input).await.map(json_view).map_err(ApiError).into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    pub(super) async fn read(&self, input: daily_store::rebuild::Query) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2011,15 +2010,13 @@ impl StudyAddNewStatus {
         &self,
         request: String,
         dataset: String,
-    ) -> axum::response::Response {
-        let response = self
+    ) -> ViewResult {
+        self
             .query
             .execute((request, dataset, preparation_availability(&self.preparation)))
             .await
             .map_err(addition_error)
             .map(json_view)
-            .into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
     }
 }
 
@@ -2217,7 +2214,7 @@ fn nightly_gap_request(db: &rusqlite::Connection, day: String) -> Result<Option<
 #[test]
 fn nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut db = crate::Database::init(&dir.path().join("nightly-queue.sqlite"))?;
+    let mut db = db::Database::init(&dir.path().join("nightly-queue.sqlite"))?;
     let now = chrono::Utc::now().timestamp();
     let day = crate::daily_store::day_at(now)?;
     assert!(nightly_gap_request(&db, day.clone())?.is_none());
@@ -2241,7 +2238,7 @@ pub(super) async fn nightly_priority_gaps(
     while !*stop.borrow() {
         let probe_path = path.clone();
         let ready = tokio::task::spawn_blocking(move || -> Result<_> {
-            let db = crate::Database::read_with_busy_timeout(&probe_path, std::time::Duration::ZERO)?;
+            let db = db::Database::read_with_busy_timeout(&probe_path, std::time::Duration::ZERO)?;
             let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
             nightly_gap_request(&db, day)
         }).await;
@@ -2317,7 +2314,7 @@ impl SaveGap {
             crate::study_disclosure::withheld_opening_positions).await
     }
 }
-owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
+owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest, received_at: tokio::time::Instant) -> ViewResult);
 owned_operation!(AnalyzeThreat { opening_engine: Option<opening_engine::Endpoint> }, crate::threat_analysis::analyze, (request: crate::threat_analysis::Request, deadline: tokio::time::Instant) -> ViewResult);
 pub(super) struct BrowseSimilarMoves(PathBuf);

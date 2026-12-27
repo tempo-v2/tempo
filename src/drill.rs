@@ -1,15 +1,18 @@
 //! Disposable, ungraded repertoire repetitions. Sessions live only in this runtime.
-mod position;
+mod ingress;
+pub(crate) mod position;
+use ingress::Command;
 
+use crate::http_result::ApiError;
 use crate::{
-    ApiError, application::App, catalog, chess, drill_routes as route, drill_signals, optional_read,
+    catalog, chess, drill_routes as route, drill_signals, optional_read,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, FromRef, FromRequest, Request, State},
-    response::{IntoResponse, Response},
-    routing::post,
+    Json,
+    extract::{FromRef, State},
+    response::Response,
+
 };
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::Connection;
@@ -62,9 +65,9 @@ struct Slot {
     state: Arc<Mutex<Option<Session>>>,
 }
 
-impl FromRef<App> for Service {
-    fn from_ref(app: &App) -> Self {
-        app.drill.clone()
+impl FromRef<Service> for position::Source {
+    fn from_ref(service: &Service) -> Self {
+        Self(service.database.clone())
     }
 }
 impl Service {
@@ -108,7 +111,7 @@ impl Service {
     }
 }
 #[derive(Deserialize)]
-struct StartRequest {
+pub(crate) struct StartRequest {
     session_id: String,
     color: String,
     repertoire_id: Option<String>,
@@ -150,24 +153,24 @@ struct Start {
 }
 
 #[derive(Deserialize)]
-struct Filter {
+pub(crate) struct Filter {
     #[serde(flatten)]
     cursor: Cursor,
     repertoire_ids: Vec<String>,
 }
 #[derive(Deserialize, Serialize)]
-struct Cursor {
+pub(crate) struct Cursor {
     incarnation: String,
     session_id: String,
     revision: u64,
 }
 #[derive(Deserialize)]
-struct Resume {
+pub(crate) struct Resume {
     session_id: String,
     incarnation: Option<String>,
 }
 #[derive(Deserialize)]
-struct Move {
+pub(crate) struct Move {
     #[serde(flatten)]
     cursor: Cursor,
     uci: String,
@@ -216,47 +219,6 @@ struct Session {
     view: View,
     last_action: Option<Action>,
     last_revision: Option<u64>,
-}
-
-// Filter requests carry a list of IDs. Other commands retain their 1 KiB bound.
-const FILTER_BODY_LIMIT: usize = 64 * 1024;
-
-pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route(
-            "/api/drill/position",
-            post(position::resolve).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
-        )
-        .route(
-            "/api/drill/start",
-            post(start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
-        )
-        .route(
-            "/api/drill/filter",
-            post(filter).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
-        )
-        .route(
-            "/api/drill/move",
-            post(play).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/drill/reveal",
-            post(reveal).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/drill/restart",
-            post(restart).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/drill/continue",
-            post(continue_page).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route("/api/drill/stop-cursor", post(stop_cursor).layer(DefaultBodyLimit::max(1024)))
-        .route("/api/drill/resume", post(resume).layer(DefaultBodyLimit::max(1024)))
-        .route(
-            "/api/drill/stop",
-            post(stop).layer(DefaultBodyLimit::max(1024)),
-        )
 }
 
 #[derive(Clone)]
@@ -620,43 +582,6 @@ impl Session {
     }
 }
 
-// Acquire before the first body frame. SQL operations transfer the same permit
-// to their physical worker, which retains it after caller cancellation.
-struct Command<T> {
-    input: T,
-    admission: optional_read::Admission,
-    deadline: Instant,
-}
-
-impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for Command<T> {
-    type Rejection = Response;
-    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
-        Self::receive(request, state, optional_read::Reader::Drill).await
-    }
-}
-
-impl<T: serde::de::DeserializeOwned + Send> Command<T> {
-    async fn receive<S: Send + Sync>(
-        request: Request,
-        state: &S,
-        reader: optional_read::Reader,
-    ) -> Result<Self, Response> {
-        let deadline = Instant::now() + optional_read::DEADLINE;
-        let admission = optional_read::Admission::new(reader, deadline)
-            .map_err(|e| ApiError(e).into_response())?;
-        let Json(input) =
-            tokio::time::timeout_at(deadline.into(), Json::from_request(request, state))
-                .await
-                .map_err(|_| ApiError(optional_read::Unavailable.into()).into_response())?
-                .map_err(IntoResponse::into_response)?;
-        Ok(Self {
-            input,
-            admission,
-            deadline,
-        })
-    }
-}
-
 fn publish(
     state: &mut Option<Session>,
     next: Session,
@@ -670,7 +595,7 @@ fn publish(
     Ok(view)
 }
 
-async fn start(
+pub(crate) async fn start(
     State(service): State<Service>,
     Command {
         input, admission, ..
@@ -790,11 +715,11 @@ async fn run(
         .map(crate::json_view::json_view)
         .map_err(ApiError)
 }
-async fn filter(State(s): State<Service>, cmd: Command<Filter>) -> Result<Response, ApiError> {
+pub(crate) async fn filter(State(s): State<Service>, cmd: Command<Filter>) -> Result<Response, ApiError> {
     let scope = Scope::new(cmd.input.repertoire_ids).map_err(ApiError)?;
     run(s, cmd.admission, cmd.input.cursor, Action::Filter(scope)).await
 }
-async fn play(State(s): State<Service>, cmd: Command<Move>) -> Result<Response, ApiError> {
+pub(crate) async fn play(State(s): State<Service>, cmd: Command<Move>) -> Result<Response, ApiError> {
     run(
         s,
         cmd.admission,
@@ -803,13 +728,13 @@ async fn play(State(s): State<Service>, cmd: Command<Move>) -> Result<Response, 
     )
     .await
 }
-async fn reveal(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
+pub(crate) async fn reveal(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
     run(s, cmd.admission, cmd.input, Action::Reveal).await
 }
-async fn restart(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
+pub(crate) async fn restart(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
     run(s, cmd.admission, cmd.input, Action::Restart).await
 }
-async fn continue_page(
+pub(crate) async fn continue_page(
     State(s): State<Service>,
     cmd: Command<Cursor>,
 ) -> Result<Response, ApiError> {
@@ -817,7 +742,7 @@ async fn continue_page(
 }
 /// Read the existing session, including after a lost reply. Unlike Start,
 /// this cannot allocate a new session or reset its issued route.
-async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<Response, ApiError> {
+pub(crate) async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<Response, ApiError> {
     let slot = service.slot(&cmd.input.session_id, false).map_err(ApiError)?;
     cmd.admission
         .project(
@@ -853,7 +778,7 @@ async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<
 
 // Stop recovery addresses a disposable session, never its exercise. Do
 // not allocate, extend the idle lifetime or open a database to return it.
-async fn stop_cursor(
+pub(crate) async fn stop_cursor(
     State(service): State<Service>,
     cmd: Command<Resume>,
 ) -> Result<Json<Cursor>, ApiError> {
@@ -877,7 +802,7 @@ async fn stop_cursor(
     }))
 }
 
-async fn stop(
+pub(crate) async fn stop(
     State(s): State<Service>,
     cmd: Command<Cursor>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -911,6 +836,7 @@ async fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, routing::post};
     use drill_signals::Signal;
     #[tokio::test]
     async fn resume_missing_session_does_not_allocate_a_replacement() -> Result<()> {
@@ -935,6 +861,12 @@ mod tests {
     async fn position_ingress_does_not_block_recall() -> Result<()> {
         use serde_json::{Value, json};
         use tokio::io::AsyncWriteExt;
+        // Production registration must accept only Drill state. Position
+        // ranking below also mounts without any registry at all.
+        let _: Router<Service> = crate::http_drill::routes();
+        fn typed_rejection<T: axum::extract::FromRequest<Service, Rejection = ApiError>>() {}
+        typed_rejection::<Command<Resume>>();
+        typed_rejection::<position::Ranking>();
         let _drill = HTTP_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("rank-admission.sqlite3");

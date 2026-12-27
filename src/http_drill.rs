@@ -1,0 +1,50 @@
+//! Bind Drill handlers to HTTP without exposing the application runtime.
+use crate::drill::{self, Service};
+use axum::{Router, extract::DefaultBodyLimit, routing::post};
+
+// Filter requests carry a list of IDs. Other commands retain their 1 KiB bound.
+const FILTER_BODY_LIMIT: usize = 64 * 1024;
+
+pub(super) fn routes() -> Router<Service> {
+    Router::new()
+        .route(
+            "/api/drill/position",
+            post(drill::position::resolve).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+        )
+        .route(
+            "/api/drill/start",
+            post(drill::start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+        )
+        .route(
+            "/api/drill/filter",
+            post(drill::filter).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+        )
+        .route(
+            "/api/drill/move",
+            post(drill::play).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/reveal",
+            post(drill::reveal).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/restart",
+            post(drill::restart).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/continue",
+            post(drill::continue_page).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/stop-cursor",
+            post(drill::stop_cursor).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/resume",
+            post(drill::resume).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/drill/stop",
+            post(drill::stop).layer(DefaultBodyLimit::max(1024)),
+        )
+}

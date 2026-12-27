@@ -421,7 +421,7 @@ mod name_deadline_witness {
         let (encoded, projected_elapsed) = match response {
             Ok(output) => output,
             Err(error) => {
-                let response = crate::ApiError(error).into_response();
+                let response = crate::http_result::ApiError(error).into_response();
                 let status = response.status();
                 let body = axum::body::to_bytes(response.into_body(), 4096).await?;
                 panic!(

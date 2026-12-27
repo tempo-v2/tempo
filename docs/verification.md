@@ -16,6 +16,15 @@ requires `an_intermediate_target_is_assessed_and_advances_after_correction`
 to execute and pass, so an empty run fails verification. It then requires
 each named Rust case to execute and pass:
 
+- HTTP owns registration and rejection rendering. Application operations
+  consume decoded inputs, passive result types and bounded delivery directly.
+  The upload test exercises malformed JSON through the mounted router and
+  checks the import direction. The rebuild test checks that a successful
+  count and a stale status both carry `Cache-Control: no-store`.
+- Drill registers against its own service. Position ranking gets a database
+  path and a separate permit. Both extractors return typed errors for HTTP
+  rendering. The ingress test checks the registered state and rejection
+  types, then stalls ranking while a recall command runs.
 - Daily preparation reads Queue readiness and priority facts without calling the
   selector. The day worker expires at most 18 due tactic holds per writer turn.
   Including trigger effects, each turn changes at most 128 rows. The test measures

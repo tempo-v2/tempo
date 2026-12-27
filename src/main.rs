@@ -5,6 +5,9 @@ mod capture_publication;
 mod card_revision;
 mod catalog;
 mod chess;
+mod command_delivery;
+mod http_result;
+mod http_drill;
 mod coverage;
 mod daily_forecast;
 mod daily_openings;
@@ -114,7 +117,8 @@ mod variant_authoring;
 mod writer;
 
 use anyhow::{Context, Result, ensure};
-use application::{App, Runtime};
+use application::{App, Runtime, requests::{PackCursor, Page, SaveOpening}};
+use http_result::{ApiError, ApiResult, ViewResult};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Extension, FromRequest, Path as UrlPath, Query, Request, State},
@@ -140,9 +144,6 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tower_http::services::{ServeDir, ServeFile};
 
-type ApiResult = std::result::Result<Json<Value>, ApiError>;
-
-struct ApiError(anyhow::Error);
 impl ApiError {
     fn read_error_response(&self, status: StatusCode, body: Value) -> Response {
         let mut response = (status, Json(body)).into_response();
@@ -581,159 +582,6 @@ impl IntoResponse for ApiError {
         };
         self.read_error_response(status, json!({"error":message}))
     }
-}
-
-async fn prepare_before<T: Send + 'static>(
-    slots: &Arc<Semaphore>,
-    busy: fn() -> ApiError,
-    deadline: Instant,
-    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    work: impl FnOnce(Arc<dyn Fn() -> bool + Send + Sync>) -> Result<T> + Send + 'static,
-) -> Result<T, ApiError> {
-    prepare_controlled_before(slots, busy, deadline, shutdown, move |stop, _| work(stop)).await
-}
-
-async fn prepare_controlled_before<T: Send + 'static>(
-    slots: &Arc<Semaphore>,
-    busy: fn() -> ApiError,
-    deadline: Instant,
-    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
-    work: impl FnOnce(
-        Arc<dyn Fn() -> bool + Send + Sync>,
-        &std::sync::atomic::AtomicBool,
-    ) -> Result<T> + Send + 'static,
-) -> Result<T, ApiError> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct Cancel {
-        flag: Arc<AtomicBool>,
-        task: tokio::task::AbortHandle,
-    }
-
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.flag.store(true, Ordering::Relaxed);
-            self.task.abort();
-        }
-    }
-
-    let permit = slots.clone().try_acquire_owned().map_err(|_| busy())?;
-    let flag = Arc::new(AtomicBool::new(false));
-    let worker_flag = flag.clone();
-    let worker_shutdown = shutdown.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let cancellation = worker_flag.clone();
-        let stopped = Arc::new(move || {
-            cancellation.load(Ordering::Relaxed)
-                || Instant::now() >= deadline
-                || worker_shutdown.as_ref().is_some_and(|signal| *signal.borrow())
-        });
-        if stopped() {
-            return Err(busy());
-        }
-        let result = work(stopped.clone(), &worker_flag);
-        if stopped() {
-            return Err(busy());
-        }
-        result.map_err(ApiError)
-    });
-    let _cancel = Cancel {
-        flag,
-        task: task.abort_handle(),
-    };
-    tokio::select! {
-        result = tokio::time::timeout_at(deadline.into(), task) => result
-            .map_err(|_| busy())?
-            .map_err(|error| ApiError(error.into()))?,
-        () = async {
-            if let Some(mut stop) = shutdown
-                && stop.wait_for(|stopping| *stopping).await.is_ok()
-            {
-                return;
-            }
-            std::future::pending::<()>().await;
-        } => Err(busy()),
-    }
-}
-
-// Once a blocking delivery starts, its writer claims resolve through the
-// original command. Only dispatch itself can be abandoned by this waiter.
-async fn dispatch_before<T: Send + 'static>(
-    deadline: Instant,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T, ApiError> {
-    let (start, started) = tokio::sync::oneshot::channel();
-    let mut started = started;
-    let task = tokio::task::spawn_blocking(move || {
-        if start.send(()).is_err() || Instant::now() >= deadline {
-            return Err(writer::Unavailable.into());
-        }
-        work()
-    });
-    if tokio::time::timeout_at(deadline.into(), &mut started).await.is_err() {
-        started.close();
-        if started.try_recv().is_err() {
-            task.abort();
-            return Err(ApiError(writer::Unavailable.into()));
-        }
-    }
-    task.await
-        .map_err(|error| ApiError(error.into()))?
-        .map_err(ApiError)
-}
-
-#[derive(Default, Deserialize)]
-struct Page {
-    #[serde(default)]
-    after: String,
-}
-
-#[derive(Deserialize)]
-struct SaveOpening {
-    dataset: Option<String>,
-    request: Option<String>,
-    #[serde(flatten)]
-    opening: catalog::OpeningInput,
-    #[serde(default)]
-    variations: Vec<chess::Route>,
-    source_opening: Option<String>,
-    destination: Option<catalog::OpeningDestination>,
-}
-
-impl SaveOpening {
-    fn identity(&self) -> Result<Option<db::interactive::opening_authoring::SaveIdentity>> {
-        ensure!(self.variations.is_empty() || (self.request.is_some() && self.dataset.as_ref().is_some_and(|dataset| !dataset.is_empty())),
-            db::interactive::opening_authoring::InvalidSave("A multi-branch save requires its exact request and dataset identity.".into()));
-        self.request
-            .as_deref()
-            .map(|request| {
-                db::interactive::opening_authoring::SaveIdentity::new(
-                    self.dataset.as_deref().unwrap_or(""),
-                    request,
-                    &self.opening,
-                    self.destination.as_ref(),
-                    self.source_opening.as_deref(),
-                )?.with_variations(&self.variations)
-            })
-            .transpose()
-    }
-    fn prepare(&self, stopped: &dyn Fn() -> bool) -> Result<(catalog::OpeningPlan, Vec<catalog::OpeningPlan>, Vec<String>)> {
-        let (plan, mut positions) = catalog::prepare_opening_save_until(&self.opening, stopped)?;
-        let mut variations = Vec::new();
-        ensure!(self.variations.len() <= 1024, "Too many imported branches.");
-        for route in &self.variations {
-            ensure!(!stopped(), "Opening preparation expired.");
-            ensure!(route.fen == self.opening.route.fen && route.moves.get(..self.opening.start_at) == self.opening.route.moves.get(..self.opening.start_at),
-                "Every branch must share the selected opening lead-in.");
-            let branch = catalog::OpeningInput { name: self.opening.name.clone(), color: self.opening.color.clone(), route: route.clone(), start_at: self.opening.start_at };
-            let (prepared, trace) = catalog::prepare_opening_save_until(&branch, stopped)?;
-            positions.extend(trace);
-            variations.push(prepared);
-        }
-        Ok((plan, variations, positions))
-    }
-
 }
 
 #[derive(Default, Deserialize)]
@@ -1346,26 +1194,6 @@ async fn start_job(
     api.start_job(input).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GamesUpload {
-    dataset: Option<String>,
-    request: Option<String>,
-    username: String,
-    pgn: String,
-}
-
-impl GamesUpload {
-    fn decode(bytes: &[u8], stopped: &dyn Fn() -> bool) -> Result<Self> {
-        ensure!(!stopped(), uploads::Unavailable);
-        // serde's slice decoder is a synchronous, size-bounded step. The
-        // upload's physical preparation permit remains owned until it exits.
-        let decoded = Json::<Self>::from_bytes(bytes);
-        ensure!(!stopped(), uploads::Unavailable);
-        Ok(decoded?.0)
-    }
-}
-
 async fn upload_games(
     State(api): State<application::UploadGames>,
     Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
@@ -1543,14 +1371,18 @@ async fn game_departure(
         api.read(step).await.into_response(),
     )
 }
+fn uncached_view(result: ViewResult) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], result.into_response()).into_response()
+}
+
 async fn opening_correction_count(
     State(api): State<application::OpeningCorrectionCount>,
 ) -> impl IntoResponse {
-    api.read().await
+    uncached_view(api.read().await)
 }
 
 async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
-    api.study_counts().await
+    uncached_view(api.study_counts().await)
 }
 async fn rebuild_queue(
     State(api): State<application::RebuildQueue>,
@@ -1563,7 +1395,7 @@ async fn queue_rebuild_status(
     State(api): State<application::QueueRebuildStatus>,
     Query(query): Query<daily_store::rebuild::Query>,
 ) -> impl IntoResponse {
-    api.read(query).await
+    uncached_view(api.read(query).await)
 }
 
 async fn add_study_new(
@@ -1582,7 +1414,7 @@ async fn study_add_new_status(
     UrlPath(request): UrlPath<String>,
     Query(query): Query<StudyDatasetQuery>,
 ) -> impl IntoResponse {
-    api.study_add_new_status(request, query.dataset).await
+    uncached_view(api.study_add_new_status(request, query.dataset).await)
 }
 async fn change_opening_focus(
     State(api): State<application::OpeningStudyFocus>,
@@ -1643,11 +1475,6 @@ async fn opening_line_command(
 }
 async fn pack_index(State(api): State<application::PackIndex>) -> ViewResult {
     api.pack_index().await
-}
-#[derive(Deserialize)]
-struct PackCursor {
-    #[serde(default)]
-    after: i64,
 }
 async fn pack_theme(
     State(api): State<application::PackTheme>,
@@ -1719,8 +1546,6 @@ async fn study_puzzle_move(
 async fn answer_correction(State(api): State<application::AnswerCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
 async fn study_correction(State(api): State<application::StudyCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
 async fn practice_correction(State(api): State<application::PracticeCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
-type ViewResult = std::result::Result<Response, ApiError>;
-
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
     receive_pgn_with_limit(
         slot,
@@ -2450,7 +2275,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/spar/evidence", post(spar_evidence).layer(DefaultBodyLimit::max(2048)))
         .route("/api/spar/report", post(spar_report).layer(DefaultBodyLimit::max(2048)))
         .route("/api/spar", get(spar_read).post(spar_command).layer(DefaultBodyLimit::max(16 * 1024)))
-        .merge(drill::routes())
+        .merge(http_drill::routes().with_state(app.drill.clone()))
         .route("/api/openings/repertoires", get(repertoires))
         .route("/api/openings/mistake-notes", get(export_mistake_notes))
         .merge(Router::new()
@@ -3423,8 +3248,15 @@ mod preview_tests {
             let origin = format!("http://127.0.0.1:{port}");
             let endpoint = format!("{origin}/api/settings/queue-rebuild");
             let count_url = format!("{origin}/api/study/counts");
-            let before: Value = client.get(&count_url).send().await?.error_for_status()?.json().await?;
+            let counts = client.get(&count_url).send().await?.error_for_status()?;
+            assert_eq!(counts.headers()["cache-control"], "no-store");
+            let before: Value = counts.json().await?;
             assert_eq!(before["new"], 1);
+            let stale = client.get(&endpoint)
+                .query(&[("request", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), ("dataset", "wrong")])
+                .send().await?;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            assert_eq!(stale.headers()["cache-control"], "no-store");
             let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
             let intent = json!({"dataset":dataset,"day":day,"request":request});
             let status: Value = client.post(&endpoint).json(&intent).send().await?.error_for_status()?.json().await?;
@@ -7437,7 +7269,7 @@ mod preview_tests {
             let axum_body = if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
                 axum::extract::rejection::MissingJsonContentType::default().body_text()
             } else {
-                Json::<GamesUpload>::from_bytes(body.as_bytes())
+                Json::<application::requests::GamesUpload>::from_bytes(body.as_bytes())
                     .err().expect("Invalid JSON fixture").body_text()
             };
             assert_eq!(text, axum_body);
@@ -7447,6 +7279,11 @@ mod preview_tests {
             assert_eq!(read.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?, 0);
         }
         server.abort();
+
+        // The mounted route may consume the application. Its operations must
+        // work without importing this router, including on decoding errors.
+        let application = include_str!("application.rs").split_whitespace().collect::<String>();
+        assert!(!application.contains("super::"), "application imports its HTTP router");
         Ok(())
     }
 
