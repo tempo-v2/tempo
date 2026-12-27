@@ -271,7 +271,11 @@ cancels or fences the old result. Optional analysis never settles an edit.
 Move analysis posts one current FEN with `move_analysis: true` and accepts `application/x-ndjson` from
 `POST /api/openings/engine-moves`. The endpoint immediately admits at most one
 body reader, caps that body at 2 KiB, and ends reception after one second.
-It releases the receive slot when extraction ends. The response streams newline-delimited JSON frames: complete, legal, distinct
+It releases the receive slot when extraction ends. For ordinary JSON and
+progressive requests alike, late body delivery, including malformed JSON,
+returns unavailable and starts no work. Expired requests cannot displace a
+scan, dispatch another engine request or deliver a buffered score. Timely
+frames already delivered remain available to the board. The response streams newline-delimited JSON frames: complete, legal, distinct
 sets of White-relative root scores at depths 8, 10, 12, 14, 16, 18 and 20
 when completed by the same search. A cached depth-20 result may arrive as the
 only frame. Unavailable results use a terminal status frame. The browser

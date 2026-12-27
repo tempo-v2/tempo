@@ -99,29 +99,47 @@ pub struct BrowseRequest {
     move_analysis: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub async fn browse(
     opening_engine: Option<crate::opening_engine::Endpoint>,
     request: BrowseRequest,
     received_at: Instant,
 ) -> ViewResult {
-    let board = chess::strict_position(&request.fen)
-        .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
+    #[cfg(test)]
+    DISPATCHES.set(DISPATCHES.get() + 1);
+    let deadline = received_at + Duration::from_secs(if request.move_analysis {
+        wire::MOVE_ANALYSIS_SECONDS
+    } else {
+        5
+    });
+    let board = chess::strict_position(&request.fen);
+    if Instant::now() >= deadline {
+        return Ok(if request.move_analysis {
+            progressive_single(wire::EngineReply::Unavailable)
+        } else {
+            Json(wire::EngineReply::Unavailable).into_response()
+        });
+    }
+    let board = board.map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
     if request.move_analysis && request.scored {
         return Err(ApiError(anyhow::anyhow!("InvalidRequest")));
     }
     if request.move_analysis {
-        return Ok(progressive_browse(opening_engine, request.fen, board,
-            received_at + Duration::from_secs(wire::MOVE_ANALYSIS_SECONDS)).await);
+        return Ok(progressive_browse(opening_engine, request.fen, board, deadline).await);
     }
-    let (mode, expected_depth, seconds) = if request.scored {
-        (wire::EngineMode::LineReviewRoots, Some(wire::LINE_REVIEW_DEPTH), 5)
+    let (mode, expected_depth) = if request.scored {
+        (wire::EngineMode::LineReviewRoots, Some(wire::LINE_REVIEW_DEPTH))
     } else {
-        (wire::EngineMode::TopFive, None, 5)
+        (wire::EngineMode::TopFive, None)
     };
     let reply = evaluate_before(
         opening_engine.as_ref(),
         wire::EngineRequest { fen: request.fen, mode },
-        received_at + Duration::from_secs(seconds),
+        deadline,
     ).await;
     let reply = match reply {
         wire::EngineReply::Evaluated {
@@ -145,7 +163,12 @@ pub async fn browse(
         }
         reply => reply,
     };
-    Ok(Json(reply).into_response())
+    let response = Json(reply).into_response();
+    Ok(if Instant::now() >= deadline {
+        Json(wire::EngineReply::Unavailable).into_response()
+    } else {
+        response
+    })
 }
 
 pub(crate) const PROGRESSIVE_MEDIA_TYPE: &str = "application/x-ndjson";
@@ -171,14 +194,16 @@ pub(crate) fn progressive_single(reply: wire::EngineReply) -> axum::response::Re
 async fn progressive_permit(endpoint: &Endpoint, deadline: Instant)
     -> Option<tokio::sync::OwnedSemaphorePermit>
 {
-    if *endpoint.explicit.borrow() { return None; }
+    if *endpoint.explicit.borrow() || Instant::now() >= deadline { return None; }
     if let Ok(permit) = endpoint.admission.clone().try_acquire_owned() {
         return Some(permit);
     }
     let _handoff = endpoint.scan_handoff.try_acquire().ok()?;
+    if Instant::now() >= deadline { return None; }
     endpoint.interrupt_scan.send(()).ok()?;
     let until = deadline.min(Instant::now() + Duration::from_secs(2));
-    timeout_at(until, endpoint.admission.clone().acquire_owned()).await.ok()?.ok()
+    let permit = timeout_at(until, endpoint.admission.clone().acquire_owned()).await.ok()?.ok()?;
+    (Instant::now() < until).then_some(permit)
 }
 
 async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Chess, deadline: Instant)
@@ -187,11 +212,14 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
     use wire::EngineReply;
     let Some(endpoint) = endpoint else { return progressive_single(EngineReply::Unavailable); };
     let mut preempt = endpoint.preempt.subscribe();
-    let Some(permit) = progressive_permit(&endpoint, deadline).await else {
+    let permit = progressive_permit(&endpoint, deadline).await;
+    if Instant::now() >= deadline { return progressive_single(EngineReply::Unavailable); }
+    let Some(permit) = permit else {
         return progressive_single(EngineReply::Busy);
     };
     {
         let reservation = endpoint.explicit.borrow();
+        if Instant::now() >= deadline { return progressive_single(EngineReply::Unavailable); }
         if *reservation { return progressive_single(EngineReply::Busy); }
         preempt.borrow_and_update();
     }
@@ -216,6 +244,10 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
                 next = timeout_at(deadline, resume_progressive(&endpoint, &mut preempt)) => next,
             };
             match next {
+                _ if Instant::now() >= deadline => {
+                    let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+                    return;
+                }
                 Ok(Some(next)) => permit = next,
                 Ok(None) => {
                     let _ = sender.try_send(progressive_frame(&EngineReply::Busy));
@@ -228,8 +260,14 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
             }
         }
     });
-    let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), receiver))
+    let frames = futures_util::stream::unfold(receiver, move |mut receiver| async move {
+        let mut bytes = receiver.recv().await?;
+        if Instant::now() >= deadline {
+            bytes = progressive_frame(&EngineReply::Unavailable);
+            receiver.close();
+            while receiver.try_recv().is_ok() {}
+        }
+        Some((Ok::<_, std::convert::Infallible>(bytes), receiver))
     });
     progressive_response(axum::body::Body::from_stream(frames))
 }
@@ -259,6 +297,10 @@ async fn progressive_attempt<S: AsyncRead + AsyncWrite + Unpin>(
     last: &mut u8,
 ) -> bool {
     use wire::EngineReply;
+    if Instant::now() >= deadline {
+        let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+        return false;
+    }
     let connected = tokio::select! {
         biased;
         _ = sender.closed() => return false,
@@ -292,7 +334,7 @@ async fn progressive_attempt<S: AsyncRead + AsyncWrite + Unpin>(
             // Keep admission until it acknowledges the half-close.
             return stop_progressive(BufReader::new(stream), deadline).await;
         }
-        result = timeout_at(deadline, stream.write_all(&request)) => matches!(result, Ok(Ok(()))),
+        result = timeout_at(deadline, write_before(&mut stream, &request, deadline)) => matches!(result, Ok(Ok(()))),
     };
     deliver_progressive(stream, sent, board, deadline, preempt, sender, last).await
 }
@@ -319,6 +361,10 @@ async fn deliver_progressive(
                 (&mut reader).take((wire::LIMIT + 2) as u64).read_until(b'\n', &mut bytes).await
             }) => result,
         };
+        if Instant::now() >= deadline {
+            let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+            break false;
+        }
         let reply = if bytes == wire::ENGINE_BUSY_FRAME
             && (matches!(read, Ok(Ok(_))) || matches!(read, Ok(Err(ref error)) if error.kind() == io::ErrorKind::ConnectionReset))
         {
@@ -348,7 +394,12 @@ async fn deliver_progressive(
             EngineReply::Busy | EngineReply::Terminal | EngineReply::Unavailable => (reply, true),
             _ => (EngineReply::Unavailable, true),
         };
-        if sender.try_send(progressive_frame(&reply)).is_err() || done { break false; }
+        let frame = progressive_frame(&reply);
+        if Instant::now() >= deadline {
+            let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+            break false;
+        }
+        if sender.try_send(frame).is_err() || done { break false; }
     };
     let cleaned = stop_progressive(reader, deadline).await;
     resume && cleaned
@@ -387,16 +438,21 @@ pub(crate) async fn reserve_explicit(endpoint: Option<&Endpoint>, deadline: Inst
 {
     use wire::QuickRootsReply::{Busy, TimedOut, Unavailable};
     let endpoint = endpoint.ok_or(Unavailable {})?;
+    if Instant::now() >= deadline { return Err(TimedOut {}); }
     let reserved = endpoint.explicit.send_if_modified(|reserved| {
-        if *reserved { return false; }
+        // Waiting for a reader of the reservation may consume the budget.
+        if *reserved || Instant::now() >= deadline { return false; }
         *reserved = true;
         endpoint.preempt.send_replace(());
         true
     });
-    if !reserved { return Err(Busy {}); }
+    if !reserved {
+        return Err(if Instant::now() >= deadline { TimedOut {} } else { Busy {} });
+    }
     let reservation = ExplicitReservation(&endpoint.explicit);
     let admission = timeout_at(deadline, endpoint.admission.acquire()).await
         .map_err(|_| TimedOut {})?.map_err(|_| Unavailable {})?;
+    if Instant::now() >= deadline { return Err(TimedOut {}); }
     Ok(ExplicitTurn { endpoint, _admission: admission, _reservation: reservation })
 }
 
@@ -506,7 +562,7 @@ async fn background_roots(
         biased;
         _=&mut displaced=>Err(wire::QuickRootsReply::Busy {}),
         _=preempt.changed()=>Err(wire::QuickRootsReply::Busy {}),
-        result=timeout_at(deadline,exchange(&mut stream,&request))=>result.unwrap_or(Err(wire::QuickRootsReply::TimedOut {})),
+        result=timeout_at(deadline,exchange(&mut stream,&request,deadline))=>result.unwrap_or(Err(wire::QuickRootsReply::TimedOut {})),
     };
     // Wait for acknowledgment up to the request deadline. The companion owns
     // the physical permit independently through cleanup after a client timeout.
@@ -622,7 +678,8 @@ async fn forward_admitted<T: serde::de::DeserializeOwned>(
     deadline: Instant,
 ) -> Result<T, wire::QuickRootsReply> {
     use wire::QuickRootsReply::{Invalid, TimedOut, Unavailable};
-    timeout_at(deadline, async {
+    if Instant::now() >= deadline { return Err(TimedOut {}); }
+    let result = timeout_at(deadline, async {
         let mut stream = endpoint.connect().await.map_err(|_| Unavailable {})?;
         let budget = match &mut request.mode {
             wire::EngineMode::QuickRoots { remaining_ms }
@@ -648,19 +705,39 @@ async fn forward_admitted<T: serde::de::DeserializeOwned>(
         if message.len() > wire::ENGINE_REQUEST_BYTES {
             return Err(Invalid {});
         }
-        exchange(&mut stream, &message).await
+        exchange(&mut stream, &message, deadline).await
     })
-    .await
-    .map_err(|_| TimedOut {})?
+    .await;
+    if Instant::now() >= deadline { return Err(TimedOut {}); }
+    result.map_err(|_| TimedOut {})?
+}
+
+// A stalled socket may become writable after the caller's timer elapsed.
+// Do not start or resume a partial request on that poll.
+async fn write_before(
+    stream: &mut (impl AsyncWrite + Unpin),
+    request: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let write = stream.write_all(request);
+    tokio::pin!(write);
+    std::future::poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return std::task::Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+        }
+        write.as_mut().poll(cx)
+    }).await
 }
 
 async fn exchange<T: serde::de::DeserializeOwned>(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: &[u8],
+    deadline: Instant,
 ) -> Result<T, wire::QuickRootsReply> {
     use wire::QuickRootsReply::{Busy, Malformed, Unavailable};
 
-    let sent = stream.write_all(request).await;
+    let sent = write_before(stream, request, deadline).await;
+    if Instant::now() >= deadline { return Err(wire::QuickRootsReply::TimedOut {}); }
     let mut reply = Vec::new();
     let received = wire::read_frame(stream, &mut reply).await;
     // The companion can reject a connection before reading a request. Its
@@ -849,6 +926,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_requests_cannot_preempt_or_publish_ready_results() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use wire::EngineReply;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("engine");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let endpoint = Endpoint::at(path, dir.path().metadata()?.uid());
+        let preempt = endpoint.preempt.subscribe();
+        let interrupt = endpoint.interrupt_scan.subscribe();
+        let expired = Instant::now();
+        let stale = reserve_explicit(Some(&endpoint), expired).await;
+        let timed_out = matches!(stale, Err(wire::QuickRootsReply::TimedOut {}));
+        drop(stale);
+        let stale_preemption = preempt.has_changed()?;
+        let active = endpoint.admission.try_acquire()?;
+        assert!(progressive_permit(&endpoint, expired).await.is_none());
+        drop(active);
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        wire::send(&mut peer, &EngineReply::Terminal).await?;
+        peer.shutdown().await?;
+        let mut frames = progressive_frames(stream, true, endpoint.admission.clone().try_acquire_owned()?,
+            Chess::default(), expired);
+        let frame = frames.recv().await.unwrap();
+        let mut replies = Vec::new();
+        for late in [false, true] {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut request = Box::pin(evaluate_before(Some(&endpoint), wire::EngineRequest {
+                fen: chess::fen(&Chess::default()), mode: wire::EngineMode::TopFive,
+            }, deadline));
+            let serve = async {
+                let (mut peer, _) = listener.accept().await?;
+                wire::read_test_engine_request(&mut peer).await?;
+                wire::send(&mut peer, &EngineReply::Terminal).await
+            };
+            tokio::select! {
+                biased;
+                result = timeout_at(deadline, serve) => result??,
+                _ = &mut request => anyhow::bail!("early engine reply"),
+            }
+            if late { tokio::time::sleep_until(deadline).await; }
+            replies.push(matches!(request.await, EngineReply::Terminal));
+        }
+        // A partial write may resume when both the socket and timer are ready.
+        let (mut writer, mut reader) = tokio::io::duplex(1);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut sending = Box::pin(write_before(&mut writer, b"ab", deadline));
+        assert!(poll_pending(sending.as_mut()).await);
+        assert_eq!(reader.read_u8().await?, b'a');
+        tokio::time::sleep_until(deadline).await;
+        assert_eq!(sending.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(writer);
+        assert_eq!(reader.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+
+        // Only the two timely explicit admissions should have preempted.
+        assert!(preempt.has_changed()?);
+        assert_eq!((timed_out, stale_preemption, interrupt.has_changed()?, frame, replies),
+            (true, false, false, progressive_frame(&EngineReply::Unavailable), vec![true, false]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn explicit_priority_preempts_dispatched_and_undispatched_ipc() -> Result<()> {
         let request = chess::fen(&Chess::default());
         let board = Chess::default();
@@ -952,7 +1090,7 @@ mod tests {
         for (reply, malformed) in [(valid, false), (contradictory, true)] {
             let (mut client, mut companion) = tokio::io::duplex(1024);
             wire::send(&mut companion, &reply).await?;
-            let result = exchange::<wire::QuickRootPairReply>(&mut client, b"request\n").await;
+            let result = exchange::<wire::QuickRootPairReply>(&mut client, b"request\n", Instant::now() + Duration::from_secs(1)).await;
             if malformed {
                 assert!(matches!(result, Err(wire::QuickRootsReply::Malformed {})));
             } else {
@@ -977,7 +1115,7 @@ mod tests {
             companion.write_all(reply).await.unwrap();
             drop(companion);
             let rejection =
-                match exchange::<wire::QuickRootPairReply>(&mut client, b"request\n").await {
+                match exchange::<wire::QuickRootPairReply>(&mut client, b"request\n", Instant::now() + Duration::from_secs(1)).await {
                     Ok(_) => panic!("A closed request stream returned a normal reply"),
                     Err(rejection) => rejection,
                 };

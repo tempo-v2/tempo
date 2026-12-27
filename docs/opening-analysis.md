@@ -299,7 +299,12 @@ identify why it stopped. Each board starts with threats off.
 
 The optional analysis operation owns only the displayed canonical FEN. Its
 2,048-byte request limit, one immediate HTTP admission and five-second
-whole-operation deadline bound the entire sequence. The threat reserves the
+whole-operation deadline bound the entire sequence. Late body extraction,
+including malformed JSON, returns unavailable without reserving the engine.
+An expired reservation cannot preempt another search. A comparison delivered
+past the deadline contributes no step. Return only the timely prefix with
+an unavailable stop, or unavailable if there is no such prefix.
+The threat reserves the
 shared optional engine across at most five sequential two-root, depth-10
 comparisons. That reservation can cancel automatic Move analysis and covers
 any wait for physical cleanup inside the same deadline. It has no dataset,

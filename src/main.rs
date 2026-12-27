@@ -6066,6 +6066,7 @@ mod preview_tests {
 
     #[tokio::test]
     async fn capture_verification_is_independent_of_a_held_browser_engine() -> Result<()> {
+        let _engine_http = crate::http_analysis::ENGINE_HTTP_TEST.lock().await;
         use std::sync::atomic::Ordering::SeqCst;
         use tactic_worker_protocol as wire;
         use tokio::io::{AsyncBufReadExt, BufReader};
