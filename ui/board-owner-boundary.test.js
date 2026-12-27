@@ -250,6 +250,12 @@ test('two-finger marks never play a selected destination or report an illegal mo
       await frame();
     });
     assert.deepEqual(moves, [], 'sliding off a legal destination cancels the tap');
+    await React.act(async () => {
+      touch(surface, 'touchstart', 225, 225, 0);
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+    });
+    assert.deepEqual(moves, [], 'a coalesced slide also cancels the tap');
     await mark(225);
     await mark(175);
     assert.deepEqual(moves, []);
