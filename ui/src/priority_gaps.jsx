@@ -624,14 +624,14 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
             Unresolved {side.games.unresolved}</p> : <p>Game evidence unavailable</p>}
         </div>)}
       </details>}
-      {Boolean(view?.total) && <p>Opponent departures in your last 30 days come first. Game weight halves every week. Maia helps rank the gaps.</p>}
+      {Boolean(view?.total) && <p>Choose a line to add your reply for the side shown. Gaps from your last 30 days come first. Maia estimates how often you may see the position. Games counts your actual encounters.</p>}
       {view?.status === "ready" && !view.total && <p>No gaps in the available evidence.</p>}
       <ol>{view?.gaps?.map((row, index) => {
         if (row.withheld) return <li key={index}>Hidden during Study</li>;
         if (!visibleRow(view, index)) return null;
         const line = position(row.route).history().join(" ") || "Starting position";
-        return <li key={row.color + row.position}><button type="button" onClick={() => open(view, index)}>{line}</button>
-          <div>{row.color === "white" ? "White" : "Black"} · Maia {pct(row.maia)} ·
+        return <li key={row.color + row.position}><strong>Play as {row.color === "white" ? "White" : "Black"} </strong><button type="button" onClick={() => open(view, index)}>{line}</button>
+          <div>Maia {pct(row.maia)} ·
             Games {row.encounters ?? "Unavailable"}{row.reached_anchor != null ? " of " + row.reached_anchor : ""}
             {row.last_played && " · Last played " + row.last_played}
             {row.score != null ? " · Priority " + pct(row.score) : ""}

@@ -44,7 +44,7 @@ export function FloatingActionMenu({ enabled, label, groups, identity, covered, 
         aria-label={label} aria-haspopup="dialog" aria-controls={id} aria-expanded={open}
         aria-describedby={attention ? `${id}-attention` : undefined}
         disabled={covered} onClick={show}>
-        <span aria-hidden="true">•••</span>
+        <span aria-hidden="true">Actions</span>
       </button>
       <span id={`${id}-attention`} className="floating-action-attention" role="status">{attention}</span>
       <dialog ref={dialog} id={id} className="floating-action-dialog" aria-label={label}

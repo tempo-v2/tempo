@@ -12,7 +12,7 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     {onBackToOpenings && <button type="button" onClick={onBackToOpenings}>Back to opening analysis</button>}
-    <h2>Board and playback</h2>
+    <h2>Board and playback</h2><p>Dark mode, arrows and sounds change immediately in this browser. Save each timing change separately.</p>
     <AppearanceSetting appearance={appearance} />
     <ArrowLimitSetting />
     <label className="settings-toggle">
@@ -180,7 +180,7 @@ function InstallationSettings() {
         {["chesscom", "lichess"].map((provider) => <label key={provider}>{labels[provider]} username
           <input value={names[provider]} disabled={savingNames} onInput={(e) => { dirtyNames.current.add(provider); setNames({ ...names, [provider]: e.target.value }); }} autoComplete="off" />
         </label>)}
-        <button className="primary" disabled={!ready || savingNames}>Save settings</button>
+        <button className="primary" disabled={!ready || savingNames}>Save game accounts</button>
       </form>
       {readError && <p className="error" role="alert">{readError}{" "}
         <button onClick={() => retryRead((n) => n + 1)}>Retry usernames</button></p>}
@@ -315,7 +315,7 @@ function BookMissSettings() {
         }} />
       Automatic opening-miss recovery
     </label>
-    {settings && !settings.can_enable && <p>Start the 30-day backfill before enabling this setting.</p>}
+    {settings && !settings.can_enable && <p>Start the 30-day backfill before enabling this setting. It checks recent games for opening moves you missed.</p>}
     {error && <p role="alert">{error} <button onClick={() => retry((n) => n + 1)}>Reload setting</button></p>}
   </section>;
 }

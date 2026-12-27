@@ -549,6 +549,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           {!options.length && inBook && <small>Book ends here.</small>}
           {!analysis && departed && <div className="controls">
             <strong>Unsaved continuation</strong>
+            {canAddPlayedLine && !replacementLabel && <small>Save a new variation here. To change an existing line, use Repertoires → View saved lines → Edit line.</small>}
             {canAddPlayedLine ? <button className="primary" onClick={() => draft(shown)}>
               {replacementLabel || "Save continuation"}</button> : !resumableDraft && <span>Play your reply to save.</span>}
             <button onClick={() => setSession(prior => ({ ...prior, game: shown.slice(0, matched), gamePly: matched }))}>Discard</button>
@@ -638,7 +639,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
             {!replyWithheld && !matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
             {!replyWithheld && !matchingGroups.length && !priorGroups.length && current && !current.error &&
-              <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves."}</p>}
+              <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves. To start a new line, choose Repertoires → Create a line."}</p>}
             <ul>{(matchingGroups.length ? matchingGroups : priorGroups).map(group => <li key={repertoireKey(group.repertoire)}>
               <button type="button" onClick={() => select(group.repertoire)}>
                 {group.repertoire.example_line} ({group.repertoire.color})

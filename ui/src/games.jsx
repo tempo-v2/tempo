@@ -37,8 +37,9 @@ function jobResult(job) {
     case "compare_new": return "—";
     case "publish": return `${job.found} puzzles published`;
     case "mate_audit":
-    case "mate_backfill":
-    case "scan": return `${job.added} games scanned`;
+    case "mate_backfill": return `${job.added} games scanned`;
+    case "scan": return job.status === "done" && job.added === 0
+      ? "No games completed every check" : `${job.added} games scanned`;
     case "mate_review_recovery": return `${job.found} saved missed mates restored`;
     default: return job.provider === "archive" ? `${job.found} new findings` :
       `${job.added} added · ${job.existing} already present · ${job.rejected} rejected`;
@@ -112,6 +113,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const confirmRepertoire = useCallback(value => setRepertoireChoice({ game, value }), [game]);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
+  const [acceptedUpload, setAcceptedUpload] = useState(null);
   const [pendingUpload, setPendingUpload] = useState(null);
   const uploadScope = useRef({ revision: 0, dataset: null });
   const importDetails = useRef(null);
@@ -322,6 +324,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   async function submitUpload(event) {
     event.preventDefault();
     setBusy(true);
+    setAcceptedUpload(null);
     setError("");
     let scope;
     let command;
@@ -352,6 +355,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           receipt.request !== command.request || receipt.dataset !== command.dataset) {
         throw new Error("The games upload outcome is unknown. Retry to confirm.");
       }
+      if (uploadScope.current === scope) setAcceptedUpload(scope);
       await clearGameUpload(command);
       if (uploadScope.current === scope) {
         releaseUpload(command, true);
@@ -410,6 +414,11 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const reviewRoute = useMemo(() => variation && game ? {
     fen: game.route.fen, moves: [...game.route.moves.slice(0, variation.ply), ...(variation.continuation ?? [variation.movement])],
   } : game?.route, [variation, game]);
+  const previousLearnerPly = useMemo(() => {
+    if (!game || variation || !ply) return -1;
+    const first = position(game.route, 0).turn() === game.learner_color[0] ? 0 : 1;
+    return ply - ((ply - 1) % 2 === first ? 1 : 2);
+  }, [game, variation, ply]);
   const exampleSan = useMemo(() => exampleMove && game
     ? play(position(game.route, examplePly), exampleMove).san : "", [exampleMove, examplePly, game]);
   const playedSan = useMemo(() => examplePly !== undefined && game
@@ -468,6 +477,10 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             </button>}
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
+          {previousLearnerPly >= 0 &&
+            <button className="primary" type="button" onClick={() => analyzeMove(previousLearnerPly)}>
+              Review my previous move
+            </button>}
           <button type="button" onClick={() => openAnalysis(ply, reviewRoute)}>Analyze position</button>
         </Replay>
       </>}</div>
@@ -498,7 +511,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         <details className="game-import" ref={importDetails} onToggle={restoreUpload} onPointerDownCapture={preserveImportDisclosure}
           onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
           <summary>Import games</summary>
-          {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
+          {openBoard && <p><button type="button" onClick={openBoard}>Review PGN in Openings before importing</button></p>}
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
             <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
@@ -512,6 +525,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             <button className="primary" disabled={busy}>{pendingUpload ? "Retry PGN import" : "Import PGN"}</button>
           </form>
         </details>
+        {acceptedUpload && acceptedUpload === uploadScope.current && <p role="status">PGN upload accepted. Follow the import in Recent jobs. Imported games appear in All games.</p>}
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
         <div className="controls view-switch" role="group" aria-label="Archive motif">
@@ -520,7 +534,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           <button aria-pressed={mode === "missed"} onClick={() => chooseArchive("missed")}>Missed tactics</button>
           <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
-        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
+        <p>Scan archive checks openings and selected tactics. The count includes only games that completed every check. Other mistakes can go undetected.</p>
+        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${jobResult(scan)}`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}

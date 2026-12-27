@@ -916,6 +916,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
+      case "/api/spar": return Response.json({ lines: [], games: [] });
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
@@ -1368,7 +1369,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openPatternEvidence();
     await click("Replay game");
     assert.equal(document.querySelector("h1").textContent, "Games");
-    assert.equal(Boolean(button("Review a game before importing")), true);
+    assert.equal(Boolean(button("Review PGN in Openings before importing")), true);
     assert.deepEqual(feedbackRequests, [
       { operation: "choices", dataset: "A" }, { operation: "opening review", dataset: "A" },
     ]);
@@ -1603,7 +1604,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     await openLibrary();
     assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
-    await click("Browse moves");
+    await click("View saved lines");
     assert.deepEqual(savedLineReads, [{ expected: "A", after: null, basis: "" }]);
     assert.match(document.body.textContent, /A saved line 0/);
     await click("Add a line");
@@ -1823,7 +1824,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     dataset = "A";
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("A saved line 0");
     await click("Analyze position");
     await act(async () => document.querySelector(".analysis-pgn a").click());
@@ -1841,7 +1842,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     dataset = "A";
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     assert.match(document.body.textContent, /A repertoire/);
     await click("Add a line");
     await click("Analyze position");
@@ -1866,7 +1867,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     dataset = "A";
     foreignSavedLinePage = true;
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /Foreign saved line/);
     foreignSavedLinePage = false;
@@ -2003,13 +2004,21 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Create a line");
     await playA3();
     await submit("Save opening");
-    assert.equal(deliveries.at(-1).request, undefined);
+    assert.equal(deliveries.at(-1).request, lateCommand.request, "a new line cannot overwrite a newer parked save");
+    assert.match(document.body.textContent, /Resume or discard the retained opening continuation/);
     await click("Browse");
     await click("Resume line draft");
-    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
-    await act(async () => resolveOpeningSave(Response.json({ id: "late-ordinary", repertoire: { id: "saved", color: "white" } })));
-    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late ordinary save cannot clear a newer draft view");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "blocked ordinary save cannot clear a newer draft view");
     assert.equal(Boolean(button("Retry save")), true);
+    assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
+
+    await click("Play vs computer");
+    await click("Use a saved opening");
+    assert.equal(document.querySelector("h1").textContent, "Openings", "choosing a saved opening does not reopen the parked editor");
+    assert.ok(button("View saved lines"));
+    await click("Browse");
+    await click("Resume line draft");
+    assert.ok(button("Retry save"));
     assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
 
     const beforeDetachedPrepare = deliveries.length;
@@ -2065,7 +2074,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     const confirmed = { id: "accepted-retry", repertoire: { id: "saved", color: "white" } };
 
     await holdBrowserRetry("paused-in-saved-lines");
-    await click("Browse moves");
+    await click("View saved lines");
     assert.equal(document.querySelector("h3").textContent, "Saved lines");
     await act(async () => resolveOpeningSave(Response.json(confirmed)));
     assert.equal(local.has(journalKey), false);
@@ -2074,7 +2083,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(Boolean(button("Resume line draft")), false);
 
     await holdBrowserRetry("paused-then-resumed");
-    await click("Browse moves");
+    await click("View saved lines");
     await click("Resume line draft");
     await act(async () => resolveOpeningSave(Response.json(confirmed)));
     assert.equal(document.querySelector("h1").textContent, "Openings", "returning to the draft does not regain its original presentation");
@@ -2162,7 +2171,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     holdConflictRead = true;
     await click("Review reply replacement");
     assert.equal(button("Add line").disabled, false, "manual Save remains available during the optional preview");
-    await click("Browse moves");
+    await click("View saved lines");
     holdConflictRead = false;
     await act(async () => releaseConflictRead());
     assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late preview cannot open Edit line from the shelf");
@@ -2184,7 +2193,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await submit("Add line");
     assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "definite add rejection settles before optional preview");
     assert.equal(button("Add line").disabled, false, "post-rejection preview leaves manual Save available");
-    await click("Browse moves");
+    await click("View saved lines");
     holdConflictRead = false;
     await act(async () => releaseConflictRead());
     assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the post-rejection preview");
@@ -2353,7 +2362,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     acceptedStartMode = true;
     replacementCase = "accepted";
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("Edit line");
     await click("2… Nc6");
     await click("Show all legal moves");
@@ -2460,7 +2469,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await submit("Add line");
     assert.equal(deliveries.at(-1).name, "My analysis");
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("A saved line 0");
     await click("Analyze position");
     await click("Paste PGN");
@@ -2482,7 +2491,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     acceptedStartMode = false;
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("A saved line 0");
     await click("e5");
     await click("Branch here");
@@ -2669,7 +2678,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(local.has(journalKey), false);
     assert.equal(document.querySelector("h1").textContent, "Openings", "ordinary accepted authoring stays in the repertoire library");
 
-    await click("Browse moves");
+    await click("View saved lines");
     await click("Add a line");
     if (button("Analyze position")) await click("Analyze position");
     if (button("Paste PGN")) await click("Paste PGN");
@@ -2692,11 +2701,39 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     await openLibrary();
     await click("Create a line");
+    await changeAddField("Practice color", "black");
+    await changeAddField("Repertoire", "saved/white");
+    assert.match(document.body.textContent, /This repertoire is for White/);
+    await changeAddField("Repertoire", "new");
+    const practice = [...document.querySelectorAll("form label")].find(label => label.textContent.startsWith("Practice color"));
+    assert.equal(practice.querySelector("select").value, "black", "a new repertoire remembers the chosen side");
+    await changeAddField("Practice color", "white");
     await playA3();
     saveOpeningReply = undefined;
+    dataset = "B";
     await submit("Save opening");
-    assert.equal(deliveries.at(-1).request, undefined, "fresh single-route New saves retain their legacy contract");
-    assert.equal(deliveries.at(-1).dataset, undefined);
+    const fresh = deliveries.at(-1);
+    assert.equal(fresh.dataset, "A");
+    assert.match(fresh.request, /^[a-f0-9-]{36}$/);
+    assert.match(document.body.textContent, /Return to the original Tempo profile/);
+    assert.equal(Boolean(button("Study saved line")), false);
+    dataset = "A";
+    for (const reply of [() => { throw new TypeError("Lost accepted save"); }, () => Response.json({})]) {
+      saveOpeningReply = reply;
+      await submit("Retry save");
+      assert.deepEqual(deliveries.at(-1), fresh);
+      assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, fresh);
+      assert.equal(Boolean(button("Study saved line")), false);
+    }
+    saveOpeningReply = undefined;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), fresh);
+    assert.equal(local.has(journalKey), false);
+    assert.ok(button("Study saved line"), "the confirmed line is ready to study");
+    await click("View saved lines");
+    await click("Edit line");
+    await click("Cancel");
+    assert.equal(Boolean(button("Study saved line")), false, "entering an edit retires the last save shortcut before any deletion");
     // An uncertain trim was retained earlier. Browse and Library can both
     // explicitly retry it while a browser lock delays journal admission.
     const retainedTrim = { name: "Retained trim fixture", expectedRepertoire: { id: "saved", color: "white" },

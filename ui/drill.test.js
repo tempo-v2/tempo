@@ -99,6 +99,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
     const fen = () => board().getAttribute("data-fen");
     assert.equal(fen(), before);
+    assert.match(document.body.textContent, /Correct the move/);
     await act(async () => {
       pressBoardKey(window, board(), "ArrowRight");
       pressBoardKey(window, board(), "ArrowLeft", { shiftKey: true });
@@ -142,6 +143,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(board().getAttribute("aria-disabled"), "false", "an elapsed glide does not start over after the hold");
     await tick(1);
     assertOpponentArrow(board(), "e7e5");
+    assert.match(document.body.textContent, /Move 2 · Opponent played e7–e5. Your move/);
     assert.equal(calls.length, 2, "playback never resubmits an accepted ply");
   });
 });
@@ -368,3 +370,22 @@ for (const lost of ["start", "move"]) {
     });
   });
 }
+
+test("empty Drill returns the selected side or exact saved line to learning without grading", async () => {
+  for (const opening of [undefined, { dataset: "A", repertoire: "italian", line: "main", color: "black" }]) {
+    const learned = [];
+    await withDrill({
+      props: { opening, onLearn: color => learned.push(color) },
+      reply: (path, body) => Response.json({ session_id: body.session_id, incarnation: "empty",
+        color: body.color, revision: 0, status: "empty", fen: "", legal_moves: [] }),
+    }, async ({ calls, click, button }) => {
+      if (!opening) await click(button("Black"));
+      assert.deepEqual(calls.map(c => c.path), ["/api/drill/start"]);
+      assert.equal(calls[0].body.color, "black");
+      assert.equal(calls[0].body.line, opening?.line);
+      await click(button(opening ? "Learn new moves" : "Learn a saved opening"));
+      assert.deepEqual(learned, ["black"]);
+      assert.equal(calls.length, 1);
+    });
+  }
+});

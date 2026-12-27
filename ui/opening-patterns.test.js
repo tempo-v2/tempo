@@ -263,3 +263,28 @@ test("Opening Patterns waits for manual retry when context still returns a rejec
     await cleanup();
   }
 });
+
+test("creating from empty Black patterns preserves the chosen color", async t => {
+  const { OpeningPatterns, document, window, root, cleanup } = await mountFixture();
+  let color;
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname } = new URL(path, "http://tempo.test");
+    if (pathname === "/api/context") return Response.json({ dataset: "fixture" });
+    assert.equal(pathname, "/api/openings/repertoires");
+    return Response.json([]);
+  });
+  try {
+    await act(async () => root.render(createElement(OpeningPatterns, { onCreate: side => { color = side; } })));
+    assert.match(document.body.textContent, /No saved openings yet/);
+    assert.doesNotMatch(document.body.textContent, /Choose another color/);
+    const black = document.querySelector('option[value="black"]');
+    await act(async () => {
+      black.selected = true;
+      black.closest("select").dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    assert.match(document.body.textContent, /No saved repertoire for this color/);
+    await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent === "Create a line").click());
+    assert.equal(typeof color, "string");
+    assert.equal(color, "black");
+  } finally { await cleanup(); }
+});

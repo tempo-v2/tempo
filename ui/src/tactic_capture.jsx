@@ -1,3 +1,5 @@
+import { validateFen } from "chess.js";
+import { PuzzleStart, StartBoard, gameStarts } from "./puzzle_start.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
@@ -29,6 +31,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const [dataset, setDataset] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [loadRetry, setLoadRetry] = useState(0);
+  const [startMode, setStartMode] = useState("auto");
+  const [original, setOriginal] = useState(null);
   const [input, setInput] = useState("");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -54,6 +58,12 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const canSetup = starts.some((start) => start.setup);
   const setup = setupChoice ?? detection?.options?.inferred_setup;
   const solverStart = starts.find((start) => start.setup === setup);
+  const gameMoves = React.useMemo(() => {
+    if (detectedFormat !== "generic_pgn" || !solverStart || !hasPgn || tooLarge || pending || original || format !== "generic_pgn") return null;
+    try { return gameStarts(input); } catch { return null; }
+  }, [detectedFormat, solverStart, hasPgn, tooLarge, pending, original, input, format]);
+  const choosing = Boolean(gameMoves && !reading && (startMode === "choose" ||
+    (startMode === "auto" && gameMoves.length > 2 && !retainsDraft.current)));
   const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
 
@@ -106,7 +116,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           AbortSignal.any([controller.signal, deadline]), { requireJson: true });
         if (!Object.hasOwn(importFormats, options?.format) || !Array.isArray(options.starts)
             || options.starts.length < 1 || options.starts.length > 2
-            || options.starts.some(start => !start || typeof start.setup !== "boolean" || !start.fen
+            || options.starts.some(start => !start || typeof start.setup !== "boolean"
+              || typeof start.fen !== "string" || !validateFen(start.fen).ok
               || !["white", "black"].includes(start.solver) || (start.setup && !start.setup_san))
             || new Set(options.starts.map(start => start.setup)).size !== options.starts.length
             || !options.starts.some(start => start.setup === options.inferred_setup)) {
@@ -128,6 +139,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   useEffect(() => () => fileRead.current?.abort(), []);
 
   function changeInput(value) {
+    setStartMode("auto");
+    setOriginal(null);
     fileRead.current?.abort();
     setReading(false);
     setInput(value);
@@ -142,6 +155,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
     fileRead.current?.abort();
     const current = new AbortController();
     fileRead.current = current;
+    setStartMode("auto"); setOriginal(null);
     setReading(true);
     setVerification(null);
     setError("");
@@ -189,7 +203,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
 
   async function save(event) {
     event.preventDefault();
-    if (sending.current || needsPreview || reading || !dataset || !input.trim()) return;
+    if (choosing || sending.current || needsPreview || reading || !dataset || !input.trim()) return;
     sending.current = true;
     setBusy(true);
     setVerification(null);
@@ -237,6 +251,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       }
       retainsDraft.current = false;
       setPending(null);
+      setOriginal(null);
+      setStartMode("auto");
       setInput("");
       setName("");
       setUrl("");
@@ -285,8 +301,22 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         <textarea id="capture-paste" ref={editor} required rows={5} value={input} spellCheck={false}
           onChange={(event) => changeInput(event.target.value)} />
         <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
-        <label>Puzzle name (optional)<input value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
-        <details ref={optionsPanel} hidden={isId}>
+        <label>Puzzle name (optional)<input type="text" value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
+        {hasPgn && !pending && !reading && (choosing ?
+          <PuzzleStart moves={gameMoves} cancel={() => setStartMode("keep")} apply={(pgn, firstMove) => {
+            changeInput(pgn);
+            setOriginal({ input, formatChoice, setupChoice, firstMove });
+            setFormatChoice("generic_pgn");
+            setSetupChoice(false);
+          }} /> : original ?
+          <button type="button" onClick={() => {
+            changeInput(original.input);
+            setFormatChoice(original.formatChoice);
+            setSetupChoice(original.setupChoice);
+            setStartMode("choose");
+          }}>Choose a different move or restore full game</button> :
+          gameMoves && <button type="button" onClick={() => setStartMode("choose")}>Choose a later start (for example, the final mate)</button>)}
+        <details ref={optionsPanel} hidden={isId || choosing}>
           <summary>Import options</summary>
           <div className="puzzle-import-fields">
             {!isId && <>
@@ -318,10 +348,14 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
         </div>}
-        {solverStart && <p className="puzzle-start-summary" role="status">
-          <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
-          {solverStart.setup_san && <span>The setup move was {solverStart.setup_san}.</span>}
-        </p>}
+        {!choosing && !pending && !reading && solverStart && <>
+          <StartBoard start={solverStart} />
+          <p className="puzzle-start-summary" role="status">
+            <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
+            {original && !setup && <span>First move to solve: {original.firstMove}</span>}
+            {solverStart.setup_san && <span>The puzzle starts immediately after {solverStart.setup_san}. You will play the rest of the line.</span>}
+          </p>
+        </>}
         {starts.length > 0 && setup === true && !solverStart && <p role="status">No solver move follows the setup.</p>}
       </fieldset>
       {loadError && <p className="error" role="alert">{loadError}{" "}
@@ -338,10 +372,11 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         }}>Use proposed start</button>
       </div>}
       <div className="controls">
-        <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
+        {!choosing && <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
           {busy ? "Verifying puzzle…" : pending ? "Retry save" : "Save puzzle"}
-        </button>
-        {saved && <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button>}
+        </button>}
+        {saved && <><button type="button" disabled={busy} onClick={() => onViewSaved(saved, "captured")}>Practise captured puzzles</button>
+          <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button></>}
       </div>
     </form>
     <ToastOutlet surface="capture" />

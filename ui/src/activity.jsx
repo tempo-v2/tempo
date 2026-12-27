@@ -70,7 +70,7 @@ function StockfishProgress({ snapshot }) {
 function ResourceUse({ snapshot }) {
   const groups = ["Stockfish", "Model Analysis", "Database", "Tactic Detection", "Other Tempo Services"];
   return <section aria-labelledby="activity-resources">
-    <h2 id="activity-resources">Resource use</h2>
+    <h2 id="activity-resources">CPU and timings</h2>
     <p>Timings for the current minute. CPU is measured as a percentage of one core.</p>
     <div className="activity-resource-grid">{groups.map(group => {
       const rows = snapshot.services.filter(item => item.category === group);
@@ -118,11 +118,11 @@ export function Activity() {
     }, 2000, { refreshOnReturn: true });
   }, []);
   return <section className="activity" aria-labelledby="activity-title">
-    <h1 id="activity-title">Tempo Activity</h1>
+    <h1 id="activity-title">System activity</h1>
     {error && <p role="status">Activity is temporarily unavailable.</p>}
     {!snapshot && !error && <p role="status">Loading activity…</p>}
     {snapshot && <>
-      <h2>Progress</h2>
+      <h2>Background work</h2><p>Track analysis and imports here. For cards due today, open Daily study.</p>
       {snapshot.truncated && <p role="status">The activity limit was reached. Some observations are missing.</p>}
       <StockfishProgress snapshot={snapshot} />
       {snapshot.progress.map(item => {
@@ -139,7 +139,7 @@ export function Activity() {
           </details>
         </article>;
       })}
-      <ResourceUse snapshot={snapshot} />
+      <details><summary>Resource use</summary><ResourceUse snapshot={snapshot} /></details>
       <details><summary>Service timings</summary>
       {snapshot.services.length === 0 && <p>No timing samples in the current minute.</p>}
       {snapshot.services.map(item => <details key={item.name}>

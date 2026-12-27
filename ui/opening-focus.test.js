@@ -27,6 +27,7 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    { label: "retained Black focus drills its exact line despite a general White session", retained: true },
     ...["Italian", "Renamed", undefined].flatMap(name => ["review", "learn"].map(position => ({
       label: "position " + position + " resolves across pages with title " + String(name), position, name,
     }))),
@@ -414,7 +415,7 @@ test("mounted Opening study settles the original start before starting a differe
         assert.equal(document.querySelectorAll(".app-header button[aria-haspopup=dialog]").length, 1);
         await click("Repertoires");
         assert.equal(document.querySelector('nav[aria-label="Openings"] [aria-pressed=true]').textContent, "Repertoires");
-        const browse = "Browse moves in Italian (white)";
+        const browse = "View saved lines in Italian (white)";
         await until(() => button(browse), "repertoire choices are available");
         await click(browse);
         const study = "Study line " + name;
@@ -432,6 +433,23 @@ test("mounted Opening study settles the original start before starting a differe
       const addSlot = "Add 1 opening slot for today";
       try {
         await mount("app");
+        if (scenario.retained) {
+          focus = { dataset, day, request: "retained", remaining_slots: 2, paused: false,
+            scope: { repertoire: "sicilian", color: "black", line: "najdorf" } };
+          availability = false;
+          session.set(JSON.stringify(["tempo.drill.session", "white", null, null, null]), libraryId);
+          await mount("reload");
+          await until(() => button("Drill learned moves"), "finished focus offers recall");
+          await click("Drill learned moves");
+          await until(() => drills.length || resumes.length, "Drill addresses the finished selection");
+          assert.deepEqual(resumes, []);
+          assert.equal(drills[0].color, "black");
+          assert.equal(drills[0].dataset, dataset);
+          assert.deepEqual(drills[0].repertoire_ids, ["sicilian"]);
+          assert.equal(drills[0].line, "najdorf");
+          assert.notEqual(drills[0].session_id, libraryId);
+          return;
+        }
         if (scenario.foreignFocus) {
           await until(() => button("Next card"), "A's issued result is usable");
           await until(() => document.querySelector('[alt="Only move"]'), "A's settled result can show its optional glyph");

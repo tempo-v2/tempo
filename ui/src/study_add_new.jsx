@@ -199,7 +199,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
       disabled={!day || !dataset || !!command} onClick={event => {
         focusForm.current = Boolean(event.currentTarget.closest("dialog"));
         setOpen(value => !value);
-      }}>Add more</ActionMenuButton>}
+      }}>Add more today</ActionMenuButton>}
     {open && <form aria-label="Add cards for today" onSubmit={submit}>
       <label>Card type <select ref={typeSelect} value={kind} onChange={event => setKind(event.target.value)}>
         <option value="opening">Opening moves</option>

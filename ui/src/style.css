@@ -143,12 +143,12 @@ button:not(:disabled):hover, .lichess-analysis-link:hover { border-color: var(--
   z-index: 6;
   bottom: var(--floating-action-bottom);
   left: var(--floating-action-left);
-  width: var(--floating-action-size);
+  width: auto;
   height: var(--floating-action-size);
   display: grid;
   place-items: center;
-  padding: 0;
-  border-radius: 50%;
+  padding: 0 .8rem;
+  border-radius: 2rem;
   background: var(--primary);
   color: white;
   box-shadow: 0 .2rem .8rem rgb(0 0 0 / .28);
@@ -1046,6 +1046,9 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
   .opening-browser .book-options button { min-width: 3rem; padding-inline: .55rem; }
 }
 
+/* Keep the home rank within reach in a short desktop window. */
+.spar-game-board { width: min(100%, clamp(16rem, 100dvh - 15rem, 570px)); }
+.spar-guidance { margin-block: .5rem; }
 @media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
   /* Keep native text focus at normal zoom. Leave browser scrolling to ordinary forms. */
   #root :is(input, textarea, select) { font-size: max(1rem, 16px); }
