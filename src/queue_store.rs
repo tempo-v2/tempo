@@ -1826,6 +1826,15 @@ mod tests {
                 table_name,
                 column_name,
             } => match table_name {
+                // Only the bounded, authored-day projection may supply scores
+                // to preparation. No raw staging reads or archive revision.
+                "daily_encounter" | "daily_encounter_head" => {
+                    matches!(operation, QueueOperation::Prepare)
+                        && event.accessor == Some("published_encounters")
+                        && matches!((table_name, column_name),
+                            ("daily_encounter", "day" | "position" | "score")
+                            | ("daily_encounter_head", "day" | "authoring"))
+                }
                 "active_cards" => {
                     matches!(column_name, "id")
                         || matches!(operation, QueueOperation::Prepare)
@@ -2618,6 +2627,17 @@ mod tests {
             db.prepare("SELECT card_id,after_completion FROM capture_recall")?;
             Ok(())
         }).is_err());
+        for sql in [
+            "SELECT score FROM daily_encounter",
+            "SELECT authoring FROM daily_encounter_head",
+            "WITH published_encounters AS (SELECT revision FROM daily_encounter_head) SELECT * FROM published_encounters",
+            "SELECT game_ir FROM games",
+        ] {
+            assert!(guard_queue_operation(&mut db, QueueOperation::Prepare, |db| {
+                db.prepare(sql)?;
+                Ok(())
+            }).is_err(), "Preparation unexpectedly read {sql}");
+        }
         guard_queue_operation(&mut db, QueueOperation::Prepare, |db| prepare(db, now))?;
         let selected = guard_queue_operation(&mut db, QueueOperation::Address, |db| {
             let selected = select(db, now)?.unwrap();
@@ -2642,6 +2662,9 @@ mod tests {
             ]),
         ] {
             denied.extend([
+                "WITH published_encounters AS (SELECT score FROM daily_encounter) SELECT * FROM published_encounters",
+                "WITH published_encounters AS (SELECT day FROM daily_encounter_head) SELECT * FROM published_encounters",
+                "SELECT game_ir FROM games",
                 "SELECT drill_path FROM opening_catalog_line",
                 "SELECT epoch FROM study_order_retry_defer",
                 "SELECT epoch FROM opening_catalog_line_epoch",

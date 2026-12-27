@@ -1973,12 +1973,14 @@ impl Openings<AuthoredRows> {
             let end = (*cursor + BATCH).min(keys.len());
             let page = serde_json::to_string(&keys[*cursor..end])?;
             let mut scores = db.prepare_cached(
-                "SELECT c.id,e.score FROM daily_encounter_head h
+                "WITH published_encounters AS (
+                 SELECT c.id,e.score FROM daily_encounter_head h
                  CROSS JOIN daily_clock d ON d.authoring=h.authoring
                  CROSS JOIN json_each(?2) member
                  CROSS JOIN active_cards c ON c.id=member.value
                  CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
-                 WHERE h.day=?1 AND e.score>0",
+                 WHERE h.day=?1 AND e.score>0)
+                 SELECT id,score FROM published_encounters",
             )?;
             let batch = scores.query_map((&day.key, &page), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
