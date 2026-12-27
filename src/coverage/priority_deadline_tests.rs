@@ -304,3 +304,60 @@ async fn nightly_terminal_failure_finishes_the_day() -> Result<()> {
     thread.join().unwrap()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn nightly_reader_interruption_retries_before_day_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("reader-retry.sqlite");
+    let db = Database::init(&path)?;
+    let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+    let day = basis(&db)?.day;
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let (writer, thread) = writer::Writer::start_joinable(db, None, shutdown)?;
+    let until = Instant::now() + WORK_LIMIT;
+    let error = nightly_turn(&writer, day.clone(), until, async {
+        db::FIRST_SETUP_STEP.set(Some(Box::new(|| {
+            std::thread::sleep(Duration::from_millis(2050));
+        })));
+        preparation_reader(&path, until, writer.stopping())?;
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    assert!(error.is::<SetupExpired>());
+    assert!(Instant::now() < until);
+    assert!(nightly_due(&reader, &day)?);
+    assert_eq!(nightly_state(&reader)?.unwrap()["status"], "preparing");
+
+    // Force a real SQLITE_BUSY on a reader without blocking the claim writer.
+    let busy = dir.path().join("busy.sqlite");
+    let lock = Connection::open(&busy)?;
+    lock.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")?;
+    let retry = deadline();
+    let error = nightly_turn(&writer, day.clone(), retry, async {
+        preparation_reader(&busy, retry, writer.stopping())?;
+        Ok(())
+    })
+    .await
+    .unwrap_err();
+    lock.execute_batch("ROLLBACK")?;
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code()),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    assert!(nightly_due(&reader, &day)?);
+
+    let retry = deadline();
+    nightly_turn(&writer, day.clone(), retry, async {
+        let captured = basis(&preparation_reader(&path, retry, writer.stopping())?)?;
+        publish(&writer, retry, captured, Some(day.clone()), vec![], vec![]).await
+    })
+    .await?;
+    assert_eq!(nightly_state(&reader)?.unwrap()["status"], "ready");
+    assert!(!nightly_due(&reader, &day)?);
+    writer.close();
+    thread.join().unwrap()?;
+    Ok(())
+}

@@ -160,6 +160,15 @@ impl RankedGap {
     }
 }
 
+#[derive(Debug)]
+struct SetupExpired;
+
+impl std::fmt::Display for SetupExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Priority Gaps reader setup timed out")
+    }
+}
+
 fn preparation_reader(
     path: &std::path::Path,
     deadline: Instant,
@@ -171,7 +180,14 @@ fn preparation_reader(
         steps: Default::default(),
     };
     let stopped = move || Instant::now() >= deadline || *shutdown.borrow();
-    let db = Database::read_until(path, Duration::ZERO, &setup, stopped.clone())?;
+    let db =
+        Database::read_until(path, Duration::ZERO, &setup, stopped.clone()).map_err(|error| {
+            if Instant::now() >= setup.deadline {
+                error.context(SetupExpired)
+            } else {
+                error
+            }
+        })?;
     db.progress_handler(1000, Some(stopped));
     Ok(db)
 }
@@ -608,6 +624,23 @@ pub(crate) async fn run_nightly_until(
     .await?
 }
 
+// A read's fixed data or VM limits are terminal. Only transient capacity,
+// lock contention and the shorter per-turn deadlines permit a later retry.
+fn interrupted(error: &anyhow::Error) -> bool {
+    error.is::<writer::Unavailable>()
+        || error.is::<SetupExpired>()
+        || matches!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+        || matches!(
+            error.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory)
+        )
+}
+
 async fn nightly_turn(
     writer: &writer::Writer,
     day: String,
@@ -618,10 +651,8 @@ async fn nightly_turn(
         return Ok(());
     }
     let result = preparation.await;
-    // A single writer turn can expire long before preparation does. Leave
-    // its claim recoverable by the next scheduler probe, even on a live day.
     if let Err(error) = &result
-        && !error.is::<writer::Unavailable>()
+        && !interrupted(error)
         && Instant::now() < deadline
         && !*writer.stopping().borrow()
     {
