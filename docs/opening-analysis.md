@@ -442,8 +442,10 @@ Outside repertoire replaces one checked page on each read.
 Maia and rated Explorer each allow one body in reception, with no waiting
 queue. A second receive on the same route returns Busy. Size limits remain
 16 KiB and 1 KiB respectively. Incomplete bodies return Unavailable at one
-second. Receipt time counts toward the existing eight-second Maia and
-five-second Explorer budgets. A receive permit covers extraction only.
+second. A malformed body returns its normal rejection only within this
+limit. A late rejection returns Unavailable. Receipt time counts toward
+the existing eight-second Maia and five-second Explorer budgets.
+A receive permit covers extraction only.
 The independent physical worker and credential permits remain held by
 their owners through completion, including after HTTP disconnection.
 No intake failure schedules provider work or changes saved settings.
@@ -475,8 +477,11 @@ the core service still starts subject to SQLite's moved-file check.
 Explorer receives the path, dataset and verified file identity by value.
 It performs no credential directory lookup during startup. Only an
 explicit operation may open that directory.
-Maia checks the same deadline on admission and immediately before launching
-the worker for analysis or a free Spar turn. If the supervisor first runs
-after expiry, it returns Unavailable without launching a process. Once a
-worker starts, delivery stops at the deadline and the slot remains occupied
-through termination and reaping.
+
+Maia checks the same deadline before replaying the route, on admission and
+immediately before launching the worker for analysis or a free Spar turn.
+Late validation errors, terminal positions and busy responses all return
+Unavailable. If the supervisor first runs after expiry, it returns
+Unavailable without launching a process. Once a worker starts, delivery
+stops at the deadline and the slot remains occupied through termination
+and reaping.

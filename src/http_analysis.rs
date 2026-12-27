@@ -330,13 +330,20 @@ async fn analysis_input<T: serde::de::DeserializeOwned, V: serde::Serialize>(
     unavailable: V,
 ) -> Result<(T, tokio::time::Instant), Response> {
     let start = tokio::time::Instant::now();
-    let Ok(_permit) = lane.try_acquire() else {
+    let until = start + std::time::Duration::from_secs(1);
+    let permit = lane.try_acquire();
+    if tokio::time::Instant::now() >= until {
+        return Err(Json(unavailable).into_response());
+    }
+    let Ok(_permit) = permit else {
         return Err(Json(busy).into_response());
     };
-    let until = start + std::time::Duration::from_secs(1);
+    // Tokio can poll a ready extraction before its expired timer. Both
+    // accepted and rejected bodies must still be timely at delivery.
     match tokio::time::timeout_at(until, Json::<T>::from_request(request, &())).await {
-        Ok(Ok(Json(input))) if tokio::time::Instant::now() < until => Ok((input, start)),
-        Ok(Err(rejection)) => Err(rejection.into_response()),
+        Ok(result) if tokio::time::Instant::now() < until => result
+            .map(|Json(input)| (input, start))
+            .map_err(IntoResponse::into_response),
         _ => Err(Json(unavailable).into_response()),
     }
 }
@@ -427,9 +434,23 @@ mod tests {
             let probe = |name| send(router.clone(), request(name, Body::from("{")).unwrap());
             assert_eq!(probe(other).await?.status(), StatusCode::BAD_REQUEST);
             assert_eq!(kind(probe(source).await?).await?, "busy");
+            // Poll the other receiver only once until its deadline has passed.
+            // Malformed JSON is then ready before Tokio polls its timeout.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let body = Body::from_stream(futures_util::stream::once(async {
+                Ok::<_, std::io::Error>(rx.await.unwrap())
+            }));
+            let mut delayed = Box::pin(send(router.clone(), request(other, body)?));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(delayed.as_mut().poll(&mut context).is_pending());
+            tx.send(axum::body::Bytes::from_static(b"{")).unwrap();
+            let resume = tokio::time::Instant::now() + Duration::from_secs(1);
             let expired = tokio::time::timeout(Duration::from_secs(2), pending).await??;
             assert_eq!(kind(expired).await?, "unavailable");
+            tokio::time::sleep_until(resume).await;
+            assert_eq!(kind(delayed.await?).await?, "unavailable");
             assert_eq!(probe(source).await?.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(probe(other).await?.status(), StatusCode::BAD_REQUEST);
         }
         Ok(())
     }

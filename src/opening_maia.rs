@@ -33,7 +33,17 @@ pub(crate) async fn read(route: crate::chess::Route) -> Result<View> {
 
 pub(crate) async fn read_from(route: crate::chess::Route, start: Instant) -> Result<View> {
     let deadline = start + Duration::from_secs(8);
+    if Instant::now() >= deadline { return Ok(View::Unavailable); }
+    // Validation errors, terminal positions and busy admission all bypass
+    // the worker. They still expire against the same request clock.
+    let result = read_before_deadline(route, deadline).await;
+    if Instant::now() >= deadline { return Ok(View::Unavailable); }
+    result
+}
+
+async fn read_before_deadline(route: crate::chess::Route, deadline: Instant) -> Result<View> {
     let board = crate::chess::board_at(&route, route.moves.len())?;
+    if Instant::now() >= deadline { return Ok(View::Unavailable); }
     let moves = crate::chess::legal(&board);
     if moves.is_empty() {
         return Ok(View::Terminal);
@@ -59,6 +69,21 @@ async fn deliver(run: tokio::task::JoinHandle<View>, deadline: Instant) -> Resul
         Ok(result) if Instant::now() < deadline => Ok(result?),
         _ => Ok(View::Unavailable),
     }
+}
+
+#[tokio::test]
+async fn expired_route_cannot_deliver_terminal_or_validation_error() -> Result<()> {
+    let mut route = crate::chess::Route {
+        fen: crate::chess::fen(&crate::chess::position("")?),
+        moves: ["f2f3", "e7e5", "g2g4", "d8h4"].map(String::from).into(),
+    };
+    let expired = Instant::now() - Duration::from_secs(8);
+    assert!(matches!(read_from(route.clone(), Instant::now()).await?, View::Terminal));
+    assert!(matches!(read_from(route.clone(), expired).await?, View::Unavailable));
+    route.moves.push("e2e4".into());
+    assert!(read_from(route.clone(), Instant::now()).await.is_err());
+    assert!(matches!(read_from(route, expired).await?, View::Unavailable));
+    Ok(())
 }
 
 #[tokio::test]
@@ -127,6 +152,7 @@ async fn evaluate(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    let payload = serde_json::to_vec(&route)?;
     // Waiting for the supervisor to be polled consumes the original budget.
     if Instant::now() >= deadline {
         return Ok(View::Unavailable);
@@ -141,16 +167,17 @@ async fn evaluate(
         .take()
         .expect("piped output")
         .take(MAX_REPLY as u64 + 1);
-    let payload = serde_json::to_vec(&route)?;
     let exchange = async {
         let mut bytes = Vec::new();
         let send = async move {
+            ensure!(Instant::now() < deadline, "Maia input expired");
             input.write_all(&payload).await?;
             input.shutdown().await
         };
         let (_, _) = tokio::try_join!(send, out.read_to_end(&mut bytes))?;
         ensure!(bytes.len() <= MAX_REPLY, "Maia response exceeded its limit");
         let status = child.wait().await?;
+        if Instant::now() >= deadline { return Ok(View::Unavailable); }
         if status.code() == Some(75) {
             return Ok(View::Busy);
         }
@@ -167,7 +194,8 @@ async fn evaluate(
         Ok(View::Ready { probabilities })
     };
     let view = match timeout_at(deadline, exchange).await {
-        Ok(Ok(view)) => view,
+        Ok(Ok(view)) if Instant::now() < deadline => view,
+        Ok(Ok(_)) => View::Unavailable, // A successful exchange already reaped the child.
         _ => {
             let _ = child.start_kill();
             child.wait().await?;
