@@ -11,8 +11,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::http_result::{ApiError, ApiResult, ViewResult};
 use crate::{
-    ApiError, ApiResult, ViewResult, catalog, chess, db, opening_variants, optional_read, writer,
+    catalog, chess, db, opening_variants, optional_read, writer,
 };
 
 pub(super) const MAX_MARKS: usize = 4096;

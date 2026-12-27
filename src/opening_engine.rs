@@ -1,5 +1,6 @@
 //! Forward optional one-position analysis to the local Stockfish companion.
-use crate::{ApiError, ViewResult, chess, tactic_worker_protocol as wire};
+use crate::http_result::{ApiError, ViewResult};
+use crate::{chess, tactic_worker_protocol as wire};
 use anyhow::{Result, ensure};
 use axum::{Json, response::IntoResponse};
 use pgn_reader::shakmaty::{Chess, Color, Position};

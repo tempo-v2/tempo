@@ -1,5 +1,6 @@
 //! HTTP extraction for optional analysis and its explicit authoring commands.
-use super::{ApiError, ApiResult, ViewResult, application, threat_analysis};
+use crate::http_result::{ApiError, ApiResult, ViewResult};
+use crate::{application, threat_analysis};
 use anyhow::Result;
 use axum::{
     Json,
@@ -117,7 +118,7 @@ pub(super) async fn save_gap(
 pub(super) async fn gap_save_progress(
     State(app): State<application::GapSaveProgress>,
     axum::extract::Path(command): axum::extract::Path<String>,
-) -> crate::ViewResult {
+) -> crate::http_result::ViewResult {
     app.call(command).await
 }
 
@@ -192,7 +193,7 @@ pub(super) async fn analyze_threat(
 pub(super) async fn browse_similar_moves(
     axum::extract::State(app): axum::extract::State<application::BrowseSimilarMoves>,
     axum::Json(request): axum::Json<crate::repertoire_similarity::BrowseRequest>,
-) -> crate::ViewResult {
+) -> crate::http_result::ViewResult {
     app.call(request).await
 }
 
@@ -481,6 +482,9 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("fixture.sqlite3");
         let db = crate::Database::init(&database)?;
+        let dataset = crate::db::dataset(&db)?;
+        let observer = crate::db::Database::read(&database)?;
+        let version = || observer.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
         let app = std::sync::Arc::new(crate::Runtime::new(
             database,
             crate::writer::Writer::start(db, None)?,
@@ -511,6 +515,50 @@ mod tests {
             assert_eq!(reader.slot().available_permits(), 1);
             let rejected = send(router.clone(), request(Body::from("{"))?).await?;
             assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        }
+        let browse = async |suffix: &str, body: serde_json::Value| -> Result<serde_json::Value> {
+            let request = Request::post(format!("/api/openings/browse{suffix}"))
+                .header(header::HOST, "127.0.0.1:0")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))?;
+            let reply = send(router.clone(), request).await?;
+            assert_eq!(reply.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(reply.into_body(), 2 * 1024 * 1024).await?;
+            Ok(serde_json::from_slice(&bytes)?)
+        };
+        let before = version()?;
+        // An unrelated route being saturated cannot block a book snapshot.
+        let held = Reader::OpeningBrowserConflict.slot().try_acquire()?;
+        let page = serde_json::json!({"dataset": dataset, "moves": []});
+        let other = browse("", serde_json::json!({"dataset": "different", "moves": []})).await?;
+        assert_eq!(other["kind"], "other_dataset");
+        let initial = browse("", page.clone()).await?;
+        assert_eq!(initial["kind"], "page");
+        assert_eq!(initial["replies_withheld"], false);
+        assert!(initial["disclosure_basis"].is_string());
+        drop(held);
+        assert_eq!(version()?, before);
+
+        // A real blind exercise intervenes between pages. All three routes
+        // must see the new disclosure basis, even for a nonexistent book.
+        let mut fixture = crate::db::Database::open(&directory.path().join("fixture.sqlite3"))?;
+        crate::opening_disclosure_tests::issue_blind_position(&mut fixture, &[], "e2e4")?;
+        let before = version()?;
+        let book = serde_json::json!({"id": "unknown", "color": "white"});
+        let stale = browse("", serde_json::json!({
+            "dataset": dataset, "moves": [], "after": book,
+            "disclosure_basis": initial["disclosure_basis"]
+        })).await?;
+        assert_eq!(stale["kind"], "changed");
+        assert_eq!(browse("", page).await?["replies_withheld"], true);
+        let mut guess = serde_json::json!({"dataset": dataset, "moves": ["e2e4"], "book": book});
+        assert_eq!(browse("/anchor", guess.clone()).await?["kind"], "withheld");
+        guess["start_at"] = 0.into();
+        assert_eq!(browse("/conflict", guess).await?["kind"], "withheld");
+        assert_eq!(version()?, before);
+        let source = include_str!("application.rs").split_whitespace().collect::<String>();
+        for access in ["|db,", "|db|", "admission.project(", "optional_read::read", "optional_read::project", ".unchecked_transaction("] {
+            assert!(!source.contains(access), "application owns SQLite callback: {access}");
         }
         Ok(())
     }

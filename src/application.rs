@@ -1,6 +1,9 @@
 //! Named application operations for the HTTP routes. Connection and writer
 //! handles stay in application composition and the persistence owners.
-use super::{ApiError, ApiResult, GamesUpload, PackCursor, Page, SaveOpening, ViewResult, prepare_before};
+pub(crate) mod requests;
+use requests::{GamesUpload, PackCursor, Page, SaveOpening};
+use crate::http_result::{ApiError, ApiResult, ViewResult};
+use crate::command_delivery::{prepare_before, prepare_controlled_before};
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
@@ -14,7 +17,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use db::interactive::{Command, Query, commands, queries, study as study_storage};
+use db::interactive::{Command, Query, commands, opening_reads, queries, study as study_storage};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -271,22 +274,33 @@ owned_operation!(SparReviewStatus { database: PathBuf }, crate::spar::review::st
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
 owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_report, (input: crate::spar::ReportRequest) -> ApiResult);
 owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
-operation_state!(SparCommand { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> });
+pub(super) struct SparCommand {
+    pub(super) commands: crate::spar::CommandStore,
+    pub(super) review: crate::spar::review::Offer,
+}
 
-pub(crate) fn authorize_spar_prefix(
-    db: &rusqlite::Connection, repertoire: &str, color: &str, moves: &[String], basis: &str,
-) -> anyhow::Result<()> {
-    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
-    crate::opening_browser::verify_spar_prefix(db, repertoire, color, moves, basis, &withheld)
+impl FromRef<App> for SparCommand {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            commands: crate::spar::CommandStore::new(
+                app.database.clone(),
+                app.writer.clone(),
+                opening_reads::authorize_spar_prefix,
+            ),
+            review: crate::spar::review::Offer::new(
+                app.database.clone(),
+                app.writer.clone(),
+                app.opening_engine.clone(),
+            ),
+        }
+    }
 }
 
 impl SparCommand {
     pub(super) async fn call(self, command: crate::spar::Command) -> ApiResult {
-        let result = crate::spar::command(
-            self.database.clone(), self.writer.clone(), command.clone(), authorize_spar_prefix,
-        ).await?;
+        let result = self.commands.execute(command.clone()).await?;
         if let Some(input) = crate::spar::committed_review(&command, &result.0) {
-            crate::spar::review::offer(self.database, self.writer, self.opening_engine, input);
+            self.review.offer(input);
         }
         Ok(result)
     }
@@ -312,12 +326,7 @@ impl PreviewOpeningBranch {
     pub(super) async fn read(
         self, admission: crate::optional_read::Admission, input: crate::opening_reply_edit::BranchQuery,
     ) -> ViewResult {
-        admission.project(
-            self.0,
-            crate::optional_read::VM_BUDGET,
-            move |db, stopped| opening_reply_job::preview_branch(db, input, stopped),
-            crate::optional_read::encode,
-        ).await.map(json_view).map_err(ApiError)
+        opening_reads::branch(self.0, admission, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -330,16 +339,7 @@ impl FromRef<App> for PreviewOpeningRemoval {
 }
 impl PreviewOpeningRemoval {
     pub(super) async fn read(&self, input: crate::opening_reply_edit::RemoveQuery) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::OpeningRemovalPreview,
-            self.0.clone(),
-            move |db, stopped| {
-                crate::study_card_actions::preview_opening_removal(db, input, stopped)
-            },
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        opening_reads::removal(self.0.clone(), input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -353,17 +353,7 @@ impl FromRef<App> for PreviewOpeningReplacement {
 
 impl PreviewOpeningReplacement {
     pub(super) async fn read(&self, input: crate::opening_reply_edit::ReplaceReply) -> ViewResult {
-        crate::optional_read::project_before(
-            crate::optional_read::Reader::OpeningRemovalPreview,
-            self.0.clone(),
-            Instant::now() + Duration::from_secs(2),
-            8_000_000,
-            move |db, stopped| crate::study_card_actions::preview_opening_replacement(db, input, stopped),
-            crate::optional_read::encode,
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        opening_reads::replacement(self.0.clone(), input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -564,14 +554,14 @@ pub(super) struct SaveOpeningOperation {
     save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    database: PathBuf,
+    receipts: opening_reads::SaveReceipts,
 }
 
 impl FromRef<App> for SaveOpeningOperation {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::save_opening(app.writer.clone()),
-            database: app.database.clone(),
+            receipts: opening_reads::SaveReceipts::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
             shutdown: app.shutdown.subscribe(),
         }
@@ -583,12 +573,7 @@ impl SaveOpeningOperation {
         let deadline = Instant::now() + Duration::from_secs(10);
         let identity = input.identity().map_err(ApiError)?;
         let receipt_checked = if let Some(identity) = identity.clone() {
-            match crate::optional_read::read_value(
-                crate::optional_read::Reader::OpeningBrowserSaveReceipt,
-                self.database.clone(),
-                move |db, _| identity.replay(db),
-            )
-            .await
+            match self.receipts.lookup(identity).await
             {
                 Ok(Some(receipt)) => return command_json(receipt),
                 Ok(None) => true,
@@ -781,7 +766,7 @@ pub(super) async fn prepare_tactic<T: Send + 'static>(
         &std::sync::atomic::AtomicBool,
     ) -> Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
-    crate::prepare_controlled_before(
+    prepare_controlled_before(
         &TACTIC_PARSE,
         || {
             ApiError(
@@ -945,7 +930,7 @@ pub(super) struct ReplacePersonalTactic {
         ),
         card_actions::Receipt,
     >,
-    database: PathBuf,
+    preparation: study_storage::TacticEditPreparation,
     engine: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
@@ -954,7 +939,7 @@ impl FromRef<App> for ReplacePersonalTactic {
     fn from_ref(app: &App) -> Self {
         Self {
             save: study_storage::replace_tactic(app.writer.clone()),
-            database: app.database.clone(),
+            preparation: study_storage::TacticEditPreparation::new(app.database.clone()),
             engine: app.tactic_verification.clone(),
             shutdown: app.shutdown.subscribe(),
         }
@@ -968,13 +953,9 @@ impl ReplacePersonalTactic {
         started: Instant,
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
-        let database = self.database.clone();
+        let preparation = self.preparation.clone();
         let prepared = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, cancelled| {
-            let read =
-                crate::db::Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
-            read.progress_handler(1000, Some(move || stopped()));
-            let tx = read.unchecked_transaction()?;
-            input.prepare(&tx, Some(deadline.into_std()), Some(cancelled))
+            preparation.prepare(input, deadline.into_std(), stopped, cancelled)
         })
         .await?;
         let (key, change) = match prepared {
@@ -1449,82 +1430,28 @@ impl ExplorerProvider {
     }
 }
 
-pub(super) struct OpeningBrowser(PathBuf);
-
-impl FromRef<App> for OpeningBrowser {
-    fn from_ref(app: &App) -> Self {
-        Self(app.database.clone())
-    }
-}
-
+store_capability!(OpeningBrowser, opening_reads::Browser, opening_reads::Browser::new, database);
 impl OpeningBrowser {
     pub(super) async fn book(
         &self,
         admission: crate::optional_read::Admission,
         input: crate::opening_browser::Input,
     ) -> ViewResult {
-        admission.project(
-            self.0.clone(),
-            crate::optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let tx = db.transaction()?;
-                if !input.matches_dataset(&tx)? {
-                    return Ok(crate::opening_browser::View::OtherDataset);
-                }
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                crate::opening_browser::read(&tx, input, &withheld, stopped)
-            },
-            crate::optional_read::encode,
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        self.0.book(admission, input).await.map(json_view).map_err(ApiError)
     }
-
     pub(super) async fn anchor(
         &self,
         admission: crate::optional_read::Admission,
         input: crate::opening_browser::AnchorInput,
     ) -> ViewResult {
-        admission.project(
-            self.0.clone(),
-            crate::optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let tx = db.transaction()?;
-                if !input.matches_dataset(&tx)? {
-                    return Ok(crate::opening_browser::Anchor::OtherDataset);
-                }
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                crate::opening_browser::anchor(&tx, input, &withheld, stopped)
-            },
-            crate::optional_read::encode,
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        self.0.anchor(admission, input).await.map(json_view).map_err(ApiError)
     }
-
     pub(super) async fn conflict(
         &self,
         admission: crate::optional_read::Admission,
         input: crate::opening_browser::ConflictInput,
     ) -> ViewResult {
-        admission.project(
-            self.0.clone(),
-            crate::optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let tx = db.transaction()?;
-                if !input.matches_dataset(&tx)? {
-                    return Ok(crate::opening_browser::ConflictView::OtherDataset);
-                }
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                crate::opening_browser::conflict(&tx, input, &withheld, stopped)
-            },
-            crate::optional_read::encode,
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        self.0.conflict(admission, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -1543,21 +1470,7 @@ impl GameOpeningReview {
         repertoire: String,
         query: crate::game_opening_review::Query,
     ) -> ViewResult {
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::GameOpeningReview,
-            self.0.clone(),
-            move |db, stopped| {
-                crate::game_opening_review::read(
-                    db,
-                    game_feedback::Pair { game, repertoire },
-                    query,
-                    stopped,
-                )
-            },
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        opening_reads::game_review(self.0.clone(), game_feedback::Pair { game, repertoire }, query).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -1899,15 +1812,13 @@ impl GameDeparture {
 store_capability!(StudyCounts, study_storage::Query<(), Option<serde_json::Value>>, study_storage::counts, database);
 
 impl StudyCounts {
-    pub(super) async fn study_counts(&self) -> axum::response::Response {
-        let response = self
+    pub(super) async fn study_counts(&self) -> ViewResult {
+        self
             .0
             .execute(())
             .await
             .map(json_view)
             .map_err(ApiError)
-            .into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
     }
 }
 
@@ -1919,9 +1830,8 @@ store_capability!(
 );
 
 impl OpeningCorrectionCount {
-    pub(super) async fn read(&self) -> axum::response::Response {
-        let response = self.0.execute(()).await.map(json_view).map_err(ApiError).into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    pub(super) async fn read(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -1958,9 +1868,8 @@ store_capability!(
 );
 
 impl QueueRebuildStatus {
-    pub(super) async fn read(&self, input: daily_store::rebuild::Query) -> axum::response::Response {
-        let response = self.0.execute(input).await.map(json_view).map_err(ApiError).into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    pub(super) async fn read(&self, input: daily_store::rebuild::Query) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2011,15 +1920,13 @@ impl StudyAddNewStatus {
         &self,
         request: String,
         dataset: String,
-    ) -> axum::response::Response {
-        let response = self
+    ) -> ViewResult {
+        self
             .query
             .execute((request, dataset, preparation_availability(&self.preparation)))
             .await
             .map_err(addition_error)
             .map(json_view)
-            .into_response();
-        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
     }
 }
 
@@ -2204,34 +2111,25 @@ owned_operation!(PriorityGaps { database: PathBuf }, priority_gaps, (page: crate
 owned_operation!(InspectPriorityGap { database: PathBuf }, inspect_priority_gap, (address: crate::coverage::priority::Address) -> ViewResult);
 owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (dataset: String) -> ApiResult);
 
-fn nightly_gap_request(db: &rusqlite::Connection, day: String) -> Result<Option<(String, String)>> {
-    let tx = db.unchecked_transaction()?;
-    if !crate::coverage::priority::nightly_due(&tx, &day)?
-        || !crate::daily_store::order_published_for_day(&tx, &day)? {
-        return Ok(None);
-    }
-    Ok(Some((crate::db::dataset(&tx)?, day)))
-}
-
 #[cfg(test)]
 #[test]
 fn nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let mut db = crate::Database::init(&dir.path().join("nightly-queue.sqlite"))?;
+    let mut db = db::Database::init(&dir.path().join("nightly-queue.sqlite"))?;
     let now = chrono::Utc::now().timestamp();
     let day = crate::daily_store::day_at(now)?;
-    assert!(nightly_gap_request(&db, day.clone())?.is_none());
+    assert!(queries::nightly_gap_request(&db, day.clone())?.is_none());
     let (_stop, shutdown) = tokio::sync::watch::channel(false);
     assert!(crate::queue_store::seed_batch_until(&mut db, &shutdown)?);
     crate::daily_store::prepare_required_test_day(&mut db, now)?;
-    assert_eq!(nightly_gap_request(&db, day.clone())?,
+    assert_eq!(queries::nightly_gap_request(&db, day.clone())?,
         Some((crate::db::dataset(&db)?, day.clone())));
     db.execute("INSERT INTO coverage_nightly VALUES(1,?1,'preparing')", [&day])?;
-    assert!(nightly_gap_request(&db, day.clone())?.is_some());
+    assert!(queries::nightly_gap_request(&db, day.clone())?.is_some());
     db.execute("UPDATE coverage_nightly SET status='ready'", [])?;
-    assert!(nightly_gap_request(&db, day.clone())?.is_none());
+    assert!(queries::nightly_gap_request(&db, day.clone())?.is_none());
     db.execute("UPDATE coverage_nightly SET status='unavailable'", [])?;
-    assert!(nightly_gap_request(&db, day)?.is_none());
+    assert!(queries::nightly_gap_request(&db, day)?.is_none());
     Ok(())
 }
 
@@ -2248,23 +2146,7 @@ async fn nightly_gap_probe(
     let Ok(permit) = NIGHTLY_PROBE.try_acquire() else { return Ok(None) };
     let limit = deadline.min(Instant::now() + Duration::from_secs(2));
     crate::coverage::spawn_phase("coverage-nightly-ready", permit.into(), move || {
-        let stopped = move || *stop.borrow() || Instant::now() >= limit;
-        let setup = db::ReadSetup {
-            deadline: limit,
-            cancelled: Default::default(),
-            steps: Default::default(),
-        };
-        let db = db::Database::read_until(&path, Duration::ZERO, &setup, stopped.clone())?;
-        let mut steps = 0;
-        let interrupted = stopped.clone();
-        db.progress_handler(100, Some(move || {
-            steps += 100;
-            steps >= 32_768 || interrupted()
-        }));
-        let day = daily_store::day_at(chrono::Utc::now().timestamp())?;
-        let ready = nightly_gap_request(&db, day)?;
-        anyhow::ensure!(!stopped(), crate::optional_read::Unavailable);
-        Ok::<_, anyhow::Error>(ready)
+        queries::nightly_gaps(path, stop, limit)
     })?.await?
 }
 
@@ -2396,7 +2278,7 @@ impl SaveGap {
             crate::study_disclosure::withheld_opening_positions).await
     }
 }
-owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
+owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest, received_at: tokio::time::Instant) -> ViewResult);
 owned_operation!(AnalyzeThreat { opening_engine: Option<opening_engine::Endpoint> }, crate::threat_analysis::analyze, (request: crate::threat_analysis::Request, deadline: tokio::time::Instant) -> ViewResult);
 pub(super) struct BrowseSimilarMoves(PathBuf);
@@ -2417,19 +2299,7 @@ pub(crate) async fn read_similar_openings(
     database: PathBuf,
     request: crate::repertoire_similarity::BrowseRequest,
 ) -> ViewResult {
-    use crate::repertoire_similarity::{BrowseReply, BrowseStatus};
-    crate::optional_read::read_until(
-        crate::optional_read::Reader::RepertoireSimilarity,
-        database,
-        move |db, stopped| {
-            let tx = db.transaction()?;
-            if !request.matches_dataset(&tx)? {
-                return Ok(BrowseReply::Unavailable { status: BrowseStatus::DatasetChanged });
-            }
-            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-            request.read(&tx, &withheld, stopped)
-        },
-    ).await.map(json_view).map_err(ApiError)
+    opening_reads::similar(database, request).await.map(json_view).map_err(ApiError)
 }
 
 
@@ -2443,19 +2313,7 @@ impl FromRef<App> for OpeningPositionReply {
 
 impl OpeningPositionReply {
     pub(super) async fn call(self, request: crate::repertoire_similarity::PositionReplyRequest) -> ViewResult {
-        use crate::repertoire_similarity::PositionReply;
-        crate::optional_read::read_until(
-            crate::optional_read::Reader::RepertoireSimilarity,
-            self.0,
-            move |db, _| {
-                let tx = db.transaction()?;
-                if db::dataset(&tx)? != request.dataset {
-                    return Ok(PositionReply::DatasetChanged);
-                }
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                request.read(&tx, &withheld)
-            },
-        ).await.map(json_view).map_err(ApiError)
+        opening_reads::position_reply(self.0, request).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2469,23 +2327,21 @@ pub(crate) async fn compare_published_replies(
     engine: Option<crate::opening_engine::Endpoint>,
     input: crate::repertoire_consistency::CompareTargets,
 ) -> ViewResult {
-    crate::repertoire_consistency::compare_addressed(database, engine, move |db| {
-        input.resolve(db, &crate::study_disclosure::withheld_opening_positions(db)?)
-    }).await
+    crate::repertoire_consistency::compare_published(database, engine, input).await
 }
 
 owned_operation!(RepertoireReviewPreview { database: PathBuf }, crate::repertoire_consistency::preview, (edit: crate::repertoire_consistency::Edit) -> ViewResult);
 owned_operation!(RepertoireReviewSave { database: PathBuf, writer: writer::Writer }, crate::repertoire_consistency::save, (input: crate::repertoire_consistency::Confirm) -> ApiResult);
 
 pub(super) struct OpeningPatterns {
-    database: PathBuf,
+    patterns: opening_reads::Patterns,
     worker: Option<crate::opening_patterns::Wake>,
 }
 
 impl FromRef<App> for OpeningPatterns {
     fn from_ref(app: &App) -> Self {
         Self {
-            database: app.database.clone(),
+            patterns: opening_reads::Patterns::new(app.database.clone()),
             worker: app.opening_patterns.clone(),
         }
     }
@@ -2498,46 +2354,32 @@ impl OpeningPatterns {
             .as_ref()
             .ok_or(crate::optional_read::Unavailable)
             .map_err(|error| ApiError(error.into()))?;
-        let address = scope.clone();
-        crate::optional_read::read(
-            crate::optional_read::Reader::OpeningPatterns,
-            self.database.clone(),
-            move |db| address.verify_admission(db),
-        )
-        .await
-        .map_err(ApiError)?;
+        self.patterns.verify(scope.clone()).await.map_err(ApiError)?;
         worker.admit(scope).map_err(ApiError)?;
         Ok(Json(serde_json::json!({"status":"preparing"})))
     }
 
     pub(super) async fn read(&self, query: crate::opening_patterns::Query) -> ViewResult {
-        crate::optional_read::read(
-            crate::optional_read::Reader::OpeningPatterns,
-            self.database.clone(),
-            |db| crate::opening_patterns::read(db, query),
-        )
-        .await
-        .map(json_view)
-        .map_err(ApiError)
+        self.patterns.read(query).await.map(json_view).map_err(ApiError)
     }
 }
 
-operation_state!(AnswerCorrection { writer: writer::Writer });
+store_capability!(AnswerCorrection, study_storage::StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView>, study_storage::answer_correction, writer);
 impl AnswerCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(self.writer.study(move |db| crate::review::correct_tactic(db,input,"answer",true)).await.map_err(ApiError)?)
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
-operation_state!(StudyCorrection { writer: writer::Writer });
+store_capability!(StudyCorrection, study_storage::StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView>, study_storage::study_correction, writer);
 impl StudyCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(self.writer.study(move |db| crate::review::correct_tactic(db,input,"puzzle",true)).await.map_err(ApiError)?)
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
-operation_state!(PracticeCorrection { writer: writer::Writer });
+store_capability!(PracticeCorrection, study_storage::Command<crate::tactic_correction::Command, crate::study::CorrectionView>, study_storage::practice_correction, writer);
 impl PracticeCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(self.writer.foreground(move |db| crate::review::correct_tactic(db,input,"puzzle",false)).await.map_err(ApiError)?)
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
 

@@ -1053,37 +1053,54 @@ async fn finish(
     }).await
 }
 
-// Admission is disposable and never delays the accepted game receipt.
-// A finished game may wait for the one running ply in a single bounded slot.
-pub(crate) fn offer(
+pub(crate) struct Offer {
     path: PathBuf,
     writer: writer::Writer,
     endpoint: Option<opening_engine::Endpoint>,
-    input: Start,
-) {
-    let end = tokio::time::Instant::now() + JOB_LIMIT;
-    if *writer.stopping().borrow() {
-        return;
+}
+
+impl Offer {
+    pub(crate) fn new(
+        path: PathBuf,
+        writer: writer::Writer,
+        endpoint: Option<opening_engine::Endpoint>,
+    ) -> Self {
+        Self { path, writer, endpoint }
     }
-    if let Ok(slot) = SLOT.clone().try_acquire_owned() {
-        tokio::spawn(async move {
-            let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
-        });
-    } else if input.ply.is_none() {
-        if let Ok(queued) = FINISHED_WAIT.clone().try_acquire_owned() {
+
+    // Admission is disposable and never delays the accepted game receipt.
+    // A finished game may wait for the one running ply in a single bounded slot.
+    pub(crate) fn offer(self, input: Start) {
+        let Self { path, writer, endpoint } = self;
+        let end = tokio::time::Instant::now() + JOB_LIMIT;
+        if *writer.stopping().borrow() {
+            return;
+        }
+        if let Ok(slot) = SLOT.clone().try_acquire_owned() {
             tokio::spawn(async move {
-                let _queued = queued;
-                if let Ok(Ok(slot)) = tokio::time::timeout_at(
-                    end.min(tokio::time::Instant::now() + Duration::from_secs(6)),
-                    SLOT.clone().acquire_owned(),
-                )
-                .await
-                {
-                    let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
-                }
+                let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
             });
+        } else if input.ply.is_none() {
+            if let Ok(queued) = FINISHED_WAIT.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _queued = queued;
+                    if let Ok(Ok(slot)) = tokio::time::timeout_at(
+                        end.min(tokio::time::Instant::now() + Duration::from_secs(6)),
+                        SLOT.clone().acquire_owned(),
+                    )
+                    .await
+                    {
+                        let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
+                    }
+                });
+            }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn hold_finished_wait() -> tokio::sync::OwnedSemaphorePermit {
+    FINISHED_WAIT.clone().acquire_owned().await.expect("test finished queue")
 }
 
 pub(crate) async fn start(
@@ -1091,7 +1108,7 @@ pub(crate) async fn start(
     writer: writer::Writer,
     endpoint: Option<opening_engine::Endpoint>,
     input: Start,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let end = tokio::time::Instant::now() + JOB_LIMIT;
     let Ok(slot) = SLOT.clone().try_acquire_owned() else {
         return Ok(axum::Json(json!({"status":"busy"})));
@@ -1106,7 +1123,7 @@ async fn start_admitted(
     input: Start,
     slot: tokio::sync::OwnedSemaphorePermit,
     end: tokio::time::Instant,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let deadline = end - FINALIZE_RESERVE;
     let address = Address {
         dataset: input.dataset,
@@ -1126,10 +1143,10 @@ async fn start_admitted(
             Ok((game,observed,prior))
         }, |v,_,_| Ok(v))
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
     if let Some(ply) = ply {
         if ply >= game.route.moves.len() || ply >= MAX_PLIES {
-            return Err(crate::ApiError(anyhow::anyhow!("Invalid committed ply")));
+            return Err(crate::http_result::ApiError(anyhow::anyhow!("Invalid committed ply")));
         }
         if game.result.is_some()
             || observed
@@ -1140,7 +1157,7 @@ async fn start_admitted(
         }
     } else {
         if game.result.is_none() {
-            return Err(crate::ApiError(anyhow::anyhow!("Game still active")));
+            return Err(crate::http_result::ApiError(anyhow::anyhow!("Game still active")));
         }
     }
     let revision = game.revision;
@@ -1164,7 +1181,7 @@ async fn start_admitted(
                 ON CONFLICT(game,profile) DO UPDATE SET revision=excluded.revision,generation=excluded.generation,process=excluded.process,status='pending'",
                 (&game.id, PROFILE, revision, next, PROCESS.as_str()))?;
             Ok(Ok(next))
-        }).await.map_err(crate::ApiError)?;
+        }).await.map_err(crate::http_result::ApiError)?;
         match admitted {
             Ok(generation) => Some(generation),
             Err((status, generation)) => {
@@ -1340,13 +1357,13 @@ async fn start_admitted(
     ))
 }
 
-pub(crate) async fn status(path: PathBuf, input: Address) -> crate::ViewResult {
+pub(crate) async fn status(path: PathBuf, input: Address) -> crate::http_result::ViewResult {
     optional_read::read_value(Reader::SparReport, path, move |db, _| {
         db::Database::with_read_snapshot(db, |tx| report(tx, &input))
     })
     .await
     .map(|value| axum::response::IntoResponse::into_response(axum::Json(value)))
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
 
 #[cfg(test)]

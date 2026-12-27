@@ -1,7 +1,8 @@
 //! Paste review accepts a validated, disposable main line. No archive, grade or
 //! attempt is opened here. Study supplies only its current disclosure boundary.
+use crate::http_result::{ApiError, ViewResult};
 use crate::{
-    ApiError, ViewResult, catalog, chess, db, opening_book, opening_edges, opening_variants,
+    catalog, chess, db, opening_book, opening_edges, opening_variants,
     optional_read::{self, Reader, Unavailable},
 };
 use anyhow::{Result, ensure};

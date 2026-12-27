@@ -10,6 +10,15 @@ case "${1:-develop}" in
     ;;
   typecheck) time cargo check --locked --workspace --tests ;;
   boundary)
+    # Axum requires a rejection renderer for each extractor. Drill supplies
+    # typed requests, and only the HTTP adapter can bind that implementation.
+    if grep -En 'type[[:space:]]+Rejection[[:space:]]*=' src/drill.rs src/drill/*.rs; then
+      printf '%s\n' 'Bind Drill rejection rendering in the HTTP adapter.' >&2
+      exit 1
+    fi
+    # The test harness imports Database at the crate root. Compile the
+    # actual server as well so production modules cannot rely on that alias.
+    time cargo check --locked --bin tempo
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
@@ -573,6 +582,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure
     check_boundary study_card_actions::tests::personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid
     check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine
+    check_boundary db::interactive::study::tactic_edit_interrupts_setup_before_identity_or_parsing
     check_boundary study_card_actions::tests::prepared_tactic_edit_rechecks_newly_blind_study_before_writing
     check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
     check_boundary study_card_actions::tests::removing_an_unissued_game_review_withdraws_its_prepared_offer

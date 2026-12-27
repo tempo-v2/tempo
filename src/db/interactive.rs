@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub(crate) mod commands;
 pub(crate) mod move_glyphs;
 pub(crate) mod opening_authoring;
+pub(crate) mod opening_reads;
 pub(crate) mod position_notes;
 pub(crate) mod queries;
 pub(crate) mod study;
