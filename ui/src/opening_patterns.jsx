@@ -249,7 +249,7 @@ function PatternsForDataset({ dataset, onCreate, filters, setFilters, onReplay, 
     {books.more && !stale && <button disabled={books.busy} onClick={() => books.load(true)}>More repertoires</button>}
     {books.error && !stale && <p role="alert">{books.error.message}
       {" "}<button onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
-    {books.loaded && !book && !stale && <p>No saved repertoire for this color. Choose another color. {onCreate && <button onClick={onCreate}>Create a line</button>}</p>}
+    {books.loaded && !book && !stale && <p>No saved repertoire for this color. Choose another color. {onCreate && <button onClick={() => onCreate(color || undefined)}>Create a line</button>}</p>}
     {scope && !stale && <PatternRows key={JSON.stringify([scope, days, provider])}
       {...{ book, scope, days, provider, onReplay, onDraft, onDatasetChanged }} />}
   </>;

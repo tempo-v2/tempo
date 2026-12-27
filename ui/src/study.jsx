@@ -1622,7 +1622,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           if (focus) setFocusAvailabilityAttempt(attempt => attempt + 1);
           void next();
         }} disabled={pending || Boolean(staleDataset)}>Check again</button>
-        {onDrill && focus && scopeUnseen === false && <button className="primary" onClick={() => onDrill(Boolean(selectionMatchesFocus))}>Drill learned moves</button>}
+        {onDrill && focus?.scope && scopeUnseen === false && <button className="primary" onClick={() => onDrill({
+          dataset: focus.dataset, repertoire: focus.scope.repertoire, color: focus.scope.color,
+          line: focus.scope.line, name: focusName ?? (focus.scope.line ? "Saved line" : "Entire repertoire"),
+        })}>Drill learned moves</button>}
         {onLearn && <button onClick={onLearn}>Learn a saved opening</button>}
         {onAddOpening && <button onClick={onAddOpening}>Add an opening</button>}
         {onBrowseTactics && <button onClick={onBrowseTactics}>Browse tactics</button>}

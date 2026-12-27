@@ -371,8 +371,8 @@ function App({ privateAccess }) {
     setOpeningTab("Library");
     setPage("Openings");
   }
-  function addOpening(route) {
-    setLearnSide(undefined);
+  function addOpening(route, side) {
+    setLearnSide(side);
     setCreateOpening(true);
     setOpeningTab("Library");
     setDraft(route?.source === "game" ? { ...route, continuationId: crypto.randomUUID() } : route);
@@ -454,8 +454,8 @@ function App({ privateAccess }) {
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         showLichessAnalysis={!privateAccess}
         onAddOpening={() => addOpening(null)} onLearn={() => openSavedOpenings()}
-        onDrill={scoped => {
-          if (!scoped) { setPage("Drill"); return; }
+        onDrill={selection => {
+          chooseOpeningStudy(selection);
           setOpeningStudyMode("recall");
           setPage("Opening study");
         }}
@@ -473,7 +473,7 @@ function App({ privateAccess }) {
         onSparLine={prepareSpar}
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
-      {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onCreate={() => addOpening(null)} onGames={() => setPage("Games")} onReplay={openGame} onDraft={addOpening} />}
+      {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onCreate={side => addOpening(null, side)} onGames={() => setPage("Games")} onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <OpeningGaps start={coverageStart}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })}
         onSettings={openExplorerSettings} onDurableDenial={onCoverageSaveDenied} />}
