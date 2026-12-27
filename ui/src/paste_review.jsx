@@ -1,6 +1,6 @@
 import { score } from "./opening_analysis.jsx";
 import { Chess } from "chess.js";
-import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
+import React, { useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, disposableAttempt, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
@@ -111,6 +111,23 @@ function Lookup({ dataset, color, route, sounds, change, saved }) {
   </>;
 }
 
+// The browser owns one pasted-game delivery, even across side changes and
+// replacement games. Only settlement releases it. Never queue a second scan.
+let evaluating = false;
+const listeners = new Set();
+function subscribeEvaluation(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function setEvaluating(value) {
+  evaluating = value;
+  for (const notify of listeners) notify();
+}
+function Resume({ onClick }) {
+  const busy = useSyncExternalStore(subscribeEvaluation, () => evaluating);
+  return <button disabled={busy} onClick={onClick}>Resume</button>;
+}
+
 function waitForRetry(signal, ms) {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
@@ -137,7 +154,7 @@ function useScan(plan, route, history, dataset, color, book, saved) {
   const [failed, fail] = useState(false);
   useLayoutEffect(() => {
     if (paused) return;
-    let controller;
+    let controller, pending, expired = false;
     // One bounded pass. A return after a long suspension starts a fresh pass.
     const deadline = Date.now() + 120000;
     const expires = performance.now() + 120000;
@@ -156,6 +173,12 @@ function useScan(plan, route, history, dataset, color, book, saved) {
     if (progress.current.checked === plan.turns.length) return;
     const timer = setTimeout(() => {
       stop();
+      // A suspended visible page may only receive its overdue timer on wake.
+      if (!document.hidden && Date.now() > deadline + 2000 && window.navigator.onLine !== false) {
+        retry(value => value + 1);
+        return;
+      }
+      expired = true;
       status("Analysis incomplete · time limit reached");
       fail(true);
     }, 120_000);
@@ -167,8 +190,15 @@ function useScan(plan, route, history, dataset, color, book, saved) {
           signal.throwIfAborted();
           status((pass || i ? "Retrying " : "Checking ") + label + " at depth " + depth);
           try {
-            const result = await disposableAttempt("games/evaluate", input, signal,
-              Math.min(remaining(), depth === 12 ? 15000 : 65000));
+            const budget = Math.min(remaining(), depth === 12 ? 15000 : 65000);
+            if (evaluating) throw Object.assign(new Error("Analysis incomplete · previous check settling"), { stopScan: true });
+            setEvaluating(true);
+            pending = api("games/evaluate", input, AbortSignal.any([signal, AbortSignal.timeout(budget)]),
+              { requireJson: true }).finally(() => {
+                pending = null;
+                setEvaluating(false);
+              });
+            const result = await pending;
             remaining();
             return result;
           } catch (error) {
@@ -199,6 +229,7 @@ function useScan(plan, route, history, dataset, color, book, saved) {
     }
     function refresh(event) {
       if (event?.type === "pageshow" && !event.persisted) return;
+      if (expired) return;
       stop();
       if (document.hidden || progress.current.checked === plan.turns.length) return;
       fail(false);
@@ -211,7 +242,12 @@ function useScan(plan, route, history, dataset, color, book, saved) {
         return;
       }
       controller = new AbortController();
-      void run(controller.signal);
+      const signal = controller.signal;
+      if (pending) {
+        status("Waiting for the previous check");
+        const resume = () => { if (!signal.aborted) void run(signal); };
+        void pending.then(resume, resume);
+      } else void run(signal);
     }
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("online", refresh);
@@ -230,7 +266,7 @@ function useScan(plan, route, history, dataset, color, book, saved) {
     };
   }, [plan, route, history, dataset, color, book, attempt, paused]);
   return { ...state, temporary, message, paused, failed, pause: () => pause(true),
-    resume() { fail(false); pause(false); retry(value => value + 1); } };
+    resume() { if (evaluating) return; fail(false); pause(false); retry(value => value + 1); } };
 }
 
 function Session({ dataset, color, route, sounds, book, saved }) {
@@ -256,7 +292,7 @@ function Session({ dataset, color, route, sounds, book, saved }) {
     </div>
     <p role="status">{finished ? "Analysis complete" : scan.paused ? "Analysis paused" : scan.message}
       {" · "}{scan.checked} of {plan.turns.length} checked{" "}
-      {!finished && (scan.paused || scan.failed ? <button onClick={scan.resume}>Resume</button> :
+      {!finished && (scan.paused || scan.failed ? <Resume onClick={scan.resume} /> :
         <button onClick={scan.pause}>Pause</button>)}</p>
     {scan.temporary && <p>Browser storage unavailable. Progress is only available while this review stays open.</p>}
     <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
