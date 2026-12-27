@@ -473,7 +473,7 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
       draftRetention={draftRetention} witnessKey={witness.key} onExternal={onExternal} />}
     {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
       <p role={state ? "alert" : "status"}>{message}</p>
-      {state?.kind === "failed" && (state.code === "card_answer_hidden" && state.activity && state.authorization
+      {state?.kind === "failed" && (!target.fromAnalysis && state.code === "card_answer_hidden" && state.activity && state.authorization
         ? <button onClick={unlock}>End exercise and open editor</button>
         : <button onClick={() => { setState(null); setLoad(value => value + 1); }}>Retry</button>)}
       <button onClick={onCancel}>{cancelLabel}</button>

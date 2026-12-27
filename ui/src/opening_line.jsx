@@ -332,7 +332,7 @@ function useOpeningLabel(dataset, run, overlay, issuedValue) {
 }
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, cardActions, actionsOpen,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, cardActions, actionsOpen, analysisControls,
 }) {
   const line = card.opening;
   const auto = useRef(null);
@@ -437,6 +437,7 @@ export function OpeningLineBoard({
         <p role="status">Correct the move: {shownNotation}{missed ? " · Marked for review" : ""}</p>
       </> : line.repertoire_nudge ? <p role="status">That move belongs to another repertoire. You're studying {label || "this repertoire"}. Try again.</p>
         : complete && resultCue.waiting ? <p role="status">{feedback?.correct ? "Line complete" : "Correction complete"}</p> : null)}
+      {analysisControls?.(() => send({kind:"reveal"}), moving || blocked)}
     </ExerciseLayout>
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
       onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}

@@ -451,7 +451,7 @@ function App({ privateAccess }) {
         onBack={() => setMarked(null)}
         onEdit={detail => editCard({ ...detail.target, dataset: marked, kind: detail.kind })}
         onDeleteOpening={detail => editCard({ ...detail.target, dataset: marked, kind: "delete_opening", title: detail.title })} />}
-      {mountedStudy && <Study key={studyKey}
+      {mountedStudy && <Study key={studyKey} onAuthor={authorSavedAnalysis} onAnalyzeBranch={route=>addOpening({...route,source:"game"})}
         onOpenGame={openGame} onEditCard={editCard} onMarkedCards={setMarked} openingEdited={openingEdited}
         openingFocusSelection={openingStudy} onOpeningFocusStop={openingStudy ? () => setPage("Opening study") : undefined}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
@@ -493,7 +493,7 @@ function App({ privateAccess }) {
         openGame={openGame} captured={captured}
         gamePuzzleJump={gamePuzzleJump} onGamePuzzleJump={setGamePuzzleJump}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
-        onBacklogStudy={setBacklogStudySource}
+        onBacklogStudy={setBacklogStudySource} onAuthor={authorSavedAnalysis} onAnalyzeBranch={route=>addOpening({...route,source:"game"})}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Spar" && <Spar onOpenings={() => openSavedOpenings()} initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}

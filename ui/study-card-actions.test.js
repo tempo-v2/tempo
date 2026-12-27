@@ -497,6 +497,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const buries = [];
   const nextRequests = [];
   const titles = [];
+  const analysisReads = [];
   let captureFeedbackReads = 0;
   const dataset = "test-dataset";
   const day = "2026-12-03";
@@ -533,6 +534,10 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         commands.push(command);
         return Response.json({ error: "Writer temporarily busy" }, { status: 503 });
       }
+      case "/api/study/card-analysis":
+        analysisReads.push(Object.fromEntries(url.searchParams));
+        return Response.json({dataset,boards:[{color:"white",ply:0,route:{fen:card.fen,moves:["e2e4"]},
+          editor:{kind:"tactic",card:"original",version:"issued",editable:true}}]});
       case "/api/study/answer": {
         const command = JSON.parse(options.body);
         commands.push(command);
@@ -634,6 +639,26 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     await act(async () => { titles[1].resolve(Response.json("Late title for attempt 21")); });
     assert.doesNotMatch(document.querySelector("main").textContent, /Late title/);
     assert.equal(titles.length, 2, "the next blind tactic makes no title request");
+
+    await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
+      const before=commands.length;
+      window.confirm=()=>false;
+      await act(async()=>click("Analyze this card"));
+      assert.equal(commands.length,before);
+      assert.deepEqual(analysisReads,[]);
+      window.confirm=()=>true;
+      await act(async()=>click("Analyze this card"));
+      assert.equal(commands.length,before+1);
+      assert.equal(commands.at(-1).attempt,22);
+      assert.equal(commands.at(-1).played,null);
+      assert.deepEqual(analysisReads,[{dataset,kind:"tactic",id:"22"}]);
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      await act(async()=>click("Back to Study"));
+      assert.equal(commands.length,before+1);
+      assert.ok(button("Next card"));
+      await act(async()=>{root.render(null);});
+      await showStudy();
+    });
 
     const confirmations = commands.filter(command => command.attempt === 21 && !command.action);
     const fen = "5k2/p4ppp/8/1Pp1q3/2Pp2n1/1B5P/1P2QP2/4R1K1 b - - 0 1";

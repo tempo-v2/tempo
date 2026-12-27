@@ -26,7 +26,7 @@ export function decodeContrast(body, dataset, practice = false) {
       if (board.answer != null || board.correct != null || board.corrected != null || board.confused != null || pair.passed != null ||
           (!board.played && (!Array.isArray(board.legal) || !board.legal.length ||
             !board.legal.every(move => moves.has(move))))) throw new Error(incomplete);
-    } else if (!board.played || !moves.has(board.answer) || typeof board.correct !== "boolean" ||
+    } else if ((!board.played && !(board.surrendered === true && board.correct === false)) || !moves.has(board.answer) || typeof board.correct !== "boolean" ||
         typeof pair.passed !== "boolean" || typeof board.corrected !== "boolean" ||
         (board.confused && !moves.has(pair.boards[1 - side].answer))) {
       throw new Error(incomplete);
@@ -61,7 +61,7 @@ function Position({ pair, side, held, locked, submit, highlights }) {
   const played = board.played && play(new Chess(board.fen), board.played).san;
   const borrowed = !blind && !board.correct && board.played === other.answer;
   return <article aria-label={"Position " + label(side)}>
-    <h3>Position {label(side)} <span>{blind ? played ? played + " · Locked" : "Your move" : "You played " + played}</span></h3>
+    <h3>Position {label(side)} <span>{blind ? played ? played + " · Locked" : "Your move" : board.surrendered ? "Given up" : "You played " + played}</span></h3>
     <ChessBoard game={game} identity={identity} orientation={pair.color} learnerColor={pair.color}
       legal={correcting ? [board.answer] : blind && !pendingMove ? board.legal : []}
       locked={held || locked || cue.waiting || (blind ? Boolean(pendingMove) : !correcting)}
@@ -79,7 +79,7 @@ function Position({ pair, side, held, locked, submit, highlights }) {
 
 // One immutable, unresolved decision per activity in this tab. On reload,
 // Current (or practice replay) settles revisions that already advanced.
-export function ContrastExercise({ view, held = false, onView, onFinish, onRefresh, onLeave }) {
+export function ContrastExercise({ analysisControls, view, held = false, onView, onFinish, onRefresh, onLeave }) {
   const { dataset, contrast: pair } = view;
   const key = "tempo.contrast." + dataset + (pair.practice ? ".practice" : ".study");
   const [pending, setPending] = useState(false);
@@ -146,6 +146,7 @@ export function ContrastExercise({ view, held = false, onView, onFinish, onRefre
       {failure.command && ![400, 404, 409, 422].includes(failure.error.status)
         ? <button disabled={held} onClick={() => send(failure.command)}>Retry comparison</button>
         : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
+    {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
     <div className="contrast-positions">
       {[0, 1].map(side => <Position key={side} pair={pair} side={side} held={held}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}

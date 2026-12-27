@@ -343,7 +343,7 @@ pub struct AcceptedView {
     pub correction: Option<CorrectionView>,
     #[serde(flatten)]
     result: Accepted,
-    display_move: Option<String>,
+    pub(crate) display_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     feedback_title: Option<String>,
 }
@@ -409,4 +409,13 @@ pub(crate) struct SettledTacticRoot {
     pub best: String,
     pub version: String,
     pub tried: Option<String>,
+}
+
+/// A disclosed decision from an immutable issued exercise. Never used for selection.
+pub(crate) struct AnalysisDecision {
+    pub route: chess::Route,
+    pub ply: usize,
+    pub color: String,
+    pub target: Option<(String, String)>,
+    pub repertoire: Option<String>,
 }

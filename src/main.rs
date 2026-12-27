@@ -1495,6 +1495,13 @@ async fn tactic_for_edit(
     api.read(query).await
 }
 
+async fn study_card_analysis(
+    State(api): State<application::StudyCardAnalysis>,
+    Query(query): Query<study_card_actions::AnalysisQuery>,
+) -> impl IntoResponse {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")],api.read(query).await.into_response())
+}
+
 async fn study_card_notes(
     State(api): State<application::StudyCardNotes>,
     Query(query): Query<study_card_actions::FeedbackQuery>,
@@ -2532,6 +2539,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/marked/card", get(marked_card_detail))
         .route("/api/openings/mistake", get(browse_mistake))
         .route("/api/study/mistake", get(mistake).post(save_mistake).layer(DefaultBodyLimit::max(32 * 1024)))
+        .route("/api/study/card-analysis", get(study_card_analysis))
         .route("/api/study/card-notes", get(study_card_notes))
         .route("/api/tactics/edit", get(tactic_for_edit))
         .route("/api/study/opening-handoff", get(opening_handoff))

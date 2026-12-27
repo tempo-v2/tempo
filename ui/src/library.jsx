@@ -1451,7 +1451,7 @@ const tacticBacklogs = [
 ];
 
 export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
-  playbackDelayMs, onBacklogStudy, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
+  playbackDelayMs, onBacklogStudy, onAuthor, onAnalyzeBranch, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
   const [page, setPage] = useState(gamePuzzleJump ? "games" : "packs");
   const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
@@ -1491,7 +1491,7 @@ export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, li
       {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
         startAt={gamePuzzleJump} onJumpSettled={settled => onGamePuzzleJump?.(current => current === settled ? null : current)} />}
     </>}
-    {backlog && <Study onCapture={onCapture} key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
+    {backlog && <Study onCapture={onCapture} key={backlog.source} onAuthor={onAuthor} onAnalyzeBranch={onAnalyzeBranch} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
       onOpenGame={openGame} onEditCard={onEditCard} />}
   </section>;

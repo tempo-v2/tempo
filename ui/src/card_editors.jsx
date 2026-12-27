@@ -97,7 +97,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
   return <section aria-label="Edit personal puzzle">
     <h1>Edit puzzle</h1>
     {detail && <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={[]} review />}
-    {issue && <p role="alert">{issue.message} {issue.code === "card_answer_hidden"
+    {issue && <p role="alert">{issue.message} {!target.fromAnalysis && issue.code === "card_answer_hidden"
       ? <button disabled={pending} onClick={unlock}>End exercise and open editor</button>
       : !detail && <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>}</p>}
     {!detail && !attempt && !issue && <p role="status">Loading puzzle…</p>}
@@ -193,7 +193,7 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
   }
   return <section aria-label="Delete opening card">
     <h1>Delete opening card</h1>
-    {issue && <p role="alert">{issue.message ?? issue} {!entry && (issue.code === "card_answer_hidden"
+    {issue && <p role="alert">{issue.message ?? issue} {!entry && (!target.fromAnalysis && issue.code === "card_answer_hidden"
       ? <button disabled={pending} onClick={unlock}>End exercise and open preview</button>
       : <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Reload preview</button>)}</p>}
     {!preview && !issue && !entry && <p role="status">Preparing repertoire preview…</p>}
