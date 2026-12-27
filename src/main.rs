@@ -2003,20 +2003,6 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     .await
 }
 
-fn registered_explorer(
-    database: &Path,
-    connection: &rusqlite::Connection,
-) -> Result<explorer_provider::Endpoint> {
-    let dataset = db::dataset(connection)?;
-    let endpoint = explorer_provider::Endpoint::new(database.to_owned(), &dataset)?;
-    ensure!(
-        db::opened_file_is_current(connection)?,
-        "The registered database file changed during Lichess Explorer setup"
-    );
-    endpoint.verify_registration()?;
-    Ok(endpoint)
-}
-
 async fn serve_on(
     db: PathBuf,
     listener: tokio::net::TcpListener,
@@ -2049,14 +2035,9 @@ async fn serve_on(
     // finish. Keep the same lock until the service has drained them all.
     let _shutdown_lock = database_lock.try_clone()?;
     let connection = Database::init(&db)?;
+    let (dataset, file) = db::registered_identity(&db, &connection)?;
     queue_store::invalidate_saved_order(&connection)?;
-    let explorer = match registered_explorer(&db, &connection) {
-        Ok(endpoint) => Some(endpoint),
-        Err(error) => {
-            eprintln!("Lichess Explorer unavailable: {error:#}");
-            None
-        }
-    };
+    let explorer = file.and_then(|id| explorer_provider::Endpoint::registered(db.clone(), &dataset, id).ok());
     let activity = if cfg!(test) {
         None
     } else {
@@ -2909,6 +2890,7 @@ async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
 async fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [command] if command == "explorer-credential-reader" => explorer_provider::credential_reader(),
         [command, db] if command == "serve" => serve(db.into(), 41823, false).await,
         [command, db, port] if command == "serve" => serve(db.into(), port.parse()?, false).await,
         [command, db, port, flag] if command == "serve" && flag == "--no-worker" => {
@@ -3068,13 +3050,51 @@ mod preview_tests {
         let mut input = game["route"].clone();
         input["dataset"] = json!(dataset);
         input["color"] = json!("black");
-        let (status, book) = post_json(routes.clone(), "/api/games/preview", input).await?;
+        let dispatches = || (paste_book::DISPATCHES.get(), paste_engine::DISPATCHES.get());
+        let baseline = dispatches();
+        let (status, book) = post_json(routes.clone(), "/api/games/preview", input.clone()).await?;
         assert_eq!(status, StatusCode::OK, "{book}");
         assert_eq!(book["kind"], "gap");
         assert_eq!(book["ply"], 0);
-        let (status, _) = post_json(routes.clone(), "/api/games/evaluate",
-            json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12})).await?;
+        let evaluation = json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12});
+        let (status, _) = post_json(routes.clone(), "/api/games/evaluate", evaluation.clone()).await?;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let timely = dispatches();
+        assert_eq!(timely, (baseline.0 + 1, baseline.1 + 1));
+
+        async fn delayed<S>(mut routes: S, path: &str, data: String) -> Result<StatusCode>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let (tx, rx) = oneshot::channel();
+            let body = Body::from_stream(futures_util::stream::once(async {
+                Ok::<_, std::io::Error>(rx.await.unwrap())
+            }));
+            let request = Request::post(path)
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(body)?;
+            let mut pending = Box::pin(routes.call(request));
+            assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            // The complete body is ready, but extraction is not polled again until expiry.
+            tx.send(axum::body::Bytes::from(data)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Ok(pending.await?.status())
+        }
+        let mut observed = Vec::new();
+        for bodies in [[input.to_string(), evaluation.to_string()], ["{".into(), "{".into()]] {
+            let [preview, evaluate] = bodies;
+            let (a,b) = tokio::try_join!(
+                delayed(routes.clone(), "/api/games/preview", preview),
+                delayed(routes.clone(), "/api/games/evaluate", evaluate),
+            )?;
+            observed.extend([a,b]);
+        }
+        assert_eq!((observed, dispatches()), (vec![StatusCode::REQUEST_TIMEOUT; 4], timely));
+        for path in ["/api/games/preview", "/api/games/evaluate"] {
+            let (status, _) = post_json(routes.clone(), path, json!({})).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(dispatches(), timely);
         assert!(!post_json(routes, "/api/games/preview-pgn",
             json!({"pgn":"1. e4 *\n\n1. d4 *"})).await?.0.is_success());
         assert_eq!(version()?, before);
@@ -3169,6 +3189,48 @@ mod preview_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn explorer_registration_cannot_mix_a_restored_writer_and_a_sampled_copy() -> Result<()> {
+        let _exclusive = explorer_provider::CREDENTIAL_TEST.lock().await;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let database = root.join("active.sqlite3");
+        let copy = root.join("copy.sqlite3");
+        let original = Database::init(&database)?;
+        original.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        std::fs::copy(&database, &copy)?;
+        let dataset = db::dataset(&original)?;
+        assert_eq!(db::dataset(&Database::read(&copy)?)?, dataset);
+
+        // Deterministically supply the two observations from an A -> B -> A
+        // replacement. The pathname sample sees B while SQLite sees its
+        // original, still-current A. Even the copied dataset is identical.
+        assert!(
+            db::registered_identity(&copy, &original).is_err(),
+            "Explorer registered a copied file under the writer's dataset"
+        );
+
+        for limit in [0_i64, 65536] {
+            original.pragma_update(None, "mmap_size", limit)?;
+            let (registered, file) = db::registered_identity(&database, &original)?;
+            assert_eq!(registered, dataset);
+            assert_eq!(original.pragma_query_value(None, "mmap_size", |row| row.get::<_, i64>(0))?, limit);
+            let endpoint = explorer_provider::Endpoint::registered(
+                database.clone(), &registered, file.context("Missing writer registration")?,
+            )?;
+            endpoint.clone().connection(None).await?;
+            let backup = root.join("original.sqlite3");
+            std::fs::rename(&database, &backup)?;
+            std::fs::rename(&copy, &database)?;
+            let status = endpoint.clone().connection(None).await;
+            std::fs::rename(&database, &copy)?;
+            std::fs::rename(&backup, &database)?;
+            assert!(status.is_err(), "Copied dataset inherited the registered credential address");
+            endpoint.connection(None).await?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn explorer_setup_requires_the_registered_database_file() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -3179,7 +3241,7 @@ mod preview_tests {
         // contents into the later independent check of the replacement.
         original.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         let original_dataset = db::dataset(&original)?;
-        assert!(registered_explorer(&database, &original).is_ok());
+        assert!(db::registered_identity(&database, &original).is_ok());
 
         let replacement = root.join("replacement.sqlite3");
         let replaced_dataset = db::dataset(&Database::init(&replacement)?)?;
@@ -3189,7 +3251,7 @@ mod preview_tests {
         // The connection still supplies A's metadata while the filename now
         // addresses B's inode, as in a replacement during service setup.
         assert_eq!(db::dataset(&original)?, original_dataset);
-        let rejected = registered_explorer(&database, &original);
+        let rejected = db::registered_identity(&database, &original);
         assert!(
             rejected.is_err(),
             "Explorer setup must reject a split registration"
@@ -3198,7 +3260,7 @@ mod preview_tests {
         drop(original);
         let current = Database::init(&database)?;
         assert_eq!(db::dataset(&current)?, replaced_dataset);
-        assert!(registered_explorer(&database, &current).is_ok());
+        assert!(db::registered_identity(&database, &current).is_ok());
         Ok(())
     }
 
@@ -6004,6 +6066,7 @@ mod preview_tests {
 
     #[tokio::test]
     async fn capture_verification_is_independent_of_a_held_browser_engine() -> Result<()> {
+        let _engine_http = crate::http_analysis::ENGINE_HTTP_TEST.lock().await;
         use std::sync::atomic::Ordering::SeqCst;
         use tactic_worker_protocol as wire;
         use tokio::io::{AsyncBufReadExt, BufReader};

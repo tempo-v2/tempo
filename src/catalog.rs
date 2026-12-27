@@ -2027,8 +2027,17 @@ pub(crate) fn apply_authored_tactic_intake(
     source_url: Option<&str>,
     intake: AuthoredTacticIntake,
 ) -> Result<Tactic> {
-    let id = apply_tactic_intake(db, plan, intake)?;
-    let saved = authored_tactic_revision(db, &id)?.ok_or(AuthoredTacticConflict)?;
+    // Existing personal content needs validation, not another parent
+    // INSERT. With triggers, SQLite also prepares dependent attempt FK
+    // checks on an INSERT that would ultimately hit DO NOTHING.
+    let id = plan.id().to_owned();
+    let saved = match authored_tactic_revision(db, &id)? {
+        Some(saved) => saved,
+        None => {
+            apply_tactic_intake(db, plan, intake)?;
+            authored_tactic_revision(db, &id)?.ok_or(AuthoredTacticConflict)?
+        }
+    };
     ensure!(!saved.retired, RetiredTactic);
     ensure!(plan.matches_authored(&saved)?, AuthoredTacticConflict);
     db.execute(

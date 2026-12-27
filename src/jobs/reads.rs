@@ -57,6 +57,10 @@ impl JobReads {
         game_pipeline::prepare_mate_review_recovery(&self.0, job, deadline)
     }
 
+    pub fn provider_cursor(&self, id: i64) -> Result<job_store::ProviderProgress> {
+        job_store::provider_cursor(&self.0, id)
+    }
+
     pub fn cursor(&self, id: i64) -> Result<Option<String>> {
         job_store::cursor(&self.0, id)
     }
@@ -164,6 +168,10 @@ impl JobReads {
 
     pub fn feedback_plan(&self, pair: Pair, version: i64, deadline: Instant) -> Result<Vec<u8>> {
         game_feedback::prepare(&self.0, pair, version, deadline)
+    }
+
+    pub fn verify_provider_payload(&self, job: i64, file: &str, basis: &str, offset: u64) -> Result<()> {
+        crate::game_payload_store::verify_provider_payload(&self.0, job, file, basis, offset)
     }
 
     pub fn output_basis(&self, job: i64) -> Result<Option<String>> {

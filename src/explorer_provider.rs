@@ -59,8 +59,15 @@ struct DatabaseAddress {
     metadata: at::Stat,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADDRESS_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DatabaseAddress {
     fn open(database: &Path) -> Result<Self> {
+        #[cfg(test)]
+        ADDRESS_OPENS.set(ADDRESS_OPENS.get() + 1);
         let name = database.file_name().context("Missing database filename")?;
         let parent_path = database.parent().context("Missing database directory")?;
         ensure!(parent_path.is_absolute(), crate::optional_read::Unavailable);
@@ -278,6 +285,11 @@ impl Endpoint {
     pub(crate) fn new(database: PathBuf, dataset: &str) -> Result<Self> {
         ensure!(!dataset.is_empty(), crate::optional_read::Unavailable);
         let file = DatabaseAddress::open(&database)?.file_identity();
+        Self::registered(database, dataset, file)
+    }
+
+    pub(crate) fn registered(database: PathBuf, dataset: &str, file: (u64, u64)) -> Result<Self> {
+        ensure!(!dataset.is_empty(), crate::optional_read::Unavailable);
         let credential_name =
             blake3::Hasher::new_derive_key("Tempo Lean Lichess Explorer credential")
                 .update(&(dataset.len() as u64).to_le_bytes())
@@ -301,10 +313,7 @@ impl Endpoint {
         Ok(database)
     }
 
-    pub(crate) fn verify_registration(&self) -> Result<()> {
-        self.active_address().map(|_| ())
-    }
-
+    #[cfg(test)]
     fn token(&self) -> Result<Option<String>> {
         self.active_address()?.token(&self.credential_name)
     }
@@ -345,27 +354,122 @@ impl Endpoint {
         let slot = CREDENTIAL_SLOT
             .try_acquire()
             .map_err(|_| crate::optional_read::Unavailable)?;
-        let reading = command.is_none();
-        let work = tokio::task::spawn_blocking(move || {
+        if command.is_none() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let (profile, token) = isolated_read(self, slot, deadline).await?;
+            ensure!(tokio::time::Instant::now() < deadline, crate::optional_read::Unavailable);
+            return Ok(ConnectionStatus { profile, configured: token.is_some() });
+        }
+        tokio::task::spawn_blocking(move || {
             let _slot = slot;
             self.connection_status(command)
-        });
-        if reading {
-            tokio::time::timeout(Duration::from_millis(250), work)
-                .await
-                .map_err(|_| crate::optional_read::Unavailable)??
-        } else {
-            work.await?
-        }
+        }).await?
     }
 
-    pub(crate) async fn moves(self, input: Query) -> Result<View> {
-        if input.dataset != self.dataset {
-            return Ok(View::DatasetChanged);
-        }
-        read(self, input).await
+    pub(crate) async fn moves(self, input: Query, start: tokio::time::Instant) -> Result<View> {
+        let deadline = start + Duration::from_secs(5);
+        if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+        // A mismatch retires this source in the browser. It must be as
+        // timely as any provider result, without consulting credentials.
+        let view = if input.dataset != self.dataset {
+            Ok(View::DatasetChanged)
+        } else {
+            read(self, input, deadline).await
+        };
+        if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+        view
     }
 }
+
+// Transfer registration facts over an inherited private socket. No path,
+// credential or result is passed in argv, the environment, stdout or logs.
+const MAX_REGISTRATION: usize = 8192;
+const MAX_CREDENTIAL_REPLY: usize = MAX_TOKEN + 128;
+
+pub(crate) fn credential_reader() -> Result<()> {
+    use std::os::{fd::AsFd, unix::net::UnixStream};
+    let mut stream = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    stream.peer_addr()?;
+    let mut bytes = Vec::new();
+    (&mut stream).take((MAX_REGISTRATION + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_REGISTRATION, "Invalid registration");
+    let (path, dataset, file, generation): (PathBuf, String, (u64,u64), u128) =
+        serde_json::from_slice(&bytes)?;
+    let endpoint = Endpoint::new(path, &dataset)?;
+    ensure!(endpoint.file == file, ProfileChanged);
+    let database = endpoint.active_address()?;
+    let reply = (database.profile(generation), database.token(&endpoint.credential_name)?);
+    stream.write_all(&serde_json::to_vec(&reply)?)?;
+    Ok(())
+}
+
+async fn isolated_read(
+    endpoint: Endpoint,
+    permit: tokio::sync::SemaphorePermit<'static>,
+    deadline: tokio::time::Instant,
+) -> Result<(String, Option<String>)> {
+    use std::{os::unix::net::UnixStream, process::Stdio};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let bytes = serde_json::to_vec(&(
+        &endpoint.database, &endpoint.dataset, endpoint.file, endpoint.generation,
+    ))?;
+    ensure!(bytes.len() <= MAX_REGISTRATION, crate::optional_read::Unavailable);
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        let (local, remote) = UnixStream::pair()?;
+        local.set_nonblocking(true)?;
+        let mut pipe = tokio::net::UnixStream::from_std(local)?;
+        let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        #[cfg(not(test))]
+        command.arg("explorer-credential-reader");
+        // The unit-test executable enters through libtest instead of main.
+        #[cfg(test)]
+        command.args(["--exact", "explorer_provider::tests::credential_reader_entry", "--nocapture"]);
+        ensure!(tokio::time::Instant::now() < deadline, crate::optional_read::Unavailable);
+        let mut child = command.stdin(Stdio::from(OwnedFd::from(remote)))
+            .stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+        drop(command);
+        #[cfg(test)]
+        if let Some(notify) = STOP_READER.lock().unwrap().take() {
+            let pid = child.id().unwrap() as i32;
+            unsafe { libc::kill(pid, libc::SIGSTOP); }
+            let _ = notify.send(pid);
+        }
+        let exchange = async {
+            pipe.write_all(&bytes).await?;
+            pipe.shutdown().await?;
+            let mut data = Vec::new();
+            pipe.take((MAX_CREDENTIAL_REPLY + 1) as u64).read_to_end(&mut data).await?;
+            ensure!(data.len() <= MAX_CREDENTIAL_REPLY, crate::optional_read::Unavailable);
+            ensure!(child.wait().await?.success(), crate::optional_read::Unavailable);
+            Ok::<(String, Option<String>), anyhow::Error>(serde_json::from_slice(&data)?)
+        };
+        match tokio::time::timeout_at(deadline, exchange).await {
+            Ok(Ok(reply)) => Ok(reply),
+            _ => {
+                let _ = child.start_kill();
+                child.wait().await?;
+                Err(crate::optional_read::Unavailable.into())
+            }
+        }
+    });
+    deliver_credential(task, deadline).await
+}
+
+async fn deliver_credential(
+    task: tokio::task::JoinHandle<Result<(String, Option<String>)>>,
+    deadline: tokio::time::Instant,
+) -> Result<(String, Option<String>)> {
+    // Tokio polls a ready task before checking its timeout. A task that
+    // finished on time can therefore reach a stalled caller after expiry.
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(reply))) if tokio::time::Instant::now() < deadline => Ok(reply),
+        _ => Err(crate::optional_read::Unavailable.into()),
+    }
+}
+
+#[cfg(test)]
+static STOP_READER: Mutex<Option<tokio::sync::oneshot::Sender<i32>>> = Mutex::new(None);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -421,7 +525,7 @@ fn client() -> Result<&'static Client> {
     Ok(CLIENT.get_or_init(|| client))
 }
 
-async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
+async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) -> Result<View> {
     let board = crate::chess::strict_position(&input.fen)?;
     let Ok(_slot) = SLOT.try_acquire() else {
         return Ok(View::Busy);
@@ -433,15 +537,11 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
     {
         return Ok(View::RateLimited);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
     let Ok(slot) = CREDENTIAL_SLOT.try_acquire() else {
         return Ok(View::Busy);
     };
-    let read = tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        endpoint.token()
-    });
-    let Ok(Ok(Ok(credential))) = tokio::time::timeout_at(deadline, read).await else {
+    let Ok((_, credential)) = isolated_read(endpoint, slot, deadline).await else {
         return Ok(View::Unavailable);
     };
     let Some(credential) = credential else {
@@ -460,8 +560,19 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
             ("history", "false".into()),
         ])
         .bearer_auth(credential);
+    request_moves(board, legal_count, limit, deadline, || request.send()).await
+}
+
+async fn request_moves<F: Future<Output = reqwest::Result<reqwest::Response>>>(
+    board: pgn_reader::shakmaty::Chess,
+    legal_count: usize,
+    limit: usize,
+    deadline: tokio::time::Instant,
+    send: impl FnOnce() -> F,
+) -> Result<View> {
     let work = async {
-        let mut response = request.send().await?;
+        if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+        let mut response = send().await?;
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 return Ok(View::CredentialRejected);
@@ -474,15 +585,20 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(60)
                     .clamp(60, 3600);
-                *BACKOFF.lock().expect("backoff") =
-                    Some(Instant::now() + Duration::from_secs(seconds));
+                let mut backoff = BACKOFF.lock().expect("backoff");
+                if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+                *backoff = Some(Instant::now() + Duration::from_secs(seconds));
                 return Ok(View::RateLimited);
             }
             status if status.is_success() => {}
             _ => return Ok(View::Unavailable),
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        loop {
+            if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+            let chunk = response.chunk().await?;
+            if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+            let Some(chunk) = chunk else { break };
             ensure!(
                 bytes.len() + chunk.len() <= MAX_REPLY,
                 "Explorer response exceeded its limit"
@@ -493,6 +609,7 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
         ensure!(data.moves.len() <= limit, "Explorer returned too many moves");
         let mut unique = std::collections::BTreeSet::new();
         for row in &mut data.moves {
+            if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
             let movement = crate::chess::parse_move(&board, &row.uci)?;
             row.uci = crate::chess::uci(movement);
             ensure!(
@@ -514,7 +631,7 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
         Ok::<View, anyhow::Error>(View::Ready(data))
     };
     Ok(match tokio::time::timeout_at(deadline, work).await {
-        Ok(Ok(view)) => view,
+        Ok(Ok(view)) if tokio::time::Instant::now() < deadline => view,
         _ => View::Unavailable,
     })
 }
@@ -526,6 +643,146 @@ mod tests {
         fs,
         os::unix::fs::{PermissionsExt, symlink},
     };
+
+    #[test]
+    fn credential_reader_entry() -> Result<()> {
+        if std::env::args().any(|arg| arg == "--nocapture")
+            && std::env::args().any(|arg| arg == "explorer_provider::tests::credential_reader_entry") {
+            credential_reader()?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_mismatch_cannot_retire_the_source() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let file = tempfile::NamedTempFile::new()?;
+        let endpoint = Endpoint::new(file.path().canonicalize()?, "current")?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        let query = |dataset: &str| Query {
+            dataset: dataset.into(),
+            fen: fen.clone(),
+            all_moves: false,
+        };
+        // Exhaust credential admission. A timely mismatch must still fence
+        // the old source, while an expired reply cannot invalidate it.
+        let _held = CREDENTIAL_SLOT.acquire().await?;
+        let now = tokio::time::Instant::now();
+        let expired = now - Duration::from_secs(5);
+        assert!(matches!(endpoint.clone().moves(query("current"), now).await?, View::Busy));
+        assert!(matches!(endpoint.clone().moves(query("prior"), now).await?, View::DatasetChanged));
+        assert!(matches!(endpoint.clone().moves(query("current"), expired).await?, View::Unavailable));
+        assert!(matches!(endpoint.moves(query("prior"), expired).await?, View::Unavailable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_credential_is_not_delivered() -> Result<()> {
+        // A successful reader has exited, but its consumer resumes too late.
+        let task = tokio::spawn(async { Ok(("profile".to_owned(), Some("saved".to_owned()))) });
+        while !task.is_finished() { tokio::task::yield_now().await; }
+        let late = deliver_credential(task, tokio::time::Instant::now()).await;
+        assert!(late.is_err_and(|e| e.is::<crate::optional_read::Unavailable>()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_dispatch_does_no_work() -> Result<()> {
+        let sent = std::cell::Cell::new(false);
+        let board = crate::chess::position("")?;
+        let result = request_moves(board, 20, 20, tokio::time::Instant::now(), || {
+            sent.set(true);
+            std::future::ready(Ok(axum::http::Response::new("").into()))
+        }).await?;
+        assert!(!sent.get(), "expired request dispatched");
+        assert!(matches!(result, View::Unavailable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_response_cannot_apply_backoff() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let board = crate::chess::position("")?;
+        let response = || axum::http::Response::builder().status(429)
+            .header(header::RETRY_AFTER, "120").body("").unwrap().into();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let send = || async { Ok(rx.await.unwrap()) };
+        let mut request = std::pin::pin!(request_moves(board.clone(), 20, 20, deadline, send));
+        // Poll the consumer once to dispatch, then resume only after expiry
+        // with a ready HTTP response. Tokio polls the inner future first.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        tx.send(response()).unwrap();
+        tokio::time::sleep_until(deadline).await;
+        let late = request.await?;
+        let applied = BACKOFF.lock().unwrap().take();
+        assert!(applied.is_none(), "expired 429 affected subsequent requests");
+        assert!(matches!(late, View::Unavailable));
+        let fresh = request_moves(board, 20, 20, tokio::time::Instant::now() + Duration::from_secs(1),
+            || std::future::ready(Ok(response()))).await?;
+        let applied = BACKOFF.lock().unwrap().take();
+        assert!(matches!(fresh, View::RateLimited));
+        assert!(applied.is_some_and(|until| until > Instant::now() + Duration::from_secs(60)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_reader_is_reaped_even_after_disconnect() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?.join("profile.db");
+        fs::write(&path, b"fixture")?;
+        let endpoint = Endpoint::new(path, "dataset")?;
+        let (notify, pid) = tokio::sync::oneshot::channel();
+        *STOP_READER.lock().unwrap() = Some(notify);
+        let request = tokio::spawn(endpoint.clone().connection(None));
+        let pid = tokio::time::timeout(Duration::from_secs(2), pid).await??;
+        request.abort();
+        assert_eq!(CREDENTIAL_SLOT.available_permits(), 0);
+        tokio::time::timeout(Duration::from_secs(2), drain_credentials()).await?;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert!(!endpoint.connection(None).await?.configured);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_explorer_setup_leaves_health_and_context_available() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?.join("registered.sqlite");
+        let dataset = crate::db::dataset(&crate::Database::init(&path)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (stop, stopping) = tokio::sync::oneshot::channel();
+        let (notify, pid) = tokio::sync::oneshot::channel();
+        *STOP_READER.lock().unwrap() = Some(notify);
+        // This current-thread runtime also polls serve_on. No synchronous
+        // Explorer directory walk may occur on the startup thread.
+        let before = ADDRESS_OPENS.get();
+        let server = tokio::spawn(crate::serve_on(
+            path, listener, None, true, async { let _ = stopping.await; },
+            crate::start_study_preparation,
+        ));
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(6)).build()?;
+        let read = tokio::spawn(client.post(format!("{origin}/api/openings/explorer"))
+            .json(&serde_json::json!({"dataset":dataset,"fen":crate::chess::fen(&crate::chess::position("")?)})).send());
+        let pid = tokio::time::timeout(Duration::from_secs(5), pid).await??;
+        for (route, field, value) in [("health","status","ready"),("context","dataset",dataset.as_str())] {
+            let reply = client.get(format!("{origin}/api/{route}")).send().await?
+                .error_for_status()?.json::<serde_json::Value>().await?;
+            assert_eq!(reply[field], value);
+            assert_eq!(CREDENTIAL_SLOT.available_permits(), 0);
+        }
+        assert_eq!(ADDRESS_OPENS.get(), before);
+        let result = read.await??.json::<serde_json::Value>().await?;
+        assert_eq!(result["kind"], "unavailable");
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        Ok(())
+    }
 
     fn save(token: &str) -> Change {
         Change::Save {
@@ -747,7 +1004,7 @@ mod tests {
             all_moves: false,
         };
         assert!(matches!(
-            restored_endpoint.moves(query(&prior_dataset)).await?,
+            restored_endpoint.moves(query(&prior_dataset), tokio::time::Instant::now()).await?,
             View::Unavailable
         ));
         let next_db = crate::db::Database::open(&second)?;
@@ -758,7 +1015,7 @@ mod tests {
             "the replacement dataset cannot see the prior token"
         );
         assert!(matches!(
-            next.clone().moves(query(&next_dataset)).await?,
+            next.clone().moves(query(&next_dataset), tokio::time::Instant::now()).await?,
             View::NeedsToken
         ));
         assert!(

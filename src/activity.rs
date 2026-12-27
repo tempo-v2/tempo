@@ -511,7 +511,7 @@ fn describe(operation: Operation) -> Descriptor {
             "Model Analysis",
             "Opening model admission",
             "src/opening_maia.rs",
-            "opening_maia::read",
+            "opening_maia::read_before_deadline",
         ),
         Operation::OpeningPreparation => (
             "Other Tempo Services",
@@ -1437,6 +1437,19 @@ mod tests {
                 // Archive expansion and retry, then fresh import lanes and one reopened lane.
                 Ok((children + 2 + lanes + 1, 2 * lanes))
             }).await?;
+            // A busy mounted Maia request reports the shared admission site,
+            // even when this HTTP route bypasses Spar's convenience entry.
+            let held = crate::opening_maia::test_hold().await;
+            let admission: serde_json::Value = client
+                .post(format!("http://{address}/api/openings/maia"))
+                .json(&crate::chess::Route {
+                    fen: crate::chess::fen(&crate::chess::position("")?),
+                    moves: vec![],
+                })
+                .send().await?.error_for_status()?.json().await?;
+            drop(held);
+            assert_eq!(admission["kind"], "busy");
+
             // The progress marker follows the committed writer emissions on
             // the same observation stream so a partially drained snapshot
             // cannot be mistaken for an incorrect admission count.
@@ -1471,6 +1484,13 @@ mod tests {
                             })
                         })
                     {
+                        let admission = body["services"].as_array().unwrap().iter()
+                            .find(|row| row["name"] == "Opening model admission")
+                            .expect("missing Maia admission observation");
+                        assert_eq!(admission["category"], "Model Analysis");
+                        assert_eq!(admission["file"], "src/opening_maia.rs");
+                        assert_eq!(admission["symbol"], "opening_maia::read_before_deadline");
+                        assert!(admission["busy"].as_u64().is_some_and(|busy| busy > 0));
                         assert_eq!(reported_scan_jobs, scan_jobs);
                         assert_eq!(reported_scan_games, scan_games);
                         return Ok::<_, anyhow::Error>(item.clone());

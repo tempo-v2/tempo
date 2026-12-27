@@ -509,6 +509,403 @@ mod tests {
     }
 
     #[test]
+    fn promotion_preserves_confirmation_across_earlier_answers() -> Result<()> {
+        use crate::{
+            queue_store::{self, TacticSource},
+            review,
+            study::{Activity, AnswerAction, AnswerIntentV1, Next},
+        };
+        for reveal in [false, true] {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("promotion.sqlite");
+            let mut db = db::Database::init(&path)?;
+            let dataset = db::dataset(&db)?;
+            let command = Command::<tactic_import::Input> {
+                dataset: dataset.clone(),
+                request: "00000000-0000-4000-8000-000000000010".into(),
+                input: serde_json::from_value(json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+            };
+            let key = command.key("capture-pgn-v1")?;
+            let prepared = tactic_import::fixture(command.input)?;
+            let card = tactic_import::apply_authored(&mut db, &prepared)?.id;
+            let now = chrono::Utc::now().timestamp();
+            db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?3)", (&card, now - 172800, now - 86400))?;
+            while !queue_store::seed_batch(&mut db)? {}
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            let next = |after| Next { after, dataset: Some(dataset.clone()) };
+            let old = review::next(&mut db, next(None))?.expect("ordinary due tactic");
+            assert!(matches!(old.activity, Activity::SingleAnswer { .. }));
+            let prior = db::learning_snapshot(&db, &card)?;
+            guarded_capture(&mut db, &key, &prepared, false, Some(now))?;
+            drop(db);
+            let mut db = db::Database::init(&path)?;
+            let ready = |db: &Connection| -> Result<bool> {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM capture_recall_candidates
+                     WHERE card_id=?1 AND started_at_completion IS NULL)",
+                    [&card], |row| row.get(0),
+                )?)
+            };
+            assert!(ready(&db)?);
+            assert_eq!(review::next(&mut db, next(None))?.unwrap().attempt, old.attempt);
+            let answer = || AnswerIntentV1 {
+                attempt: old.attempt, dataset: dataset.clone(),
+                action: if reveal { AnswerAction::Reveal } else { AnswerAction::Play("e2e4".into()) },
+            };
+            let receipt = review::answer(&mut db, answer())?;
+            assert_eq!(receipt.missed(), reveal);
+            assert!(ready(&db)?, "older answer consumed or postponed the new confirmation");
+            assert_eq!(db::learning_snapshot(&db, &card)?, prior);
+            let changes = db.total_changes();
+            assert_eq!(serde_json::to_value(review::answer(&mut db, answer())?)?, serde_json::to_value(receipt)?);
+            assert_eq!(db.total_changes(), changes);
+            if reveal {
+                review::complete_test_correction(&mut db, &dataset, old.attempt)?;
+            }
+            let fresh = review::next_requested(
+                &mut db, (next(Some(old.attempt)), Some(TacticSource::Captured)),
+            )?.expect("new full-line confirmation");
+            let Activity::FullLine { puzzle, .. } = fresh.activity else { panic!("missing solution") };
+            for (step, played) in [(0, "e2e4"), (2, "g1f3")] {
+                let result = review::move_full_line(&mut db, crate::full_line::Move {
+                    dataset: dataset.clone(), play: puzzle.play, step, played: Some(played.into()),
+                }, review::FullLineSurface::Study)?;
+                assert_eq!(result.view.result.is_some(), step == 2);
+                assert_eq!(crate::capture_recall::needs_confirmation(&db, &card)?, step == 0);
+            }
+            assert_ne!(db::learning_snapshot(&db, &card)?, prior);
+        }
+        Ok(())
+    }
+
+    fn guarded_capture(
+        db: &mut Connection, key: &Key, prepared: &tactic_import::Prepared, new_card: bool, reviewed: Option<i64>,
+    ) -> Result<Value> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        // The SQLite update hook does not report WITHOUT ROWID tables.
+        // Instrument just those two effect tables with TEMP triggers. Check
+        // total_changes as well so no other invisible writes can escape.
+        db.execute_batch("DROP TABLE IF EXISTS temp.capture_writes; CREATE TEMP TABLE capture_writes(name TEXT);")?;
+        for name in ["capture_recall", "capture_recall_candidates"] {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                db.execute_batch(&format!("CREATE TEMP TRIGGER IF NOT EXISTS count_{event}_{name}
+                    AFTER {event} ON main.{name} BEGIN INSERT INTO capture_writes VALUES('{event} {name}'); END;"))?;
+            }
+        }
+        let replay = key.receipt(db)?.is_some();
+        db.flush_prepared_statement_cache();
+        let changes = db.total_changes();
+        let effects = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<String,u64>::new()));
+        let rows = effects.clone();
+        db.update_hook(Some(move |op: rusqlite::hooks::Action, schema: &str, table: &str, _: i64| {
+            if schema == "main" {
+                *rows.lock().unwrap().entry(format!("{op:?} {table}")).or_default() += 1;
+            }
+        }));
+        db.flush_prepared_statement_cache();
+        let mut inserting = false;
+        // Exact child keys emitted by SQLite for the cards parent insert.
+        let mut child_keys = [
+            ("opening_route_miss", "card"),
+            ("game_puzzle_study", "card"),
+            ("opening_miss_legacy_basis", "card"),
+            ("opening_learning_revision", "card"),
+            ("game_puzzle_day", "card"),
+            ("opening_pass_issued", "card"),
+            ("study_card_annotations", "card"),
+            ("study_card_marks", "card"),
+            ("study_card_holds", "card"),
+            ("opening_reply_job_retirement", "card"),
+            ("opening_catalog_reply", "card"),
+            ("opening_next_study_day", "card"),
+            ("opening_session_run", "target"),
+            ("queue_issued", "card_id"),
+            ("queue_pending", "card_id"),
+            ("daily_new", "card_id"),
+            ("opening_priority_introduction", "card_id"),
+            ("opening_priority", "target"),
+            ("tactic_capture_receipts", "card_id"),
+            ("daily_opening_order", "card_id"),
+            ("daily_due", "card_id"),
+            ("lichess_cards", "card"),
+            ("prepared_queue", "card_id"),
+            ("opening_order", "card_id"),
+            ("attempts", "card_id"),
+            ("learning", "card_id"),
+        ].into_iter().peekable();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(ctx.action, AuthAction::Insert { table_name: "cards" }) {
+                inserting = new_card && ctx.accessor.is_none();
+            }
+            let AuthAction::Read { table_name, column_name } = ctx.action else {
+                return Authorization::Allow;
+            };
+            // SQLite checks child keys while preparing the parent INSERT.
+            // Only a new card can prepare that statement. Do not allow a
+            // direct query before it, a second read or an accessor read.
+            if ctx.database_name == Some("main") && inserting && ctx.accessor.is_none()
+                && child_keys.peek() == Some(&(table_name, column_name))
+            {
+                child_keys.next();
+                return Authorization::Allow;
+            }
+            let allowed = ctx.database_name == Some("main") && (matches!(
+                (ctx.accessor, table_name, column_name),
+                (None, "cards", "answers" | "capture_order" | "color" | "fen" | "id" | "kind" | "personal_editable" | "position_id" | "retired" | "source_game_id" | "source_ply" | "tactic_captured")
+                | (None, "learning", "card_id")
+                | (None, "lichess_cards", "card" | "puzzle" | "version")
+                | (None, "lichess_versions", "branches" | "fen" | "moves" | "puzzle" | "version")
+                | (None, "metadata", "dataset")
+                | (None, "tactic_capture_receipts", "command" | "fingerprint" | "reply")
+                | (None, "tactic_import_provenance", "card_id" | "decision_id")
+                | (None, "tactics", "game_id" | "game_ply" | "id" | "name" | "retired" | "route" | "source_url")
+                | (Some("capture_candidate_availability_update"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                | (Some("capture_candidate_availability_update"), "capture_recall_candidates", "card_id")
+                | (Some("capture_candidate_availability_update") | Some("project_tactic_source"), "prepared_queue", "card_id")
+                | (Some("capture_recall_candidate_input"), "capture_recall_start", "card_id" | "started_at_completion")
+                | (Some("capture_recall_candidate_input"), "prepared_queue", "active" | "availability_version" | "card_id" | "tactic_hold_until" | "tactic_source")
+                | (Some("capture_recall_candidate_input"), "queue_pending", "availability" | "card_id")
+                | (Some("capture_recall_start"), "capture_recall", "after_completion" | "card_id")
+                | (Some("daily_new_delete"), "daily_new", "committed" | "day" | "generation" | "kind" | "waiting")
+                | (Some("daily_new_delete"), "daily_new_size", "day" | "generation" | "kind" | "ready" | "total")
+                | (Some("daily_personal_tactic_source"), "cards", "id")
+                | (Some("daily_personal_tactic_source"), "daily_clock", "current_day" | "singleton" | "tactics")
+                | (Some("daily_personal_tactic_source"), "daily_day", "day" | "high_water" | "tactic_new_head" | "tactics_version")
+                | (Some("daily_personal_tactic_source"), "daily_new", "card_id" | "committed" | "day" | "generation")
+                | (Some("daily_personal_tactic_source"), "prepared_queue", "active" | "availability_version" | "card_id" | "due_at" | "schedule_version" | "tactic_source")
+                | (Some("daily_personal_tactic_source") | Some("study_order_clock") | Some("study_order_game_puzzle_day") | Some("study_order_lanes") | Some("study_order_removal"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")
+                | (Some("project_tactic_source"), "cards", "id" | "kind" | "source_game_id" | "source_ply" | "tactic_captured")
+                | (Some("record_tactic_capture"), "cards", "id" | "tactic_captured")
+                | (Some("record_tactic_capture"), "tactic_capture_receipts", "card_id")
+                | (Some("study_order_clock"), "daily_clock", "current_day" | "openings" | "personal_tactics" | "tactics")
+                | (Some("study_order_game_puzzle_day"), "daily_clock", "coverage" | "current_day" | "singleton")
+                | (Some("study_order_game_puzzle_day"), "daily_day", "day" | "due_head")
+                | (Some("study_order_game_puzzle_day"), "prepared_queue", "active" | "due_at" | "game_played_day" | "tactic_hold_until" | "tactic_source")
+                | (Some("study_order_lanes") | Some("study_order_removal"), "daily_clock", "current_day")
+                | (Some("study_order_lanes"), "daily_day", "day")
+                | (Some("study_order_removal"), "daily_day", "day" | "opening_new_head" | "tactic_new_head")
+                | (Some("study_order_removal"), "daily_new", "committed" | "day" | "generation" | "kind")
+            ) || (inserting && matches!(
+                (ctx.accessor, table_name, column_name),
+                (Some("book_reply_insert"), "cards", "id" | "retired")
+                | (Some("book_reply_insert"), "daily_clock", "authoring")
+                | (Some("book_reply_insert") | Some("opening_catalog_card_insert"), "opening_catalog_head", "color" | "generation" | "repertoire")
+                | (Some("book_reply_insert"), "opening_catalog_reply", "card" | "color" | "generation" | "quarantined" | "repertoire")
+                | (Some("capture_candidate_availability_insert") | Some("capture_candidate_pending_insert"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                | (Some("capture_candidate_availability_insert") | Some("queue_issued_release") | Some("queue_pending_release") | Some("queue_pending_reserve"), "prepared_queue", "card_id")
+                | (Some("capture_candidate_pending_delete"), "capture_recall_candidates", "card_id")
+                | (Some("capture_candidate_pending_delete") | Some("capture_candidate_pending_insert") | Some("queue_issued_release") | Some("queue_pending_release") | Some("queue_pending_reserve") | Some("queue_work_invalidate"), "queue_pending", "card_id")
+                | (Some("capture_recall_outstanding"), "capture_recall", "card_id")
+                | (Some("daily_available_insert"), "daily_clock", "openings" | "personal_tactics" | "sequence" | "tactics")
+                | (Some("daily_available_insert"), "prepared_queue", "active" | "card_id" | "due_at" | "kind" | "tactic_source")
+                | (Some("opening_catalog_card_insert"), "cards", "color" | "id" | "kind" | "opening_retired" | "position_id" | "quarantined" | "repertoire_id")
+                | (Some("opening_catalog_card_insert"), "coverage_revision", "repertoire" | "revision")
+                | (Some("opening_catalog_card_insert"), "opening_catalog_study_name", "color" | "label" | "repertoire")
+                | (Some("opening_catalog_study_name"), "repertoire_choices", "color" | "example_line" | "repertoire_id")
+                | (Some("opening_study_branches_changed_replies"), "coverage_revision", "revision")
+                | (Some("opening_study_branches_changed_replies") | Some("opening_study_branches_new_replies"), "opening_study_branch_basis", "source")
+                | (Some("prepare_card"), "cards", "id" | "kind" | "opening_retired" | "quarantined" | "source_game_id" | "source_ply" | "tactic_captured")
+                | (Some("queue_issued_release") | Some("queue_pending_release") | Some("queue_work_invalidate"), "queue_issued", "card_id")
+                | (Some("queue_work_invalidate"), "capture_recall_outstanding", "card_id")
+                | (Some("queue_work_invalidate"), "cards", "id")
+                | (Some("queue_work_invalidate"), "prepared_queue", "active" | "availability_version" | "card_id" | "kind" | "tactic_source")
+                | (Some("study_order_pending_delete") | Some("study_order_pending_insert"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")
+            )));
+            let allowed = allowed || (reviewed.is_some() && ctx.database_name == Some("main")
+                && matches!((ctx.accessor, table_name, column_name),
+                    (None, "prepared_queue", "active" | "availability_version" | "card_id" | "due_at" | "kind" | "reserved" | "tactic_hold_until" | "tactic_source")
+                    | (None, "queue_issued", "card_id")
+                    | (None, "queue_pending", "available_after" | "card_id" | "immediate" | "obligation")
+                    | (Some("capture_candidate_marker_insert"), "capture_recall", "card_id")
+                    | (Some("capture_candidate_marker_insert"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                    | (Some("capture_candidate_pending_insert"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                    | (Some("capture_candidate_pending_insert"), "queue_pending", "card_id")
+                    | (Some("capture_candidate_pending_update"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                    | (Some("capture_candidate_pending_update"), "capture_recall_candidates", "card_id")
+                    | (Some("capture_candidate_pending_update"), "queue_pending", "card_id")
+                    | (Some("capture_grant_start"), "capture_grant", "card_id")
+                    | (Some("capture_grant_start"), "capture_recall", "card_id")
+                    | (Some("queue_pending_replaced_focus"), "queue_pending", "accepted_at" | "availability" | "available_after" | "card_id" | "obligation" | "opening_focus")
+                    | (Some("queue_pending_reserve"), "prepared_queue", "card_id")
+                    | (Some("queue_pending_reserve"), "queue_pending", "card_id")
+                    | (Some("study_order_pending_insert"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")
+                    | (Some("study_order_pending_update"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")));
+            if allowed { Authorization::Allow } else {
+                eprintln!("Denied Capture read: {ctx:?}");
+                Authorization::Deny
+            }
+        }));
+        assert!(db.prepare("SELECT card_id FROM attempts").is_err());
+        assert!(db.prepare("SELECT active FROM study").is_err());
+        if new_card {
+            let mut ticks = 0;
+            db.progress_handler(100, Some(move || { ticks += 1; ticks > 100 }));
+        }
+        let reply = match reviewed {
+            Some(now) => key.apply_with(db, prepared, |tx, id| crate::queue_store::prepend_capture(tx, id, now)),
+            None => key.apply(db, prepared),
+        };
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        if new_card { db.progress_handler(0, None::<fn() -> bool>); }
+        db.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        let mut actual = effects.lock().unwrap();
+        let mut writes = db.prepare("SELECT name FROM capture_writes")?;
+        let mut logged = 0;
+        for name in writes.query_map([], |r| r.get::<_,String>(0))? {
+            *actual.entry(name?).or_default() += 1;
+            logged += 1;
+        }
+        assert_eq!(db.total_changes() - changes, actual.values().sum::<u64>() + logged);
+        let expected: &[(&str,u64)] = if replay || reply.is_err() {
+            &[]
+        } else if new_card {
+            &[
+                ("SQLITE_INSERT cards", 1),
+                ("SQLITE_INSERT lichess_cards", 1),
+                ("SQLITE_INSERT lichess_versions", 1),
+                ("SQLITE_INSERT prepared_queue", 1),
+                ("SQLITE_INSERT tactic_capture_receipts", 1),
+                ("SQLITE_INSERT tactic_import_provenance", 1),
+                ("SQLITE_INSERT tactics", 1),
+                ("SQLITE_UPDATE cards", 1),
+                ("SQLITE_UPDATE daily_clock", 1),
+                ("SQLITE_UPDATE prepared_queue", 1),
+            ]
+        } else if reviewed.is_some() {
+            &[
+                ("INSERT capture_recall", 1),
+                ("INSERT capture_recall_candidates", 1),
+                ("SQLITE_INSERT lichess_cards", 1),
+                ("SQLITE_INSERT lichess_versions", 1),
+                ("SQLITE_INSERT queue_pending", 1),
+                ("SQLITE_INSERT tactic_capture_receipts", 1),
+                ("SQLITE_UPDATE cards", 1),
+                ("SQLITE_UPDATE prepared_queue", 2),
+                ("SQLITE_UPDATE study_order_state", 1),
+            ]
+        } else {
+            &[
+                ("SQLITE_INSERT tactic_capture_receipts", 1),
+                ("SQLITE_UPDATE cards", 1),
+                ("SQLITE_UPDATE daily_clock", 1),
+                ("SQLITE_UPDATE daily_day", 1),
+                ("SQLITE_UPDATE prepared_queue", 1),
+                ("SQLITE_UPDATE study_order_state", 1),
+            ]
+        };
+        let expected = expected.iter().map(|(name,count)| (name.to_string(), *count)).collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(*actual, expected, "Capture wrote outside its addressed effect set");
+        reply
+    }
+
+    #[test]
+    fn same_publication_promotion_accepts_without_using_the_earlier_review() -> Result<()> {
+        for reopen in [false, true] {
+            promote_during_full_line(reopen)?;
+        }
+        Ok(())
+    }
+
+    fn promote_during_full_line(reopen: bool) -> Result<()> {
+        use crate::{queue_store, review, study::{Activity, Next}};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("same-publication.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let command = Command::<tactic_import::Input> {
+            dataset: dataset.clone(),
+            request: "00000000-0000-4000-8000-000000000011".into(),
+            input: serde_json::from_value(json!({"pgn":"1. e4 e5 2. Nf3 *"}))?,
+        };
+        let key = command.key("capture-pgn-v1")?;
+        let prepared = tactic_import::fixture(command.input)?;
+        // The same publication made by replacing a noncaptured personal tactic.
+        let tx = db.transaction()?;
+        let puzzle = prepared.publish(&tx)?;
+        bind_solution(&tx, &puzzle)?;
+        tx.commit()?;
+        let now = chrono::Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let active = review::next(&mut db, Next { after: None, dataset: Some(dataset.clone()) })?
+            .expect("ordinary full-line review");
+        let Activity::FullLine { puzzle: issued, .. } = active.activity else { panic!("missing solution") };
+        let movement = |step, played: &str| crate::full_line::Move {
+            dataset: dataset.clone(), play: issued.play, step, played: Some(played.into()),
+        };
+        review::move_full_line(&mut db, movement(0, "e2e4"), review::FullLineSurface::Study)?;
+        if reopen {
+            drop(db);
+            db = db::Database::init(&path)?;
+        }
+        // Direct reads, code run by a trigger, and trigger reads through
+        // a view must all be denied. Each rejected save rolls back.
+        db.execute_batch("CREATE TEMP VIEW hidden_attempt AS SELECT active FROM study")?;
+        for sql in ["SELECT active FROM study", "SELECT active FROM hidden_attempt"] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER inspect_study BEFORE INSERT ON main.tactic_capture_receipts
+                 BEGIN {sql}; END;"
+            ))?;
+            let denied = guarded_capture(&mut db, &key, &prepared, false, None).unwrap_err();
+            assert!(matches!(denied.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+            ), "{denied:#}");
+            assert!(key.receipt(&db)?.is_none());
+            db.execute_batch("DROP TRIGGER temp.inspect_study")?;
+        }
+        db.execute_batch("DROP VIEW temp.hidden_attempt")?;
+        let saved = guarded_capture(&mut db, &key, &prepared, false, None)?;
+        let changes = db.total_changes();
+        assert_eq!(guarded_capture(&mut db, &key, &prepared, false, None)?, saved);
+        assert_eq!(db.total_changes(), changes);
+        let finish = movement(2, "g1f3");
+        let result = review::move_full_line(&mut db, finish, review::FullLineSurface::Study)?;
+        assert!(matches!(result.view.result.unwrap().rating, crate::learning::Rating::Good));
+        assert!(crate::capture_recall::needs_confirmation(&db, &puzzle.id)?);
+        assert!(!crate::capture_recall::waiting(&db, &puzzle.id)?);
+        assert!(db::learning_snapshot(&db, &puzzle.id)?.is_none());
+        let changes = db.total_changes();
+        review::move_full_line(&mut db, movement(2, "g1f3"), review::FullLineSurface::Study)?;
+        assert_eq!(db.total_changes(), changes);
+        let fresh = review::next_requested(&mut db, (
+            Next { after: Some(active.attempt), dataset: Some(dataset.clone()) },
+            Some(queue_store::TacticSource::Captured),
+        ))?.expect("newly captured puzzle");
+        assert!(crate::capture_recall::granted(&db, &puzzle.id, fresh.attempt)?);
+
+        // A genuinely new publication uses the same permissions even while
+        // another capture has an active, grant-bearing review.
+        let new_command = Command::<tactic_import::Input> {
+            dataset: dataset.clone(),
+            request: "00000000-0000-4000-8000-000000000012".into(),
+            input: serde_json::from_value(json!({"pgn":"1. d4 d5 2. c4 *"}))?,
+        };
+        let new_key = new_command.key("capture-pgn-v1")?;
+        let new_card = tactic_import::fixture(new_command.input)?;
+        assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM cards WHERE id=?1)",
+            [new_card.card_id()], |row| row.get::<_,bool>(0))?);
+        // A child-table scan would exceed the VM budget by itself.
+        db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+                    INSERT INTO attempts(card_id) SELECT ?1 FROM n", [&puzzle.id])?;
+        let added = guarded_capture(&mut db, &new_key, &new_card, true, None)?;
+        assert_eq!(added["id"], new_card.card_id());
+        let before_replay = db.total_changes();
+        assert_eq!(guarded_capture(&mut db, &new_key, &new_card, false, None)?, added);
+        assert_eq!(db.total_changes(), before_replay);
+        assert!(crate::capture_recall::granted(&db, &puzzle.id, fresh.attempt)?);
+        let Activity::FullLine { puzzle: issued, .. } = fresh.activity else { panic!("missing solution") };
+        for (step, played) in [(0, "e2e4"), (2, "g1f3")] {
+            review::move_full_line(&mut db, crate::full_line::Move {
+                dataset: dataset.clone(), play: issued.play, step, played: Some(played.into()),
+            }, review::FullLineSurface::Study)?;
+        }
+        assert!(crate::capture_recall::waiting(&db, &puzzle.id)?);
+        assert!(!crate::capture_recall::granted(&db, &puzzle.id, fresh.attempt)?);
+        Ok(())
+    }
+
+    #[test]
     fn capturing_an_existing_reviewed_tactic_requires_confirmation() -> Result<()> {
         let files = tempfile::tempdir()?;
         let mut db = db::Database::init(&files.path().join("promoted.sqlite"))?;

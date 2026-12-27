@@ -1835,6 +1835,81 @@ mod tests {
     }
 
     #[test]
+    fn capture_confirmation_preserves_newer_game_miss() -> Result<()> {
+        confirm_with_newer_miss(true)?;
+        confirm_with_newer_miss(false)
+    }
+
+    fn confirm_with_newer_miss(correct: bool) -> Result<()> {
+        use crate::study::{GamePuzzleStudyEffect, Next};
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("shared-game.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let today = crate::learning::day_at(now)?;
+        let newest = today.parse::<chrono::NaiveDate>()?;
+        let oldest = newest.pred_opt().unwrap();
+        let movement = "f7e8";
+        let route = Route { fen: MATE_FEN.into(), moves: vec![movement.into()] };
+        let exercise = PublishedExercise::from_source("exercise", "shared", "1".into(), route)?
+            .with_branches(vec![Branch { moves: vec![movement.into()], endings: vec![], checkmate_finish: true }])?;
+        let tx = db.transaction()?;
+        let card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Shared game lesson", route: exercise.route(), answers: &exercise.route().moves,
+            source: Some(("earlier", 7, movement)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &exercise, &card)?;
+        for (game, day) in [("earlier", oldest), ("later", newest)] {
+            link_exercise(&tx, game, 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), "g6h6", &exercise, false)?;
+        }
+        assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
+        assert_eq!(study_binding(&tx, exercise.key())?.unwrap().card, card);
+
+        tx.execute("UPDATE cards SET tactic_captured=1 WHERE id=?1", [&card])?;
+        tx.commit()?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        let finish = |db: &mut Connection, id, played| -> Result<_> {
+            let play = start(db, Start {
+                dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
+                request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
+            })?;
+            Ok(crate::review::move_full_line_at(db, crate::full_line::Move {
+                dataset: dataset.clone(), play: play.play, step: 0, played,
+            }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?
+                .view.result.unwrap().game_study.unwrap())
+        };
+
+        assert!(matches!(finish(&mut db, 1, Some(movement.into()))?, GamePuzzleStudyEffect::ReviewQueued));
+        for other in ["a", "b", "c"] {
+            crate::opening_retry::completed(&db, other)?;
+        }
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let active = crate::review::next_at(&mut db, Next { dataset: Some(dataset.clone()), after: None }, now)?.unwrap();
+        assert!(crate::capture_recall::granted(&db, &card, active.attempt)?);
+        let play = full_line_store::for_review(&db, active.attempt)?.unwrap();
+        assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        let pending = |db: &Connection| -> Result<Option<(i64,bool,i64,i64)>> {
+            Ok(db.query_row(
+                "SELECT obligation,immediate,available_after,accepted_at FROM queue_pending WHERE card_id=?1",
+                [&card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional()?)
+        };
+        let newer = pending(&db)?;
+        assert!(matches!(newer, Some((id, true, _, _)) if id < 0));
+        for replay in [false, true] {
+            let changes = db.total_changes();
+            let result = crate::review::move_full_line_at(&mut db, crate::full_line::Move {
+                dataset: dataset.clone(), play, step: 0, played: correct.then(|| movement.into()),
+            }, crate::review::FullLineSurface::Study, now + 60)?;
+            assert!(result.view.result.is_some());
+            assert_eq!(crate::capture_recall::needs_confirmation(&db, &card)?, !correct);
+            assert_eq!(pending(&db)?, newer, "confirmation changed a newer miss");
+            if replay { assert_eq!(db.total_changes(), changes); }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_withdrawal() -> Result<()> {
         use crate::study::{GamePuzzleStudyEffect, Next};
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

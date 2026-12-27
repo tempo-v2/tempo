@@ -54,17 +54,38 @@ const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
 const MISSED_ONLY_SCHEMA: i32 = 113;
 pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
-pub(crate) const SCHEMA: i32 = 116;
+pub(crate) const CONTRAST_SCHEMA: i32 = 116;
+pub(crate) const SCHEMA: i32 = 117;
+const CAPTURE_GRANT: &str = include_str!("capture_grant.sql");
+
+fn check_capture_grant(db: &Connection) -> Result<()> {
+    db.prepare("SELECT card_id,attempt FROM main.capture_grant")?;
+    db.prepare("SELECT card_id FROM main.capture_grant_eligible")?;
+    ensure!(db.query_row(
+        "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='capture_recall'
+         AND name IN ('capture_grant_start','capture_grant_restart','capture_grant_finish')",
+        [], |row| row.get::<_,i64>(0),
+    )? == 3, "Missing Capture grant invalidation");
+    Ok(())
+}
 
 fn install_contrast(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("contrast_discovery.sql"))?;
     db.execute_batch(include_str!("contrast.sql"))?;
     db.execute_batch(include_str!("contrast_queue.sql"))?;
-    check_contrast(db)
+    // Creation must prove the initial publication before the schema commits.
+    check_contrast_layout(db)?;
+    ensure!(
+        db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
+            .get::<_, i64>(0))?
+            == 1,
+        "Incomplete comparison state"
+    );
+    Ok(())
 }
 
-// Serving requires the storage contract. A missing disposable generation is
-// rebuilt by the comparison preparer, never by startup or a Study read.
+// After installation, serving and stopped migration both require the layout.
+// Only the background comparison preparer rebuilds a missing publication.
 fn check_contrast_layout(db: &Connection) -> Result<()> {
     db.prepare("SELECT singleton,generation,authored,introduced,basis,day FROM main.contrast_head")?;
     db.prepare("SELECT position,answer,repertoire FROM main.contrast_binding")?;
@@ -91,19 +112,6 @@ fn check_contrast_layout(db: &Connection) -> Result<()> {
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
     db.prepare("SELECT id FROM main.contrast_dirty")?;
     db.prepare("SELECT introduced,last_offer,day FROM main.contrast_pace")?;
-    Ok(())
-}
-
-// Fresh installs and stopped migration verification must prove that the
-// migration created its initial head before advancing the schema version.
-fn check_contrast(db: &Connection) -> Result<()> {
-    check_contrast_layout(db)?;
-    ensure!(
-        db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
-            .get::<_, i64>(0))?
-            == 1,
-        "Incomplete comparison state"
-    );
     Ok(())
 }
 
@@ -327,6 +335,7 @@ impl Database {
             );
             tactic_storage::check_layout(&db)?;
             check_contrast_layout(&db)?;
+            check_capture_grant(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -459,7 +468,9 @@ impl Database {
         )?;
         if had_capture {
             db.execute_batch(
-                "DROP TRIGGER main.queue_work_invalidate;
+                "DROP VIEW IF EXISTS main.capture_grant_eligible;
+                 DROP TABLE IF EXISTS main.capture_grant;
+                 DROP TRIGGER main.queue_work_invalidate;
                  CREATE TRIGGER queue_work_invalidate AFTER UPDATE OF availability_version,active ON prepared_queue
                  WHEN new.active=0 OR new.availability_version<>old.availability_version BEGIN
                     DELETE FROM queue_pending WHERE card_id=new.card_id;
@@ -1122,9 +1133,18 @@ impl Database {
         if version >= OPENING_EDGE_SCHEMA {
             db.execute_batch(crate::opening_edges::INSTALL)?;
         }
-        if version >= SCHEMA { install_contrast(&db)?; }
+        if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
+        if version >= SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
+        #[cfg(test)]
+        if version < SCHEMA {
+            // Permit current test commands to seed a predecessor without
+            // persisting any new credit or schema in the historical file.
+            db.execute_batch(&CAPTURE_GRANT.split("CREATE TRIGGER").next().unwrap()
+                .replace("CREATE TABLE", "CREATE TEMP TABLE")
+                .replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        }
         #[cfg(test)]
         if version < OPENING_EDGE_SCHEMA {
             if version < 50 {
@@ -1222,14 +1242,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -2123,7 +2143,113 @@ pub fn dataset(db: &Connection) -> Result<String> {
     Ok(db.query_row(DATASET_SQL, [], |r| r.get(0))?)
 }
 
-pub(crate) fn opened_file_is_current(db: &Connection) -> Result<bool> {
+/// Store registers the current writer before handing it to the writer thread.
+/// A pathname can temporarily name another file even if SQLite's later
+/// HAS_MOVED check sees the original again. Only publish the identity taken
+/// from the open connection. A VFS without mapping support disables Explorer.
+pub(crate) fn registered_identity(path: &Path, db: &Connection) -> Result<(String, Option<(u64, u64)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let dataset = dataset(db)?;
+    let file = std::fs::metadata(path)?;
+    let opened = opened_file_identity(db)?;
+    ensure!(
+        opened.is_none_or(|id| id == (file.dev(), file.ino())) && opened_file_is_current(db)?,
+        "The registered database changed during startup"
+    );
+    Ok((dataset, opened))
+}
+
+/// Inspect the backing vnode of a single SQLite mapping without opening a
+/// second descriptor (closing one can release SQLite's POSIX locks). No
+/// mapped bytes are read. Each successful fetch is paired with an unfetch.
+fn opened_file_identity(db: &Connection) -> Result<Option<(u64, u64)>> {
+    use rusqlite::ffi;
+    use std::{ffi::c_void, ptr::null_mut};
+    let mut file: *mut ffi::sqlite3_file = null_mut();
+    // SAFETY: the unpublished connection is exclusively used by startup and
+    // outlives the borrowed VFS handle. The public v3 methods take a live
+    // file and writable output slots, and no other SQLite call intervenes.
+    unsafe {
+        let status = ffi::sqlite3_file_control(
+            db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+        );
+        if status != ffi::SQLITE_OK || file.is_null() {
+            return Ok(None);
+        }
+        let methods = (*file).pMethods;
+        if methods.is_null() || (*methods).iVersion < 3 {
+            return Ok(None);
+        }
+        let (Some(fetch), Some(unfetch), Some(control)) =
+            ((*methods).xFetch, (*methods).xUnfetch, (*methods).xFileControl)
+        else { return Ok(None) };
+        // MMAP_SIZE exchanges its argument with the previous VFS limit.
+        let mut limit: i64 = 4096;
+        let exchange = |size: &mut i64| control(file, ffi::SQLITE_FCNTL_MMAP_SIZE, (size as *mut i64).cast());
+        if exchange(&mut limit) != ffi::SQLITE_OK {
+            return Ok(None);
+        }
+        let mut address: *mut c_void = null_mut();
+        let mapped = fetch(file, 0, 1, &mut address) == ffi::SQLITE_OK && !address.is_null();
+        let identity = mapped.then(|| mapping_identity(address as u64)).flatten();
+        let released = !mapped || unfetch(file, 0, address) == ffi::SQLITE_OK;
+        ensure!(exchange(&mut limit) == ffi::SQLITE_OK && released, "Could not restore SQLite mapping");
+        Ok(identity)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mapping_identity(address: u64) -> Option<(u64, u64)> {
+    // Darwin <sys/proc_info.h> proc_regionwithpathinfo. libc supplies the
+    // vnode part. The region's public statistics precede address and size.
+    #[repr(C)]
+    struct Region {
+        statistics: [u64; 10],
+        address: u64,
+        size: u64,
+        vnode: libc::vnode_info_path,
+    }
+    const PROC_PIDREGIONPATHINFO: i32 = 8;
+    // SAFETY: all fields have integer representations. Require the kernel
+    // to fill this exact record and to identify the requested region.
+    unsafe {
+        let mut region: Region = std::mem::zeroed();
+        let bytes = size_of::<Region>() as i32;
+        let written = libc::proc_pidinfo(
+            libc::getpid(), PROC_PIDREGIONPATHINFO, address,
+            (&mut region as *mut Region).cast(), bytes,
+        );
+        let stat = region.vnode.vip_vi.vi_stat;
+        (written == bytes && region.address == address && stat.vst_ino != 0)
+            .then_some((stat.vst_dev as u64, stat.vst_ino))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mapping_identity(address: u64) -> Option<(u64, u64)> {
+    use std::io::{BufRead, BufReader, Read};
+    let maps = std::fs::File::open("/proc/self/maps").ok()?;
+    for line in BufReader::new(maps.take(1024 * 1024)).lines() {
+        let line = line.ok()?;
+        let mut fields = line.split_ascii_whitespace();
+        let (start, _) = fields.next()?.split_once('-')?;
+        if u64::from_str_radix(start, 16).ok()? == address {
+            let (major, minor) = fields.nth(2)?.split_once(':')?;
+            let device = libc::makedev(u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
+            let inode = fields.next()?.parse().ok()?;
+            return (inode != 0).then_some((device, inode));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn mapping_identity(_: u64) -> Option<(u64, u64)> {
+    None
+}
+
+fn opened_file_is_current(db: &Connection) -> Result<bool> {
     use rusqlite::ffi;
     let mut moved: std::ffi::c_int = 0;
     // The live connection owns the handle throughout this call. HAS_MOVED
@@ -2780,7 +2906,9 @@ mod tests {
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
         db.execute_batch(
-            "DROP VIEW temp.capture_recall_start;
+            "DROP VIEW temp.capture_grant_eligible;
+             DROP TABLE temp.capture_grant;
+             DROP VIEW temp.capture_recall_start;
              DROP VIEW temp.capture_recall_ready_before;
              DROP VIEW temp.capture_recall_waiting;
              DROP VIEW temp.capture_recall_eligible;

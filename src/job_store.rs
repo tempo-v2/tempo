@@ -595,18 +595,20 @@ pub fn admit_daily_sync(db: &mut Connection, day: chrono::NaiveDate) -> Result<(
     let mut query = tx.prepare_cached(
         "SELECT s.provider,s.username,d.job_id FROM settings s LEFT JOIN daily_game_sync d
           ON d.provider=s.provider AND d.username=s.username
-         WHERE s.provider IN ('chesscom','lichess') AND (d.study_day IS NULL OR d.study_day<?1)
-         ORDER BY s.provider",
+         WHERE s.provider=?2 AND (d.study_day IS NULL OR d.study_day<?1)",
     )?;
-    let accounts = query
-        .query_map([&day], |row| {
+    let mut accounts = Vec::new();
+    for name in Provider::names() {
+        if let Some(account) = query.query_row(params![day, name], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<i64>>(2)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        }).optional()? {
+            accounts.push(account);
+        }
+    }
     drop(query);
     for (provider, username, previous_job) in accounts {
         let job = if let Some(job) = active_user_job(&tx, &provider, "new", &username)? {
@@ -656,12 +658,11 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     if user_batch {
         check_user_job_capacity(&tx)?;
     }
-    let provider_retry: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='failed'
-                        AND provider IN ('lichess','chesscom') AND operation IN ('all','new'))",
+    let provider_retry: Option<String> = tx.query_row(
+        "SELECT provider FROM jobs WHERE id=?1 AND status='failed' AND operation IN ('all','new')",
         [id], |row| row.get(0),
-    )?;
-    if provider_retry {
+    ).optional()?;
+    if provider_retry.as_deref().and_then(Provider::named).is_some() {
         ensure!(game_payload_store::admit_output(&tx, id, "provider")?, game_payload_store::Unavailable);
     }
     let comparison_lane: Option<i64> = tx
@@ -978,15 +979,83 @@ pub fn yield_turn(
     Ok(())
 }
 
+pub(crate) const MAX_PROVIDER_CURSOR: usize = 256 * 1024;
+
+#[derive(PartialEq)]
+pub(crate) struct ProviderProgress {
+    job: i64,
+    pub cursor: Option<String>,
+    pub upload: Option<String>,
+    pub rejected: usize,
+    pub window_offset: u64,
+    pub window_rejected: usize,
+}
+
+pub(crate) fn provider_cursor(db: &Connection, id: i64) -> Result<ProviderProgress> {
+    let (oversized, progress): (bool, ProviderProgress) = db.query_row(
+        "SELECT coalesce(octet_length(cursor)>?2,0),
+                CASE WHEN octet_length(cursor)<=?2 THEN cursor END,
+                game_payload_id,rejected,window_offset,window_rejected FROM jobs WHERE id=?1 AND status='running'",
+        params![id, MAX_PROVIDER_CURSOR], |r| Ok((r.get(0)?, ProviderProgress {
+            job: id,
+            cursor: r.get(1)?,
+            upload: r.get(2)?,
+            rejected: r.get(3)?,
+            window_offset: r.get(4)?,
+            window_rejected: r.get(5)?,
+        })),
+    )?;
+    ensure!(!oversized, "Provider inventory exceeds checkpoint byte limit");
+    Ok(progress)
+}
+
+impl ProviderProgress {
+    fn require_current(&self, tx: &Transaction<'_>) -> Result<()> {
+        ensure!(provider_cursor(tx, self.job)? == *self, "provider checkpoint changed");
+        Ok(())
+    }
+
+    /// Jobs supplies its effective ordinary or recount total. Games supplies
+    /// the acceptance decision inside the same transaction as the byte delta.
+    pub(crate) fn record(
+        &self,
+        tx: &Transaction<'_>,
+        next: u64,
+        total: usize,
+        rejected: bool,
+    ) -> Result<()> {
+        self.require_current(tx)?;
+        ensure!(!rejected || total < i64::MAX as usize, "provider rejection count exceeds storage limit");
+        staged_record(tx, self.job, next, rejected)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        db: &mut Connection,
+        provider: &str,
+        username: &str,
+        checkpoint: (i64, usize),
+    ) -> Result<()> {
+        let tx = db.transaction()?;
+        self.require_current(&tx)?;
+        complete_in(&tx, self.job, provider, username, Some(checkpoint))?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 /// Rotate after acquiring or finishing a provider window. The file and cursor change together.
-pub fn checkpoint_provider_window(
+pub(crate) fn checkpoint_provider_window(
     db: &mut Connection,
-    id: i64,
+    expected: &ProviderProgress,
     cursor: &str,
     upload: Option<&str>,
     rejected: usize,
 ) -> Result<()> {
+    ensure!(cursor.len() <= MAX_PROVIDER_CURSOR, "Provider inventory exceeds checkpoint byte limit");
     let tx = db.transaction()?;
+    expected.require_current(&tx)?;
+    let id = expected.job;
     ensure!(
         tx.execute(
             "UPDATE jobs SET game_payload_id=?2,window_offset=0,window_rejected=0
@@ -1897,6 +1966,28 @@ mod tests {
         let jobs = views(&db)?;
         assert_eq!(jobs[0].status, "queued");
         assert_eq!(jobs.iter().filter(|job| job.status == "failed").count(), 12);
+        Ok(())
+    }
+
+    #[test]
+    fn registered_accounts_share_sync_and_retry_admission() -> Result<()> {
+        for name in ["chesscom", "lichess"] {
+            let root = tempfile::tempdir()?;
+            let mut db = Database::init(&root.path().join("sync.sqlite3"))?;
+            save_settings(&mut db, [(name.to_owned(), "player".to_owned())].into())?;
+            save_game_sync_settings(&db, GameSyncSettings { enabled: true })?;
+            admit_daily_sync(&mut db, chrono::NaiveDate::from_ymd_opt(2026, 11, 29).unwrap())?;
+            let jobs = views(&db)?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].provider, name);
+            let id = jobs[0].id;
+            assert!(game_payload_store::output_held(&db, id)?);
+            db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [id])?;
+            assert!(!game_payload_store::output_held(&db, id)?);
+            retry(&mut db, id)?;
+            assert!(game_payload_store::output_held(&db, id)?);
+            assert_eq!(views(&db)?[0].status, "queued");
+        }
         Ok(())
     }
 

@@ -299,7 +299,12 @@ identify why it stopped. Each board starts with threats off.
 
 The optional analysis operation owns only the displayed canonical FEN. Its
 2,048-byte request limit, one immediate HTTP admission and five-second
-whole-operation deadline bound the entire sequence. The threat reserves the
+whole-operation deadline bound the entire sequence. Late body extraction,
+including malformed JSON, returns unavailable without reserving the engine.
+An expired reservation cannot preempt another search. A comparison delivered
+past the deadline contributes no step. Return only the timely prefix with
+an unavailable stop, or unavailable if there is no such prefix.
+The threat reserves the
 shared optional engine across at most five sequential two-root, depth-10
 comparisons. That reservation can cancel automatic Move analysis and covers
 any wait for physical cleanup inside the same deadline. It has no dataset,
@@ -436,3 +441,52 @@ against the same Study disclosure snapshot. Entered moves and accepted command
 recovery remain independent.
 
 Outside repertoire replaces one checked page on each read.
+
+### Provider request admission
+
+Maia and rated Explorer each allow one body in reception, with no waiting
+queue. A second receive on the same route returns Busy. Size limits remain
+16 KiB and 1 KiB respectively. Incomplete bodies return Unavailable at one
+second. A malformed body returns its normal rejection only within this
+limit. A late rejection returns Unavailable. Receipt time counts toward
+the existing eight-second Maia and five-second Explorer budgets.
+A receive permit covers extraction only.
+The independent physical worker and credential permits remain held by
+their owners through completion, including after HTTP disconnection.
+No intake failure schedules provider work or changes saved settings.
+
+Explorer status and move requests share one credential slot with saved token
+changes. Disposable lookups pass at most 8 KiB of registration facts over an
+inherited local socket to a child of the installed executable. Only the
+credential adapter receives the bounded private reply (384 bytes maximum).
+The child checks the same profile and file identity as the write path.
+The supervisor owns the slot through process exit, including disconnection,
+timeout, oversize and failure. It kills and reaps a stalled reader at the
+250 ms status deadline or the remaining Explorer request deadline. Durable
+token changes continue to hold the slot through the physical write, and
+shutdown waits for that write before closing the writer.
+
+A disposable credential result expires at delivery even when the reader
+finished earlier. Explorer checks the original deadline before sending a
+request, while reading and validating the body, and at delivery. An expired
+lookup returns unavailable. A rate-limit reply may change shared backoff
+only while the deadline is still open after acquiring the backoff lock.
+
+Before publishing the writer connection, Store verifies that the registered
+database path still refers to the opened database. The path can name a
+temporary replacement even when SQLite subsequently sees the original.
+Store obtains device and inode from the writer's own SQLite file mapping
+and compares them to the registered path. A mismatch rejects startup.
+If the host cannot identify the mapping, Explorer is unavailable and
+the core service still starts subject to SQLite's moved-file check.
+Explorer receives the path, dataset and verified file identity by value.
+It performs no credential directory lookup during startup. Only an
+explicit operation may open that directory.
+
+Maia checks the same deadline before replaying the route, on admission and
+immediately before launching the worker for analysis or a free Spar turn.
+Late validation errors, terminal positions and busy responses all return
+Unavailable. If the supervisor first runs after expiry, it returns
+Unavailable without launching a process. Once a worker starts, delivery
+stops at the deadline and the slot remains occupied through termination
+and reaping.

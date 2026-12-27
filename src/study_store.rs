@@ -396,12 +396,12 @@ pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
 }
 
 /// Bind an opaque work ticket; Study never interprets its selection history.
-pub fn bind_work(db: &Connection, work: i64) -> Result<()> {
-    db.execute(
-        "INSERT INTO study_work(attempt,work) SELECT active,?1 FROM study WHERE active IS NOT NULL",
-        [work],
-    )?;
-    Ok(())
+pub fn bind_work(db: &Connection, work: i64) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO study_work(attempt,work) SELECT active,?1 FROM study
+         WHERE active IS NOT NULL RETURNING attempt",
+        [work], |row| row.get(0),
+    )?)
 }
 
 pub fn work(db: &Connection, attempt: i64) -> Result<Option<i64>> {

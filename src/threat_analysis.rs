@@ -50,27 +50,43 @@ pub enum Stop {
     Unavailable,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub async fn analyze(
     engine: Option<opening_engine::Endpoint>,
     request: Request,
     deadline: Instant,
 ) -> ViewResult {
-    let board = chess::strict_position(&request.fen)
-        .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
+    #[cfg(test)]
+    DISPATCHES.set(DISPATCHES.get() + 1);
+    let board = chess::strict_position(&request.fen);
+    if Instant::now() >= deadline {
+        return Ok(Json(Reply::Unavailable).into_response());
+    }
+    let board = board.map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
     let reply = match chess::position_after_pass(&board) {
         Err(chess::PassUnavailable::InCheck) => Reply::InCheck,
         Err(chess::PassUnavailable::Terminal) => Reply::Terminal,
         Err(chess::PassUnavailable::Invalid) => Reply::Unavailable,
         Ok(_) => match opening_engine::reserve_explicit(engine.as_ref(), deadline).await {
-            Ok(turn) => sequence(board, |fens| opening_engine::threat_pair(&turn, fens, deadline)).await,
+            Ok(turn) => sequence(board, deadline, |fens| opening_engine::threat_pair(&turn, fens, deadline)).await,
             Err(wire::QuickRootsReply::Busy {}) => Reply::Busy,
             Err(_) => Reply::Unavailable,
         },
     };
-    Ok(Json(reply).into_response())
+    let response = Json(&reply).into_response();
+    if Instant::now() < deadline { return Ok(response); }
+    // Only comparisons completed within the original budget may survive.
+    Ok(Json(match reply {
+        Reply::Evaluated { steps, depth, .. } => Reply::Evaluated { steps, depth, stop: Stop::Unavailable },
+        _ => Reply::Unavailable,
+    }).into_response())
 }
 
-async fn sequence<F, Fut>(mut board: Chess, mut compare: F) -> Reply
+async fn sequence<F, Fut>(mut board: Chess, deadline: Instant, mut compare: F) -> Reply
 where
     F: FnMut([String; 2]) -> Fut,
     Fut: std::future::Future<Output = wire::ThreatPairReply>,
@@ -82,6 +98,7 @@ where
     };
     let mut steps = Vec::with_capacity(MAX_STEPS);
     let stop = loop {
+        if Instant::now() >= deadline { break Stop::Unavailable; }
         let other = match chess::position_after_pass(&board) {
             Ok(other) => other,
             Err(reason) => {
@@ -93,6 +110,7 @@ where
             }
         };
         let [before, after] = match compare([chess::fen(&board), chess::fen(&other)]).await {
+            _ if Instant::now() >= deadline => break Stop::Unavailable,
             wire::ThreatPairReply::Evaluated { roots } => roots,
             wire::ThreatPairReply::Busy => break Stop::Busy,
             wire::ThreatPairReply::Unavailable => break Stop::Unavailable,
@@ -106,6 +124,7 @@ where
             Ok(next) => next,
             Err(_) => break Stop::Unavailable,
         };
+        if Instant::now() >= deadline { break Stop::Unavailable; }
         steps.push(ThreatStep {
             uci: after.first_move,
             san,
@@ -192,7 +211,7 @@ mod tests {
         let mut expected = initial.clone();
         let mut moves = ["g8f6", "e7e5", "f8c5"].into_iter().zip([-100, -299, -300]);
         let mut calls = 0;
-        let reply = sequence(initial, |fens| {
+        let reply = sequence(initial, Instant::now() + Duration::from_secs(5), |fens| {
             calls += 1;
             let (movement, cp) = moves.next().expect("must stop at the threshold");
             let passed = chess::position_after_pass(&expected)
@@ -234,14 +253,31 @@ mod tests {
 
     #[tokio::test]
     async fn threat_sequence_stops_at_check_cap_or_optional_failure() {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut calls = 0;
+        let partial = sequence(Chess::default(), deadline, |_| {
+            calls += 1;
+            let first = calls == 1;
+            async move {
+                if first {
+                    pair("e2e4", "g8f6", -100)
+                } else {
+                    tokio::time::sleep_until(deadline).await;
+                    pair("e2e4", "e7e5", -300)
+                }
+            }
+        }).await;
+        assert_eq!(calls, 2);
+        assert!(matches!(partial, Reply::Evaluated { stop: Stop::Unavailable, steps, .. } if steps.len() == 1));
+
         let board = chess::strict_position("r6k/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
-        let reply = sequence(board, |_| std::future::ready(pair("e1d1", "a8e8", -100))).await;
+        let reply = sequence(board, Instant::now() + Duration::from_secs(5), |_| std::future::ready(pair("e1d1", "a8e8", -100))).await;
         assert!(
             matches!(reply, Reply::Evaluated { stop: Stop::InCheck, steps, .. } if steps.len() == 1)
         );
 
         let mut moves = ["a7a6", "b7b6", "c7c6", "d7d6", "e7e6"].into_iter();
-        let reply = sequence(Chess::default(), |_| {
+        let reply = sequence(Chess::default(), Instant::now() + Duration::from_secs(5), |_| {
             std::future::ready(pair("e2e4", moves.next().expect("hard cap"), -100))
         })
         .await;
@@ -250,7 +286,7 @@ mod tests {
         );
 
         let mut calls = 0;
-        let reply = sequence(Chess::default(), |_| {
+        let reply = sequence(Chess::default(), Instant::now() + Duration::from_secs(5), |_| {
             calls += 1;
             std::future::ready(if calls == 1 {
                 pair("e2e4", "g8f6", -100)
@@ -288,6 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_threat_preempts_progressive_analysis_and_then_resumes() -> Result<()> {
+        let _engine_http = crate::http_analysis::ENGINE_HTTP_TEST.lock().await;
         use http_body_util::BodyExt;
         use tokio::io::AsyncWriteExt;
 
@@ -381,6 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn threat_http_compares_only_the_two_legal_turns() -> Result<()> {
+        let _engine_http = crate::http_analysis::ENGINE_HTTP_TEST.lock().await;
         let temp = tempfile::Builder::new().prefix("th").tempdir_in("/tmp")?;
         let storage = temp.path().join("writer.sqlite3");
         let db = Database::init(&storage)?;

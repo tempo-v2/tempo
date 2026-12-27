@@ -685,10 +685,12 @@ mod tests {
         writer.background_until(deadline, move |db| {
             assert_eq!(game_payload_store::read_chunk(db, "prefix", 0)?, vec![b'a'; CHUNK]);
             assert_eq!(game_payload_store::read_chunk(db, "prefix", 1)?, b"tail");
-            crate::job_store::checkpoint_provider_window(db, job, "cursor", Some("prefix"), 0)?;
+            let expected = crate::job_store::provider_cursor(db, job)?;
+            crate::job_store::checkpoint_provider_window(db, &expected, "cursor", Some("prefix"), 0)?;
             let job = crate::job_store::next(db, None, true)?.unwrap();
             assert_eq!(job.window_offset, 0);
-            crate::job_store::checkpoint_provider_window(db, job.id, "next-cursor", None, 0)?;
+            let expected = crate::job_store::provider_cursor(db, job.id)?;
+            crate::job_store::checkpoint_provider_window(db, &expected, "next-cursor", None, 0)?;
             assert!(reclaim_payload(db, &[], 0)?);
             game_payload_store::reserve_output(db, job.id, "abandoned", "next-window", Kind::Provider, CHUNK + 1)?;
             game_payload_store::append(db, "abandoned", 0, &vec![b'b'; CHUNK])?;

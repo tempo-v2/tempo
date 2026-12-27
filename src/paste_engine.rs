@@ -43,14 +43,47 @@ fn position(input: &Input) -> Option<Chess> {
         .then_some(board)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) async fn run(
     endpoint: Option<opening_engine::Endpoint>,
     input: Input,
     deadline: Instant,
 ) -> ViewResult {
-    let Some(board) = position(&input) else {
-        return Ok(StatusCode::UNPROCESSABLE_ENTITY.into_response());
+    run_with_clock(endpoint, input, deadline, Instant::now).await
+}
+
+async fn run_with_clock(
+    endpoint: Option<opening_engine::Endpoint>,
+    input: Input,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+) -> ViewResult {
+    #[cfg(test)]
+    DISPATCHES.set(DISPATCHES.get() + 1);
+    if now() >= deadline {
+        return Ok(StatusCode::GATEWAY_TIMEOUT.into_response());
+    }
+    let response = match position(&input) {
+        Some(board) => evaluate(endpoint, input, board, deadline).await,
+        None => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
     };
+    Ok(if now() >= deadline {
+        StatusCode::GATEWAY_TIMEOUT.into_response()
+    } else {
+        response
+    })
+}
+
+async fn evaluate(
+    endpoint: Option<opening_engine::Endpoint>,
+    input: Input,
+    board: Chess,
+    deadline: Instant,
+) -> axum::response::Response {
     let history = wire::PositionHistory {
         start: input.fen,
         moves: input.moves,
@@ -64,7 +97,7 @@ pub(crate) async fn run(
     )
     .await;
     use wire::SparRootsReply as Reply;
-    Ok(match result {
+    match result {
         Reply::Busy {} => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Reply::TimedOut {} => StatusCode::GATEWAY_TIMEOUT.into_response(),
         Reply::Evaluated {
@@ -85,7 +118,7 @@ pub(crate) async fn run(
             }
         }
         _ => StatusCode::BAD_GATEWAY.into_response(),
-    })
+    }
 }
 
 fn compare(board: &Chess, played: &str, roots: Vec<wire::Root>) -> Option<Value> {
@@ -182,8 +215,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn long_legal_history_reaches_the_exact_turn() {
+    #[tokio::test]
+    async fn long_legal_history_reaches_the_exact_turn() {
         let mut input = Input {
             fen: chess::fen(&Chess::default()),
             moves: ["g1f3", "g8f6", "f3g1", "f6g8"]
@@ -198,5 +231,22 @@ mod tests {
         assert_eq!(position(&input).unwrap().fullmoves().get(), 81);
         input.moves.pop();
         assert!(position(&input).is_none());
+        let start = Instant::now();
+        let deadline = start + input.budget().unwrap();
+        let invalid = Input {
+            moves: input.moves.clone(),
+            fen: input.fen.clone(),
+            played: input.played.clone(),
+            depth: input.depth,
+        };
+        let timely = run(None, invalid, deadline).await.map_err(|e| e.0).unwrap();
+        assert_eq!(timely.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // The same illegal last ply crosses its deadline during validation.
+        let mut clock = [start, deadline].into_iter();
+        let late = run_with_clock(None, input, deadline, || clock.next().unwrap_or(deadline))
+            .await
+            .map_err(|e| e.0)
+            .unwrap();
+        assert_eq!(late.status(), StatusCode::GATEWAY_TIMEOUT);
     }
 }

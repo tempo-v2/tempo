@@ -158,3 +158,121 @@ Diagnostics distinguish setup steps and sampled query steps. The opening
 patterns regression keeps its 5,000-step query ceiling. A cold reader with an
 oversized schema must fail before invoking its consumer. Delivery timeout
 retains physical admission until the worker exits.
+
+### Provider inventory recovery
+
+The provider adapter supplies the registered account keys, archive provenance
+and whether an earlier window ordinal survives rediscovery. Daily sync looks
+up each registered account in lexical order. Retry checks one failed job and
+reacquires output capacity before admission. Only an unfrozen predecessor
+cursor with a nonzero ordinal and mutable inventory restarts its rejection
+count. Saved windows and offsets remain authoritative on restart. The runner
+persists the frozen inventory and checkpoints. Window spelling has no authority.
+The boundary suite exercises both order contracts, both registered providers,
+output reservation recovery and the source saved by archive acceptance.
+
+### Concurrent Capture and Study Answer on schema 117
+
+Capture remains independent of active Study. It replays a known receipt
+before publishing the addressed tactic, binding its full solution and
+admitting any new confirmation in the same transaction. It never inspects
+the active exercise. The runner also keeps provider windows opaque through
+retrieval. The adapter supplies the existing staging identity and normalizes
+empty responses while preserving original bytes for checkpoint offsets.
+
+For one selected tactic, the application binds the new attempt and opaque
+work ticket. Learning checks that card's eligibility and records at most
+one confirmation grant keyed by card and attempt. Issuance gives no practice
+credit. Creating, restarting or deleting a recall revokes the old grant.
+Queue order, source, reservation and display labels confer no authority.
+
+An older single-answer review rebound to a full line retains grading,
+correction, completion, exact lease settlement and receipt. It earns no
+credit on the replacement publication. Even for unchanged full-line content,
+an outstanding confirmation can be graded only by its granted attempt.
+Without that grant, leave the schedule and spacing intact. Restore only a
+missing reservation for an outstanding active marker. Existing pending work
+wins. The receipt, grading and addressed effects commit or roll back together.
+
+Stopped migration installs empty grants. Schema 116 lacks proof of which
+confirmation an active review was issued for. Finish that attempt and
+preserve its receipt, then require a newly issued visit for credit. Never
+reconstruct authority from reservation history or rewrite past answers.
+
+On schemas 116 and 117 the Store checks the installed comparison layout
+without requiring its optional publication row. Replay both stopped commands
+with the head missing and verify that pending answers and prior receipts
+survive unchanged. Suppressing the initial head insert during the 114 or
+115 upgrade must roll back the transaction. A damaged comparison layout
+must fail before Capture installation and on subsequent verification.
+
+Provider metadata is limited to 256 KiB per response. The adapter accepts at most
+1,024 archive entries or generated month windows, coalesces repeated discovery
+months and checks the turn deadline through expansion. Game downloads retain
+their 32 MiB limit. Jobs admits at most 256 KiB of encoded checkpoint data before
+writer submission. Store enforces that byte ceiling on save and recovery.
+Existing window order and offsets remain authoritative. Oversized inventories
+fail the turn without advancing, truncating or deleting the saved checkpoint.
+Before opening any staged record, Jobs requires a frozen current window.
+Store checks the attached, complete provider payload against its job and
+the adapter's window digest by primary key. The claimed byte offset must
+match the stored offset and lie within the file, including exact EOF.
+Without an attachment both window counters must be zero before discovery,
+download or completion. Each rejected record consumes at least one byte.
+Jobs checks the completed count plus this window's rejections against
+SQLite's signed integer limit before processing and before accepting another
+rejection. The completed count comes from the addressed job for ordinary
+windows. During a recount it comes from the frozen cursor, since completion
+takes the maximum of the original and recounted totals. Store rechecks the
+same bounded cursor, attachment, offset and counters for the running job in
+each record, rotation and completion transaction. Parser rejections and
+conflicting archived outcomes consume the same rejection allowance. A full
+counter still admits valid new and duplicate games. A stale checkpoint rolls
+back the record, import details and downstream admissions together. A terminal ordinal
+permits completion only without an attachment. A mismatch leaves the payload,
+offset, rejected count and Games archive untouched. Schema 82 migrated
+sidecars lack independent window digests. Only a grandfathered attachment
+with the migration's predecessor basis and an archived same-job byte count
+uses the retained frozen cursor as its window authority. Later downloads
+on that lease require the ordinary digest.
+
+### Writer registration
+
+Store reads one dataset row, samples the registered path, and checks the
+opened main database before publishing the writer. Once per startup, it
+requests a 4 KiB SQLite VFS mapping limit and a single byte at offset zero.
+No byte is dereferenced. The Darwin probe reads one kernel region record.
+The Linux probe reads at most 1 MiB of this process's mapping metadata.
+The VFS reference and previous mapping limit must be restored before
+publishing. The probe performs no data writes and opens no credentials.
+When mapping identity is unavailable, the service keeps SQLite's moved-file
+guard and leaves Explorer unavailable. A pathname sample alone never
+authorizes a credential address.
+
+The registration regression pairs a sample from a byte-identical database
+copy with the original connection. This reproduces the observations from a
+replacement followed by restoration during registration. It checks both
+zero and nonzero mapping limits and exercises credential status on the
+original, the substituted copy, and the restored original.
+
+### Paste Review and Spar engine deadlines
+
+Paste preview and evaluation each admit one 16 KiB request without queuing.
+Both must deliver an extraction within one second of ingress. An expired
+body returns HTTP 408 even if valid or malformed JSON is already buffered,
+with zero downstream calls. Preview's four seconds include reception,
+indexed lookup, at most one cold preparation and retry, and response
+encoding. Check delivery before interpreting success or failure from
+both lookup and cold preparation. Expiry returns unavailable even when
+the worker has buffered an error. The read does not write.
+
+Evaluation keeps the ingress deadline of ten seconds at depth 12 or sixty
+at depth 20 through validation, comparison and encoding. Expiry returns
+HTTP 504 even for an invalid move that would otherwise return HTTP 422.
+For both Paste Review and Spar, the shared companion client checks the
+caller deadline before dispatch and after receiving the engine frame.
+A late score cannot become evidence. Cancellation keeps existing cleanup
+acknowledgment and the companion's physical permit through termination.
+The mounted Paste check counts dispatches for timely and delayed bodies.
+The preemption check buffers identical replies on a Unix socket and delays
+client polling in each consumer.

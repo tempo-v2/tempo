@@ -121,6 +121,10 @@ pub(super) async fn gap_save_progress(
     app.call(command).await
 }
 
+// Mounted tests exercise the same process-wide admission slots.
+#[cfg(test)]
+pub(crate) static ENGINE_HTTP_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 static BROWSE_ENGINE_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 pub(super) async fn browse_engine_moves(
@@ -145,12 +149,17 @@ pub(super) async fn browse_engine_moves(
             Json(reply).into_response()
         }
     };
-    let Ok(permit) = BROWSE_ENGINE_RECEIVE.try_acquire() else {
+    let until = received_at + Duration::from_secs(1);
+    let permit = BROWSE_ENGINE_RECEIVE.try_acquire();
+    if Instant::now() >= until { return Ok(receive_failure(EngineReply::Unavailable)); }
+    let Ok(permit) = permit else {
         return Ok(receive_failure(EngineReply::Busy));
     };
-    let input = timeout_at(received_at + Duration::from_secs(1), Json::from_request(request, &())).await;
+    let input = timeout_at(until, Json::from_request(request, &())).await;
     drop(permit);
+    // A buffered extraction can win the first poll after its timer elapsed.
     match input {
+        _ if Instant::now() >= until => Ok(receive_failure(EngineReply::Unavailable)),
         Ok(Ok(Json(input))) => app.call(input, received_at).await,
         Ok(Err(rejection)) => Ok(rejection.into_response()),
         Err(_) => Ok(receive_failure(EngineReply::Unavailable)),
@@ -167,10 +176,13 @@ pub(super) async fn analyze_threat(
     use tokio::time::{Instant, timeout_at};
 
     let deadline = Instant::now() + Duration::from_millis(u64::from(crate::tactic_worker_protocol::THREAT_MAX_MILLIS));
-    let Ok(_permit) = THREAT_RECEIVE.try_acquire() else {
+    let permit = THREAT_RECEIVE.try_acquire();
+    if Instant::now() >= deadline { return Json(threat_analysis::Reply::Unavailable).into_response(); }
+    let Ok(_permit) = permit else {
         return Json(threat_analysis::Reply::Busy).into_response();
     };
     match timeout_at(deadline, Json::<threat_analysis::Request>::from_request(request, &())).await {
+        _ if Instant::now() >= deadline => Json(threat_analysis::Reply::Unavailable).into_response(),
         Ok(Ok(Json(input))) => app.call(input, deadline).await.into_response(),
         Ok(Err(rejection)) => rejection.into_response(),
         Err(_) => Json(threat_analysis::Reply::Unavailable).into_response(),
@@ -320,20 +332,47 @@ pub(super) async fn opening_conflict(
     Ok(app.conflict(admission, input).await.into_response())
 }
 
-pub(super) async fn opening_maia(
-    Json(input): Json<crate::chess::Route>,
-) -> Result<Json<crate::opening_maia::View>, ApiError> {
-    crate::opening_maia::read(input)
-        .await
-        .map(Json)
-        .map_err(ApiError)
+static MAIA_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static EXPLORER_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn analysis_input<T: serde::de::DeserializeOwned, V: serde::Serialize>(
+    request: Request,
+    lane: &tokio::sync::Semaphore,
+    busy: V,
+    unavailable: V,
+) -> Result<(T, tokio::time::Instant), Response> {
+    let start = tokio::time::Instant::now();
+    let until = start + std::time::Duration::from_secs(1);
+    let permit = lane.try_acquire();
+    if tokio::time::Instant::now() >= until {
+        return Err(Json(unavailable).into_response());
+    }
+    let Ok(_permit) = permit else {
+        return Err(Json(busy).into_response());
+    };
+    // Tokio can poll a ready extraction before its expired timer. Both
+    // accepted and rejected bodies must still be timely at delivery.
+    match tokio::time::timeout_at(until, Json::<T>::from_request(request, &())).await {
+        Ok(result) if tokio::time::Instant::now() < until => result
+            .map(|Json(input)| (input, start))
+            .map_err(IntoResponse::into_response),
+        _ => Err(Json(unavailable).into_response()),
+    }
+}
+
+pub(super) async fn opening_maia(request: Request) -> Result<Response, Response> {
+    use crate::opening_maia::View;
+    let (input, start) = analysis_input(request, &MAIA_RECEIVE, View::Busy, View::Unavailable).await?;
+    Ok(crate::opening_maia::read_from(input, start).await.map(Json).map_err(ApiError).into_response())
 }
 
 pub(super) async fn explorer_moves(
     State(app): State<application::ExplorerProvider>,
-    Json(input): Json<crate::explorer_provider::Query>,
-) -> Result<Json<crate::explorer_provider::View>, ApiError> {
-    app.moves(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    use crate::explorer_provider::View;
+    let (input, start) = analysis_input(request, &EXPLORER_RECEIVE, View::Busy, View::Unavailable).await?;
+    Ok(app.moves(input, start).await.into_response())
 }
 
 pub(super) async fn explorer_connection(
@@ -366,6 +405,67 @@ mod tests {
         body::Body,
         http::{StatusCode, header},
     };
+
+    #[tokio::test]
+    async fn analysis_bounds_reception_before_provider_dispatch() -> Result<()> {
+        let _exclusive = crate::explorer_provider::CREDENTIAL_TEST.lock().await;
+        use std::time::Duration;
+        async fn send<S>(mut router: S, request: Request) -> Result<Response>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            Ok(router.call(request).await?)
+        }
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = crate::Database::init(&database)?;
+        let app = std::sync::Arc::new(crate::Runtime::new(
+            database,
+            crate::writer::Writer::start(db, None)?,
+            None,
+        ));
+        let router = crate::router(std::path::Path::new("."), 0, app);
+        async fn kind(response: Response) -> Result<String> {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 256).await?;
+            Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?["kind"].as_str().unwrap().to_owned())
+        }
+        for (source, other) in [("maia", "explorer"), ("explorer", "maia")] {
+            let request = |name: &str, body| {
+                Request::post(format!("/api/openings/{name}"))
+                    .header(header::HOST, "127.0.0.1:0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+            };
+            let slow = Body::from_stream(futures_util::stream::pending::<
+                Result<axum::body::Bytes, std::io::Error>,
+            >());
+            let mut pending = Box::pin(send(router.clone(), request(source, slow)?));
+            assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending).await.is_err());
+            let probe = |name| send(router.clone(), request(name, Body::from("{")).unwrap());
+            assert_eq!(probe(other).await?.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(kind(probe(source).await?).await?, "busy");
+            // Poll the other receiver only once until its deadline has passed.
+            // Malformed JSON is then ready before Tokio polls its timeout.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let body = Body::from_stream(futures_util::stream::once(async {
+                Ok::<_, std::io::Error>(rx.await.unwrap())
+            }));
+            let mut delayed = Box::pin(send(router.clone(), request(other, body)?));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(delayed.as_mut().poll(&mut context).is_pending());
+            tx.send(axum::body::Bytes::from_static(b"{")).unwrap();
+            let resume = tokio::time::Instant::now() + Duration::from_secs(1);
+            let expired = tokio::time::timeout(Duration::from_secs(2), pending).await??;
+            assert_eq!(kind(expired).await?, "unavailable");
+            tokio::time::sleep_until(resume).await;
+            assert_eq!(kind(delayed.await?).await?, "unavailable");
+            assert_eq!(probe(source).await?.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(probe(other).await?.status(), StatusCode::BAD_REQUEST);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn browsing_reserves_before_receiving_and_times_out_slow_bodies() -> Result<()> {
@@ -417,6 +517,7 @@ mod tests {
 
     #[tokio::test]
     async fn progressive_engine_receive_failures_use_one_ndjson_frame() -> Result<()> {
+        let _engine_http = crate::http_analysis::ENGINE_HTTP_TEST.lock().await;
         async fn send<S>(mut router: S, request: Request) -> Result<Response>
         where
             S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
@@ -470,6 +571,56 @@ mod tests {
             let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
             assert_eq!(bytes.as_ref(), b"{\"status\":\"unavailable\"}\n");
         }
+        // Hold polling, not body delivery. Tokio can observe ready bytes
+        // before its elapsed timer when this future is next polled.
+        let delayed = |path: &'static str, accept: &'static str, data: String, seconds| {
+            let routes = router.clone();
+            async move {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let body = Body::from_stream(futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(rx.await.unwrap())
+                }));
+                let request = Request::post(path)
+                    .header(header::HOST, "127.0.0.1:0")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, accept)
+                    .body(body)?;
+                let mut pending = Box::pin(send(routes, request));
+                assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+                tx.send(axum::body::Bytes::from(data)).unwrap();
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                let reply = pending.await?;
+                let headers_match = reply.headers()[header::CONTENT_TYPE] == accept;
+                let status = reply.status();
+                let bytes = axum::body::to_bytes(reply.into_body(), 2048).await?;
+                Ok::<_, anyhow::Error>(status == StatusCode::OK && headers_match
+                    && bytes.ends_with(b"\n") == (accept == PROGRESSIVE_MEDIA_TYPE)
+                    && serde_json::from_slice::<serde_json::Value>(&bytes)?["status"] == "unavailable")
+            }
+        };
+        let dispatches = || (crate::opening_engine::DISPATCHES.get(), crate::threat_analysis::DISPATCHES.get());
+        let before = dispatches();
+        let ordinary = serde_json::json!({"fen":move_analysis["fen"]}).to_string();
+        let moves = async {
+            let mut seen = Vec::new();
+            for (accept, valid) in [(PROGRESSIVE_MEDIA_TYPE, move_analysis.to_string()), ("application/json", ordinary.clone())] {
+                let malformed = send(router.clone(), request(accept, Body::from("{"))?).await?;
+                assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+                for data in [valid, "{".into()] {
+                    seen.push(delayed("/api/openings/engine-moves", accept, data, 1).await?);
+                }
+            }
+            Ok::<_,anyhow::Error>(seen)
+        };
+        let threats = async {
+            let mut seen = Vec::new();
+            for data in [ordinary.clone(), "{".into()] {
+                seen.push(delayed("/api/analysis/threat", "application/json", data, 5).await?);
+            }
+            Ok::<_,anyhow::Error>(seen)
+        };
+        let (moves, threats) = tokio::try_join!(moves, threats)?;
+        assert_eq!((dispatches(), moves, threats), (before, vec![true; 4], vec![true; 2]));
         Ok(())
     }
 }

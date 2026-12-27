@@ -34,6 +34,20 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary game_puzzles::tests::capture_confirmation_preserves_newer_game_miss
+    check_boundary tactic_capture::tests::same_publication_promotion_accepts_without_using_the_earlier_review
+    check_boundary db::tactic_storage::contrast_upgrade::retained_full_line_never_inherits_capture_credit
+    check_boundary db::tactic_storage::contrast_upgrade::comparison_install_requires_head_and_replay_requires_layout
+    check_boundary db::tactic_storage::contrast_upgrade::schema_116_pending_answers_survive_capture_grants
+    check_boundary jobs::tests::empty_provider_window_advances_only_the_saved_cursor
+    check_boundary tactic_capture::tests::promotion_preserves_confirmation_across_earlier_answers
+    check_boundary jobs::tests::provider_inventory_limits_preserve_checkpoint
+    check_boundary providers::tests::provider_inventory_limits_archive_expansion
+    check_boundary jobs::tests::inventory_recovery_uses_order_not_window_names
+    check_boundary jobs::tests::predecessor_chesscom_cursor_reconciles_changed_window_inventory
+    check_boundary job_store::tests::registered_accounts_share_sync_and_retry_admission
+    check_boundary job_store::tests::daily_sync_uses_the_existing_import_slot_and_survives_restart
+    check_boundary http_analysis::tests::analysis_bounds_reception_before_provider_dispatch
     check_boundary db::tactic_storage::contrast_upgrade::schema_114_pending_answers_survive_contrast_upgrade
     check_boundary db::tactic_storage::contrast_upgrade::schema_115_pending_answers_survive_contrast_upgrade
     check_boundary contrast_discovery::tests::contrast_regression_timeout_still_prepares_existing_pair
@@ -117,6 +131,7 @@ case "${1:-develop}" in
     check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair
     check_boundary http_analysis::tests::browsing_reserves_before_receiving_and_times_out_slow_bodies
     check_boundary http_analysis::tests::progressive_engine_receive_failures_use_one_ndjson_frame
+    check_boundary opening_engine::tests::expired_requests_cannot_preempt_or_publish_ready_results
     check_boundary opening_engine::tests::progressive_companion_reply_payload_limit
     check_boundary opening_engine::tests::unpolled_progressive_body_releases_admission_at_deadline
     check_boundary opening_engine::tests::explicit_priority_preempts_dispatched_and_undispatched_ipc
@@ -394,9 +409,19 @@ case "${1:-develop}" in
     check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
     check_boundary opening_edit::tests::shared_reply_locates_one_current_authored_route
     check_boundary opening_edit::tests::reactivating_an_archived_route_preserves_the_editing_lines_label
+    check_boundary opening_maia::expired_route_cannot_deliver_terminal_or_validation_error
+    check_boundary opening_maia::expired_supervisor_skips_model_launch
+    check_boundary opening_maia::delivery_expires_before_physical_release
+    check_boundary explorer_provider::tests::expired_explorer_mismatch_cannot_retire_the_source
+    check_boundary explorer_provider::tests::expired_explorer_credential_is_not_delivered
+    check_boundary explorer_provider::tests::expired_explorer_dispatch_does_no_work
+    check_boundary explorer_provider::tests::expired_explorer_response_cannot_apply_backoff
+    check_boundary explorer_provider::tests::stalled_explorer_setup_leaves_health_and_context_available
+    check_boundary explorer_provider::tests::stalled_reader_is_reaped_even_after_disconnect
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
+    check_boundary preview_tests::explorer_registration_cannot_mix_a_restored_writer_and_a_sampled_copy
     check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
     check_boundary opening_reply_job::tests::fresh_replacements_require_preview_and_retained_predecessor_requests_resume
     check_boundary repertoire_consistency::tests::nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books
