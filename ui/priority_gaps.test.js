@@ -166,7 +166,7 @@ test("the board uses the similarity owner's distance limit and requests complete
       },
     },
   });
-  assert.match(screen.document.body.textContent, /White · Maia 10%/);
+  assert.match(screen.document.body.textContent, /Play as White e4 c5Maia 10%/);
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
   await screen.until(() => ratedRequest, "complete rated request");

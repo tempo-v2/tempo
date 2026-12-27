@@ -263,7 +263,7 @@ function usePracticeOffers(report) {
   return offers?.report === report ? offers : null;
 }
 
-export function RepertoireConsistency({ renderEditor } = {}) {
+export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
   const { notify } = useNotifications();
   const repertoires = useRepertoirePages();
   const [dataset, setDataset] = useState("");
@@ -504,6 +504,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
   return <section aria-label="Review similar positions">
     <h1>Review similar positions</h1>
     <p>Find similar positions where you saved different replies. Use Stockfish to check whether either reply works in both positions.</p>
+    {repertoires.loaded && !repertoires.rows.length && <p>Save an opening first. {onCreate && <button onClick={onCreate}>Create a line</button>}</p>}
     <div className="repertoire-review-actions">
       <label htmlFor="repertoire-review-choice">Repertoire</label>
       <select id="repertoire-review-choice" value={selection} disabled={scanning || saving || Boolean(pending)}

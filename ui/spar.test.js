@@ -226,6 +226,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.ok(document.querySelector('option[value="'+savedLine.id+'"]').selected);
     assert.equal(button("Start game").disabled,false);
     assert.equal(storage.size,0);
+    await act(async()=>root.render(createElement(mod.exports.Spar, {initialRoute:{...initialRoute,name:savedLine.name}})));
+    assert.equal(button("Save as Spar line"), undefined);
+    await click("Use existing Spar line");
+    assert.equal(calls.filter(call=>call.body?.kind==="save_line").length,2);
+    assert.equal(button("Start game").disabled,false);
     await click("Choose repertoire line");
     assert.ok(document.body.textContent.includes("public name sentinel"));
     const choices = document.querySelector('option[value="fixture"]').parentNode;

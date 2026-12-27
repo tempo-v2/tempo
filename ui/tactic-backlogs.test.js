@@ -298,7 +298,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
 
     await click("Captured");
     assert.deepEqual(requests.splice(0), [...reads("/api/study", "/api/context"), next("captured")]);
-    assert.match(document.body.textContent, /No due or new puzzles are ready in this backlog/);
+    assert.match(document.body.textContent, /No puzzles in this group are ready for review or learning right now/);
 
     await click("From your games");
     assert.deepEqual(requests.splice(0).map(request => request.path).sort(), [

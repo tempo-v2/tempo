@@ -189,7 +189,7 @@ function restoredSelection(saved, catalog) {
   return null;
 }
 
-export function TacticPacks({ sounds, overlayOpen = false }) {
+export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
   const [index, setIndex] = useState(null);
   const [indexIssue, setIndexIssue] = useState(null);
   const [theme, setTheme] = useState("hangingPiece");
@@ -1083,7 +1083,8 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     {playRecovery}
     {startRecovery}
     {!index && !issue && !indexIssue && <p role="status">Loading puzzle packs…</p>}
-    {index?.revision === null && <p>Puzzle packs have not been imported.</p>}
+    {index?.revision === null && <div><p>Puzzle packs have not been imported. Packs are installed separately. Capture your own puzzle from a PGN or Lichess ID, or choose From your games.</p>
+      {onCapture && <button onClick={onCapture}>Capture a puzzle</button>}</div>}
     {index?.revision && <>
       <div className="pack-theme">
         <label htmlFor={`${panelPrefix}-theme`}>Theme</label>

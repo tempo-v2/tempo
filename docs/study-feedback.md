@@ -558,3 +558,30 @@ After both moves, gold marks differences and green marks the repertoire moves.
 Passing requires both. Play every missed move correctly before continuing.
 A comparison changes only its pair schedule. Ordinary openings still use their
 contextual route and keep their own retries. See [operation details](contrast.md).
+
+### First visit and focused opening recovery
+
+- An accepted line save may offer its exact dataset, repertoire, color and
+  line to the existing study chooser. Editing the draft invalidates the
+  shortcut. Starting learning remains an explicit command. A completed
+  selection can launch Drill with the same scope when the current focus
+  matches. Drill never submits a Study assessment.
+- A fresh launch receipt supplies the initial opaque request identity only
+  for retry comparison. The matching status read must not retire a pending
+  Next. A different request, ended focus or dataset change still fences the
+  old retry. Status and availability each allow one disposable retry via
+  the standard visible read policy. Study unavailable permits two automatic
+  Next retries at the existing delays before offering manual retry. A retry
+  does not post a second assessment.
+- In a settled teaching prompt show the issued SAN and source and destination
+  squares with the board arrow. Blind prompts never use this text. The
+  Actions menu still owns commands. Spar starts at move one and a departure
+  begins free play. Its named-line progress uses the issued game route.
+- Choosing a start in Capture puzzle edits only the current input. A single
+  main line of up to 8 KiB and 256 half-moves can be previewed locally with
+  chess.js after import detection. Choosing a move generates a generic PGN
+  starting at its pre-move FEN with the remaining main line. The original
+  can be restored before saving. Other imports retain the original path and
+  existing 1 MiB limit. Preview does not publish, grade, or start an engine.
+  The capture service still verifies the submitted PGN. Pending captures
+  retain their exact journal and receipt recovery.

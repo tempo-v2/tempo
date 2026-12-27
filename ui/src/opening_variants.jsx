@@ -325,8 +325,9 @@ export function VariantPicker({ book, variant, onSelect, disabled, dataset, retr
       <option value="">Base repertoire</option>
       {choices.rows.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
     </select></label>
+    <details><summary>Try a different reply in a linked variant</summary>
     <label>New variant name <input maxLength={160} value={name} onInput={event => setName(event.target.value)} /></label>
-    <button type="button" disabled={!dataset || !name.trim()} onClick={create}>Create linked variant</button>
+    <button type="button" disabled={!dataset || !name.trim()} onClick={create}>Create linked variant</button></details>
     {failure && <><p role="alert">{failure}</p><button type="button" onClick={() => { setError(""); choices.refresh(); }}>Reload variants</button></>}
   </fieldset>;
 }

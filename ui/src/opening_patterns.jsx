@@ -213,7 +213,7 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
   </>;
 }
 
-function PatternsForDataset({ dataset, filters, setFilters, onReplay, onDraft, onDatasetChanged }) {
+function PatternsForDataset({ dataset, onCreate, filters, setFilters, onReplay, onDraft, onDatasetChanged }) {
   const { color, days, provider } = filters;
   const [retry, setRetry] = useState(0);
   const [bookKey, setBookKey] = useState("");
@@ -249,13 +249,13 @@ function PatternsForDataset({ dataset, filters, setFilters, onReplay, onDraft, o
     {books.more && !stale && <button disabled={books.busy} onClick={() => books.load(true)}>More repertoires</button>}
     {books.error && !stale && <p role="alert">{books.error.message}
       {" "}<button onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
-    {books.loaded && !book && !stale && <p>No saved repertoire for this color.</p>}
+    {books.loaded && !book && !stale && <p>{color ? "No saved repertoire for this color. Choose another color." : "No saved openings yet."} {onCreate && <button onClick={() => onCreate(color || undefined)}>Create a line</button>}</p>}
     {scope && !stale && <PatternRows key={JSON.stringify([scope, days, provider])}
       {...{ book, scope, days, provider, onReplay, onDraft, onDatasetChanged }} />}
   </>;
 }
 
-export function OpeningPatterns({ onReplay, onDraft }) {
+export function OpeningPatterns({ onReplay, onDraft, onCreate, onGames }) {
   const [context, setContext] = useState({ dataset: null, rejected: null, reload: 0, error: "" });
   const [filters, setFilters] = useState({ color: "", days: 30, provider: "" });
   const onDatasetChanged = useCallback(dataset => {
@@ -278,10 +278,11 @@ export function OpeningPatterns({ onReplay, onDraft }) {
 
   return <section className="opening-patterns">
     <h1>Opening Patterns</h1>
+    {onGames && <button onClick={onGames}>Game archive</button>}
     {context.error && <p role="alert">{context.error}{" "}<button onClick={() => {
       setContext(current => ({ ...current, rejected: null, reload: current.reload + 1 }));
     }}>Retry</button></p>}
-    <PatternsForDataset key={context.dataset} dataset={context.dataset}
+    <PatternsForDataset onCreate={onCreate} key={context.dataset} dataset={context.dataset}
       {...{ filters, setFilters, onReplay, onDraft, onDatasetChanged }} />
   </section>;
 }
