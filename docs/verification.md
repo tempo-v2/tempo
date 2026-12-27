@@ -171,24 +171,30 @@ persists the frozen inventory and checkpoints. Window spelling has no authority.
 The boundary suite exercises both order contracts, both registered providers,
 output reservation recovery and the source saved by archive acceptance.
 
-### Concurrent Capture and Study Answer
+### Concurrent Capture and Study Answer on schema 117
 
-Capture checks the exact receipt before checking for an overlapping review.
-For the first promotion of an ordinary card, Study supplies the unanswered
-full-line conflict for that card only (active singleton, attempt and play).
-If it exists, return HTTP 409 capture_conflict with no writes. Keep the
-editable draft. Retry after settling the review. Recapturing an existing
-capture does not create a new confirmation.
+Capture remains independent of active Study. It replays a known receipt
+before publishing the addressed tactic, binding its full solution and
+admitting any new confirmation in the same transaction. It never inspects
+the active exercise. The runner also keeps provider windows opaque through
+retrieval. The adapter supplies the existing staging identity and normalizes
+empty responses while preserving original bytes for checkpoint offsets.
 
-A previously issued single-answer review remains answerable after promotion.
-Answer compares the current full-line binding by card key after receipt replay.
-If rebound, grade the issued answer, keep correction, completion and receipt,
-and finish its exact lease. Leave the replacement schedule, confirmation and
-pending work alone. Only the new exercise may receive credit for that work.
+For one selected tactic, the application binds the new attempt and opaque
+work ticket. Learning checks that card's eligibility and records at most
+one confirmation grant keyed by card and attempt. Issuance gives no practice
+credit. Creating, restarting or deleting a recall revokes the old grant.
+Queue order, source, reservation and display labels confer no authority.
 
-Schema 116 cannot date an existing same-version confirmation against an
-active full-line play. Before cutover check the stopped predecessor for an
-unanswered active captured full-line review with matching card, puzzle and
-version and either outstanding recall or absent Learning. Hold cutover on
-a match until the predecessor review is reconciled. Do not infer eligibility
-from Queue reservations or rewrite history.
+An older single-answer review rebound to a full line retains grading,
+correction, completion, exact lease settlement and receipt. It earns no
+credit on the replacement publication. Even for unchanged full-line content,
+an outstanding confirmation can be graded only by its granted attempt.
+Without that grant, leave the schedule and spacing intact. Restore only a
+missing reservation for an outstanding active marker. Existing pending work
+wins. The receipt, grading and addressed effects commit or roll back together.
+
+Stopped migration installs empty grants. Schema 116 lacks proof of which
+confirmation an active review was issued for. Finish that attempt and
+preserve its receipt, then require a newly issued visit for credit. Never
+reconstruct authority from reservation history or rewrite past answers.

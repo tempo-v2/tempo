@@ -23,6 +23,11 @@ fn schema_115_pending_answers_survive_contrast_upgrade() -> Result<()> {
     pending_answers_survive(115)
 }
 
+#[test]
+fn schema_116_pending_answers_survive_capture_grants() -> Result<()> {
+    pending_answers_survive(116)
+}
+
 fn pending_answers_survive(version: i32) -> Result<()> {
     // Run the current client's actual journal decoder on the predecessor entry.
     let decoded = std::process::Command::new("node")
@@ -77,7 +82,7 @@ fn pending_answers_survive(version: i32) -> Result<()> {
         drop(prior);
         Database::migrate_games(&path)?;
         let mut upgraded = Database::init(&path)?;
-        assert_eq!(Database::version(&upgraded)?, 116);
+        assert_eq!(Database::version(&upgraded)?, 117);
         assert_eq!(result(&upgraded)?, before);
         let active = serde_json::to_value(study_store::current(&upgraded)?.unwrap())?;
         assert_eq!(active["activity_mode"], "single_answer");
@@ -104,5 +109,47 @@ fn pending_answers_survive(version: i32) -> Result<()> {
         assert_eq!(result(&upgraded)?.unwrap(), saved);
         assert!(crate::contrast::current(&upgraded)?.is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn retained_full_line_never_inherits_capture_credit() -> Result<()> {
+    use crate::{capture_recall, daily_store, full_line::Move, queue_store, study::{Activity, Next},
+        tactic_capture::Command, tactic_import};
+    let files = tempfile::tempdir()?;
+    let path = files.path().join("retained-capture.sqlite");
+    let mut db = Database::create(&path, 116)?;
+    let dataset = crate::db::dataset(&db)?;
+    let command = Command::<tactic_import::Input> {
+        dataset: dataset.clone(),
+        request: "00000000-0000-4000-8000-000000000012".into(),
+        input: serde_json::from_str(r#"{"pgn":"1. e4 e5 2. Nf3 *"}"#)?,
+    };
+    let key = command.key("capture-pgn-v1")?;
+    let prepared = tactic_import::fixture(command.input)?;
+    let card = tactic_import::apply_authored(&mut db, &prepared)?.id;
+    let now = chrono::Utc::now().timestamp();
+    db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?3)", (&card, now - 172800, now - 86400))?;
+    while !queue_store::seed_batch(&mut db)? {}
+    daily_store::prepare_test_day(&mut db, now)?;
+    key.apply(&mut db, &prepared)?;
+    let next = |after| (Next { after, dataset: Some(dataset.clone()) }, Some(queue_store::TacticSource::Captured));
+    let prior = review::next_requested(&mut db, next(None))?.unwrap();
+    let Activity::FullLine { puzzle, .. } = prior.activity else { panic!("expected captured review") };
+    let movement = |step, played: &str| Move {
+        dataset: dataset.clone(), play: puzzle.play, step, played: Some(played.into()),
+    };
+    review::move_full_line(&mut db, movement(0, "e2e4"), review::FullLineSurface::Study)?;
+    let memory = crate::db::learning_snapshot(&db, &card)?;
+    drop(db);
+    Database::migrate_games(&path)?;
+    let mut db = Database::init(&path)?;
+    assert_eq!(study_store::state(&db)?, Some(prior.attempt));
+    assert!(!capture_recall::granted(&db, &card, prior.attempt)?);
+    review::move_full_line(&mut db, movement(2, "g1f3"), review::FullLineSurface::Study)?;
+    assert_eq!(crate::db::learning_snapshot(&db, &card)?, memory);
+    assert!(capture_recall::needs_confirmation(&db, &card)?);
+    let fresh = review::next_requested(&mut db, next(Some(prior.attempt)))?.unwrap();
+    assert!(capture_recall::granted(&db, &card, fresh.attempt)?);
     Ok(())
 }

@@ -967,12 +967,12 @@ struct ProviderCursor {
     from: i64,
     through: i64,
     next: usize,
-    windows: Option<Vec<String>>,
+    windows: Option<Vec<providers::Window>>,
     recounted_rejected: Option<usize>,
 }
 
 impl ProviderCursor {
-    fn freeze(&mut self, order: providers::InventoryOrder, windows: Vec<String>) {
+    fn freeze(&mut self, order: providers::InventoryOrder, windows: Vec<providers::Window>) {
         // A predecessor ordinal is safe only if rediscovery preserves order.
         if matches!(order, providers::InventoryOrder::Mutable) && self.next != 0 {
             self.next = 0;
@@ -1075,10 +1075,8 @@ fn provider_turn(
         });
     };
     if upload.is_none() {
-        let basis = blake3::hash(window.as_bytes()).to_hex().to_string();
-        let file = staging.output_until(writer, id, Kind::Provider, &basis, deadline, || {
-            let pgn = feed.download(window, deadline)?;
-            Ok(if pgn.trim().is_empty() { Vec::new() } else { pgn.into_bytes() })
+        let file = staging.output_until(writer, id, Kind::Provider, &window.basis(), deadline, || {
+            window.retrieve(feed, deadline)
         })?;
         if let Some(file) = file {
             let saved = serde_json::to_string(&cursor)?;
@@ -2524,13 +2522,13 @@ mod tests {
             serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
         saved.freeze(
             Provider::named("chesscom").unwrap().inventory_order(),
-            vec!["inserted".into(), "original".into(), "last".into()],
+            serde_json::from_str(r#"["inserted","original","last"]"#)?,
         );
         assert_eq!(saved.next, 0);
         assert_eq!(saved.advance(2), 0);
         let mut restarted: ProviderCursor = serde_json::from_str(&serde_json::to_string(&saved)?)?;
         assert_eq!(
-            restarted.windows.as_ref().unwrap()[restarted.next],
+            serde_json::to_value(&restarted)?["windows"][restarted.next],
             "original"
         );
         assert_eq!(restarted.advance(3), 0);
@@ -2539,7 +2537,7 @@ mod tests {
             serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
         lichess.freeze(
             Provider::named("lichess").unwrap().inventory_order(),
-            vec!["original".into(), "last".into()],
+            serde_json::from_str(r#"["original","last"]"#)?,
         );
         assert_eq!(lichess.next, 1);
         assert_eq!(lichess.advance(2), 2);
@@ -2553,12 +2551,12 @@ mod tests {
             for (order, expected, recount) in [(Mutable, 0, Some(0)), (Stable, 1, None)] {
                 let mut cursor: ProviderCursor =
                     serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
-                cursor.freeze(order, vec![first.into(), "last".into()]);
+                cursor.freeze(order, serde_json::from_value(serde_json::json!([first, "last"]))?);
                 assert_eq!((cursor.next, cursor.recounted_rejected), (expected, recount));
             }
             let mut fresh: ProviderCursor =
                 serde_json::from_str(r#"{"from":0,"through":100,"next":0}"#)?;
-            fresh.freeze(Mutable, vec![first.into()]);
+            fresh.freeze(Mutable, serde_json::from_value(serde_json::json!([first]))?);
             assert_eq!(fresh.advance(2), 2);
             assert_eq!(fresh.recounted_rejected, None);
         }
@@ -2578,6 +2576,62 @@ mod tests {
             daily_sync_day(tomorrow.and_hms_opt(8, 0, 0).unwrap()),
             tomorrow
         );
+    }
+
+    #[test]
+    fn empty_provider_window_advances_only_the_saved_cursor() -> Result<()> {
+        use std::{io::Write, net::TcpListener};
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("empty-window.sqlite3");
+        let mut db = crate::Database::init(&database)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        let mut cursor = serde_json::json!({
+            "from":0,"through":1000,"next":0,"recounted_rejected":null,
+            "windows":[format!("http://{address}/empty"), "another-window"]
+        });
+        job_store::save_settings(&mut db, [("chesscom".into(), "Learner".into())].into())?;
+        let id = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "chesscom".into(), operation: "new".into() }),
+            &Admission::Enabled,
+        )?;
+        db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id,cursor.to_string()])?;
+        let job = job_store::next(&mut db, None, true)?.unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let read = JobReads::open(&database)?;
+        let staging = Staging::start(&database)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let feed = Feed::new(stop)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let server = std::thread::spawn(move || -> Result<()> {
+            let mut request = loop {
+                match listener.accept() {
+                    Ok((request, _)) => break request,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                        std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            request.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut bytes = [0; 4096];
+            let count = request.read(&mut bytes)?;
+            ensure!(bytes[..count].starts_with(b"GET /empty "));
+            request.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n \r\n")?;
+            Ok(())
+        });
+        provider_turn(&read, &writer, &feed, &staging, &job, Provider::named(&job.provider).unwrap(), deadline)?;
+        server.join().expect("fixture provider panicked")?;
+        cursor["next"] = serde_json::json!(1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&read.cursor(id)?.unwrap())?, cursor);
+        assert!(read.upload(id)?.is_none());
+        assert!(read.checkpoint("chesscom", "learner")?.is_none());
+        let db = crate::Database::read(&database)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM games", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
     }
 
     #[test]
@@ -2687,6 +2741,11 @@ mod tests {
             [job.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         assert_eq!(saved, payload);
+        let basis: String = db.query_row(
+            "SELECT output_basis FROM game_payload WHERE id=?1", [&payload], |row| row.get(0),
+        )?;
+        let prior_url = cursor["windows"][0].as_str().unwrap();
+        assert_eq!(basis, blake3::hash(prior_url.as_bytes()).to_hex().to_string());
         assert!(offset > 0);
         assert_eq!(added, 1);
         let source: String = db.query_row(

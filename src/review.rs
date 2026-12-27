@@ -257,6 +257,10 @@ pub fn record_rating(
     now: i64,
 ) -> Result<(RepeatDisposition, Option<String>)> {
     if crate::capture_recall::needs_confirmation(db, card)? {
+        if !crate::capture_recall::granted(db, card, attempt)? {
+            queue_store::restore_capture_recall(db, card, now)?;
+            return Ok((RepeatDisposition::None, None));
+        }
         if crate::capture_recall::defer_rating(db, card, rating, opening_retry::completion_basis(db)?,
             !crate::capture_recall::waiting(db, card)?)? {
             queue_store::enqueue_capture_recall(db, card, now)?;
@@ -611,7 +615,8 @@ fn next_with_source(
             }
             Some(target) => {
                 study_store::issue(&tx, Some((&target.card, &target.kind)))?;
-                study_store::bind_work(&tx, target.work)?;
+                let attempt = study_store::bind_work(&tx, target.work)?;
+                crate::capture_recall::grant(&tx, &target.card, attempt)?;
                 study_store::current(&tx)?
             }
             None if singleton.is_some() => return Err(opening_line::ContextUnavailable.into()),
@@ -927,6 +932,10 @@ mod tests {
             // Permit only the trigger relations and columns used by issuance.
             if let Some(trigger) = context.accessor.filter(|name| *name != "study_order_entry") {
                 let allowed = match trigger {
+                    "capture_grant_eligible" => matches!(context.action,
+                        Select | Read { table_name: "capture_recall_eligible" | "capture_recall" | "learning", column_name: "card_id" }),
+                    "capture_recall_eligible" => matches!(context.action,
+                        Select | Read { table_name: "cards", column_name: "id" | "kind" | "tactic_captured" }),
                     "capture_recall_waiting" => matches!(
                         context.action,
                         Select
@@ -1059,6 +1068,7 @@ mod tests {
                             | "mix_balance"
                     ),
                     "daily_clock" => column_name == "due_generation",
+                    "capture_grant_eligible" => column_name == "card_id" && context.accessor.is_none(),
                     "capture_recall_waiting" => column_name == "card_id" && context.accessor.is_none(),
                     "prepared_queue" => matches!(
                         column_name,
@@ -1119,6 +1129,8 @@ mod tests {
             "SELECT max(ordinal) FROM main.daily_due",
             "SELECT max(after_completion) FROM main.opening_route_miss",
             "SELECT max(after_completion) FROM main.capture_recall",
+            "SELECT card_id FROM main.capture_grant_eligible LIMIT 1",
+            "SELECT max(attempt) FROM main.capture_grant",
             "SELECT max(completed) FROM main.study_recent_completion",
             "SELECT card_id FROM main.capture_recall_waiting LIMIT 1",
         ] {

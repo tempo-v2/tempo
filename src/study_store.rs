@@ -196,20 +196,6 @@ pub(crate) fn mark_address(
     Ok(Some((card, version)))
 }
 
-/// A first Capture cannot assign a new confirmation to an unfinished
-/// full-line review of the same card and publication.
-pub(crate) fn unfinished_full_line(db: &Connection, card: &str) -> Result<bool> {
-    let attempt: Option<i64> = db.query_row(
-        "SELECT a.id FROM study s JOIN attempts a ON a.id=s.active
-         WHERE s.singleton=1 AND a.card_id=?1 AND a.result IS NULL",
-        [card], |row| row.get(0),
-    ).optional()?;
-    match attempt {
-        Some(attempt) => Ok(crate::full_line_store::for_review(db, attempt)?.is_some()),
-        None => Ok(false),
-    }
-}
-
 pub(crate) fn targets_card(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM study s JOIN attempts a ON a.id=s.active WHERE a.card_id=?1)",
@@ -410,12 +396,12 @@ pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
 }
 
 /// Bind an opaque work ticket; Study never interprets its selection history.
-pub fn bind_work(db: &Connection, work: i64) -> Result<()> {
-    db.execute(
-        "INSERT INTO study_work(attempt,work) SELECT active,?1 FROM study WHERE active IS NOT NULL",
-        [work],
-    )?;
-    Ok(())
+pub fn bind_work(db: &Connection, work: i64) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO study_work(attempt,work) SELECT active,?1 FROM study
+         WHERE active IS NOT NULL RETURNING attempt",
+        [work], |row| row.get(0),
+    )?)
 }
 
 pub fn work(db: &Connection, attempt: i64) -> Result<Option<i64>> {

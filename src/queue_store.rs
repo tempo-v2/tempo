@@ -301,6 +301,20 @@ pub(crate) fn enqueue_capture_recall(db: &Connection, card: &str, now: i64) -> R
     Ok(())
 }
 
+/// A retained attempt can predate grants. Restore a missing reservation only
+/// for a real Learning marker, leaving any later pending work unchanged.
+pub(crate) fn restore_capture_recall(db: &Connection, card: &str, now: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+         SELECT card_id,kind,availability_version,0,?2 FROM prepared_queue
+         WHERE card_id=?1 AND active=1 AND kind='tactic'
+           AND EXISTS(SELECT 1 FROM capture_recall_outstanding WHERE card_id=?1)
+         ON CONFLICT(card_id) DO NOTHING",
+        (card, now),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn complete_capture_recall(db: &Connection, card: &str) -> Result<()> {
     db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
     Ok(())

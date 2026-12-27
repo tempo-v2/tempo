@@ -33,8 +33,6 @@ test("Capture previews the server's inferred start and saves without a setup cho
   const pgn = "1. e4 e5 *";
   const saves = [];
   let contexts = 0;
-  const resolutions = [];
-  const conflict = "Finish this puzzle in Study before saving it as a capture.";
 
   try {
     const module = { exports: {} };
@@ -43,7 +41,7 @@ test("Capture previews the server's inferred start and saves without a setup cho
       pendingTacticCapture: async () => null,
       editableTacticCapture: async () => ({ input: { pgn, name: "Corner mate" }, message: "", verification: null }),
       saveTacticCapture: async command => { saves.push(command); },
-      resolveTacticCapture: async (command, draft) => { resolutions.push({ command, draft }); },
+      resolveTacticCapture: async () => {},
     };
     new Function("require", "module", "exports", bundle.text)(
       name => name === "journal-fixture" ? journal : require(name), module, module.exports,
@@ -66,7 +64,6 @@ test("Capture previews the server's inferred start and saves without a setup cho
         case "/api/tactics/capture": {
           const command = JSON.parse(init.body);
           assert.deepEqual(command, saves.at(-1));
-          if (saves.length === 1) return Response.json({ code: "capture_conflict", error: conflict }, { status: 409 });
           return Response.json({ request: command.request, id: "tactic", puzzle: { id: "tactic" } });
         }
         default:
@@ -99,19 +96,8 @@ test("Capture previews the server's inferred start and saves without a setup cho
     await act(async () => {
       document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
     });
-    assert.deepEqual(views, []);
-    assert.deepEqual(resolutions[0], {
-      command: saves[0], draft: { input: saves[0].input, message: conflict, verification: null },
-    });
-    assert.ok(document.body.textContent.includes(conflict));
-    assert.equal(document.querySelector("button.primary").disabled, false);
-    await act(async () => {
-      document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
-    });
-    assert.equal(saves.length, 2);
-    assert.deepEqual(saves[0].input, saves[1].input);
     assert.deepEqual(views, [{ id: "tactic" }]);
-    assert.deepEqual(saves.slice(1).map(({ input }) => input), [{
+    assert.deepEqual(saves.map(({ input }) => input), [{
       pgn, name: "Corner mate", puzzle_url: "", format: null, first_move_is_setup: null,
       setup_default: "main_line_parity",
     }]);

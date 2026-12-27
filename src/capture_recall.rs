@@ -5,10 +5,29 @@ use rusqlite::Connection;
 
 pub(crate) fn needs_confirmation(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM capture_recall_eligible c WHERE c.card_id=?1 AND (
-             EXISTS(SELECT 1 FROM capture_recall r WHERE r.card_id=c.card_id)
-             OR NOT EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.card_id)))",
+        "SELECT EXISTS(SELECT 1 FROM capture_grant_eligible WHERE card_id=?1)",
         [card], |row| row.get(0),
+    )?)
+}
+
+/// Only a newly issued attempt can grade this outstanding Learning obligation.
+/// A changed recall marker revokes that grant, even for identical content.
+pub(crate) fn grant(db: &Connection, card: &str, attempt: i64) -> Result<()> {
+    if !needs_confirmation(db, card)? {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO capture_grant(card_id,attempt) VALUES(?1,?2)
+         ON CONFLICT(card_id) DO UPDATE SET attempt=excluded.attempt",
+        (card, attempt),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn granted(db: &Connection, card: &str, attempt: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM capture_grant WHERE card_id=?1 AND attempt=?2)",
+        (card, attempt), |row| row.get(0),
     )?)
 }
 

@@ -54,7 +54,20 @@ const CAPTURE_EXPIRY_SCHEMA: i32 = 112;
 const MISSED_ONLY_SCHEMA: i32 = 113;
 pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
-pub(crate) const SCHEMA: i32 = 116;
+pub(crate) const CONTRAST_SCHEMA: i32 = 116;
+pub(crate) const SCHEMA: i32 = 117;
+const CAPTURE_GRANT: &str = include_str!("capture_grant.sql");
+
+fn check_capture_grant(db: &Connection) -> Result<()> {
+    db.prepare("SELECT card_id,attempt FROM main.capture_grant")?;
+    db.prepare("SELECT card_id FROM main.capture_grant_eligible")?;
+    ensure!(db.query_row(
+        "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND tbl_name='capture_recall'
+         AND name IN ('capture_grant_start','capture_grant_restart','capture_grant_finish')",
+        [], |row| row.get::<_,i64>(0),
+    )? == 3, "Missing Capture grant invalidation");
+    Ok(())
+}
 
 fn install_contrast(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("contrast_discovery.sql"))?;
@@ -327,6 +340,7 @@ impl Database {
             );
             tactic_storage::check_layout(&db)?;
             check_contrast_layout(&db)?;
+            check_capture_grant(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -459,7 +473,9 @@ impl Database {
         )?;
         if had_capture {
             db.execute_batch(
-                "DROP TRIGGER main.queue_work_invalidate;
+                "DROP VIEW IF EXISTS main.capture_grant_eligible;
+                 DROP TABLE IF EXISTS main.capture_grant;
+                 DROP TRIGGER main.queue_work_invalidate;
                  CREATE TRIGGER queue_work_invalidate AFTER UPDATE OF availability_version,active ON prepared_queue
                  WHEN new.active=0 OR new.availability_version<>old.availability_version BEGIN
                     DELETE FROM queue_pending WHERE card_id=new.card_id;
@@ -1122,9 +1138,18 @@ impl Database {
         if version >= OPENING_EDGE_SCHEMA {
             db.execute_batch(crate::opening_edges::INSTALL)?;
         }
-        if version >= SCHEMA { install_contrast(&db)?; }
+        if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
+        if version >= SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
+        #[cfg(test)]
+        if version < SCHEMA {
+            // Permit current test commands to seed a predecessor without
+            // persisting any new credit or schema in the historical file.
+            db.execute_batch(&CAPTURE_GRANT.split("CREATE TRIGGER").next().unwrap()
+                .replace("CREATE TABLE", "CREATE TEMP TABLE")
+                .replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        }
         #[cfg(test)]
         if version < OPENING_EDGE_SCHEMA {
             if version < 50 {
@@ -1222,14 +1247,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -2780,7 +2805,9 @@ mod tests {
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
         db.execute_batch(
-            "DROP VIEW temp.capture_recall_start;
+            "DROP VIEW temp.capture_grant_eligible;
+             DROP TABLE temp.capture_grant;
+             DROP VIEW temp.capture_recall_start;
              DROP VIEW temp.capture_recall_ready_before;
              DROP VIEW temp.capture_recall_waiting;
              DROP VIEW temp.capture_recall_eligible;

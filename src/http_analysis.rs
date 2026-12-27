@@ -389,6 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn analysis_bounds_reception_before_provider_dispatch() -> Result<()> {
+        let _exclusive = crate::explorer_provider::CREDENTIAL_TEST.lock().await;
         use std::time::Duration;
         async fn send<S>(mut router: S, request: Request) -> Result<Response>
         where

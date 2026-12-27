@@ -56,14 +56,27 @@ impl Feed {
             }
         })
     }
+}
 
-    pub fn download(&self, window: &str, deadline: Instant) -> Result<String> {
-        self.text(
-            self.client
-                .get(window)
+/// The runner persists the original string representation without interpreting it.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Window(String);
+
+impl Window {
+    pub fn basis(&self) -> String {
+        blake3::hash(self.0.as_bytes()).to_hex().to_string()
+    }
+
+    pub fn retrieve(&self, feed: &Feed, deadline: Instant) -> Result<Vec<u8>> {
+        let pgn = feed.text(
+            feed.client
+                .get(self.0.as_str())
                 .header("Accept", "application/x-chess-pgn"),
             deadline,
-        )
+        )?;
+        // Retain original bytes for checkpointed record offsets.
+        Ok(if pgn.trim().is_empty() { Vec::new() } else { pgn.into_bytes() })
     }
 }
 
@@ -161,7 +174,7 @@ impl Provider {
         from: i64,
         through: i64,
         deadline: Instant,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<Window>> {
         let urls = if matches!(self.0, Backend::ChessCom) {
             let root = format!("https://api.chess.com/pub/player/{user}/games/");
             let list = feed.text(feed.client.get(format!("{root}archives")), deadline)?;
@@ -181,7 +194,7 @@ impl Provider {
                     )?;
                     let next = date.checked_add_months(chrono::Months::new(1))?;
                     (epoch(next) > from && epoch(date) <= through)
-                        .then(|| format!("{root}{year}/{month}/pgn"))
+                        .then(|| Window(format!("{root}{year}/{month}/pgn")))
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -194,7 +207,7 @@ impl Provider {
                     .context("invalid next month")?;
                 let from = epoch(month).max(from);
                 let window_end = (epoch(next) - 1).min(through);
-                urls.push(format!("https://lichess.org/api/games/user/{user}?since={from}&until={window_end}&variant=standard&clocks=false&evals=false&opening=false"));
+                urls.push(Window(format!("https://lichess.org/api/games/user/{user}?since={from}&until={window_end}&variant=standard&clocks=false&evals=false&opening=false")));
                 month = next;
             }
             urls
@@ -246,7 +259,7 @@ mod tests {
         let _entered = runtime.enter();
         let (_shutdown, stop) = watch::channel(false);
         let feed = Feed::new(stop)?;
-        let result = feed.download(&endpoint, Instant::now() + Duration::from_millis(100));
+        let result = Window(endpoint).retrieve(&feed, Instant::now() + Duration::from_millis(100));
         server.join().expect("fixture server panicked")?;
         assert!(result.is_err());
         Ok(())
