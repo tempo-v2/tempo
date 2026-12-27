@@ -3050,13 +3050,51 @@ mod preview_tests {
         let mut input = game["route"].clone();
         input["dataset"] = json!(dataset);
         input["color"] = json!("black");
-        let (status, book) = post_json(routes.clone(), "/api/games/preview", input).await?;
+        let dispatches = || (paste_book::DISPATCHES.get(), paste_engine::DISPATCHES.get());
+        let baseline = dispatches();
+        let (status, book) = post_json(routes.clone(), "/api/games/preview", input.clone()).await?;
         assert_eq!(status, StatusCode::OK, "{book}");
         assert_eq!(book["kind"], "gap");
         assert_eq!(book["ply"], 0);
-        let (status, _) = post_json(routes.clone(), "/api/games/evaluate",
-            json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12})).await?;
+        let evaluation = json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12});
+        let (status, _) = post_json(routes.clone(), "/api/games/evaluate", evaluation.clone()).await?;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let timely = dispatches();
+        assert_eq!(timely, (baseline.0 + 1, baseline.1 + 1));
+
+        async fn delayed<S>(mut routes: S, path: &str, data: String) -> Result<StatusCode>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let (tx, rx) = oneshot::channel();
+            let body = Body::from_stream(futures_util::stream::once(async {
+                Ok::<_, std::io::Error>(rx.await.unwrap())
+            }));
+            let request = Request::post(path)
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(body)?;
+            let mut pending = Box::pin(routes.call(request));
+            assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+            // The complete body is ready, but extraction is not polled again until expiry.
+            tx.send(axum::body::Bytes::from(data)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Ok(pending.await?.status())
+        }
+        let mut observed = Vec::new();
+        for bodies in [[input.to_string(), evaluation.to_string()], ["{".into(), "{".into()]] {
+            let [preview, evaluate] = bodies;
+            let (a,b) = tokio::try_join!(
+                delayed(routes.clone(), "/api/games/preview", preview),
+                delayed(routes.clone(), "/api/games/evaluate", evaluate),
+            )?;
+            observed.extend([a,b]);
+        }
+        assert_eq!((observed, dispatches()), (vec![StatusCode::REQUEST_TIMEOUT; 4], timely));
+        for path in ["/api/games/preview", "/api/games/evaluate"] {
+            let (status, _) = post_json(routes.clone(), path, json!({})).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(dispatches(), timely);
         assert!(!post_json(routes, "/api/games/preview-pgn",
             json!({"pgn":"1. e4 *\n\n1. d4 *"})).await?.0.is_success());
         assert_eq!(version()?, before);

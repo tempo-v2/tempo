@@ -43,11 +43,21 @@ fn position(input: &Input) -> Option<Chess> {
         .then_some(board)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) async fn run(
     endpoint: Option<opening_engine::Endpoint>,
     input: Input,
     deadline: Instant,
 ) -> ViewResult {
+    #[cfg(test)]
+    DISPATCHES.set(DISPATCHES.get() + 1);
+    if Instant::now() >= deadline {
+        return Ok(StatusCode::GATEWAY_TIMEOUT.into_response());
+    }
     let Some(board) = position(&input) else {
         return Ok(StatusCode::UNPROCESSABLE_ENTITY.into_response());
     };
@@ -64,7 +74,7 @@ pub(crate) async fn run(
     )
     .await;
     use wire::SparRootsReply as Reply;
-    Ok(match result {
+    let response = match result {
         Reply::Busy {} => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Reply::TimedOut {} => StatusCode::GATEWAY_TIMEOUT.into_response(),
         Reply::Evaluated {
@@ -85,6 +95,11 @@ pub(crate) async fn run(
             }
         }
         _ => StatusCode::BAD_GATEWAY.into_response(),
+    };
+    Ok(if Instant::now() >= deadline {
+        StatusCode::GATEWAY_TIMEOUT.into_response()
+    } else {
+        response
     })
 }
 

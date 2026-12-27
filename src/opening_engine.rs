@@ -500,7 +500,7 @@ async fn background_roots(
         fen, mode:mode(remaining_ms),
     }) else {return Reply::Invalid {}};
     request.push(b'\n');
-    if remaining_ms==0 {return Reply::TimedOut {};}
+    if remaining_ms == 0 || Instant::now() >= deadline {return Reply::TimedOut {};}
     if request.len()>limit {return Reply::Invalid {};}
     let reply=tokio::select! {
         biased;
@@ -511,6 +511,9 @@ async fn background_roots(
     // Wait for acknowledgment up to the request deadline. The companion owns
     // the physical permit independently through cleanup after a client timeout.
     if reply.is_err() { stop_progressive(BufReader::new(stream),deadline).await; }
+    // A complete IPC frame can win timeout_at's first poll after expiry.
+    // Neither Spar nor Paste Review may use that late evaluation.
+    if Instant::now() >= deadline { return Reply::TimedOut {}; }
     reply.unwrap_or_else(|failure|match failure {
         wire::QuickRootsReply::Busy{}=>Reply::Busy{},
         wire::QuickRootsReply::TimedOut{}=>Reply::TimedOut{},
@@ -727,8 +730,64 @@ mod tests {
         Ok(())
     }
 
+    async fn buffered_background_results() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        use wire::SparRootsReply as Reply;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("engine");
+        let peer = tokio::net::UnixListener::bind(&path)?;
+        let endpoint = Endpoint::at(path, dir.path().metadata()?.uid());
+        let board = Chess::default();
+        let fen = chess::fen(&board);
+        let mut observed = Vec::new();
+        for late in [false, true] {
+            for paste in [false, true] {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let client = async {
+                    if paste {
+                        let input = serde_json::from_value(serde_json::json!({
+                            "fen":fen,"moves":[],"played":"e2e4","depth":12
+                        }))?;
+                        let reply = crate::paste_engine::run(Some(endpoint.clone()), input, deadline)
+                            .await.map_err(|err| err.0)?;
+                        Ok::<_, anyhow::Error>(reply.status().as_u16())
+                    } else {
+                        let history = wire::PositionHistory { start:fen.clone(), moves:vec![] };
+                        Ok(match spar_roots(Some(&endpoint), fen.clone(), history, None, deadline).await {
+                            Reply::Evaluated { .. } => 200,
+                            Reply::TimedOut {} => 504,
+                            _ => anyhow::bail!("unexpected Spar reply"),
+                        })
+                    }
+                };
+                tokio::pin!(client);
+                let serve = async {
+                    let (mut stream, _) = peer.accept().await?;
+                    let request = wire::read_test_engine_request(&mut stream).await?;
+                    assert_eq!(matches!(request.mode,wire::EngineMode::HistoryRoots { .. }), paste);
+                    let lines = chess::legal(&board).into_iter().map(|first_move| wire::ReplyLine {
+                        variation: vec![first_move.clone()], first_move,
+                        score:wire::Score::Centipawns { white:10 },
+                    }).collect();
+                    wire::send(&mut stream, &Reply::Evaluated { engine:"test".into(), depth:12, lines }).await
+                };
+                tokio::select! {
+                    biased;
+                    result = timeout_at(deadline, serve) => result??,
+                    result = &mut client => anyhow::bail!("client returned before reply: {result:?}"),
+                }
+                // Hold only client polling. The complete reply is already on its Unix socket.
+                if late { tokio::time::sleep_until(deadline).await; }
+                observed.push(client.await?);
+            }
+        }
+        assert_eq!(observed, [200, 200, 504, 504]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn move_analysis_preempts_paste_scan_after_physical_cleanup() -> Result<()> {
+        buffered_background_results().await?;
         use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("engine");

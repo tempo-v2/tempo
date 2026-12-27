@@ -244,3 +244,22 @@ copy with the original connection. This reproduces the observations from a
 replacement followed by restoration during registration. It checks both
 zero and nonzero mapping limits and exercises credential status on the
 original, the substituted copy, and the restored original.
+
+### Paste Review and Spar engine deadlines
+
+Paste preview and evaluation each admit one 16 KiB request without queuing.
+Both must deliver an extraction within one second of ingress. An expired
+body returns HTTP 408 even if valid or malformed JSON is already buffered,
+with zero downstream calls. Preview's four seconds include reception,
+indexed lookup, at most one cold preparation and retry, and response
+encoding. A late lookup returns unavailable. The read does not write.
+
+Evaluation keeps the ingress deadline of ten seconds at depth 12 or sixty
+at depth 20 through comparison and encoding. It returns HTTP 504 on expiry.
+For both Paste Review and Spar, the shared companion client checks the
+caller deadline before dispatch and after receiving the engine frame.
+A late score cannot become evidence. Cancellation keeps existing cleanup
+acknowledgment and the companion's physical permit through termination.
+The mounted Paste check counts dispatches for timely and delayed bodies.
+The preemption check buffers identical replies on a Unix socket and delays
+client polling in each consumer.

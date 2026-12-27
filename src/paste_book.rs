@@ -176,17 +176,28 @@ fn snapshot(
     )?))
 }
 
-pub(crate) async fn read(path: PathBuf, mut input: Input) -> ViewResult {
-    let deadline = Instant::now() + Duration::from_secs(4);
+#[cfg(test)]
+thread_local! {
+    pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) async fn read(path: PathBuf, mut input: Input, received_at: Instant) -> ViewResult {
+    #[cfg(test)]
+    DISPATCHES.set(DISPATCHES.get() + 1);
+    let deadline = received_at + Duration::from_secs(4);
     let mut prepared = None;
     // At most one cold preparation and one fresh lookup. Any revision race
     // fails closed instead of serving obsolete replies or spinning.
     loop {
+        let until = deadline.min(Reader::PastePreview.deadline());
+        if Instant::now() >= until {
+            return Err(ApiError(Unavailable.into()));
+        }
         let database = path.clone();
         let lookup = optional_read::project_before(
             Reader::PastePreview,
             path.clone(),
-            deadline.min(Reader::PastePreview.deadline()),
+            until,
             optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
@@ -196,8 +207,17 @@ pub(crate) async fn read(path: PathBuf, mut input: Input) -> ViewResult {
         )
         .await
         .map_err(ApiError)?;
+        if Instant::now() >= until {
+            return Err(ApiError(Unavailable.into()));
+        }
         let (basis, game) = match lookup {
-            Lookup::Complete(view) => return Ok(Json(view).into_response()),
+            Lookup::Complete(view) => {
+                let response = Json(view).into_response();
+                if Instant::now() >= until {
+                    return Err(ApiError(Unavailable.into()));
+                }
+                return Ok(response);
+            }
             Lookup::Cold(basis, game) => (basis, game),
         };
         input = game;
@@ -555,7 +575,7 @@ mod tests {
             async move {
                 let mut game = game?;
                 game.practice = practice;
-                let response = read(path, game).await.map_err(|err| err.0)?;
+                let response = read(path, game, Instant::now()).await.map_err(|err| err.0)?;
                 Ok::<Value, anyhow::Error>(serde_json::from_slice(
                     &to_bytes(response.into_body(), 16_384).await?,
                 )?)
@@ -632,7 +652,7 @@ mod tests {
             async move {
                 let mut game = game?;
                 game.practice = practice;
-                let response = read(path, game).await.map_err(|error| error.0)?;
+                let response = read(path, game, Instant::now()).await.map_err(|error| error.0)?;
                 let bytes = to_bytes(response.into_body(), 16_384).await?;
                 Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }
@@ -712,7 +732,10 @@ mod tests {
             1
         );
         assert!(opening_variants::visit_book_routes(&db, &|| false, |_, _, _, _| Ok(())).is_err());
-        let response = read(path.clone(), input(&db, "white", "1. d4")?)
+        let expired = read(path.clone(), input(&db, "white", "1. d4")?,
+            Instant::now() - Duration::from_secs(4)).await;
+        assert!(matches!(expired, Err(ApiError(error)) if error.is::<Unavailable>()));
+        let response = read(path.clone(), input(&db, "white", "1. d4")?, Instant::now())
             .await
             .map_err(|err| err.0)?;
         let view: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
@@ -725,7 +748,7 @@ mod tests {
             2,
         )?);
         custom.moves.drain(..2);
-        let response = read(path.clone(), custom).await.map_err(|err| err.0)?;
+        let response = read(path.clone(), custom, Instant::now()).await.map_err(|err| err.0)?;
         let view: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
         assert_eq!(view["kind"], "unsupported");
         Ok(())
