@@ -218,6 +218,21 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         {
             continue;
         }
+        // This archive binds an accepted branch to the original occurrence,
+        // but has no detector revision. A newer Games verdict, even an empty
+        // one, supersedes its authority. Current work contributes a trend_wait
+        // row until qualified, and missing work cannot establish coverage.
+        let revision = games::missed_tactics::material_verdict_revision(tx, &game, ply)?;
+        if revision > 1 {
+            if revision != SHARED_MATERIAL_VERSION || !tx.prepare("SELECT 1 FROM simple_game_tactic_work
+                WHERE game_id=?1 AND ply=?2 AND revision=?3 AND cutoff_excluded=0 AND outcome IS NOT 'retired'")?
+                .exists(params![game,ply,revision])?
+                || eligibility::material_excluded(tx,&game)?
+                || !eligibility::eligible(games::archived_source_day(tx,&game)?) {
+                games::trends::incomplete(tx,&game)?;
+            }
+            continue;
+        }
         let Some(exercise) = full_line_store::game_exercise(
             tx,
             &row.get::<_, String>(2)?,
@@ -408,9 +423,17 @@ mod tests {
         )?;
         let found = archive(&tx, fen, "1. Rxa5")?;
         let miss = archive(&tx, fen, "1. Ke2")?;
+        let superseded = archive(&tx, fen, "1. Rxa5 Kf7")?;
+        games::trends::date(
+            &tx,
+            &superseded,
+            games::archived_source_day(&tx, &superseded)?,
+        )?;
+        games::missed_tactics::accept_material_verdict(&tx, &found, 0, 1)?;
+        games::missed_tactics::accept_material_verdict(&tx, &superseded, 0, 2)?;
         tx.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves,branches)
             VALUES('game-puzzle:history','1',?1,'[\"a1a5\"]','[{\"moves\":[\"a1a5\"],\"endings\":[]}]')",[fen])?;
-        for id in [&found, &miss] {
+        for id in [&found, &miss, &superseded] {
             tx.execute("INSERT INTO archived_game_puzzle_membership(game,ply,puzzle,version,found,mate,motif,verified_motif)
                 VALUES(?1,0,'game-puzzle:history','1',1,0,'irrelevant','Hanging piece')",[id])?;
         }
@@ -466,6 +489,14 @@ mod tests {
         assert!(
             tx.prepare("SELECT 1 FROM trend_game WHERE game=?1 AND failed=1 AND complete=0")?
                 .exists([&broken])?
+        );
+        assert!(
+            !tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1")?
+                .exists([&superseded])?
+        );
+        assert!(
+            tx.prepare("SELECT 1 FROM trend_game WHERE game=?1 AND failed=1 AND complete=0")?
+                .exists([&superseded])?
         );
         let writes = tx.total_changes();
         import(&tx, deadline)?;
