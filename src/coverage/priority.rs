@@ -23,7 +23,7 @@ use super::{
 
 const FALLBACK_PRIOR: f64 = 20.0;
 const ARCHIVE_INPUT_VERSION: &str = "combined-recent-horizon-v4";
-const WORK_LIMIT: Duration = Duration::from_secs(600);
+pub(crate) const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Serialize, PartialEq, Eq)]
@@ -588,16 +588,7 @@ fn nightly_state(db: &Connection) -> Result<Option<Value>> {
 
 /// The caller supplies Queue's published-day fact. Coverage owns the claim and
 /// the optional preparation; Queue never waits for either.
-pub(crate) async fn run_nightly(
-    path: PathBuf,
-    writer: writer::Writer,
-    dataset: String,
-    day: String,
-) -> Result<()> {
-    run_nightly_until(path, writer, dataset, day, Instant::now() + WORK_LIMIT).await
-}
-
-async fn run_nightly_until(
+pub(crate) async fn run_nightly_until(
     path: PathBuf,
     writer: writer::Writer,
     dataset: String,

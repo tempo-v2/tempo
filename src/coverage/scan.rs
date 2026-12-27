@@ -538,7 +538,9 @@ mod tests {
                 let scan_error = prepare(path.clone(), writer.clone(), shutdown, scan)
                     .await.unwrap_err();
                 assert!(scan_error.0.is::<db::DatasetMismatch>());
-                let nightly = super::super::priority::run_nightly(path, writer.clone(), wrong, day).await;
+                let nightly = super::super::priority::run_nightly_until(
+                    path, writer.clone(), wrong, day, Instant::now() + Duration::from_secs(2),
+                ).await;
                 assert!(nightly.unwrap_err().is::<db::DatasetMismatch>());
                 super::super::drain().await;
                 assert!(!occupied.is_finished());
