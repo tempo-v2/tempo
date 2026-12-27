@@ -32,6 +32,7 @@ mod games;
 mod gap_edit;
 mod gap_pgn;
 mod http_analysis;
+mod http_paste;
 mod job_store;
 mod jobs;
 mod json_view;
@@ -42,6 +43,8 @@ mod lichess_play;
 mod maia_model;
 mod maintenance_pacing;
 mod opening_book;
+mod paste_book;
+mod paste_engine;
 mod opening_browser;
 mod opening_edges;
 mod opening_disclosure;
@@ -872,6 +875,8 @@ struct PgnInput {
     variations: bool,
 }
 
+static GAME_PREVIEW: Semaphore = Semaphore::const_new(1);
+const GAME_PREVIEW_LIMIT: usize = 2 * 1024 * 1024 + 4096;
 static OPENING_PREVIEW: Semaphore = Semaphore::const_new(1);
 static TACTIC_IMPORT_PREVIEW: Semaphore = Semaphore::const_new(1);
 const PGN_DEADLINE: Duration = Duration::from_secs(10);
@@ -879,12 +884,25 @@ const PGN_BODY_LIMIT: usize = uploads::MAX_PGN * 2 + 4096;
 const TACTIC_PGN_BODY_LIMIT: usize = tactic_import::MAX_PGN + 4096;
 
 async fn preview_opening(request: Request) -> Response {
+    preview_one_pgn(request, false).await
+}
+
+async fn preview_game(request: Request) -> Response {
+    preview_one_pgn(request, true).await
+}
+
+async fn preview_one_pgn(request: Request, game_review: bool) -> Response {
+    let (slot, limit) = if game_review {
+        (&GAME_PREVIEW, GAME_PREVIEW_LIMIT)
+    } else {
+        (&OPENING_PREVIEW, PGN_BODY_LIMIT)
+    };
     let shutdown = request.extensions().get::<PreviewShutdown>().cloned();
     let deadline = Instant::now() + PGN_DEADLINE;
-    let Ok(permit) = OPENING_PREVIEW.try_acquire() else {
+    let Ok(permit) = slot.try_acquire() else {
         return ApiError(optional_read::Unavailable.into()).into_response();
     };
-    let request = match buffer_pgn(request, deadline).await {
+    let request = match buffer_pgn_with_limit(request, deadline, limit).await {
         Ok(request) => request,
         Err(error) => return error.into_response(),
     };
@@ -898,6 +916,13 @@ async fn preview_opening(request: Request) -> Response {
         ensure!(input.pgn.len() <= uploads::MAX_PGN, "PGN exceeds 64 MiB");
         ensure!(!input.pgn.trim().is_empty(), "enter a PGN");
         let reader = PreviewInput { bytes: input.pgn.as_bytes(), deadline, cancelled: Some(cancelled) };
+        if game_review {
+            ensure!(input.pgn.len() <= 1024 * 1024, "Paste one game up to 1 MiB.");
+            let game = chess::preview_game(reader)?;
+            ensure!((1..=1024).contains(&game.main.moves.len()), "Expected 1 to 1024 half-moves.");
+            let name = |key| game.tags.get(key).filter(|name| name.len() <= 256);
+            return Ok(Json(json!({"route": game.main, "white": name("White"), "black": name("Black")})).into_response());
+        }
         if input.variations {
             ensure!(input.pgn.len() <= 128 * 1024, "Paste PGN up to 128 KiB.");
             let parsed = chess::read_gap_pgn(reader)?;
@@ -1765,10 +1790,6 @@ impl IntoResponse for PgnBufferError {
             Self::Timeout => StatusCode::REQUEST_TIMEOUT.into_response(),
         }
     }
-}
-
-async fn buffer_pgn(request: Request, deadline: Instant) -> Result<Request, PgnBufferError> {
-    buffer_pgn_with_limit(request, deadline, PGN_BODY_LIMIT).await
 }
 
 async fn buffer_pgn_with_limit(
@@ -2727,6 +2748,9 @@ fn browser_routes(app: &App) -> Router<App> {
             post(preview_opening).layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
         .route("/api/games", get(archives))
+        .route("/api/games/preview-pgn", post(preview_game).layer(DefaultBodyLimit::max(GAME_PREVIEW_LIMIT)))
+        .route("/api/games/preview", post(http_paste::preview).layer(DefaultBodyLimit::max(16384)))
+        .route("/api/games/evaluate", post(http_paste::evaluate).layer(DefaultBodyLimit::max(16384)))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/missed-tactics", get(missed_tactics))
         .route("/api/games/tactic-scan-status", get(tactic_scan_status))
@@ -3008,6 +3032,54 @@ mod preview_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn paste_preview_is_independent_of_archive_and_engine() -> Result<()> {
+        use axum::body::{Body, to_bytes};
+        async fn post_json<S>(mut routes: S, path: &str, body: Value) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = Request::builder().uri(path).method("POST")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?;
+            let reply = routes.call(request).await?;
+            let status = reply.status();
+            let bytes = to_bytes(reply.into_body(), 32768).await?;
+            Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
+        }
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("review.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let observer = Database::read(&database)?;
+        let version = || observer.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+        let writer = writer::Writer::start(db, None)?;
+        let routes = router(root.path(), 0, Arc::new(Runtime::new(database, writer, None)));
+        let before = version()?;
+        let (oversize, _) = post_json(routes.clone(), "/api/games/preview-pgn",
+            json!({"pgn":"x".repeat(GAME_PREVIEW_LIMIT)})).await?;
+        assert_eq!(oversize, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, game) = post_json(routes.clone(), "/api/games/preview-pgn",
+            json!({ "pgn":"[White \"Andy\"]\n\n1. e4 (1. d4) e5 *"})).await?;
+        assert_eq!(status, StatusCode::OK, "{game}");
+        assert_eq!(game["white"], "Andy");
+        assert_eq!(game["route"]["moves"], json!(["e2e4","e7e5"]));
+        let mut input = game["route"].clone();
+        input["dataset"] = json!(dataset);
+        input["color"] = json!("black");
+        let (status, book) = post_json(routes.clone(), "/api/games/preview", input).await?;
+        assert_eq!(status, StatusCode::OK, "{book}");
+        assert_eq!(book["kind"], "gap");
+        assert_eq!(book["ply"], 0);
+        let (status, _) = post_json(routes.clone(), "/api/games/evaluate",
+            json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12})).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!post_json(routes, "/api/games/preview-pgn",
+            json!({"pgn":"1. e4 *\n\n1. d4 *"})).await?.0.is_success());
+        assert_eq!(version()?, before);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn mistake_save_body_budget() -> Result<()> {

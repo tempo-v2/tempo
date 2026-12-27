@@ -1,3 +1,4 @@
+import { PasteReview } from "./paste_review.jsx";
 import { AnalyzeLine } from "./edit_opening.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readViewWithRetry, visibleRead } from "./api.js";
@@ -50,6 +51,7 @@ const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
 export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns, onPracticeTactic }) {
+  const [review, setReview] = useState(false);
   const [workspace, setWorkspace] = useState(null);
   const [game, setGame] = useState(null);
   const viewingAnalysis = Boolean(workspace && workspace.game === game);
@@ -88,14 +90,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [archive, setArchive] = useState(emptyArchive);
   const archiveReader = useRef(null);
   useEffect(() => {
-    if (mode !== "games" || viewingAnalysis) return;
+    if (review || mode !== "games" || viewingAnalysis) return;
     const reader = observeGameArchive(setArchive);
     archiveReader.current = reader;
     return () => {
       reader.close();
       archiveReader.current = null;
     };
-  }, [mode, viewingAnalysis]);
+  }, [mode, viewingAnalysis, review]);
   const list = { ...archive, load: append => archiveReader.current?.load(append) };
   const hasArchivedGames = list.rows.length > 0;
   const [context, setContext] = useState(null);
@@ -187,7 +189,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     });
   }
   useEffect(() => {
-    if (viewingAnalysis) return;
+    if (viewingAnalysis || review) return;
     let live = true;
     let timer;
     let pending;
@@ -231,13 +233,13 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       pending?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [viewingAnalysis]);
+  }, [viewingAnalysis, review]);
   useEffect(() => {
     if (jump) openReplay(jump);
     return () => cancelReplay.current?.();
   }, [jump]);
   useEffect(() => {
-    if (mode === "games" || viewingAnalysis) return;
+    if ((!review && mode === "games") || viewingAnalysis) return;
     return visibleRead(async signal => {
       try {
         const next = await readViewWithRetry("context", signal);
@@ -247,7 +249,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         if (!signal.aborted) setContext(prior => prior?.dataset ? prior : { error: error.message });
       }
     }, 5000);
-  }, [mode, contextRetry, viewingAnalysis]);
+  }, [mode, contextRetry, viewingAnalysis, review]);
   useEffect(() => {
     if (mode !== "games") clearReplay();
   }, [dataset]);
@@ -437,6 +439,12 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       repertoire_id: repertoire?.id,
     } });
   }
+  if (review && !dataset) return <section aria-label="Review a game">
+    <button onClick={() => setReview(false)}>Back to Games</button>
+    {context?.error ? <p role="alert">{context.error} <button onClick={() => setContextRetry(n => n + 1)}>Retry</button></p>
+      : <p role="status">Checking your library…</p>}
+  </section>;
+  if (review) return <PasteReview key={dataset} dataset={dataset} sounds={sounds} close={() => setReview(false)} />;
   if (viewingAnalysis && visibleGame) {
     const authorized = !document.hidden && analysisContext?.workspace === workspace &&
       analysisContext.dataset === game.dataset;
@@ -459,6 +467,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   return <section aria-label="Games">
     <div className="page-heading">
       <h1>Games</h1>
+      <button onClick={() => { clearReplay(); setContext(null); setReview(true); }}>Review a game</button>
       <button onClick={onOpeningPatterns}>Opening Patterns</button>
     </div>
     {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&

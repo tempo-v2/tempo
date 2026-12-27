@@ -14,7 +14,10 @@ import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, read
 import { useNotifications } from "./notifications.jsx";
 import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
-import { isContinuationDraft, retainContinuation, settleLineSave, settleReplacement, startLineSave } from "./opening_continuation.js";
+import {
+  isContinuationDraft, isContinuationSaveReceipt, isContinuationSaveRejection,
+  retainContinuation, settleLineSave, settleReplacement, startLineSave,
+} from "./opening_continuation.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import {
   checkRenameRecovery, deliverRename, repertoirePath, retryRenameCleanup, trimmedRepertoireName, usePendingRename,
@@ -165,27 +168,6 @@ function downloadOpeningDraft(draft) {
   link.download = "tempo-opening.json";
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function isContinuationSaveReceipt(receipt, request) {
-  const scope = receipt?.repertoire;
-  return typeof receipt?.id === "string" && Boolean(receipt.id.trim()) &&
-    typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
-    ["white", "black"].includes(scope.color) && scope.color === request.color &&
-    (request.destination.kind === "new" || scope.id === request.destination.repertoire_id);
-}
-
-const continuationSaveRejections = new Map([
-  ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409],
-  ["opening_answer_withheld", 409], ["content_over_budget", 413],
-]);
-
-function isContinuationSaveRejection(error) {
-  const status = continuationSaveRejections.get(error.code);
-  if (status === undefined || status !== error.status || !error.serverMessage?.trim()) return false;
-  return error.code !== "opening_reply_conflict" || error.replies === undefined ||
-    (typeof error.replies?.saved === "string" && Boolean(error.replies.saved.trim()) &&
-      typeof error.replies?.proposed === "string" && Boolean(error.replies.proposed.trim()));
 }
 
 const initial = { fen: new Chess().fen(), moves: [], start_at: 0 };

@@ -738,6 +738,13 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
+    check_boundary preview_tests::paste_preview_is_independent_of_archive_and_engine
+    check_boundary paste_book::tests::indexed_first_departure_never_grades_or_hydrates_unrelated_content
+    check_boundary paste_book::tests::linked_choices_and_revision_through_real_read
+    check_boundary paste_engine::tests::every_root_and_side_are_required_before_comparing
+    check_boundary paste_engine::tests::long_legal_history_reaches_the_exact_turn
+    check_boundary opening_engine::tests::move_analysis_preempts_paste_scan_after_physical_cleanup
+    time npm --prefix ui test -- paste-review.test.js paste-save.test.js
     time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order

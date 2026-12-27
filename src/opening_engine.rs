@@ -47,6 +47,8 @@ pub struct Endpoint {
     admission: Arc<Semaphore>,
     explicit: watch::Sender<bool>,
     preempt: watch::Sender<()>,
+    interrupt_scan: watch::Sender<()>,
+    scan_handoff: Arc<Semaphore>,
 }
 
 impl Endpoint {
@@ -61,6 +63,8 @@ impl Endpoint {
             admission: Arc::new(Semaphore::new(1)),
             explicit: watch::Sender::new(false),
             preempt: watch::Sender::new(()),
+            interrupt_scan: watch::Sender::new(()),
+            scan_handoff: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -162,21 +166,35 @@ pub(crate) fn progressive_single(reply: wire::EngineReply) -> axum::response::Re
 }
 
 // The producer owns the socket. A stopped browser cannot leave a search running.
+// Move analysis can displace a pasted-game scan. Only one interactive
+// request may wait for its physical cleanup, within the original deadline.
+async fn progressive_permit(endpoint: &Endpoint, deadline: Instant)
+    -> Option<tokio::sync::OwnedSemaphorePermit>
+{
+    if *endpoint.explicit.borrow() { return None; }
+    if let Ok(permit) = endpoint.admission.clone().try_acquire_owned() {
+        return Some(permit);
+    }
+    let _handoff = endpoint.scan_handoff.try_acquire().ok()?;
+    endpoint.interrupt_scan.send(()).ok()?;
+    let until = deadline.min(Instant::now() + Duration::from_secs(2));
+    timeout_at(until, endpoint.admission.clone().acquire_owned()).await.ok()?.ok()
+}
+
 async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Chess, deadline: Instant)
     -> axum::response::Response
 {
     use wire::EngineReply;
     let Some(endpoint) = endpoint else { return progressive_single(EngineReply::Unavailable); };
     let mut preempt = endpoint.preempt.subscribe();
-    let reservation = endpoint.explicit.borrow();
-    if *reservation {
-        return progressive_single(EngineReply::Busy);
-    }
-    let Ok(permit) = endpoint.admission.clone().try_acquire_owned() else {
+    let Some(permit) = progressive_permit(&endpoint, deadline).await else {
         return progressive_single(EngineReply::Busy);
     };
-    preempt.borrow_and_update();
-    drop(reservation);
+    {
+        let reservation = endpoint.explicit.borrow();
+        if *reservation { return progressive_single(EngineReply::Busy); }
+        preempt.borrow_and_update();
+    }
 
     let (sender, receiver) = tokio::sync::mpsc::channel(7);
     tokio::spawn(async move {
@@ -429,6 +447,25 @@ pub(crate) async fn spar_roots(
     endpoint: Option<&Endpoint>, fen:String, history:wire::PositionHistory,
     root:Option<String>, deadline:Instant,
 ) -> wire::SparRootsReply {
+    let max = if root.is_some() {5000} else {wire::QUICK_MAX_MILLIS};
+    background_roots(endpoint, fen, deadline, max, wire::ENGINE_REQUEST_BYTES, None,
+        |remaining_ms| wire::EngineMode::SparRoots {history,root,remaining_ms}).await
+}
+
+pub(crate) async fn history_roots(
+    endpoint: Option<&Endpoint>, fen:String, history:wire::PositionHistory,
+    depth:u8, deadline:Instant,
+) -> wire::SparRootsReply {
+    let max = if depth == 12 {wire::PREVIEW_MILLIS} else {wire::CONFIRM_MILLIS};
+    let interrupt = endpoint.map(|peer| peer.interrupt_scan.subscribe());
+    background_roots(endpoint, fen, deadline, max, wire::HISTORY_REQUEST_BYTES, interrupt,
+        |remaining_ms| wire::EngineMode::HistoryRoots {history,depth,remaining_ms}).await
+}
+
+async fn background_roots(
+    endpoint: Option<&Endpoint>, fen:String, deadline:Instant, max:u16, limit:usize,
+    interrupt:Option<watch::Receiver<()>>, mode:impl FnOnce(u16) -> wire::EngineMode,
+) -> wire::SparRootsReply {
     use wire::SparRootsReply as Reply;
     let Some(endpoint)=endpoint else {return Reply::Unavailable {}};
     if Instant::now() >= deadline {return Reply::TimedOut {};}
@@ -439,8 +476,16 @@ pub(crate) async fn spar_roots(
         let Ok(permit)=endpoint.admission.try_acquire() else {return Reply::Busy {}};
         permit
     };
+    let displaced = async {
+        match interrupt {
+            Some(mut signal) => { let _ = signal.changed().await; }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(displaced);
     let connected=tokio::select! {
         biased;
+        _=&mut displaced=>return Reply::Busy {},
         _=preempt.changed()=>return Reply::Busy {},
         result=timeout_at(deadline,endpoint.connect())=>result,
     };
@@ -450,15 +495,16 @@ pub(crate) async fn spar_roots(
         Err(_) => return Reply::TimedOut {},
     };
     let remaining_ms=deadline.saturating_duration_since(Instant::now()).as_millis()
-        .min(u128::from(if root.is_some(){5000}else{wire::QUICK_MAX_MILLIS})) as u16;
+        .min(u128::from(max)) as u16;
     let Ok(mut request)=serde_json::to_vec(&wire::EngineRequest {
-        fen, mode:wire::EngineMode::SparRoots {history,root,remaining_ms},
+        fen, mode:mode(remaining_ms),
     }) else {return Reply::Invalid {}};
     request.push(b'\n');
     if remaining_ms==0 {return Reply::TimedOut {};}
-    if request.len()>wire::ENGINE_REQUEST_BYTES {return Reply::Invalid {};}
+    if request.len()>limit {return Reply::Invalid {};}
     let reply=tokio::select! {
         biased;
+        _=&mut displaced=>Err(wire::QuickRootsReply::Busy {}),
         _=preempt.changed()=>Err(wire::QuickRootsReply::Busy {}),
         result=timeout_at(deadline,exchange(&mut stream,&request))=>result.unwrap_or(Err(wire::QuickRootsReply::TimedOut {})),
     };
@@ -678,6 +724,34 @@ mod tests {
         drop(automatic);
         assert!(request.await?);
         assert!(!*endpoint.explicit.borrow());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn move_analysis_preempts_paste_scan_after_physical_cleanup() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("engine");
+        let peer = tokio::net::UnixListener::bind(&path)?;
+        let endpoint = Endpoint::at(path, dir.path().metadata()?.uid());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let client = endpoint.clone();
+        let background = tokio::spawn(async move {
+            history_roots(Some(&client), String::new(),
+                wire::PositionHistory { start:String::new(), moves:vec![] }, 20, deadline).await
+        });
+        let (mut stream,_) = timeout_at(deadline, peer.accept()).await??;
+        let request = wire::read_test_engine_request(&mut stream).await?;
+        ensure!(matches!(request.mode,wire::EngineMode::HistoryRoots {depth:20,..}));
+        let interactive = progressive_permit(&endpoint, deadline);
+        tokio::pin!(interactive);
+        assert!(poll_pending(interactive.as_mut()).await);
+        assert_eq!(timeout_at(deadline, stream.read(&mut [0;1])).await??,0);
+        assert!(poll_pending(interactive.as_mut()).await);
+        assert!(progressive_permit(&endpoint, deadline).await.is_none());
+        drop(stream);
+        assert!(interactive.await.is_some());
+        assert!(matches!(background.await?,wire::SparRootsReply::Busy{}));
         Ok(())
     }
 
