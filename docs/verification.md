@@ -252,10 +252,13 @@ Both must deliver an extraction within one second of ingress. An expired
 body returns HTTP 408 even if valid or malformed JSON is already buffered,
 with zero downstream calls. Preview's four seconds include reception,
 indexed lookup, at most one cold preparation and retry, and response
-encoding. A late lookup returns unavailable. The read does not write.
+encoding. Check delivery before interpreting success or failure from
+both lookup and cold preparation. Expiry returns unavailable even when
+the worker has buffered an error. The read does not write.
 
 Evaluation keeps the ingress deadline of ten seconds at depth 12 or sixty
-at depth 20 through comparison and encoding. It returns HTTP 504 on expiry.
+at depth 20 through validation, comparison and encoding. Expiry returns
+HTTP 504 even for an invalid move that would otherwise return HTTP 422.
 For both Paste Review and Spar, the shared companion client checks the
 caller deadline before dispatch and after receiving the engine frame.
 A late score cannot become evidence. Cancellation keeps existing cleanup

@@ -181,7 +181,16 @@ thread_local! {
     pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) async fn read(path: PathBuf, mut input: Input, received_at: Instant) -> ViewResult {
+pub(crate) async fn read(path: PathBuf, input: Input, received_at: Instant) -> ViewResult {
+    read_with_clock(path, input, received_at, |_| Instant::now()).await
+}
+
+async fn read_with_clock(
+    path: PathBuf,
+    mut input: Input,
+    received_at: Instant,
+    delivered_at: impl Fn(Reader) -> Instant,
+) -> ViewResult {
     #[cfg(test)]
     DISPATCHES.set(DISPATCHES.get() + 1);
     let deadline = received_at + Duration::from_secs(4);
@@ -205,12 +214,12 @@ pub(crate) async fn read(path: PathBuf, mut input: Input, received_at: Instant) 
             },
             |view, _, _| Ok(view),
         )
-        .await
-        .map_err(ApiError)?;
-        if Instant::now() >= until {
+        .await;
+        // A completed worker error can be buffered past the same cutoff as a value.
+        if delivered_at(Reader::PastePreview) >= until {
             return Err(ApiError(Unavailable.into()));
         }
-        let (basis, game) = match lookup {
+        let (basis, game) = match lookup.map_err(ApiError)? {
             Lookup::Complete(view) => {
                 let response = Json(view).into_response();
                 if Instant::now() >= until {
@@ -221,26 +230,27 @@ pub(crate) async fn read(path: PathBuf, mut input: Input, received_at: Instant) 
             Lookup::Cold(basis, game) => (basis, game),
         };
         input = game;
-        prepared = Some(
-            optional_read::project_before(
-                Reader::PasteBranches,
-                path.clone(),
-                deadline,
-                optional_read::VM_BUDGET,
-                move |db, stopped| {
-                    let tx = db.transaction()?;
-                    ensure!(
-                        db::dataset(&tx)? == basis.dataset
-                            && opening_book::game_revision(&tx)? == basis.revision,
-                        Unavailable
-                    );
-                    prepare(&tx, basis, stopped)
-                },
-                |ready, _, _| Ok(ready),
-            )
-            .await
-            .map_err(ApiError)?,
-        );
+        let ready = optional_read::project_before(
+            Reader::PasteBranches,
+            path.clone(),
+            deadline,
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                ensure!(
+                    db::dataset(&tx)? == basis.dataset
+                        && opening_book::game_revision(&tx)? == basis.revision,
+                    Unavailable
+                );
+                prepare(&tx, basis, stopped)
+            },
+            |ready, _, _| Ok(ready),
+        )
+        .await;
+        if delivered_at(Reader::PasteBranches) >= deadline {
+            return Err(ApiError(Unavailable.into()));
+        }
+        prepared = Some(ready.map_err(ApiError)?);
     }
 }
 
@@ -575,7 +585,9 @@ mod tests {
             async move {
                 let mut game = game?;
                 game.practice = practice;
-                let response = read(path, game, Instant::now()).await.map_err(|err| err.0)?;
+                let response = read(path, game, Instant::now())
+                    .await
+                    .map_err(|err| err.0)?;
                 Ok::<Value, anyhow::Error>(serde_json::from_slice(
                     &to_bytes(response.into_body(), 16_384).await?,
                 )?)
@@ -652,7 +664,9 @@ mod tests {
             async move {
                 let mut game = game?;
                 game.practice = practice;
-                let response = read(path, game, Instant::now()).await.map_err(|error| error.0)?;
+                let response = read(path, game, Instant::now())
+                    .await
+                    .map_err(|error| error.0)?;
                 let bytes = to_bytes(response.into_body(), 16_384).await?;
                 Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
             }
@@ -732,8 +746,12 @@ mod tests {
             1
         );
         assert!(opening_variants::visit_book_routes(&db, &|| false, |_, _, _, _| Ok(())).is_err());
-        let expired = read(path.clone(), input(&db, "white", "1. d4")?,
-            Instant::now() - Duration::from_secs(4)).await;
+        let expired = read(
+            path.clone(),
+            input(&db, "white", "1. d4")?,
+            Instant::now() - Duration::from_secs(4),
+        )
+        .await;
         assert!(matches!(expired, Err(ApiError(error)) if error.is::<Unavailable>()));
         let response = read(path.clone(), input(&db, "white", "1. d4")?, Instant::now())
             .await
@@ -741,14 +759,53 @@ mod tests {
         let view: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
         assert_eq!(view["kind"], "covered");
         // An equally fresh Black lookup must not reuse White's projection.
-        assert!(lookup("1. e4 e5").await.is_err());
+        let poison = lookup("1. e4 e5").await.unwrap_err();
+        assert!(!poison.is::<Unavailable>(), "{poison:#}");
+        // Deliver real failures from each worker at the original cutoff.
+        let mut changed = input(&db, "white", "1. d4")?;
+        changed.dataset.push('x');
+        let timely = read(path.clone(), changed, Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(timely.0.to_string(), "Tempo library changed");
+        let mut changed = input(&db, "white", "1. d4")?;
+        changed.dataset.push('x');
+        let start = Instant::now();
+        let cutoff = start + Duration::from_secs(4);
+        let lookup_error = read_with_clock(path.clone(), changed, start, |_| cutoff)
+            .await
+            .unwrap_err();
+        let preparation_error = read_with_clock(
+            path.clone(),
+            input(&db, "black", "1. e4 e5")?,
+            start,
+            |reader| {
+                if matches!(reader, Reader::PasteBranches) {
+                    cutoff
+                } else {
+                    start
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            [
+                lookup_error.0.is::<Unavailable>(),
+                preparation_error.0.is::<Unavailable>()
+            ],
+            [true, true],
+            "late lookup and preparation errors must be unavailable"
+        );
         let mut custom = input(&db, "white", "1. e4 e5 2. Nf3")?;
         custom.fen = chess::fen(&chess::board_at(
             &chess::parse_gap_pgn("1. e4 e5")?.main,
             2,
         )?);
         custom.moves.drain(..2);
-        let response = read(path.clone(), custom, Instant::now()).await.map_err(|err| err.0)?;
+        let response = read(path.clone(), custom, Instant::now())
+            .await
+            .map_err(|err| err.0)?;
         let view: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
         assert_eq!(view["kind"], "unsupported");
         Ok(())
