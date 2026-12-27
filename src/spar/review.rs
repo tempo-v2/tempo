@@ -1053,37 +1053,54 @@ async fn finish(
     }).await
 }
 
-// Admission is disposable and never delays the accepted game receipt.
-// A finished game may wait for the one running ply in a single bounded slot.
-pub(crate) fn offer(
+pub(crate) struct Offer {
     path: PathBuf,
     writer: writer::Writer,
     endpoint: Option<opening_engine::Endpoint>,
-    input: Start,
-) {
-    let end = tokio::time::Instant::now() + JOB_LIMIT;
-    if *writer.stopping().borrow() {
-        return;
+}
+
+impl Offer {
+    pub(crate) fn new(
+        path: PathBuf,
+        writer: writer::Writer,
+        endpoint: Option<opening_engine::Endpoint>,
+    ) -> Self {
+        Self { path, writer, endpoint }
     }
-    if let Ok(slot) = SLOT.clone().try_acquire_owned() {
-        tokio::spawn(async move {
-            let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
-        });
-    } else if input.ply.is_none() {
-        if let Ok(queued) = FINISHED_WAIT.clone().try_acquire_owned() {
+
+    // Admission is disposable and never delays the accepted game receipt.
+    // A finished game may wait for the one running ply in a single bounded slot.
+    pub(crate) fn offer(self, input: Start) {
+        let Self { path, writer, endpoint } = self;
+        let end = tokio::time::Instant::now() + JOB_LIMIT;
+        if *writer.stopping().borrow() {
+            return;
+        }
+        if let Ok(slot) = SLOT.clone().try_acquire_owned() {
             tokio::spawn(async move {
-                let _queued = queued;
-                if let Ok(Ok(slot)) = tokio::time::timeout_at(
-                    end.min(tokio::time::Instant::now() + Duration::from_secs(6)),
-                    SLOT.clone().acquire_owned(),
-                )
-                .await
-                {
-                    let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
-                }
+                let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
             });
+        } else if input.ply.is_none() {
+            if let Ok(queued) = FINISHED_WAIT.clone().try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _queued = queued;
+                    if let Ok(Ok(slot)) = tokio::time::timeout_at(
+                        end.min(tokio::time::Instant::now() + Duration::from_secs(6)),
+                        SLOT.clone().acquire_owned(),
+                    )
+                    .await
+                    {
+                        let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
+                    }
+                });
+            }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) async fn hold_finished_wait() -> tokio::sync::OwnedSemaphorePermit {
+    FINISHED_WAIT.clone().acquire_owned().await.expect("test finished queue")
 }
 
 pub(crate) async fn start(

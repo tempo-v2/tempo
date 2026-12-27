@@ -274,15 +274,33 @@ owned_operation!(SparReviewStatus { database: PathBuf }, crate::spar::review::st
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
 owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_report, (input: crate::spar::ReportRequest) -> ApiResult);
 owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
-operation_state!(SparCommand { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> });
+pub(super) struct SparCommand {
+    pub(super) commands: crate::spar::CommandStore,
+    pub(super) review: crate::spar::review::Offer,
+}
+
+impl FromRef<App> for SparCommand {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            commands: crate::spar::CommandStore::new(
+                app.database.clone(),
+                app.writer.clone(),
+                opening_reads::authorize_spar_prefix,
+            ),
+            review: crate::spar::review::Offer::new(
+                app.database.clone(),
+                app.writer.clone(),
+                app.opening_engine.clone(),
+            ),
+        }
+    }
+}
 
 impl SparCommand {
     pub(super) async fn call(self, command: crate::spar::Command) -> ApiResult {
-        let result = crate::spar::command(
-            self.database.clone(), self.writer.clone(), command.clone(), opening_reads::authorize_spar_prefix,
-        ).await?;
+        let result = self.commands.execute(command.clone()).await?;
         if let Some(input) = crate::spar::committed_review(&command, &result.0) {
-            crate::spar::review::offer(self.database, self.writer, self.opening_engine, input);
+            self.review.offer(input);
         }
         Ok(result)
     }

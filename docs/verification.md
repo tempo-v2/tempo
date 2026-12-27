@@ -288,6 +288,12 @@ original, the substituted copy, and the restored original.
 
 ### Paste Review and Spar engine deadlines
 
+The mounted Spar game test checks the command and optional review capabilities
+extracted from its runtime. With both review slots occupied, play through
+checkmate, retry each move and compare the response to the persisted receipt.
+The game must advance exactly once per accepted move. Study effects remain
+independent of Spar and its optional analysis.
+
 Paste preview and evaluation each admit one 16 KiB request without queuing.
 Both must deliver an extraction within one second of ingress. An expired
 body returns HTTP 408 even if valid or malformed JSON is already buffered,
