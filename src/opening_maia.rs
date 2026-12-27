@@ -47,7 +47,7 @@ pub(crate) async fn read_from(route: crate::chess::Route, start: Instant) -> Res
     // Keep the physical slot even if the browser or HTTP task disconnects.
     let run = tokio::spawn(async move {
         let _slot = slot;
-        evaluate(route, &moves, deadline)
+        evaluate(route, &moves, deadline, Command::spawn)
             .await
             .unwrap_or(View::Unavailable)
     });
@@ -79,12 +79,46 @@ async fn delivery_expires_before_physical_release() -> Result<()> {
     Ok(())
 }
 
-async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instant) -> Result<View> {
+#[tokio::test]
+async fn expired_supervisor_skips_model_launch() -> Result<()> {
+    let route = crate::chess::Route {
+        fen: crate::chess::fen(&crate::chess::position("")?),
+        moves: vec![],
+    };
+    let moves = crate::chess::legal(&crate::chess::position("")?);
+    let launches = std::cell::Cell::new(0);
+    let launch = |_: &mut Command| {
+        launches.set(launches.get() + 1);
+        Command::new("/bin/sh")
+            .args(["-c", "cat >/dev/null; exit 75"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+
+    // The supervisor's first poll can come after admission and delivery expiry.
+    let expired = evaluate(route.clone(), &moves, Instant::now(), launch).await?;
+    assert_eq!(launches.get(), 0, "expired supervisor launched a worker");
+    assert!(matches!(expired, View::Unavailable));
+    let fresh = evaluate(route, &moves, Instant::now() + Duration::from_secs(8), launch).await?;
+    assert_eq!(launches.get(), 1);
+    assert!(matches!(fresh, View::Busy));
+    Ok(())
+}
+
+async fn evaluate(
+    route: crate::chess::Route,
+    moves: &[String],
+    deadline: Instant,
+    launch: impl FnOnce(&mut Command) -> std::io::Result<tokio::process::Child>,
+) -> Result<View> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(View::Unavailable);
     };
     let root = PathBuf::from(home).join("Library/Application Support/Tempo Lean/Maia3");
-    let mut child = Command::new(root.join("venv/bin/python"))
+    let mut command = Command::new(root.join("venv/bin/python"));
+    command
         .args(["-c", include_str!("../tools/opening_maia.py")])
         .arg(&root)
         .arg(crate::maia_model::WORKER)
@@ -92,8 +126,12 @@ async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instan
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    // Waiting for the supervisor to be polled consumes the original budget.
+    if Instant::now() >= deadline {
+        return Ok(View::Unavailable);
+    }
+    let mut child = launch(&mut command)?;
     use tempo_activity_wire::{Operation, Outcome};
     let _observed_child = tempo_activity_wire::observe_child(tempo_activity_wire::Operation::OpeningModel, child.id());
     let activity = tempo_activity_wire::PhysicalWork::start(Operation::OpeningModel);

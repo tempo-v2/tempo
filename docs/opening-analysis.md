@@ -469,5 +469,8 @@ the core service still starts subject to SQLite's moved-file check.
 Explorer receives the path, dataset and verified file identity by value.
 It performs no credential directory lookup during startup. Only an
 explicit operation may open that directory.
-Maia stops delivering at its deadline even while the physical slot is still
-occupied by termination and reaping.
+Maia checks the same deadline on admission and immediately before launching
+the worker for analysis or a free Spar turn. If the supervisor first runs
+after expiry, it returns Unavailable without launching a process. Once a
+worker starts, delivery stops at the deadline and the slot remains occupied
+through termination and reaping.
