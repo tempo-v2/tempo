@@ -90,7 +90,7 @@ mod tests {
     fn retained_and_fresh_scans_share_coverage_authority() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("previous.sqlite3");
-        let mut db = Database::predecessor(&file, DAILY_ENCOUNTER_SCHEMA)?;
+        let mut db = Database::create(&file, DAILY_ENCOUNTER_SCHEMA)?;
         for (game, version, mate, material) in [
             ("current", 2, "mate_new", "simple_tactics_new"),
             (
