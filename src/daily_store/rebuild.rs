@@ -243,7 +243,7 @@ async fn attempt(
     // Keep the published slots when a changed commitment invalidates the
     // priority proof before the ordinary worker reconstructs its frontier.
     let input = if replace && (clock.priority == 0 || priority_revision.is_some()) {
-        opening_candidate(capture_opening_input(&tx, &day, &clock, true, &stopped).await)?
+        opening_candidate(capture_opening_input(&tx, &day, &clock, true, 0, &stopped).await)?
     } else {
         None
     };
@@ -259,8 +259,10 @@ async fn attempt(
             match opening_candidate(captured)? {
                 Some(Some(Some(prefix))) => {
                     drop(scan);
-                    let mut used = bytes + prefix.iter().map(|entry| entry.decoded_bytes()).sum::<usize>();
+                    let decoded = prefix.iter().map(|entry| entry.decoded_bytes()).sum::<usize>();
+                    let mut used = bytes + decoded;
                     let mut input = input;
+                    input.rebuild_reserve = input.rebuild_reserve.saturating_sub(decoded);
                     opening_candidate(input.capture_scores(&tx, &day, &mut used, &stopped).await)?
                         .map(|()| (input, prefix))
                 }
@@ -607,7 +609,7 @@ mod tests {
         let day = day(&db, &key)?.unwrap();
         let clock = clock(&db)?;
         let slots = lane_size(&db, &day, "opening")?.0;
-        let (input, _) = capture_opening_input(&db, &day, &clock, true, async || false).await?;
+        let (input, _) = capture_opening_input(&db, &day, &clock, true, 0, async || false).await?;
         let input = input.compile(|| false)?;
         let ordered = input.saved_order_resumable(async || false).await.unwrap();
         let mut draft = input.draft(clock.openings, &ordered, input.source(&day));

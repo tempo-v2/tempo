@@ -1707,6 +1707,7 @@ struct Openings<T = Authored> {
     lifecycles: HashMap<String, i64>,
     schedule_held: HashSet<String>,
     priority_generation: i64,
+    rebuild_reserve: usize,
     introduced: HashSet<String>,
     pinned: HashSet<String>,
     limit: usize,
@@ -1724,6 +1725,7 @@ impl Openings<AuthoredRows> {
             lifecycles: self.lifecycles,
             schedule_held: self.schedule_held,
             priority_generation: self.priority_generation,
+            rebuild_reserve: self.rebuild_reserve,
             introduced: self.introduced,
             pinned: self.pinned,
             limit: self.limit,
@@ -1749,6 +1751,7 @@ impl Openings<AuthoredRows> {
             lifecycles: self.lifecycles,
             schedule_held: self.schedule_held,
             priority_generation: self.priority_generation,
+            rebuild_reserve: self.rebuild_reserve,
             introduced: self.introduced,
             pinned: self.pinned,
             limit: self.limit,
@@ -1777,7 +1780,7 @@ async fn capture_opening_rows(
     clock: &Clock,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<Openings<AuthoredRows>> {
-    Ok(capture_opening_input(db, day, clock, false, stopped).await?.0)
+    Ok(capture_opening_input(db, day, clock, false, 0, stopped).await?.0)
 }
 
 /// An indexed page may reach the worker quantum before it finishes. Resume
@@ -1799,6 +1802,7 @@ async fn capture_opening_input(
     day: &Day,
     clock: &Clock,
     manual_rebuild: bool,
+    prefix_bytes: usize,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<(Openings<AuthoredRows>, usize)> {
     let mut focus = match focus::scope(db, &day.key)? {
@@ -1837,6 +1841,7 @@ async fn capture_opening_input(
     };
     let priority = focus.is_none() && clock.priority != 0;
     let mut input = Openings::new_capture(clock);
+    input.rebuild_reserve = input.rebuild_reserve.max(prefix_bytes);
     let mut bytes = authored.as_ref().map_or(0, |rows| rows.bytes);
     // Queue leases and released targets protect pending introductions during replanning.
     let mut members = Vec::new();
@@ -1911,6 +1916,7 @@ impl Openings<AuthoredRows> {
             lifecycles: HashMap::new(),
             schedule_held: HashSet::new(),
             priority_generation: clock.priority,
+            rebuild_reserve: if clock.priority == 0 { 0 } else { priority::PREFIX_WINDOW_BYTES },
             introduced: HashSet::new(),
             pinned: HashSet::new(),
             limit: 0,
@@ -1933,7 +1939,9 @@ impl Openings<AuthoredRows> {
         #[cfg(test)]
         let cap = ENCOUNTER_TEST_CAP.get().unwrap_or(cap).min(cap);
         let reserve = self.authored.as_ref().map_or(0, |rows| rows.rank_reserve);
-        cap.saturating_sub(used).saturating_sub(reserve)
+        // A rebuild also retains membership and a priority proof. Hold the
+        // same room on ordinary captures, solely for optional score admission.
+        cap.saturating_sub(used).saturating_sub(reserve).saturating_sub(self.rebuild_reserve)
     }
 
     async fn capture_scores(
@@ -2019,9 +2027,12 @@ impl Openings<AuthoredRows> {
             ))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
+            let membership = 3 * (card.len() + size_of::<(String, i64)>());
             if scoped || manual_rebuild {
-                *bytes += 3 * (card.len() + size_of::<(String, i64)>());
+                *bytes += membership;
                 ensure!(*bytes <= CAPTURE_BYTES, Preparing);
+            } else {
+                self.rebuild_reserve += membership;
             }
             if learned {
                 self.introduced.insert(card.clone());

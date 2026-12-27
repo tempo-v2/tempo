@@ -23,7 +23,7 @@ use std::{
 // Count the serialized array and the decoded proof together. Reserving half
 // the capture budget covers spare vector capacity and per-entry scratch space
 // while the worker retains a window (one goal's witness is separately bounded).
-const PREFIX_WINDOW_BYTES: usize = CAPTURE_BYTES / 2;
+pub(super) const PREFIX_WINDOW_BYTES: usize = CAPTURE_BYTES / 2;
 
 #[cfg(test)]
 thread_local! {

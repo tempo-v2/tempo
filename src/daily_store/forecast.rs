@@ -372,8 +372,11 @@ pub(super) fn publish(
             .context("Missing opening priority revision")?;
         Some((basis, prefix, revision))
     };
+    let prefix_bytes = overlay.as_ref().map_or(0, |(_, prefix, _)| {
+        prefix.iter().map(|entry| entry.decoded_bytes()).sum()
+    });
     let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
-        &tx, &day, &clock, false, async || Instant::now() >= deadline,
+        &tx, &day, &clock, false, prefix_bytes, async || Instant::now() >= deadline,
     ))?;
     if let Rank::Personal(proposal) = &rank {
         let retained = proposal.cards.keys().map(|card| encounter_bytes(card)).sum::<usize>();

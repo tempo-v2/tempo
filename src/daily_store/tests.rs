@@ -7777,18 +7777,24 @@
     #[tokio::test]
     async fn encounter_publication_survives_late_maia() -> Result<()> {
         for personal_first in [true, false] {
-            encounter_delivery_order(personal_first, false).await?;
-            encounter_delivery_order(personal_first, true).await?;
+            encounter_delivery_order(personal_first, false, false).await?;
+            encounter_delivery_order(personal_first, true, false).await?;
+            encounter_delivery_order(personal_first, true, true).await?;
+            encounter_delivery_order(personal_first, false, true).await?;
         }
         Ok(())
     }
 
-    async fn encounter_delivery_order(personal_first: bool, tight: bool) -> Result<()> {
+    async fn encounter_delivery_order(personal_first: bool, tight: bool, with_priority: bool) -> Result<()> {
         let root = tempfile::tempdir()?;
         let file = root.path().join("personal.sqlite3");
         let mut db = Database::init(&file)?;
         db.execute("UPDATE new_opening_settings SET opening_limit=1,ordering='maia'", [])?;
         save_test_opening(&db, "white", "d2d4")?;
+        if with_priority {
+            db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
+            save_test_opening(&db, "priority", "g1f3")?;
+        }
         let black = catalog::prepare_opening(&catalog::OpeningInput {
             name: "Caro-Kann".into(), color: "black".into(), start_at: 1,
             route: chess::Route { fen: chess::fen(&chess::position("")?),
@@ -7812,6 +7818,19 @@
             UPDATE games SET played_on=date(played_on,'-14 days') WHERE id='personal'; END;")?;
         prepare_test_day(&mut db, now)?;
         let target: String = db.query_row("SELECT id FROM active_cards WHERE color='black'", [], |r| r.get(0))?;
+        let ordinary: String = db.query_row("SELECT id FROM active_cards WHERE answers=json_array('d2d4')", [], |r| r.get(0))?;
+        let explicit = if with_priority {
+            let card: String = db.query_row("SELECT id FROM active_cards WHERE answers=json_array('g1f3')", [], |r| r.get(0))?;
+            db.execute("UPDATE daily_clock SET priority=1", [])?;
+            let basis = crate::opening_priority::Basis::current(&db)?.context("priority basis")?;
+            let prefix = serde_json::to_string(&[crate::opening_priority::Proof {
+                card: card.clone(), parents: Vec::new(),
+            }])?;
+            crate::opening_priority::publish_prefix(&db, &basis, &prefix, 0, 1)?;
+            Some(card)
+        } else {
+            None
+        };
         let writer = Writer::start(db, None)?;
         tokio::task::spawn_blocking(move || {
             let (_sender, stop) = tokio::sync::watch::channel(false);
@@ -7825,18 +7844,21 @@
                 }
             }
             let _reset = ResetLimit;
-            if tight {
+            if tight || with_priority {
                 let today = day(&read, &key)?.unwrap();
                 let (rows, mandatory) = daily_plan::complete_inline(capture_opening_input(
-                    &read, &today, &clock(&read)?, false, async || false,
+                    &read, &today, &clock(&read)?, false, 0, async || false,
                 ))?;
                 assert!(rows.saved_order.is_empty());
                 let full = work.request.cards.iter().map(|id| ordinal_bytes(id)).sum::<usize>();
                 let evidence = encounter_bytes(&target);
                 assert!(full >= evidence);
-                // Both maps fit separately, but together they exceed the cap by one byte.
-                ENCOUNTER_TEST_CAP.set(Some(mandatory + full + evidence - 1));
-                assert_eq!(rows.score_capacity(mandatory), evidence - 1);
+                // Reserve the rebuild's membership and proof even before Maia arrives.
+                // Compare an exact fit with one byte short.
+                let proof = if with_priority { priority::PREFIX_WINDOW_BYTES } else { 0 };
+                let spare = evidence - usize::from(tight);
+                ENCOUNTER_TEST_CAP.set(Some(mandatory + 3 * full + proof + full + spare));
+                assert_eq!(rows.score_capacity(mandatory), spare);
             }
             let reject_personal = || {
                 let err = encounters::refresh(&file, &writer, &stop, &key, end).unwrap_err();
@@ -7844,6 +7866,8 @@
             };
             if personal_first && tight {
                 reject_personal();
+            } else if personal_first && with_priority {
+                assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
             } else if personal_first {
                 // Exercise the real supervisor through admission, the writer
                 // wait on its dedicated thread, and successful activation.
@@ -7875,18 +7899,28 @@
             };
             assert_eq!(forecast::submit(&file, &writer, work.ticket, result, now, None)?,
                 daily_forecast::Delivery::Published);
-            if tight {
+            if tight || with_priority {
                 if !personal_first {
-                    reject_personal();
+                    if tight {
+                        reject_personal();
+                    } else {
+                        assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+                    }
                 }
-                let winner = peek(&read, now)?.unwrap().0;
-                assert_ne!(winner, target);
+                let slots = || -> Result<Vec<String>> {
+                    let mut stmt = read.prepare("SELECT card_id FROM daily_new WHERE day=?1 AND kind='opening'
+                        AND generation=(SELECT opening_new_head FROM daily_day WHERE day=?1) ORDER BY ordinal")?;
+                    Ok(stmt.query_map([&key], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+                };
+                let mut expected: Vec<_> = explicit.into_iter().collect();
+                expected.push(if tight { ordinary } else { target.clone() });
+                assert_eq!(slots()?, expected);
                 let today = day(&read, &key)?.unwrap();
                 let (rows, charged) = daily_plan::complete_inline(capture_opening_input(
-                    &read, &today, &clock(&read)?, false, async || false,
+                    &read, &today, &clock(&read)?, false, 0, async || false,
                 ))?;
-                assert_eq!(rows.saved_order.len(), 2);
-                assert_eq!(rows.score_capacity(charged), encounter_bytes(&target) - 1);
+                assert_eq!(rows.saved_order.len(), 2 + usize::from(with_priority));
+                assert_eq!(rows.score_capacity(charged), if tight { encounter_bytes(&target) - 1 } else { 0 });
                 let command = serde_json::from_value(json!({
                     "dataset": db::dataset(&read)?, "day": key,
                     "request": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -7896,7 +7930,7 @@
                 }))?;
                 assert!(turn(&file, &writer, now, Lane::Rebuild, &mut None)?);
                 assert_eq!(read.query_row("SELECT state FROM queue_rebuild", [], |r| r.get::<_, String>(0))?, "rebuilt");
-                assert_eq!(peek(&read, now)?.unwrap().0, winner);
+                assert_eq!(slots()?, expected);
                 return Ok(());
             }
             if !personal_first {
@@ -7957,7 +7991,7 @@
                 let today = day(db, &key)?.unwrap();
                 let clock = clock(db)?;
                 let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
-                    db, &today, &clock, true, async || false,
+                    db, &today, &clock, true, 0, async || false,
                 ))?;
                 assert_eq!(input.saved_order.len(), 2);
                 Ok(bytes)
@@ -7973,7 +8007,7 @@
             assert_eq!(capture(&db)?, unscored + 2 * encounter_bytes(&expected));
             let today = day(&db, &key)?.unwrap();
             let (mut rows, _) = daily_plan::complete_inline(capture_opening_input(
-                &db, &today, &clock(&db)?, true, async || false,
+                &db, &today, &clock(&db)?, true, 0, async || false,
             ))?;
             rows.encounters.clear();
             let mut bytes = CAPTURE_BYTES - encounter_bytes(&expected);
