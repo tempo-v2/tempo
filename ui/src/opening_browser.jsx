@@ -157,7 +157,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   }, setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ overlayOpen = false, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+export function OpeningBrowser({ overlayOpen = false, sounds, onDraft, onSettings, readParkedDraft, onPractice, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -174,11 +174,11 @@ export function OpeningBrowser({ overlayOpen = false, sounds, onDraft, onSetting
     <OpeningBoard dataset={context?.dataset} overlayOpen={overlayOpen}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />
+    onPractice={onPractice} onStudyOpening={onStudyOpening} onCoverage={onCoverage} onSparLine={onSparLine} start={start} onStarted={onStarted} renderEditor={renderEditor} />
   </MistakeSaveJournal>;
 }
 
-function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
+function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onPractice, onStudyOpening, onCoverage, onSparLine, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [noteKey, setNoteKey] = useState(null);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -557,6 +557,10 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           {onStudyOpening && dataset && inBook && <button type="button" className="primary" onClick={studyOpening}>
             Study this line
           </button>}
+          {onPractice && dataset && inBook && options.length > 0 && <button type="button"
+            onClick={() => onPractice({ ...address(selected), id: selected.id, example_line: selectedName, dataset, prefix: shown })}>
+            {ply ? "Choose a line to practise from here" : "Practise a saved line"}
+          </button>}
         </>}
         {!parkedTape && (analysis || selected) && <WorkspacePgnImport key={analyzing ? "analysis" : "browse"} route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis?.savedReply, analysis?.disclosureBasis]}
           active={Boolean(dataset && dataset === activeDataset && !comparingEdit && !overlayOpen && !document.hidden && !replyWithheld)}
@@ -633,7 +637,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
         </details>
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
         {!current && dataset && !checkingHandoff && <p role="status">Checking moves…</p>}
-        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
+        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise. To practise from here, finish the exercise in Daily study or use Study actions → Leave line if available.</p>}
         {!analysis && <>
           {!selected && <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
