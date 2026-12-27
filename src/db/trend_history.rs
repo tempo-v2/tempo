@@ -129,15 +129,19 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         let game: String = row.get(0)?;
         let ply = row.get(1)?;
         let Some((board, played)) = source(tx, &game, ply)? else {
+            games::trends::incomplete(tx, &game)?;
             continue;
         };
         if chess::position_id(&board) != row.get::<_, String>(2)? {
+            games::trends::incomplete(tx, &game)?;
             continue;
         }
         let Some(proof) = chess::mates::prove(&board, deadline)? else {
+            games::trends::incomplete(tx, &game)?;
             continue;
         };
         if proof.distance != row.get::<_, u8>(3)? {
+            games::trends::incomplete(tx, &game)?;
             continue;
         }
         let motif = if proof.distance == 1 {
@@ -153,9 +157,9 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         games::trends::record(tx, &game, ply, 100, &played, Some(verdict))?;
     }
     let mut misses = tx.prepare(
-        "SELECT game_id,ply,revision,played,movement,motif
-        FROM missed_game_tactics WHERE mate=0 AND
-        (played_cp IS NULL OR best_cp IS NULL OR best_cp-played_cp>?1)",
+        "SELECT game_id,ply,revision,played,movement,motif,
+         (played_cp IS NULL OR best_cp IS NULL OR best_cp-played_cp>?1)
+        FROM missed_game_tactics WHERE mate=0",
     )?;
     let mut rows = misses.query([crate::tactic_qualification::EQUIVALENT_CP])?;
     while let Some(row) = rows.next()? {
@@ -164,16 +168,22 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         let ply = row.get(1)?;
         let revision: i64 = row.get(2)?;
         let Some((board, played)) = source(tx, &game, ply)? else {
+            games::trends::incomplete(tx, &game)?;
             continue;
         };
         let solution: String = row.get(4)?;
-        if row.get::<_, String>(3)? != played
-            || solution == played
-            || chess::parse_move(&board, &solution).is_err()
-            || game_mates::has_accepted_mate(tx, &game, ply)?
+        if game_mates::has_accepted_mate(tx, &game, ply)?
             || game_mates::has_material_mate(tx, &game, ply, &chess::fen(&board), &played)?
             || games::missed_tactics::material_verdict_revision(tx, &game, ply)? > revision
         {
+            continue;
+        }
+        if row.get::<_, String>(3)? != played
+            || solution == played
+            || chess::parse_move(&board, &solution).is_err()
+            || !row.get::<_, bool>(6)?
+        {
+            games::trends::incomplete(tx, &game)?;
             continue;
         }
         games::trends::record(
@@ -197,21 +207,30 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         let game: String = row.get(0)?;
         let ply = row.get(1)?;
         let Some((board, played)) = source(tx, &game, ply)? else {
+            games::trends::incomplete(tx, &game)?;
             continue;
         };
+        if game_mates::has_accepted_mate(tx, &game, ply)?
+            || game_mates::has_material_mate(tx, &game, ply, &chess::fen(&board), &played)?
+            || tx
+                .prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2")?
+                .exists(params![game, ply])?
+        {
+            continue;
+        }
         let Some(exercise) = full_line_store::game_exercise(
             tx,
             &row.get::<_, String>(2)?,
             &row.get::<_, String>(3)?,
         )?
         else {
+            games::trends::incomplete(tx, &game)?;
             continue;
         };
         if chess::position_key(&exercise.route().fen) != chess::position_key(&chess::fen(&board))
             || game_puzzles::missed(&exercise, &played)
-            || game_mates::has_accepted_mate(tx, &game, ply)?
-            || game_mates::has_material_mate(tx, &game, ply, &chess::fen(&board), &played)?
         {
+            games::trends::incomplete(tx, &game)?;
             continue;
         }
         games::trends::record(
@@ -377,6 +396,16 @@ mod tests {
             )?;
         }
         let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let broken = archive(&tx, fen, "1. Kd2")?;
+        games::trends::date(&tx, &broken, games::archived_source_day(&tx, &broken)?)?;
+        tx.execute(
+            "UPDATE trend_game SET mates=1,material=1,complete=1 WHERE game=?1",
+            [&broken],
+        )?;
+        tx.execute(
+            "INSERT INTO game_mate_findings VALUES(?1,0,'stale-position',1,'played',NULL)",
+            [&broken],
+        )?;
         let found = archive(&tx, fen, "1. Rxa5")?;
         let miss = archive(&tx, fen, "1. Ke2")?;
         tx.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves,branches)
@@ -434,6 +463,10 @@ mod tests {
         tx.flush_prepared_statement_cache();
         tx.authorizer(Some(guard));
         import(&tx, deadline)?;
+        assert!(
+            tx.prepare("SELECT 1 FROM trend_game WHERE game=?1 AND failed=1 AND complete=0")?
+                .exists([&broken])?
+        );
         let writes = tx.total_changes();
         import(&tx, deadline)?;
         assert_eq!(writes, tx.total_changes());
