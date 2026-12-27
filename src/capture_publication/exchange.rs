@@ -213,10 +213,28 @@ pub(super) fn conclude(
     Ok(Conclusion::Ready(branches, demos))
 }
 
-enum QualifiedDemo {
+pub(super) enum QualifiedDemo {
     Verified(Demonstration),
     Probe(ExchangeProbe),
     Unresolved,
+}
+
+/// Independently prove an equivalent played root. The review can accept
+/// that conversion even when no teaching branches will ever be published.
+pub(super) fn played_exchange(
+    board: &Chess, candidates: &ExchangeCandidates, played: &str,
+    variations: &BTreeMap<String, Vec<String>>, checked: &[Checked], deadline: Instant,
+) -> Result<QualifiedDemo> {
+    let Some(candidate) = candidates.roots.iter().find(|candidate| {
+        candidate.gain > 0 && candidate.witness.first().is_some_and(|movement| movement == played)
+    }) else { return Ok(QualifiedDemo::Unresolved) };
+    let Some(pv) = variations.get(played) else { return Ok(QualifiedDemo::Unresolved) };
+    if super::allows_short_mate(board, played, deadline)? {
+        return Ok(QualifiedDemo::Unresolved);
+    }
+    let side = if board.turn().is_white() { Side::White } else { Side::Black };
+    let target = chess::parse_move(board, played)?.to();
+    qualify_demo(board, target, candidate.gain, pv, checked, side)
 }
 
 fn qualify_demo(

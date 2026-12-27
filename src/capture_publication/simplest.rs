@@ -9,11 +9,17 @@ use crate::{
     tactic_worker_protocol::{Failure, FindingKind, Root, Score, ScoredPosition, Side, Work},
 };
 use anyhow::{Context, Result, ensure};
+use games::trends::{Motif as Family, Outcome, Verdict};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
+
+mod recheck;
+#[cfg(test)]
+mod trend_tests;
+pub(crate) use recheck::record_recheck;
 
 const DEPTH: u8 = crate::tactic_worker_protocol::FORK_COMPARISON_DEPTH;
 const FRESH_TURNS: u8 = 8;
@@ -48,7 +54,7 @@ pub(crate) fn record(
     finding: &SimpleFinding,
     archive: bool,
 ) -> Result<usize> {
-    ensure!((1..COLLECTION_SLOT).contains(&revision), "Invalid simple detector revision");
+    ensure!((1..recheck::RECHECK_SLOT).contains(&revision), "Invalid simple detector revision");
     if crate::capture_publication::eligibility::material_excluded(tx, game)? {
         return Ok(0);
     }
@@ -550,7 +556,7 @@ pub(super) fn offer(
     };
     if let Some(root) = found.legal.get(found.cursor) {
         let mut reply = json!({"status":"ok", "work":found.work, "root":root});
-        if found.revision == crate::scanner::SHARED_MATERIAL_VERSION {
+        if found.current_material() {
             let candidates: Candidates = serde_json::from_str(&found.candidates)?;
             if let Some(exchange) = candidates.exchange {
                 if exchange.roots.iter().any(|candidate| candidate.witness.first() == Some(root)) {
@@ -564,7 +570,7 @@ pub(super) fn offer(
         }
         return Ok(reply);
     }
-    if found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection
+    if found.current_material() && !found.collection
         && let Some(probe) = load_exchange_progress(db, id)?.pending
     {
         return Ok(json!({"status":"ok","work":found.work,"exchange_probe":probe}));
@@ -716,9 +722,54 @@ pub(crate) enum Prepared {
 #[derive(Default)]
 pub(crate) struct Review {
     learner_mate: bool,
+    opportunity: Option<Opportunity>,
+    unresolved: bool,
+    defer_exchange: bool,
     missed: Option<Missed>,
     verified_fork: Option<forks::ForkRoot>,
     better_capture: Option<String>,
+}
+
+fn family(motif: &Motif) -> Family {
+    match motif {
+        Motif::Capture => Family::HangingPiece,
+        Motif::Fork(_) => Family::Fork,
+        Motif::Line(line_tactics::Kind::Skewer) => Family::Skewer,
+        Motif::Line(line_tactics::Kind::Pin) => Family::Pin,
+        Motif::Line(line_tactics::Kind::DiscoveredAttack) => Family::DiscoveredAttack,
+        Motif::Line(line_tactics::Kind::DiscoveredCheck) => Family::DiscoveredCheck,
+    }
+}
+
+struct Opportunity {
+    motif: Family,
+    outcome: Outcome,
+    solution: String,
+}
+
+impl Opportunity {
+    /// Equally good play is only a conversion when it executed a proved root.
+    fn classify(
+        motif: Family, root: &str, played: &str, accepted: bool, missed: bool,
+    ) -> Self {
+        let found = root == played || accepted;
+        Self {
+            motif,
+            outcome: if found { Outcome::Found } else if missed { Outcome::Missed } else { Outcome::Equivalent },
+            solution: if found { played } else { root }.into(),
+        }
+    }
+}
+
+fn record_observation(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
+    if review.unresolved {
+        return Ok(());
+    }
+    let revision = if found.recheck() { crate::scanner::SHARED_MATERIAL_VERSION } else { found.revision };
+    games::trends::record_live(
+        tx, &found.work.game, found.work.ply, revision, &found.played,
+        review.opportunity.as_ref().map(|o| Verdict { motif: o.motif, outcome: o.outcome, solution: &o.solution }),
+    )
 }
 
 struct Missed {
@@ -820,7 +871,7 @@ fn prepare_exchange_variation(
     }
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
     let invalid = || super::InvalidEvidence(anyhow::anyhow!("Invalid exchange root variation"));
-    ensure!(found.revision == crate::scanner::SHARED_MATERIAL_VERSION && followups.len() == 1 && followups[0].fen == found.work.fen, invalid());
+    ensure!(found.current_material() && followups.len() == 1 && followups[0].fen == found.work.fen, invalid());
     ensure!(candidates.exchange.is_some_and(|exchange| exchange.roots.iter().any(|candidate|
         candidate.witness.first().is_some_and(|first| first == root)
     )), invalid());
@@ -860,7 +911,8 @@ pub(crate) fn prepare(
     }
     ensure!(!crate::capture_publication::eligibility::material_excluded(db, &work.game)?, StaleWork);
     let cursor = found.cursor;
-    let shared = found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection;
+    let rechecking = found.recheck();
+    let shared = found.current_material() && !found.collection;
     let progress = if shared && cursor >= found.legal.len() {
         load_exchange_progress(db, id)?
     } else {
@@ -955,7 +1007,7 @@ pub(crate) fn prepare(
     }
 
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
-    let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared, deadline)?;
+    let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared || reviewing, deadline)?;
     let grouped_captures = if shared && chosen.as_ref().is_some_and(|(choice, _, _)|
         candidates.captures.contains(&choice.payoff.movements[0]))
     {
@@ -977,8 +1029,13 @@ pub(crate) fn prepare(
         chosen_cp: choice.cp,
         best_cp: *best_cp,
     });
-    let review = if shared || reviewing {
-        let mut review = review_marks(&board, &candidates, lines, &found.played)?;
+    let mut review = if shared || reviewing {
+        let mut review = if rechecking { Review::default() } else { review_marks(&board, &candidates, lines, &found.played)? };
+        review.opportunity = chosen.as_ref().map(|(choice, _, _)| Opportunity::classify(
+            family(&choice.motif), &choice.payoff.movements[0], &found.played,
+            grouped_captures.as_ref().is_some_and(|answers| answers.contains(&found.played)),
+            ordinary_miss.is_some(),
+        ));
         review.missed = ordinary_miss;
         Some(review)
     } else {
@@ -1000,7 +1057,13 @@ pub(crate) fn prepare(
         match exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)? {
             exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if found.review_saved =>
                 return Ok(empty()),
-            exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved => {}
+            exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if chosen.is_none() && !candidates.complete => {
+                if let Some(review) = &mut review { review.unresolved = true; }
+            }
+            exchange::Conclusion::Inapplicable => {}
+            exchange::Conclusion::Unresolved => {
+                if chosen.is_none() && let Some(review) = &mut review { review.unresolved = true; }
+            }
             exchange::Conclusion::Probe(probe) => {
                 let mut progress = progress;
                 progress.pending = Some(probe);
@@ -1012,14 +1075,37 @@ pub(crate) fn prepare(
                 let chosen = lines.iter().find(|root| root.first_move == demonstration.moves[0])
                     .and_then(score).context("Missing exchange root score")?;
                 let played = lines.iter().find(|root| root.first_move == found.played).and_then(score);
-                let missed = (!played.is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP))
-                    .then_some(Missed {
+                let is_miss = !played.is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP);
+                let check_alternate = !is_miss && demonstration.moves[0] != found.played
+                    && candidates.roots.iter().any(|candidate| candidate.gain > 0
+                        && candidate.witness.first() == Some(&found.played));
+                let defer_exchange = check_alternate && !rechecking;
+                let mut unresolved = false;
+                let alternate = if check_alternate && rechecking {
+                    match exchange::played_exchange(
+                        &board, candidates, &found.played, &variations, &progress.checked, deadline,
+                    )? {
+                        exchange::QualifiedDemo::Probe(probe) => {
+                            let mut progress = progress;
+                            progress.pending = Some(probe);
+                            return Ok(Prepared::ExchangeCheckpoint {
+                                saved: serde_json::to_string(&progress)?, queues_probe: true,
+                            });
+                        }
+                        exchange::QualifiedDemo::Verified(_) => true,
+                        exchange::QualifiedDemo::Unresolved => { unresolved = true; false }
+                    }
+                } else { false };
+                let opportunity = Some(Opportunity::classify(
+                    Family::WinningExchange, &demonstration.moves[0], &found.played, alternate, is_miss,
+                ));
+                let missed = is_miss.then_some(Missed {
                         motif: "Winning exchange", moves: demonstration.moves,
                         played_cp: played, chosen_cp: chosen, best_cp: best,
                     });
                 return Ok(Prepared::SharedReview {
                     gain: missed.as_ref().map(|_| demonstration.gain),
-                    review: Review { missed, ..review.unwrap_or_default() },
+                    review: Review { missed, opportunity, unresolved, defer_exchange, ..review.unwrap_or_default() },
                     may_enroll,
                     motif: exchange::ReviewedMotif::Exchange,
                 });
@@ -1269,7 +1355,7 @@ pub(crate) fn apply(
                 "INSERT INTO simple_tactic_previous_generation(work,generation,cursor) VALUES(?1,?2,?3)",
                 params![id, found.generation, found.cursor + found.exchange_step],
             )?;
-            let progress = if found.revision == crate::scanner::SHARED_MATERIAL_VERSION && found.review_saved {
+            let progress = if found.current_material() && found.review_saved {
                 let reviewed = load_exchange_progress(tx, id)?.reviewed;
                 Some(serde_json::to_string(&exchange::Progress { reviewed, ..Default::default() })?)
             } else {
@@ -1284,6 +1370,8 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Review(review) => {
+            ensure!(!found.recheck(), StaleWork);
+            record_observation(tx, &found, review)?;
             if review.learner_mate {
                 if catalog::active_game_material(tx, &work.game, work.ply)? {
                     permit.require()?;
@@ -1304,6 +1392,18 @@ pub(crate) fn apply(
         Prepared::SharedReview { review, gain, may_enroll, motif } => {
             let eligible = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
+            if eligible && review.defer_exchange {
+                recheck::defer_exchange(tx, id)?;
+            } else if eligible {
+                record_observation(tx, &found, review)?;
+            } else {
+                record_observation(tx, &found, &Review::default())?;
+            }
+            if found.recheck() {
+                settle_receipt(tx, id, &found, "kept")?;
+                settle_turn(tx, &found, false)?;
+                return Ok(("kept".to_owned(), admissions));
+            }
             if eligible && found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? {
                 save_review(tx, &found, review)?;
                 if let Some(gain) = gain {
@@ -1333,6 +1433,7 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Finish(lesson) => {
+            ensure!(!found.recheck(), StaleWork);
             let outcome = if found.revision > catalog::material_verdict_revision(tx, &work.game, work.ply)? {
                 let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
                 catalog::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
@@ -1360,11 +1461,20 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Shared(lesson, mate) => {
-            let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?;
+            if !found.collection && (*mate || game_mates::has_accepted_mate(tx, &work.game, work.ply)?
+                || game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?) {
+                record_observation(tx, &found, &Review::default())?;
+            }
+            let outcome = if found.recheck() {
+                "kept"
+            } else {
+                finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?
+            };
             settle_receipt(tx, id, &found, outcome)?;
             outcome
         }
         Prepared::Collection(lesson) => {
+            ensure!(!found.recheck(), StaleWork);
             let outcome = finish_retained_collection(tx, &found, lesson.as_ref(), permit)?;
             settle_receipt(tx, id, &found, outcome)?;
             outcome
@@ -1708,7 +1818,7 @@ mod tests {
 
     const FORK_AND_CAPTURE: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
 
-    fn scores(board: &Chess, values: &[(&str, i32)]) -> Vec<Root> {
+    pub(super) fn scores(board: &Chess, values: &[(&str, i32)]) -> Vec<Root> {
         let side = if board.turn() == Color::White {
             Side::White
         } else {

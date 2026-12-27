@@ -1,0 +1,406 @@
+use super::{tests::scores, *};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use std::time::Duration;
+
+const FEN: &str = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+
+fn example(fen: &str, played: &str, captures: &[&str]) -> Result<SimpleFinding> {
+    let board = chess::position(fen)?;
+    Ok(SimpleFinding {
+        exchange: None,
+        ply: 0,
+        position: chess::position_id(&board),
+        fen: fen.into(),
+        played: played.into(),
+        legal: chess::legal(&board),
+        captures: captures.iter().map(|s| s.to_string()).collect(),
+        forks: vec![],
+        lines: vec![],
+    })
+}
+
+fn trend(db: &Connection, game: &str) -> Result<(String, String, String)> {
+    Ok(db.query_row(
+        "SELECT motif,outcome,solution FROM trend_fact WHERE game=?1 AND ply=0",
+        [game],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?)
+}
+
+fn deny_unrelated(db: &Connection) {
+    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read { table_name, .. }
+            if !matches!(
+                table_name,
+                "metadata"
+                    | "games"
+                    | "game_mate_findings"
+                    | "game_material_mate_facts"
+                    | "simple_tactic_scheduling"
+                    | "simple_tactic_phase"
+                    | "simple_game_tactic_work"
+                    | "retired_material_game"
+                    | "game_tactic_cutoff_exclusions"
+                    | "trend_fact"
+                    | "trend_game"
+                    | "trend_head"
+                    | "trend_wait"
+                    | "trend_coverage"
+                    | "trend_daily"
+                    | "trend_redate"
+            ) =>
+        {
+            Authorization::Deny
+        }
+        AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::Delete { table_name }
+            if !table_name.starts_with("trend_")
+                && !matches!(
+                    table_name,
+                    "simple_tactic_scheduling" | "simple_tactic_phase" | "simple_game_tactic_work"
+                ) =>
+        {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }));
+}
+
+#[test]
+fn analytics_recheck_reuses_scores_without_training_or_reopening_review() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("trends.sqlite3"))?;
+    let board = chess::position(FEN)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (game, played, other, expected) in [
+        ("direct", "a1a5", 100, "found"),
+        ("tied", "e1e2", 370, "equivalent"),
+        ("miss", "e1e2", 369, "missed"),
+        ("negative", "e1e2", 500, ""),
+    ] {
+        let finding = example(FEN, played, &["a1a5"])?;
+        let encoded = serde_json::to_string(&scores(&board, &[("a1a5", 400), ("e1e2", other)]))?;
+        let frame = Some(("fixture", encoded.as_str(), None));
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, game, Some("2026.09.01"))?;
+        assert_eq!(record(&tx, 2, game, &finding, true)?, 1);
+        let id = tx.last_insert_rowid();
+        assert_eq!(record_recheck(&tx, game, &finding, frame)?, (0, 0));
+        let original = occurrence(&tx, id)?.context("Original missing")?;
+        settle_receipt(&tx, id, &original, "kept")?;
+        assert_eq!(record_recheck(&tx, game, &finding, frame)?, (1, 0));
+        assert_eq!(record_recheck(&tx, game, &finding, frame)?, (0, 0));
+        tx.commit()?;
+
+        db.execute_batch("CREATE TEMP VIEW game_mate_findings AS SELECT game_id,game_ply AS ply FROM main.tactics")?;
+        db.flush_prepared_statement_cache();
+        deny_unrelated(&db);
+        let offered = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
+        let work: Work = serde_json::from_value(offered["work"].clone())?;
+        assert_ne!(work.token, original.work.token);
+        assert_eq!(offered["evidence"]["status"], "terminal");
+        // Negative control: routing mate precedence through Catalog must fail.
+        let bad = prepare(&db, &work, &Evidence::Terminal, &[], deadline)
+            .err()
+            .context("Forbidden Catalog access")?;
+        assert!(bad.to_string().contains("tactics"), "{bad:#}");
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        db.execute_batch("DROP VIEW temp.game_mate_findings")?;
+        db.flush_prepared_statement_cache();
+        deny_unrelated(&db);
+        let prepared = prepare(&db, &work, &Evidence::Terminal, &[], deadline)?;
+        let tx = db.transaction()?;
+        let before = tx.total_changes();
+        let (result, admissions) = apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+        assert_eq!(result, "kept");
+        assert_eq!(admissions.searches, 0);
+        assert!(tx.total_changes() - before <= crate::catalog::ONLINE_WRITE_LIMIT as u64);
+        let saved = tx.total_changes();
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+        assert_eq!(tx.total_changes(), saved);
+        assert!(
+            matches!(prepare(&tx,&original.work,&Evidence::Terminal,&[],deadline)?,Prepared::Replay(o) if o=="kept")
+        );
+        let (motif, outcome, solution) = trend(&tx, game)?;
+        assert_eq!(outcome, expected);
+        assert_eq!(
+            motif,
+            if expected.is_empty() {
+                ""
+            } else {
+                "Hanging piece"
+            }
+        );
+        assert_eq!(solution, if expected.is_empty() { "" } else { "a1a5" });
+        tx.commit()?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }
+    let tx = db.transaction()?;
+    let finding = example(FEN, "e1e2", &["a1a5"])?;
+    games::test_puzzle_game(&tx, "partial", Some("2026.09.01"))?;
+    assert_eq!(
+        record_recheck(&tx, "partial", &finding, Some(("fixture", "[]", None)))?,
+        (1, finding.legal.len())
+    );
+    games::test_puzzle_game(&tx, "retired", Some("2026.12.01"))?;
+    tx.execute("INSERT INTO retired_material_game VALUES ('retired')", [])?;
+    assert_eq!(record_recheck(&tx, "retired", &finding, None)?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn current_review_counts_proved_alternatives_without_requiring_a_puzzle() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("alternative.sqlite3"))?;
+    let fen = "r1b1k1nr/p1p2p1p/1p1pp1p1/8/8/2NQ3q/PPPK1P2/4RB2 w kq - 0 28";
+    let finding = example(fen, "d3h3", &["f1h3", "d3h3"])?;
+    let frame = scores(&chess::position(fen)?, &[("f1h3", 650), ("d3h3", 300)]);
+    let tx = db.transaction()?;
+    games::test_puzzle_game(&tx, "alt", Some("2026.09.01"))?;
+    record(&tx, 2, "alt", &finding, false)?;
+    let id = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE simple_game_tactic_work SET scores=?2,cursor=?3,engine='fixture' WHERE id=?1",
+        params![id, serde_json::to_string(&frame)?, frame.len()],
+    )?;
+    let work = occurrence(&tx, id)?.unwrap().work;
+    let prepared = prepare(
+        &tx,
+        &work,
+        &Evidence::Terminal,
+        &[],
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+    assert_eq!(trend(&tx, "alt")?.1, "found");
+    assert_eq!(trend(&tx, "alt")?.2, "d3h3");
+    assert!(
+        !tx.prepare("SELECT 1 FROM missed_game_tactics")?
+            .exists([])?
+    );
+    assert!(
+        !tx.prepare("SELECT 1 FROM game_puzzle_collection")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn every_line_and_fork_family_is_graded_by_the_played_move() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("families.sqlite3"))?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for (motif, fen, root, other) in [
+        ("Skewer", "4q3/8/8/4k3/8/8/8/R6K w - - 0 1", "a1e1", "a1a2"),
+        ("Pin", "4k3/8/8/4n3/8/8/8/R6K w - - 0 1", "a1e1", "a1a2"),
+        (
+            "Discovered attack",
+            "8/q7/8/8/8/3k4/N7/R1K5 w - - 0 1",
+            "a2b4",
+            "c1d1",
+        ),
+        (
+            "Discovered check",
+            "k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1",
+            "a2b4",
+            "a2c3",
+        ),
+        (
+            "Fork",
+            "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15",
+            "d8h4",
+            "a7a6",
+        ),
+    ] {
+        let board = chess::position(fen)?;
+        for (played, score, outcome) in [
+            (root, 0, "found"),
+            (other, 370, "equivalent"),
+            (other, 369, "missed"),
+        ] {
+            let mut finding = example(fen, played, &[])?;
+            let candidates = chess::material_candidates(&board, deadline)?;
+            finding.forks = candidates.forks;
+            finding.lines = candidates.lines;
+            finding.captures = candidates.captures;
+            let frame = serde_json::to_string(&scores(&board, &[(root, 400), (other, score)]))?;
+            let tx = db.transaction()?;
+            let game = format!("{motif}-{outcome}");
+            games::test_puzzle_game(&tx, &game, Some("2026.09.01"))?;
+            assert_eq!(
+                record_recheck(&tx, &game, &finding, Some(("fixture", &frame, None)))?,
+                (1, 0)
+            );
+            let work = occurrence(&tx, tx.last_insert_rowid())?.unwrap().work;
+            let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            assert_eq!(
+                trend(&tx, &game)?,
+                (motif.into(), outcome.into(), root.into()),
+                "{game}"
+            );
+            tx.commit()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn shortest_mate_proof_supersedes_material_even_for_a_played_alternate() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("mate.sqlite3"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for (fen, played) in [
+        ("6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1", "e1e8"),
+        ("4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1", "c5f5"),
+    ] {
+        let board = chess::position(fen)?;
+        let finding = crate::scanner::MateFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: played.into(),
+            proof: chess::mates::prove(&board, deadline)?.unwrap(),
+            covered: false,
+        };
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, played, Some("2026.09.01"))?;
+        games::trends::record_live(
+            &tx,
+            played,
+            0,
+            2,
+            played,
+            Some(Verdict {
+                motif: Family::Fork,
+                outcome: Outcome::Missed,
+                solution: "a1a2",
+            }),
+        )?;
+        game_mates::publish_shared(&tx, played, &finding)?;
+        assert_eq!(
+            trend(&tx, played)?,
+            ("Mate".into(), "found".into(), played.into())
+        );
+        assert!(
+            !tx.prepare("SELECT 1 FROM game_puzzle_collection")?
+                .exists([])?
+        );
+        let before = tx.total_changes();
+        game_mates::publish_shared(&tx, played, &finding)?;
+        assert_eq!(tx.total_changes(), before);
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> {
+    use crate::scanner::{ExchangeCandidate, ExchangeCandidates};
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("exchange.sqlite3"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let fen = "6k1/8/4p3/R2q4/8/8/8/3R2K1 w - - 0 1";
+    let board = chess::position(fen)?;
+    let frame = serde_json::to_string(&scores(
+        &board,
+        &[("a5d5", 400), ("d1d5", 385), ("g1h1", 370), ("g1f1", 369)],
+    ))?;
+    let variations = json!({"a5d5":["a5d5","e6d5","d1d5","g8f7","g1g2"],
+                          "d1d5":["d1d5","e6d5","a5d5","g8f7","g1g2"]});
+    let encoded = variations.to_string();
+    for (played, result, probes) in [
+        ("a5d5", "found", 1),
+        ("d1d5", "found", 2),
+        ("g1h1", "equivalent", 1),
+        ("g1f1", "missed", 1),
+    ] {
+        let mut finding = example(fen, played, &[])?;
+        finding.exchange = Some(ExchangeCandidates {
+            start: fen.into(),
+            history: vec![],
+            complete: true,
+            roots: ["a5d5", "d1d5"]
+                .into_iter()
+                .map(|movement| ExchangeCandidate {
+                    gain: 5,
+                    witness: vec![movement.into()],
+                })
+                .collect(),
+        });
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, played, Some("2026.09.01"))?;
+        if probes == 2 {
+            record(&tx, 2, played, &finding, false)?;
+            tx.execute("UPDATE simple_game_tactic_work SET scores=?2,cursor=?3,engine='fixture',exchange_variations=?4 WHERE id=?1",
+                params![tx.last_insert_rowid(), frame, finding.legal.len(), encoded])?;
+        } else {
+            assert_eq!(
+                record_recheck(
+                    &tx,
+                    played,
+                    &finding,
+                    Some(("fixture", &frame, Some(&encoded)))
+                )?,
+                (1, 0)
+            );
+        }
+        for probe_no in 0..probes {
+            if probe_no == 1 {
+                let offered = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+                let work: Work = serde_json::from_value(offered["work"].clone())?;
+                let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+                assert!(matches!(prepared, Prepared::SharedReview { .. }));
+                apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+                assert_eq!(
+                    games::missed_tactics::material_verdict_revision(&tx, played, 0)?,
+                    2
+                );
+                assert!(trend(&tx, played).is_err());
+            }
+            let offered = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+            let work: Work = serde_json::from_value(offered["work"].clone())?;
+            let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+            assert!(matches!(
+                prepared,
+                Prepared::ExchangeCheckpoint {
+                    queues_probe: true,
+                    ..
+                }
+            ));
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            assert!(trend(&tx, played).is_err());
+            let probe = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+            let work: Work = serde_json::from_value(probe["work"].clone())?;
+            let evidence = Evidence::Evaluated {
+                depth: DEPTH,
+                engine: "fixture".into(),
+                lines: vec![Root {
+                    first_move: "g8f7".into(),
+                    score: Score::Centipawns { white: 400 },
+                }],
+            };
+            let followup = ScoredPosition {
+                fen: probe["exchange_probe"]["fen"].as_str().unwrap().into(),
+                evidence: json!(["g8f7", "g1h1"]),
+            };
+            let accepted = prepare(&tx, &work, &evidence, &[followup], deadline)?;
+            apply(&tx, &work, &accepted, PublicationPermit::Probe, 0)?;
+        }
+        let offered = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+        let work: Work = serde_json::from_value(offered["work"].clone())?;
+        let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+        assert_eq!(
+            trend(&tx, played)?,
+            (
+                "Winning exchange".into(),
+                result.into(),
+                if result == "found" { played } else { "a5d5" }.into()
+            )
+        );
+        tx.commit()?;
+    }
+    Ok(())
+}
