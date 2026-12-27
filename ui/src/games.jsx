@@ -37,8 +37,9 @@ function jobResult(job) {
     case "compare_new": return "—";
     case "publish": return `${job.found} puzzles published`;
     case "mate_audit":
-    case "mate_backfill":
-    case "scan": return `${job.added} games scanned`;
+    case "mate_backfill": return `${job.added} games scanned`;
+    case "scan": return job.status === "done" && job.added === 0
+      ? "No games completed every check" : `${job.added} games scanned`;
     case "mate_review_recovery": return `${job.found} saved missed mates restored`;
     default: return job.provider === "archive" ? `${job.found} new findings` :
       `${job.added} added · ${job.existing} already present · ${job.rejected} rejected`;
@@ -533,7 +534,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           <button aria-pressed={mode === "missed"} onClick={() => chooseArchive("missed")}>Missed tactics</button>
           <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
-        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
+        <p>Scan archive checks openings and selected tactics. The count includes only games that completed every check. Other mistakes can go undetected.</p>
+        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${jobResult(scan)}`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}

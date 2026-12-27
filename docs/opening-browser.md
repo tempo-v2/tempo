@@ -198,6 +198,18 @@ After acceptance, refresh the addressed dataset and return to the parent
 only if still displaying the submitted route. A changed tab, position or
 disclosure invalidates a preview without cancelling accepted work.
 
+### Save a repertoire line
+
+Every Library save, including a single line in a new repertoire, uses the
+same addressed authoring command and browser recovery record as imported
+branches. Retain the verified dataset, request ID, destination and exact
+route before delivery. An unresolved earlier save keeps its place. Return
+to the original profile for a dataset mismatch. Retry ambiguous delivery
+with the same request. A valid receipt must identify the line and matching
+repertoire and color before offering Study saved line. That shortcut passes
+the request dataset and accepted IDs to the existing opening study chooser.
+Saving alone neither starts a focus nor records practice.
+
 ### Save a continuation
 
 Play or paste a continuation at the visible cursor. Save passes only that

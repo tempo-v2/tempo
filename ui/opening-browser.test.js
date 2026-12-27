@@ -2003,12 +2003,12 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Create a line");
     await playA3();
     await submit("Save opening");
-    assert.equal(deliveries.at(-1).request, undefined);
+    assert.equal(deliveries.at(-1).request, lateCommand.request, "a new line cannot overwrite a newer parked save");
+    assert.match(document.body.textContent, /Resume or discard the retained opening continuation/);
     await click("Browse");
     await click("Resume line draft");
     assert.equal(document.querySelector("h1").textContent, "Save analysis line");
-    await act(async () => resolveOpeningSave(Response.json({ id: "late-ordinary", repertoire: { id: "saved", color: "white" } })));
-    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late ordinary save cannot clear a newer draft view");
+    assert.equal(document.querySelector("h1").textContent, "Save analysis line", "blocked ordinary save cannot clear a newer draft view");
     assert.equal(Boolean(button("Retry save")), true);
     assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
 
@@ -2694,9 +2694,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Create a line");
     await playA3();
     saveOpeningReply = undefined;
+    dataset = "B";
     await submit("Save opening");
-    assert.equal(deliveries.at(-1).request, undefined, "fresh single-route New saves retain their legacy contract");
-    assert.equal(deliveries.at(-1).dataset, undefined);
+    const fresh = deliveries.at(-1);
+    assert.equal(fresh.dataset, "A");
+    assert.match(fresh.request, /^[a-f0-9-]{36}$/);
+    assert.match(document.body.textContent, /Return to the original Tempo profile/);
+    assert.equal(Boolean(button("Study saved line")), false);
+    dataset = "A";
+    for (const reply of [() => { throw new TypeError("Lost accepted save"); }, () => Response.json({})]) {
+      saveOpeningReply = reply;
+      await submit("Retry save");
+      assert.deepEqual(deliveries.at(-1), fresh);
+      assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, fresh);
+      assert.equal(Boolean(button("Study saved line")), false);
+    }
+    saveOpeningReply = undefined;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), fresh);
+    assert.equal(local.has(journalKey), false);
+    assert.ok(button("Study saved line"), "the confirmed line is ready to study");
     // An uncertain trim was retained earlier. Browse and Library can both
     // explicitly retry it while a browser lock delays journal admission.
     const retainedTrim = { name: "Retained trim fixture", expectedRepertoire: { id: "saved", color: "white" },
