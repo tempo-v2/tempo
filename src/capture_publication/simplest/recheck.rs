@@ -23,7 +23,7 @@ fn reusable(
     engine: &str,
     scores: &str,
     variations: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     ensure!(scores.len() < 32768 && variations.is_none_or(|v| v.len() <= 32768));
     let board = super::super::checked_position(&finding.fen, &finding.position, &finding.played)?;
     let mut lines: Vec<Root> = serde_json::from_str(scores)?;
@@ -44,10 +44,14 @@ fn reusable(
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
+    let mut missing = Vec::new();
     if let Some(exchange) = &finding.exchange {
         for candidate in &exchange.roots {
             let first = candidate.witness.first().context("Missing exchange root")?;
-            ensure!(variations.contains_key(first), "Missing exchange variation");
+            ensure!(finding.legal.contains(first), "Illegal exchange root");
+            if !variations.contains_key(first) && !missing.contains(first) {
+                missing.push(first.clone());
+            }
         }
     }
     for (root, variation) in variations {
@@ -61,7 +65,7 @@ fn reusable(
             position.play_unchecked(parsed);
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 pub(crate) const RECHECK_INSTALL: &str = "
@@ -102,16 +106,46 @@ pub(crate) fn stage_recheck(
     if !available(tx, game, finding.ply)? {
         return Ok((0, 0));
     }
-    let frame = live
-        .into_iter()
-        .chain(prior)
-        .find(|(engine, scores, variations)| {
-            reusable(finding, engine, scores, *variations).is_ok()
-        });
-    let (engine, scores, variations, cursor) = match frame {
-        Some((engine, scores, variations)) => {
-            (Some(engine), scores, variations, finding.legal.len())
+    let mut selected: Option<(Frame<'_>, Vec<String>)> = None;
+    for frame @ (engine, scores, variations) in live.into_iter().chain(prior) {
+        let Ok(missing) = reusable(finding, engine, scores, variations) else {
+            continue;
+        };
+        if missing.is_empty() {
+            selected = Some((frame, missing));
+            break;
         }
+        if selected
+            .as_ref()
+            .is_none_or(|(_, prior)| missing.len() < prior.len())
+        {
+            selected = Some((frame, missing));
+        }
+    }
+    let mut legal = finding.legal.clone();
+    let retained;
+    let (engine, scores, variations, cursor) = match selected {
+        Some(((engine, scores, variations), missing)) if !missing.is_empty() => {
+            // A restricted score without its exchange variation needs a new
+            // search for that root only. Partition the new receipt's order
+            // before issuance, preserving order within each partition.
+            legal.sort_by_key(|root| missing.contains(root));
+            let cursor = legal.len() - missing.len();
+            let mut prefix: Vec<Root> = serde_json::from_str(scores)?;
+            prefix.retain(|line| !missing.contains(&line.first_move));
+            prefix.sort_by_key(|line| legal.iter().position(|root| root == &line.first_move));
+            ensure!(
+                prefix.len() == cursor
+                    && prefix
+                        .iter()
+                        .zip(&legal)
+                        .all(|(line, root)| &line.first_move == root),
+                "Mismatched recovered score prefix"
+            );
+            retained = serde_json::to_string(&prefix)?;
+            (Some(engine), retained.as_str(), variations, cursor)
+        }
+        Some(((engine, scores, variations), _)) => (Some(engine), scores, variations, legal.len()),
         None => (None, "[]", None, 0),
     };
     let changed = tx.execute(
@@ -126,7 +160,7 @@ pub(crate) fn stage_recheck(
             finding.played,
             finding.fen,
             encode_candidates(tx, finding)?,
-            serde_json::to_string(&finding.legal)?,
+            serde_json::to_string(&legal)?,
             engine,
             scores,
             variations,

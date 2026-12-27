@@ -1110,6 +1110,8 @@ pub(crate) fn prepare(
             "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
         )?;
         let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+        let played_exchange = near_played && candidates.roots.iter().any(|candidate|
+            candidate.gain > 0 && candidate.witness.first() == Some(&found.played));
         match exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)? {
             exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if found.review_saved =>
                 return Ok(empty()),
@@ -1118,7 +1120,12 @@ pub(crate) fn prepare(
             }
             exchange::Conclusion::Inapplicable => {}
             exchange::Conclusion::Unresolved => {
-                if chosen.is_none() && let Some(review) = &mut review { review.unresolved = true; }
+                // A different verified fork or line cannot resolve whether
+                // the learner converted an equally good exchange.
+                if let Some(review) = &mut review {
+                    review.unresolved = chosen.is_none() || (played_exchange
+                        && review.opportunity.as_ref().is_some_and(|o| o.outcome == Outcome::Equivalent));
+                }
             }
             exchange::Conclusion::Probe(probe) => {
                 let mut progress = progress;
@@ -1132,9 +1139,7 @@ pub(crate) fn prepare(
                     .and_then(score).context("Missing exchange root score")?;
                 let played = lines.iter().find(|root| root.first_move == found.played).and_then(score);
                 let is_miss = !played.is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP);
-                let check_alternate = !is_miss && demonstration.moves[0] != found.played
-                    && candidates.roots.iter().any(|candidate| candidate.gain > 0
-                        && candidate.witness.first() == Some(&found.played));
+                let check_alternate = played_exchange && demonstration.moves[0] != found.played;
                 let ordinary_found = review.as_ref().and_then(|r| r.opportunity.as_ref())
                     .is_some_and(|o| o.outcome == Outcome::Found);
                 let defer_alternative = !ordinary_found && !rechecking && demonstration.moves[0] != found.played

@@ -588,3 +588,145 @@ fn predecessor_reviews_preserve_the_near_best_short_circuit() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unresolved_played_exchange_is_not_equivalence_to_a_verified_fork() -> Result<()> {
+    use crate::scanner::{ExchangeCandidate, ExchangeCandidates};
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("unresolved.sqlite3"))?;
+    let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+    let board = chess::position(fen)?;
+    let frame = serde_json::to_string(&scores(
+        &board,
+        &[("d8h4", 400), ("d8d4", 380), ("a7a6", 370)],
+    ))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for played in ["d8d4", "a7a6"] {
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, played, Some("2026.09.01"))?;
+        let mut finding = example(fen, played, &[])?;
+        finding.forks = forks::roots(&board, deadline)?
+            .into_iter()
+            .filter(|f| f.movement == "d8h4")
+            .collect();
+        finding.exchange = Some(ExchangeCandidates {
+            start: fen.into(),
+            history: vec![],
+            complete: true,
+            roots: vec![ExchangeCandidate {
+                gain: 3,
+                witness: vec!["d8d4".into()],
+            }],
+        });
+        // The one-ply variation cannot establish survival after the exchange.
+        let variations = r#"{"d8d4":["d8d4"]}"#;
+        assert_eq!(
+            record_recheck(
+                &tx,
+                played,
+                &finding,
+                Some(("fixture", &frame, Some(variations)))
+            )?,
+            (1, 0)
+        );
+        let work = occurrence(&tx, tx.last_insert_rowid())?.unwrap().work;
+        let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+        let Prepared::SharedReview { review, .. } = &prepared else {
+            anyhow::bail!("Expected the verified fork")
+        };
+        assert_eq!(review.opportunity.as_ref().unwrap().motif, Family::Fork);
+        assert_eq!(review.unresolved, played == "d8d4");
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+        if played == "d8d4" {
+            assert!(
+                !tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1")?
+                    .exists([played])?
+            );
+        } else {
+            assert_eq!(trend(&tx, played)?.1, "equivalent");
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_recheck_reuses_every_root_except_the_missing_exchange_variation() -> Result<()> {
+    use crate::scanner::{ExchangeCandidate, ExchangeCandidates};
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("missing-variation.sqlite3"))?;
+    let fen = "6k1/8/4p3/R2q4/8/8/8/3R2K1 w - - 0 1";
+    let mut finding = example(fen, "a5d5", &[])?;
+    finding.legal.sort_unstable();
+    finding.exchange = Some(ExchangeCandidates {
+        start: fen.into(),
+        history: vec![],
+        complete: true,
+        roots: ["a5d5", "d1d5"]
+            .into_iter()
+            .map(|root| ExchangeCandidate {
+                gain: 5,
+                witness: vec![root.into()],
+            })
+            .collect(),
+    });
+    let lines = scores(&chess::position(fen)?, &[("a5d5", 400), ("d1d5", 385)]);
+    let frame = serde_json::to_string(&lines)?;
+    let prior = r#"{"d1d5":["d1d5","e6d5","a5d5","g8f7","g1g2"]}"#;
+    let tx = db.transaction()?;
+    games::test_puzzle_game(&tx, "archive", Some("2026.09.01"))?;
+    assert_eq!(
+        stage_recheck(
+            &tx,
+            "archive",
+            &finding,
+            Some(("fixture", &frame, Some(prior))),
+            None
+        )?,
+        (1, 1)
+    );
+    assert_eq!(admit_rechecks(&tx)?.searches, 1);
+    let offer_next = || offer(&tx, 0, CollectionAdmission::RecentAndArchive);
+    let next = offer_next()?;
+    assert_eq!(next["root"], "a5d5");
+    assert_eq!(next["exchange_variation"], true);
+    let work: Work = serde_json::from_value(next["work"].clone())?;
+    let (found, id, cursor) = addressed(&tx, &work)?;
+    assert_eq!(cursor, finding.legal.len() - 1);
+    let prefix: Vec<Root> = serde_json::from_str(&found.scores)?;
+    assert_eq!(prefix.len(), cursor);
+    assert!(
+        prefix
+            .iter()
+            .zip(&found.legal)
+            .all(|(line, root)| line.first_move == *root)
+    );
+    let evidence = Evidence::Evaluated {
+        depth: DEPTH,
+        engine: "fixture".into(),
+        lines: lines
+            .into_iter()
+            .filter(|line| line.first_move == "a5d5")
+            .collect(),
+    };
+    let followup = ScoredPosition {
+        fen: fen.into(),
+        evidence: json!(["a5d5", "e6d5", "d1d5", "g8f7", "g1g2"]),
+    };
+    let prepared = prepare(
+        &tx,
+        &work,
+        &evidence,
+        &[followup],
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+    let before = tx.total_changes();
+    apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+    assert_eq!(tx.total_changes(), before);
+    let final_work = occurrence(&tx, id)?.unwrap();
+    assert_eq!(final_work.work.token, work.token);
+    assert_eq!(final_work.cursor, finding.legal.len());
+    assert_eq!(offer_next()?["evidence"]["status"], "terminal");
+    Ok(())
+}
