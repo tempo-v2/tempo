@@ -27,6 +27,10 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    ...[true, false].map(parked => ({
+      label: "Browse practises only a matching saved prefix with parked branch " + parked,
+      fromBoard: true, practice: true, parked, name: "Italian",
+    })),
     ...["Italian", "Renamed", undefined].map(name => ({
       label: "local rehearsal from move two with title " + String(name), practice: true, names: [name],
     })),
@@ -158,6 +162,18 @@ test("mounted Opening study settles the original start before starting a differe
       const unexpected = [];
       const chess = new Chess();
       const route = { fen: chess.fen(), moves: ["e2e4", "e7e5", "g1f3"] };
+      const other = { ...repertoire, id: "other", example_line: "Other book" };
+      const parkedKey = "tempo-opening-browser-draft:dataset:" + dataset;
+      if (scenario.parked) {
+        session.set("tempo-opening-browser-draft:last", dataset);
+        session.set(parkedKey, JSON.stringify({
+          ...route, name: "Other variation", color: "white", source: "library", destination: other,
+          dataset, continuationId: "retained", start_at: 2,
+          draftBranch: { dataset, color: "white", repertoire: other.id, line: "other-line" },
+          saveRequest: { dataset, request: "retained-request", name: "Other variation", color: "white", route,
+            destination: { kind: "existing", repertoire_id: other.id }, start_at: 2 },
+        }));
+      }
       const current = {
         dataset: "original", attempt: 91, kind: "tactic", activity_mode: "single_answer", color: "white",
         fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan),
@@ -213,8 +229,8 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/openings/browse": {
             const {book, moves} = JSON.parse(options.body);
             const label = book ? scenario.name : "Italian";
-            return Response.json({ kind: "page", disclosure_basis: "constant", books: scenario.position ? [{
-              repertoire: {...repertoire, example_line:label}, revision: 34, next: moves.length ? ["e7e5"] : ["e2e4"],
+            return Response.json({ kind: "page", disclosure_basis: "constant", books: scenario.position || scenario.fromBoard ? [{
+              repertoire: {...repertoire, example_line:label}, revision: 34, next: scenario.fromBoard ? route.moves.slice(moves.length, moves.length + 1) : moves.length ? ["e7e5"] : ["e2e4"],
               in_book:true, matched:moves.length, lines:[],
             }] : [] });
           }
@@ -235,8 +251,17 @@ test("mounted Opening study settles the original start before starting a differe
               ? {line: scenario.lostPosition ? "first" : "second", exact:true, score:"08000"}
               : {line:"other",exact:true,score:"02000"}, after:input.after ? null : "page2"});
           }
-          case "/api/openings/repertoires": return Response.json([repertoire]);
+          case "/api/openings/repertoires": return Response.json(scenario.fromBoard ? [repertoire, other] : [repertoire]);
+          case "/api/openings/repertoires/other/white/lines":
+            return Response.json({ kind: "page", disclosure_basis: "constant", rows: [
+              { dataset, id: "other-line", repertoire_id: other.id, color: "white", route, start_at: 0, name: "Other line" },
+            ] });
           case "/api/openings/repertoires/italian/white/lines":
+            if (scenario.fromBoard) return Response.json({ kind: "page", disclosure_basis: "constant",
+              rows: [["e7e5", "Italian line"], ["c7c5", "Other reply"]].map(([reply, name]) => ({
+                dataset, id: reply, repertoire_id: repertoire.id, color: repertoire.color, name, start_at: 0,
+                route: { fen: route.fen, moves: ["e2e4", reply, "g1f3", "b8c6", "f1c4"] },
+              })) });
             return Response.json({ kind: "page", disclosure_basis: "constant",
               rows: (withdrawn ? ["second"] : ["first"]).map(id => ({
                 dataset, id, repertoire_id: repertoire.id, color: repertoire.color, route, start_at: 0,
@@ -487,6 +512,36 @@ test("mounted Opening study settles the original start before starting a differe
           await click("Next card");
           assert.deepEqual(nexts, [{ dataset: "original", after: 91 }]);
           assert.deepEqual(unexpected, []);
+          return;
+        }
+        if (scenario.fromBoard) {
+          await click("Openings");
+          if (scenario.parked) {
+            await until(() => button("Resume line draft"), "the retained branch can be resumed");
+            await click("Resume line draft");
+            await until(() => button("Retry save"), "the other branch is mounted");
+            await click("Browse");
+          }
+          const parked = session.get(parkedKey);
+          const initialNext = nexts.slice();
+          for (const move of ["Italian (white)", "e4", "e5", "Choose a line to practise from here"]) {
+            await until(() => button(move), move);
+            await click(move);
+          }
+          await until(() => button("Practise from here"), "use Browse selection instead of the previous branch");
+          const matching = [...document.querySelectorAll("button")].filter(el => el.textContent === "Practise from here");
+          assert.equal(matching.length, 1, "the other reply is not a continuation of e4 e5");
+          assert.ok(button("Study line Other reply"));
+          await click("Practise from here");
+          await click("Start practice");
+          assert.match(document.body.textContent, /After 1…e5/);
+          const play = move => act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), move));
+          await play("g1f3");
+          await until(() => document.body.textContent.includes("After 2…Nc6"), "opponent replies automatically");
+          await play("f1c4");
+          await until(() => document.body.textContent.includes("Completed 2.Nf3 through 3.Bc4"), "play only the continuation");
+          assert.equal(session.get(parkedKey), parked);
+          assert.deepEqual([scopeEffects, additions, drills, ranked, nexts, unexpected], [[], [], [], [], initialNext, []]);
           return;
         }
         if (scenario.position) {

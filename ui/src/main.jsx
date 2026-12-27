@@ -383,11 +383,11 @@ function App({ privateAccess }) {
     setSparRoute(route);
     setPage("Spar");
   }
-  function openSavedOpenings(side) {
+  function openSavedOpenings(side, book = null) {
     setDraft(null);
     setLearnSide(side);
     setCreateOpening(false);
-    setOpeningStudyBook(null);
+    setOpeningStudyBook(book);
     setOpeningTab("Library");
     setPage("Openings");
   }
@@ -496,7 +496,7 @@ function App({ privateAccess }) {
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
-        onPractice={book => { setOpeningStudyBook(book); setOpeningTab("Library"); }}
+        onPractice={book => openSavedOpenings(undefined, book)}
         onSparLine={prepareSpar}
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
