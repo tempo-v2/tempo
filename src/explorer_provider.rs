@@ -357,6 +357,7 @@ impl Endpoint {
         if command.is_none() {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
             let (profile, token) = isolated_read(self, slot, deadline).await?;
+            ensure!(tokio::time::Instant::now() < deadline, crate::optional_read::Unavailable);
             return Ok(ConnectionStatus { profile, configured: token.is_some() });
         }
         tokio::task::spawn_blocking(move || {
@@ -369,7 +370,12 @@ impl Endpoint {
         if input.dataset != self.dataset {
             return Ok(View::DatasetChanged);
         }
-        read(self, input, start + Duration::from_secs(5)).await
+        let deadline = start + Duration::from_secs(5);
+        if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+        let view = read(self, input, deadline).await;
+        // Admission, credential absence and a prior backoff can also finish late.
+        if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+        view
     }
 }
 
@@ -445,10 +451,19 @@ async fn isolated_read(
             }
         }
     });
-    tokio::time::timeout_at(deadline, task).await
-        .map_err(|_| crate::optional_read::Unavailable)?
-        .map_err(|_| crate::optional_read::Unavailable)?
-        .map_err(|_| crate::optional_read::Unavailable.into())
+    deliver_credential(task, deadline).await
+}
+
+async fn deliver_credential(
+    task: tokio::task::JoinHandle<Result<(String, Option<String>)>>,
+    deadline: tokio::time::Instant,
+) -> Result<(String, Option<String>)> {
+    // Tokio polls a ready task before checking its timeout. A task that
+    // finished on time can therefore reach a stalled caller after expiry.
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(reply))) if tokio::time::Instant::now() < deadline => Ok(reply),
+        _ => Err(crate::optional_read::Unavailable.into()),
+    }
 }
 
 #[cfg(test)]
@@ -543,8 +558,19 @@ async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) 
             ("history", "false".into()),
         ])
         .bearer_auth(credential);
+    request_moves(board, legal_count, limit, deadline, || request.send()).await
+}
+
+async fn request_moves<F: Future<Output = reqwest::Result<reqwest::Response>>>(
+    board: pgn_reader::shakmaty::Chess,
+    legal_count: usize,
+    limit: usize,
+    deadline: tokio::time::Instant,
+    send: impl FnOnce() -> F,
+) -> Result<View> {
     let work = async {
-        let mut response = request.send().await?;
+        if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+        let mut response = send().await?;
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 return Ok(View::CredentialRejected);
@@ -557,15 +583,20 @@ async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) 
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(60)
                     .clamp(60, 3600);
-                *BACKOFF.lock().expect("backoff") =
-                    Some(Instant::now() + Duration::from_secs(seconds));
+                let mut backoff = BACKOFF.lock().expect("backoff");
+                if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+                *backoff = Some(Instant::now() + Duration::from_secs(seconds));
                 return Ok(View::RateLimited);
             }
             status if status.is_success() => {}
             _ => return Ok(View::Unavailable),
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        loop {
+            if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+            let chunk = response.chunk().await?;
+            if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
+            let Some(chunk) = chunk else { break };
             ensure!(
                 bytes.len() + chunk.len() <= MAX_REPLY,
                 "Explorer response exceeded its limit"
@@ -576,6 +607,7 @@ async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) 
         ensure!(data.moves.len() <= limit, "Explorer returned too many moves");
         let mut unique = std::collections::BTreeSet::new();
         for row in &mut data.moves {
+            if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
             let movement = crate::chess::parse_move(&board, &row.uci)?;
             row.uci = crate::chess::uci(movement);
             ensure!(
@@ -597,7 +629,7 @@ async fn read(endpoint: Endpoint, input: Query, deadline: tokio::time::Instant) 
         Ok::<View, anyhow::Error>(View::Ready(data))
     };
     Ok(match tokio::time::timeout_at(deadline, work).await {
-        Ok(Ok(view)) => view,
+        Ok(Ok(view)) if tokio::time::Instant::now() < deadline => view,
         _ => View::Unavailable,
     })
 }
@@ -616,6 +648,57 @@ mod tests {
             && std::env::args().any(|arg| arg == "explorer_provider::tests::credential_reader_entry") {
             credential_reader()?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_credential_is_not_delivered() -> Result<()> {
+        // A successful reader has exited, but its consumer resumes too late.
+        let task = tokio::spawn(async { Ok(("profile".to_owned(), Some("saved".to_owned()))) });
+        while !task.is_finished() { tokio::task::yield_now().await; }
+        let late = deliver_credential(task, tokio::time::Instant::now()).await;
+        assert!(late.is_err_and(|e| e.is::<crate::optional_read::Unavailable>()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_dispatch_does_no_work() -> Result<()> {
+        let sent = std::cell::Cell::new(false);
+        let board = crate::chess::position("")?;
+        let result = request_moves(board, 20, 20, tokio::time::Instant::now(), || {
+            sent.set(true);
+            std::future::ready(Ok(axum::http::Response::new("").into()))
+        }).await?;
+        assert!(!sent.get(), "expired request dispatched");
+        assert!(matches!(result, View::Unavailable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_response_cannot_apply_backoff() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let board = crate::chess::position("")?;
+        let response = || axum::http::Response::builder().status(429)
+            .header(header::RETRY_AFTER, "120").body("").unwrap().into();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let send = || async { Ok(rx.await.unwrap()) };
+        let mut request = std::pin::pin!(request_moves(board.clone(), 20, 20, deadline, send));
+        // Poll the consumer once to dispatch, then resume only after expiry
+        // with a ready HTTP response. Tokio polls the inner future first.
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut context).is_pending());
+        tx.send(response()).unwrap();
+        tokio::time::sleep_until(deadline).await;
+        let late = request.await?;
+        let applied = BACKOFF.lock().unwrap().take();
+        assert!(applied.is_none(), "expired 429 affected subsequent requests");
+        assert!(matches!(late, View::Unavailable));
+        let fresh = request_moves(board, 20, 20, tokio::time::Instant::now() + Duration::from_secs(1),
+            || std::future::ready(Ok(response()))).await?;
+        let applied = BACKOFF.lock().unwrap().take();
+        assert!(matches!(fresh, View::RateLimited));
+        assert!(applied.is_some_and(|until| until > Instant::now() + Duration::from_secs(60)));
         Ok(())
     }
 

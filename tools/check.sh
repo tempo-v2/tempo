@@ -404,6 +404,9 @@ case "${1:-develop}" in
     check_boundary opening_edit::tests::reactivating_an_archived_route_preserves_the_editing_lines_label
     check_boundary opening_maia::expired_supervisor_skips_model_launch
     check_boundary opening_maia::delivery_expires_before_physical_release
+    check_boundary explorer_provider::tests::expired_explorer_credential_is_not_delivered
+    check_boundary explorer_provider::tests::expired_explorer_dispatch_does_no_work
+    check_boundary explorer_provider::tests::expired_explorer_response_cannot_apply_backoff
     check_boundary explorer_provider::tests::stalled_explorer_setup_leaves_health_and_context_available
     check_boundary explorer_provider::tests::stalled_reader_is_reaped_even_after_disconnect
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status

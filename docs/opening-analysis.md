@@ -459,6 +459,12 @@ timeout, oversize and failure. It kills and reaps a stalled reader at the
 token changes continue to hold the slot through the physical write, and
 shutdown waits for that write before closing the writer.
 
+A disposable credential result expires at delivery even when the reader
+finished earlier. Explorer checks the original deadline before sending a
+request, while reading and validating the body, and at delivery. An expired
+lookup returns unavailable. A rate-limit reply may change shared backoff
+only while the deadline is still open after acquiring the backoff lock.
+
 Before publishing the writer connection, Store verifies that the registered
 database path still refers to the opened database. The path can name a
 temporary replacement even when SQLite subsequently sees the original.
