@@ -1,3 +1,4 @@
+import { trackMobileViewport } from "./src/mobile_viewport.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -17,6 +18,7 @@ test("Study heading changes leave the board slot and viewport budget alone", asy
   Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
   window.matchMedia = () => ({ matches: false });
   window.visualViewport = Object.assign(new window.EventTarget(), { height: 640, scale: 1 });
+  const stop = trackMobileViewport();
   const scroll = t.mock.fn();
   window.scrollBy = scroll;
   const root = createRoot(document.querySelector("main"));
@@ -32,7 +34,7 @@ test("Study heading changes leave the board slot and viewport budget alone", asy
       }, h("p", null, "Your move")));
     });
     const app = document.querySelector("#root > div");
-    const viewportHeight = () => app.style.getPropertyValue("--study-viewport-height");
+    const viewportHeight = () => document.documentElement.style.getPropertyValue("--visible-height");
 
     await mount("Updating…", "attempt-1");
     const slot = app.querySelector(".study-board");
@@ -55,11 +57,18 @@ test("Study heading changes leave the board slot and viewport budget alone", asy
     window.visualViewport.height = 390;
     window.visualViewport.dispatchEvent(new window.Event("resize"));
     assert.equal(viewportHeight(), "390px");
+    window.visualViewport.offsetTop = 84;
+    window.visualViewport.dispatchEvent(new window.Event("scroll"));
+    assert.equal(document.documentElement.style.getPropertyValue("--visible-top"), "84px");
+    window.visualViewport.scale = 2;
+    window.visualViewport.dispatchEvent(new window.Event("resize"));
+    assert.ok(!viewportHeight());
     assert.equal(headingMeasurements, 0);
     assert.equal(scroll.mock.callCount(), 0);
     await mount("Ready", "attempt-2");
     assert.equal(details.scrollTop, 0);
   } finally {
+    stop();
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     delete globalThis.document;

@@ -483,7 +483,7 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   .openings-layout .opening-draft-heading { grid-area: heading; }
   .openings-layout .saved-repertoire-lines { grid-area: saved; }
   #root > div:has(main .study-main) {
-    height: var(--study-viewport-height, 100dvh);
+    height: var(--visible-height, 100dvh);
     display: flex;
     flex-direction: column;
     overflow: clip;
@@ -1049,3 +1049,112 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 /* Keep the home rank within reach in a short desktop window. */
 .spar-game-board { width: min(100%, clamp(16rem, 100dvh - 15rem, 570px)); }
 .spar-guidance { margin-block: .5rem; }
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  /* Keep native text focus at normal zoom. Leave browser scrolling to ordinary forms. */
+  #root :is(input, textarea, select) { font-size: max(1rem, 16px); }
+  #root:has(:is(input, textarea, [contenteditable]):focus) .floating-action-trigger { visibility: hidden; }
+  #root > div:has(.study-main .study-detail :is(input, textarea):focus) > .app-header { display: none; }
+  .study-main:has(.study-detail :is(input, textarea):focus) .study-board { max-width: 36cqh; }
+  .study-main:has(.study-detail :is(input, textarea):focus) .study-detail { padding-bottom: .25rem; }
+  dialog:is(.move-note, .position-note, .tactic-capture) {
+    --usable: calc(var(--visible-height, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - .5rem);
+    position: fixed;
+    inset: calc(var(--visible-top, 0px) + env(safe-area-inset-top) + .25rem) max(.25rem, env(safe-area-inset-right)) auto max(.25rem, env(safe-area-inset-left));
+    margin: 0 auto;
+    width: auto;
+    max-width: 52rem;
+    max-height: var(--usable);
+    padding: .5rem;
+    overflow: auto;
+    overscroll-behavior: contain;
+    color: var(--surface-ink);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: .55rem;
+  }
+  .position-note h2, .tactic-capture-heading h2 { margin: 0; font-size: 1.1rem; }
+  .position-note form, .position-note .controls { margin-block: .25rem; }
+  .position-note textarea, .tactic-capture textarea {
+    min-height: 3rem;
+    height: clamp(3rem, calc(var(--usable) - 12rem), 14rem);
+  }
+  .move-note::backdrop { background: var(--page); }
+  dialog.move-note { height: var(--usable); container-type: size; }
+  .move-note fieldset {
+    display: grid;
+    grid-template-rows: auto minmax(3rem, 1fr) auto auto;
+    gap: .25rem;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+    height: 100%;
+  }
+  .move-note label { display: flex; flex-direction: column; min-height: 0; grid-row: 2; }
+  .move-note textarea { flex: 1; min-height: 1.5rem; resize: none; }
+  .note-preview {
+    position: relative;
+    grid-row: 1;
+    width: min(100cqw, 52cqh);
+    aspect-ratio: 1;
+    margin: auto;
+  }
+  .note-preview .card-annotation-board { width: 100%; }
+  .note-preview .controls, .move-note fieldset:not(.drawing) .annotation-touch-help { display: none; }
+  .move-note .drawing .annotation-touch-help { margin: 0 0 .25rem; font-size: .875rem; line-height: 1.25; }
+  .note-preview > button { position: absolute; inset: 0; background: transparent; border: none; }
+  .note-actions { display: flex; gap: .3rem; grid-row: 3; flex-wrap: wrap; }
+  .note-actions button { flex: auto; min-height: 44px; padding: .25rem; }
+  .note-actions button:first-child:not(:disabled) { background: var(--primary); color: white; }
+  @container (width < 31rem) and (8rem <= height < 16rem) {
+    .move-note fieldset:not(.drawing) {
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-rows: minmax(3rem, 1fr) auto auto;
+    }
+    .move-note .note-preview { width: min(32cqw, 100cqh - 3.5rem); }
+    .move-note label { grid-area: 1 / 2; }
+    .move-note .note-actions { grid-area: 2 / 1 / 3 / -1; }
+    .move-note [role="alert"] { grid-column: 1 / -1; }
+  }
+  @container (height < 8rem) {
+    .move-note fieldset:not(.drawing) .note-preview { display: none; }
+  }
+  @container (min-width: 31rem) and (min-height: 7rem) {
+    .move-note fieldset:not(.drawing) {
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-rows: minmax(3rem, 1fr) auto auto;
+    }
+    .move-note fieldset:not(.drawing) .note-preview {
+      display: block;
+      width: min(40cqw, 100cqh);
+      grid-row: 1 / -1;
+    }
+    .move-note label, .move-note .note-actions { grid-row: auto; grid-column: 2; }
+  }
+  .move-note fieldset.drawing { grid-template-rows: 1fr auto auto; }
+  .move-note .drawing label { display: none; }
+  .move-note .drawing .note-preview { width: min(100cqw, max(6rem, 100cqh - 4rem)); }
+  @media (any-pointer: coarse) {
+    .move-note .drawing .note-preview:has(.annotation-touch-help) {
+      aspect-ratio: auto;
+      width: min(100cqw, max(8rem, 100cqh - 9rem));
+    }
+  }
+  .move-note .drawing .note-actions { grid-column: 1; grid-row: 2; }
+}
+.move-note .note-preview > button:is(:hover, :active) { background: transparent; }
+
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .position-note[open]:has(form) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .25rem;
+  }
+  .position-note:has(form) h2 { position: absolute; clip-path: inset(50%); }
+  .position-note form { display: contents; }
+  .position-note :is(label, p) { flex: 1 0 100%; margin: 0; }
+  .position-note textarea { display: block; height: clamp(3rem, calc(var(--usable) - 6rem), 18rem); }
+  .position-note .controls { margin: 0; }
+  .position-note button { min-height: 44px; padding-inline: .45rem; }
+}
