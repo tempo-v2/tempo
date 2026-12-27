@@ -18,6 +18,7 @@ export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = fa
   const Board = review ? AnalysisBoard : ChessBoard;
   const learnerColor = color ?? (position(route, 0).turn() === "w" ? "white" : "black");
   return <div className="card-annotation-board">
+    {editing && onDrawingChange && <p className="annotation-touch-help">Hold one finger anywhere on the board. With another, tap to circle or drag to draw an arrow. Repeat to remove.</p>}
     <Board game={game} identity={JSON.stringify([route.fen, route.moves, ply])}
       lastMove={moveSquares(route.moves[ply - 1])} orientation={learnerColor} learnerColor={learnerColor} legal={[]} locked
       flipIdentity={route} shortcutScope={shortcutScope} timeline={{ ply, end: route.moves.length, seek: onPly }}

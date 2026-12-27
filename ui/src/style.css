@@ -644,6 +644,9 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 .study-card-controls { margin-block-start: 1rem; }
 .card-annotation p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .card-annotation-board { width: min(100%, 32rem); }
+@media not all and (any-pointer: coarse) {
+  .annotation-touch-help { display: none; }
+}
 .card-annotation-editor { display: grid; gap: 1rem; }
 .card-annotation-editor textarea { display: block; width: 100%; margin-block: .25rem .75rem; }
 @media (min-width: 55rem) {
