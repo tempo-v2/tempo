@@ -23,7 +23,7 @@ async function reviewComponent() {
   load(createRequire(import.meta.url), module, module.exports);
   return module.exports.Games;
 }
-import { installBoardGeometry } from "./board-fixture.js";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 import { playerColor, scanPlan, scanTurns, terminalGap } from "./src/paste_review.js";
 
 test("select only unambiguous players and skip the missed book turn", () => {
@@ -67,6 +67,7 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   t.after(async()=>{await act(async()=>root.unmount());});
   const Component = await reviewComponent();
   const calls = [];
+  const attempts = [];
   let release, repeated, withheld = false;
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
@@ -81,9 +82,13 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
     if(path==="/api/games/preview-pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
     if(path==="/api/games/preview") {
       const { practice } = JSON.parse(options.body);
-      if (practice) assert.deepEqual(practice, { revision: "v1", ply: 0, movement: null });
+      if (practice) {
+        attempts.push(practice.movement);
+        assert.equal(practice.ply, 0);
+        assert.equal(practice.revision, "v1");
+      }
       if (withheld) return Response.json({ kind: "unavailable" });
-      return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: practice ? ["e2e4"] : [] });
+      return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: practice && practice.movement !== "d2d4" ? ["e2e4"] : [] });
     }
     if(path==="/api/games/evaluate") {
       assert.equal(JSON.parse(options.body).played,"c2c4");
@@ -99,6 +104,15 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   await act(async()=>document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
   assert.match(document.body.textContent,/What do you play/);
   assert.doesNotMatch(document.body.textContent,/In book e4/);
+  const move = uci => act(async () => {
+    playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), uci);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+  await move("d2d4");
+  assert.match(document.body.textContent, /Try another move/);
+  await move("e2e4");
+  assert.match(document.body.textContent, /Correct. No grade/);
+  await tap("Try again");
   await tap("Reveal answer");
   assert.match(document.body.textContent,/In book e4/);
   withheld = true;
@@ -114,7 +128,8 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release(Response.json({loss:130})));
-  assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate","/api/games/preview","/api/games/preview"]);
+  assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate",...Array(4).fill("/api/games/preview")]);
+  assert.deepEqual(attempts, ["d2d4","e2e4",null,null]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
   // Two knight cycles leave a claimable draw, but White continued with e4.

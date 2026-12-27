@@ -139,6 +139,7 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
   const miss = !hit && book.kind === "miss";
   const gap = !hit && book.kind === "gap";
   const [blind, hide] = useState(miss || Boolean(hit));
+  const [attempt, advance] = useState(0);
   const [feedback, say] = useState("");
   const [analysisOpen, analyze] = useState(false);
   const [save, setSave] = useState(null);
@@ -210,6 +211,9 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
     setBranch(route.moves); seek(start); hide(practice); say(""); analyze(false);
   }
   function move(uci) {
+    // The board stages a legal move until its position identity changes.
+    // Even a rejected practice move must restore input at the same FEN.
+    if (blind) advance(value => value + 1);
     if (blind && miss) return void practice(uci);
     if (blind) {
       if (!answers.includes(uci)) { say("Try another move. This review is ungraded."); return; }
@@ -228,7 +232,7 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
   const margin = hit?.secondScore && Number.isFinite(hit.bestScore?.white) && Number.isFinite(hit.secondScore.white)
     ? Math.abs(hit.bestScore.white - hit.secondScore.white) : null;
   return <AnalysisWorkspace label="Game review" board={<WorkspaceBoard
-    game={game} orientation={color} learnerColor={color} identity={JSON.stringify([start, branch, blind])}
+    game={game} orientation={color} learnerColor={color} identity={JSON.stringify([start, branch, blind, attempt])}
     history={blind ? history.slice(0, start) : timeline} ply={ply} seek={blind ? () => {} : seek}
     onMove={move} onRejectedMove={() => sounds.play("illegal")} threatActive={active}
     analysis={{ ...analysis, arrows: shapes }} />}
