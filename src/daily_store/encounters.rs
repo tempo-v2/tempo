@@ -19,7 +19,7 @@ impl Basis {
                 "SELECT (SELECT dataset FROM metadata), c.authoring
              FROM daily_clock c JOIN daily_day d ON d.day=c.current_day
              WHERE d.day=?1 AND d.mode='maia'
-             AND NOT EXISTS(SELECT 1 FROM daily_encounter_head WHERE day=d.day)",
+             AND EXISTS(SELECT 1 FROM daily_encounter_head WHERE day=d.day AND authoring=-2)",
                 [day],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -42,7 +42,7 @@ impl Basis {
             return Ok(false);
         }
         db.execute(
-            "INSERT INTO daily_encounter_head(day,authoring,revision) VALUES(?1,?2,?3)",
+            "UPDATE daily_encounter_head SET authoring=?2,revision=?3 WHERE day=?1 AND authoring=-2",
             params![self.day, self.authoring, self.revision],
         )?;
         Ok(true)
@@ -64,33 +64,38 @@ pub(super) fn refresh(
     let stopped = || Instant::now() >= deadline || *stop.borrow();
     let db = capture_before(path, deadline, Some(stop))?;
     limit_capture(&db, deadline, Some(stop));
-    let tx = db.unchecked_transaction()?;
-    let Some(basis) = Basis::pending(&tx, key)? else {
-        return Ok(tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM daily_day WHERE day=?1)",
+    // Reserve before archive access. Interrupted captures cannot be mistaken
+    // for completed scores, or repeatedly spend the budget across restarts.
+    let eligibility: Option<bool> = db
+        .query_row(
+            "SELECT mode='maia' AND NOT EXISTS(SELECT 1 FROM daily_encounter_head WHERE day=?1)
+         FROM daily_day WHERE day=?1",
             [key],
             |r| r.get(0),
-        )?);
-    };
-    let mut positions = HashSet::new();
-    let mut keys = Vec::new();
-    let mut bytes = 0;
-    {
-        let mut query =
-            tx.prepare("SELECT id,position_id FROM active_cards WHERE kind='opening'")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            let (card, position): (String, String) = (row.get(0)?, row.get(1)?);
-            bytes += card.len() + 2 * position.len() + 3 * size_of::<String>();
-            ensure!(
-                bytes <= CAPTURE_BYTES && !stopped(),
-                "Encounter keys exceeded capture budget"
-            );
-            positions.insert(position.clone());
-            keys.push((card, position));
-        }
+        )
+        .optional()?;
+    if eligibility != Some(true) {
+        return Ok(eligibility.is_some());
     }
-    let scores = games::encounter_scores(&tx, key.parse()?, &positions, &stopped)?;
+    let today = key.to_owned();
+    writer.forecast(deadline, Some(stop), move |db| {
+        ensure!(
+            day_at(Utc::now().timestamp())? == today
+                && db.execute(
+                    "INSERT INTO daily_encounter_head(day,authoring,revision)
+           SELECT day,-2,-1 FROM daily_day WHERE day=?1 AND mode='maia'
+           AND day=(SELECT current_day FROM daily_clock) ON CONFLICT(day) DO NOTHING",
+                    [&today]
+                )? == 1,
+            "Daily encounter admission unavailable"
+        );
+        Ok(())
+    })?;
+    let tx = db.unchecked_transaction()?;
+    let basis = Basis::pending(&tx, key)?.context("Encounter claim lost")?;
+    let keys = crate::opening_catalog::encounter_keys(&tx, CAPTURE_BYTES, &stopped)?;
+    let positions = keys.iter().map(|(_, pos)| pos.clone()).collect();
+    let scores = encounter_policy::encounter_scores(&tx, key.parse()?, &positions, &stopped)?;
     tx.commit()?;
     drop(db);
     let cards = keys
@@ -143,6 +148,23 @@ pub(super) fn refresh(
     }
     let proposal = Proposal { basis, cards };
     while !stopped() {
+        // An active focus owns its own order. Publish evidence only while
+        // that scope still holds. Leaving focus rebuilds ordinary slots.
+        if focus::scope(&capture_before(path, deadline, Some(stop))?, key)?.is_some() {
+            let basis = proposal.basis.clone();
+            if writer.forecast(deadline, Some(stop), move |db| {
+                let tx = db.transaction_with_behavior(Immediate)?;
+                if focus::scope(&tx, &basis.day)?.is_none() {
+                    return Ok(false);
+                }
+                ensure!(basis.activate(&tx)?, "Stale encounter evidence");
+                tx.commit()?;
+                Ok(true)
+            })? {
+                return Ok(true);
+            }
+        }
+
         match forecast::publish(
             path,
             writer,

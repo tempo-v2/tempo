@@ -745,3 +745,22 @@ mod tests {
         Ok(())
     }
 }
+
+/// Only active opening identities are needed for optional encounter capture.
+pub(crate) fn encounter_keys(
+    db: &Connection,
+    budget: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<(String, String)>> {
+    let mut keys = Vec::new();
+    let mut bytes = 0;
+    let mut query = db.prepare("SELECT id,position_id FROM active_cards WHERE kind='opening'")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let (card, position): (String, String) = (row.get(0)?, row.get(1)?);
+        bytes += card.len() + 2 * position.len() + 3 * size_of::<String>();
+        anyhow::ensure!(bytes <= budget && !stopped(), "Encounter keys exceeded capture budget");
+        keys.push((card, position));
+    }
+    Ok(keys)
+}

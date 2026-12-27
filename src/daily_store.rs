@@ -1,5 +1,6 @@
 //! Persisted daily membership. The serving reader only sees prepared work.
 
+mod encounter_policy;
 pub(crate) mod encounters;
 pub(crate) mod add_new;
 pub(crate) mod focus;
