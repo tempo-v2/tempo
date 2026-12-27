@@ -43,6 +43,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::trend_tests::verified_nonpreferred_roots_count_the_played_family
     check_boundary capture_publication::simplest::trend_tests::predecessor_reviews_preserve_the_near_best_short_circuit
     check_boundary jobs::reads::trend_tests::runner_uses_only_games_refresh_signal
+    check_boundary db::trend_upgrade::tests::retained_and_fresh_scans_share_coverage_authority
     check_boundary games::trends::recovery_tests::missing_initial_projection_is_fenced_until_repaired
     check_boundary games::trends::correction_tests::never_publish_mixed_dates_or_complete_with_new_work
     check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts

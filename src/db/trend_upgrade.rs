@@ -49,21 +49,86 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
     super::trend_history::import(&tx, until)?;
     // Only successful current scans establish coverage. A completed scan may
     // still have unfinished decisions, including compacted score receipts.
-    tx.execute_batch("
-      UPDATE trend_game SET mates=1 WHERE game IN (
-        SELECT g.game_id FROM job_games g JOIN jobs j ON j.id=g.job_id
-        WHERE g.scanned AND NOT g.cutoff_excluded AND j.detector_version=2 AND j.operation IN ('mate_all','mate_new'));
-      UPDATE trend_game SET material=1 WHERE game IN (
-        SELECT g.game_id FROM job_games g JOIN jobs j ON j.id=g.job_id
-        WHERE g.scanned AND NOT g.cutoff_excluded AND j.detector_version=2 AND j.operation IN ('simple_tactics_all','simple_tactics_new'));
+    {
+        let mut scans = tx.prepare(
+            "SELECT j.operation,j.detector_version,g.game_id
+            FROM jobs j JOIN job_games g ON j.id=g.job_id
+            WHERE j.detector_version IS NOT NULL AND g.scanned AND NOT g.cutoff_excluded",
+        )?;
+        let mut rows = scans.query([])?;
+        let mut mark = tx.prepare(
+            "UPDATE trend_game SET mates=mates OR ?2,material=material OR NOT ?2 WHERE game=?1",
+        )?;
+        while let Some(row) = rows.next()? {
+            let operation: String = row.get(0)?;
+            if let Some((detector, _)) = crate::job_store::scan_detector(&operation)
+                && let Some(mates) = crate::game_pipeline::trend_lane(detector, row.get(1)?)
+            {
+                mark.execute((row.get::<_, String>(2)?, mates))?;
+            }
+        }
+    }
+    tx.execute_batch(
+        "
       INSERT OR IGNORE INTO trend_wait SELECT w.game_id,w.ply FROM simple_game_tactic_work w
         WHERE w.revision=2 AND w.cutoff_excluded=0 AND NOT EXISTS
           (SELECT 1 FROM trend_fact f WHERE f.game=w.game_id AND f.ply=w.ply AND f.revision>=2);
       UPDATE trend_game SET complete=1 WHERE material AND mates AND NOT failed
         AND game NOT IN (SELECT game_id FROM retired_material_game)
-        AND NOT EXISTS(SELECT 1 FROM trend_wait w WHERE w.game=trend_game.game);")?;
+        AND NOT EXISTS(SELECT 1 FROM trend_wait w WHERE w.game=trend_game.game);",
+    )?;
     check(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retained_and_fresh_scans_share_coverage_authority() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("previous.sqlite3");
+        let mut db = Database::predecessor(&file, DAILY_ENCOUNTER_SCHEMA)?;
+        for (game, version, mate, material) in [
+            ("current", 2, "mate_new", "simple_tactics_new"),
+            (
+                "retained",
+                2,
+                "collection_mate_all",
+                "collection_material_all",
+            ),
+            (
+                "recent",
+                2,
+                "collection_mate_live",
+                "collection_material_live",
+            ),
+            ("older", 1, "collection_mate_all", "collection_material_all"),
+        ] {
+            games::test_puzzle_game(&db, game, Some("2026.09.11"))?;
+            for operation in [mate, material] {
+                db.execute("INSERT INTO jobs(provider,username,operation,status,detector_version) VALUES('archive','',?1,'done',?2)",(operation,version))?;
+                db.execute(
+                    "INSERT INTO job_games(job_id,game_id,scanned) VALUES(?1,?2,1)",
+                    (db.last_insert_rowid(), game),
+                )?;
+            }
+        }
+        upgrade(&mut db)?;
+        let (games, complete): (usize, usize) = db.query_row(
+            "SELECT games,complete FROM trend_coverage WHERE day='2026-09-11'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((games, complete), (4, 3));
+        assert_eq!(
+            db.query_row("SELECT game FROM trend_game WHERE complete=0", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "older"
+        );
+        Ok(())
+    }
 }
