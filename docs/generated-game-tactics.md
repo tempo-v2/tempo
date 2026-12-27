@@ -588,10 +588,14 @@ without scored chances.
 
 Insertion or replacement updates the addressed start and the next learner
 turn two plies later. Games updates daily totals atomically. Failed optional
-projection writes roll back to a savepoint and leave a durable recovery
-marker independent of the failed record. Reads return view unavailable until
-the paced writer restores membership using the current game date and marks
-the affected game incomplete.
+projection writes roll back to a savepoint. Games retains the highest failed
+verdict revision per game and ply, including the played move and either a
+complete negative or the verified motif, outcome and solution. One paced
+archive turn reapplies one result through the same revision and sequence
+checks. It clears that receipt only when the projection or a superseding
+revision commits. Failed date or scan updates retain a separate game marker
+for restoring the current date and marking coverage incomplete. Tactical
+reads stay unavailable while any recovery or date transfer is pending.
 Both scan completions and settled material candidates determine coverage.
 Source day corrections use the paced archive writer in 12-fact pages.
 During a date change only tactical reporting returns view unavailable, so

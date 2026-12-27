@@ -68,3 +68,22 @@ END;
 CREATE TRIGGER IF NOT EXISTS trend_repair_ready AFTER DELETE ON trend_repair BEGIN
  UPDATE trend_head SET redating=redating-1,revision=revision+1;
 END;
+
+-- A failed projection retains the accepted result, including complete
+-- negatives. Supersession is per occurrence, independently of date repair.
+CREATE TABLE IF NOT EXISTS trend_pending(
+ game TEXT NOT NULL,ply INTEGER NOT NULL CHECK(ply BETWEEN 0 AND 1023),
+ revision INTEGER NOT NULL,played TEXT NOT NULL,motif TEXT NOT NULL,
+ outcome TEXT NOT NULL,solution TEXT NOT NULL,
+ CHECK((outcome='' AND motif='' AND solution='') OR
+       (outcome IN ('found','missed','equivalent') AND motif IN
+        ('Mate','Fork','Pin','Skewer','Discovered attack','Discovered check',
+         'Winning exchange','Hanging piece','Unclassified') AND solution<>'')),
+ PRIMARY KEY(game,ply)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS trend_pending_dirty AFTER INSERT ON trend_pending BEGIN
+ UPDATE trend_head SET redating=redating+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trend_pending_ready AFTER DELETE ON trend_pending BEGIN
+ UPDATE trend_head SET redating=redating-1,revision=revision+1;
+END;

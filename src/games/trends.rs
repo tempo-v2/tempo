@@ -61,6 +61,35 @@ pub(crate) fn redate(tx: &Transaction<'_>) -> Result<()> {
         tx.execute("DELETE FROM trend_repair WHERE game=?1", [game])?;
         return Ok(());
     }
+    // A verdict repair is a single addressed replacement. Keep the receipt
+    // and its freshness fence until this transaction commits successfully.
+    let pending = tx
+        .query_row(
+            "SELECT game,ply,revision,played,motif,outcome,solution FROM trend_pending LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((game, ply, revision, played, motif, outcome, solution)) = pending {
+        let verdict =
+            (!outcome.is_empty()).then_some((motif.as_str(), outcome.as_str(), solution.as_str()));
+        persist(tx, &game, ply, revision, &played, verdict)?;
+        tx.execute(
+            "DELETE FROM trend_pending WHERE game=?1 AND ply=?2 AND revision=?3",
+            params![game, ply, revision],
+        )?;
+        return Ok(());
+    }
     let Some((game, day)) = tx
         .query_row("SELECT game,day FROM trend_redate LIMIT 1", [], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -110,7 +139,7 @@ pub(crate) fn scan(
     if crate::db::Database::version(tx)? < 119 {
         return Ok(());
     }
-    optional(tx, game, || {
+    optional_game(tx, game, || {
         if !mates {
             let mut insert = tx.prepare(
                 "INSERT OR IGNORE INTO trend_wait SELECT ?1,?2 WHERE NOT EXISTS
@@ -138,16 +167,32 @@ pub(crate) fn scan(
     })
 }
 
-fn optional(tx: &Transaction<'_>, game: &str, write: impl FnOnce() -> Result<()>) -> Result<()> {
-    tx.execute_batch("SAVEPOINT trend_projection")?;
-    if let Err(e) = write() {
-        tx.execute_batch("ROLLBACK TO trend_projection")?;
-        eprintln!("Incomplete tactical history for {game}: {e:#}");
+fn optional_game(
+    tx: &Transaction<'_>,
+    game: &str,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    optional(tx, game, write, || {
         // Persist the invalidation even if trend_game itself is unavailable.
         tx.execute(
             "INSERT OR IGNORE INTO trend_repair(game) VALUES(?1)",
             [game],
         )?;
+        Ok(())
+    })
+}
+
+fn optional(
+    tx: &Transaction<'_>,
+    game: &str,
+    write: impl FnOnce() -> Result<()>,
+    repair: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    tx.execute_batch("SAVEPOINT trend_projection")?;
+    if let Err(e) = write() {
+        tx.execute_batch("ROLLBACK TO trend_projection")?;
+        eprintln!("Incomplete tactical history for {game}: {e:#}");
+        repair()?;
     }
     tx.execute_batch("RELEASE trend_projection")?;
     Ok(())
@@ -157,7 +202,7 @@ pub(crate) fn intake_date(tx: &Transaction<'_>, game: &str, day: Option<NaiveDat
     if crate::db::Database::version(tx)? < 119 {
         return Ok(());
     }
-    optional(tx, game, || date(tx, game, day))
+    optional_game(tx, game, || date(tx, game, day))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +258,7 @@ pub(crate) fn record_live(
         };
         (motif, outcome, v.solution)
     });
-    optional(tx, game, || persist(tx, game, ply, revision, played, value))
+    project(tx, game, ply, revision, played, value)
 }
 
 // Prior archived motif codes are normalized only during finite conversion.
@@ -229,27 +274,45 @@ pub(crate) fn record(
     if version < 118 {
         return Ok(());
     }
-    let write = || {
-        persist(
-            tx,
-            game,
-            ply,
-            revision,
-            played,
-            verdict.map(|(m, o, s)| (family(m), o, s)),
-        )
-    };
+    let value = verdict.map(|(m, o, s)| (family(m), o, s));
     if version == 118 {
         // Only the stopped migration installs this table before advancing the version.
         if tx
             .prepare("SELECT 1 FROM sqlite_schema WHERE name='trend_fact'")?
             .exists([])?
         {
-            write()?
+            persist(tx, game, ply, revision, played, value)?
         }
         return Ok(());
     }
-    optional(tx, game, write)
+    project(tx, game, ply, revision, played, value)
+}
+
+fn project(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    revision: i64,
+    played: &str,
+    verdict: Option<(&str, &str, &str)>,
+) -> Result<()> {
+    optional(
+        tx,
+        game,
+        || persist(tx, game, ply, revision, played, verdict),
+        || {
+            let (motif, outcome, solution) = verdict.unwrap_or(("", "", ""));
+            tx.execute(
+                "INSERT INTO trend_pending(game,ply,revision,played,motif,outcome,solution)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(game,ply) DO UPDATE SET revision=excluded.revision,
+             played=excluded.played,motif=excluded.motif,outcome=excluded.outcome,
+             solution=excluded.solution WHERE excluded.revision>trend_pending.revision",
+                params![game, ply, revision, played, motif, outcome, solution],
+            )?;
+            Ok(())
+        },
+    )
 }
 
 fn persist(
@@ -825,6 +888,192 @@ mod recovery_tests {
         assert_eq!(
             browse(&mut db, query())?["coverage"],
             json!([{"day":"2026-09-01","games":2,"complete":1}])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_mate_replays_before_reporting_resumes() -> Result<()> {
+        use crate::{chess, db, game_mates, games, scanner};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::time::{Duration, Instant};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("verdict.db");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let query = || Query {
+            dataset: dataset.clone(),
+            start: Some("2026-09-01".into()),
+            end: Some("2026-09-30".into()),
+            range: None,
+        };
+        let fen = "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = scanner::MateFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e8".into(),
+            proof: chess::mates::prove(&board, Instant::now() + Duration::from_secs(5))?.unwrap(),
+            covered: false,
+        };
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, "a", Some("2026.09.01"))?;
+        intake_date(&tx, "a", Some("2026-09-01".parse()?))?;
+        scan(&tx, "a", true, true, std::iter::empty())?;
+        scan(&tx, "a", false, true, [0].into_iter())?;
+        record_live(
+            &tx,
+            "a",
+            0,
+            2,
+            &finding.played,
+            Some(Verdict {
+                motif: Motif::Fork,
+                outcome: Outcome::Missed,
+                solution: "a1a2",
+            }),
+        )?;
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_mate BEFORE INSERT ON trend_daily
+            WHEN NEW.motif='Mate' BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+        )?;
+        assert_eq!(game_mates::publish_shared(&tx, "a", &finding)?, 1);
+        tx.commit()?;
+        assert!(
+            db.prepare("SELECT 1 FROM game_mate_findings WHERE game_id='a' AND outcome='played'")?
+                .exists([])?
+        );
+        assert!(
+            db.prepare("SELECT 1 FROM trend_daily WHERE motif='Fork' AND missed=1")?
+                .exists([])?
+        );
+        assert!(
+            browse(&mut db, query())
+                .unwrap_err()
+                .is::<crate::optional_read::Unavailable>()
+        );
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        assert!(date_refresh_due(&db)?);
+        let tx = db.transaction()?;
+        assert_eq!(game_mates::publish_shared(&tx, "a", &finding)?, 0);
+        tx.commit()?;
+        assert!(
+            !db.prepare("SELECT 1 FROM game_puzzle_collection")?
+                .exists([])?
+        );
+        assert!(!db.prepare("SELECT 1 FROM cards")?.exists([])?);
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name, .. }
+                if !table_name.starts_with("trend_")
+                    && !matches!(table_name, "games" | "metadata") =>
+            {
+                Authorization::Deny
+            }
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+                if !table_name.starts_with("trend_") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let tx = db.transaction()?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(!date_refresh_due(&db)?);
+        let chart = browse(&mut db, query())?;
+        assert_eq!(
+            chart["days"],
+            json!([{"day":"2026-09-01","motif":"Mate","found":1,"missed":0,"equivalent":0}])
+        );
+        assert_eq!(chart["pending"], 0);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM trend_fact WHERE game='a' AND ply=0 AND revision=100
+            AND played='e1e8' AND solution='e1e8' AND motif='Mate' AND outcome='found'"
+            )?
+            .exists([])?
+        );
+        let before = db.total_changes();
+        let tx = db.transaction()?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_negative_coalesces_and_never_replaces_newer_results() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&files.path().join("negative.db"))?;
+        let tx = db.transaction()?;
+        crate::games::test_puzzle_game(&tx, "a", Some("2026.09.01"))?;
+        intake_date(&tx, "a", Some("2026-09-01".parse()?))?;
+        scan(&tx, "a", true, true, std::iter::empty())?;
+        scan(&tx, "a", false, true, [0, 2].into_iter())?;
+        let miss = Some(Verdict {
+            motif: Motif::Pin,
+            outcome: Outcome::Missed,
+            solution: "a1a2",
+        });
+        record_live(&tx, "a", 0, 1, "e1e8", miss)?;
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER fail_fact BEFORE INSERT ON trend_fact
+            BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+        )?;
+        record_live(&tx, "a", 0, 2, "e1e8", None)?;
+        record_live(&tx, "a", 2, 1, "e1e8", miss)?;
+        record_live(&tx, "a", 2, 2, "e1e8", None)?;
+        let before = tx.total_changes();
+        record_live(&tx, "a", 2, 1, "e1e8", miss)?;
+        assert_eq!(before, tx.total_changes());
+        tx.commit()?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM trend_pending WHERE revision=2 AND outcome=''",
+                [],
+                |r| r.get::<_, usize>(0)
+            )?,
+            2
+        );
+        let tx = db.transaction()?;
+        assert!(redate(&tx).is_err());
+        tx.rollback()?;
+        assert!(date_refresh_due(&db)?);
+        db.execute_batch("DROP TRIGGER fail_fact")?;
+        let tx = db.transaction()?;
+        record_live(
+            &tx,
+            "a",
+            2,
+            100,
+            "e1e8",
+            Some(Verdict {
+                motif: Motif::Mate,
+                outcome: Outcome::Found,
+                solution: "e1e8",
+            }),
+        )?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(date_refresh_due(&db)?);
+        let tx = db.transaction()?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(!date_refresh_due(&db)?);
+        assert!(
+            db.prepare("SELECT 1 FROM trend_game WHERE game='a' AND complete=1 AND failed=0")?
+                .exists([])?
+        );
+        assert!(db.prepare("SELECT 1 FROM trend_fact WHERE game='a' AND ply=0 AND revision=2 AND first=0 AND outcome=''")?.exists([])?);
+        assert!(db.prepare("SELECT 1 FROM trend_fact WHERE game='a' AND ply=2 AND revision=100 AND first=1 AND motif='Mate'")?.exists([])?);
+        assert!(
+            !db.prepare("SELECT 1 FROM trend_daily WHERE missed>0")?
+                .exists([])?
         );
         Ok(())
     }
