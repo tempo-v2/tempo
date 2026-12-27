@@ -65,8 +65,7 @@ fn basis(db: &Connection) -> Result<Basis> {
 
 async fn reclaim(writer: &writer::Writer, deadline: Instant) -> Result<()> {
     loop {
-        let more = writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), |db| {
-            let tx = db.transaction()?;
+        let more = writer.optional_transaction(deadline, |tx| {
             let retired: Option<String> = tx.query_row(
                 "SELECT generation FROM priority_gap_stage
                  WHERE published=0 OR sequence NOT IN(
@@ -82,7 +81,6 @@ async fn reclaim(writer: &writer::Writer, deadline: Instant) -> Result<()> {
             if removed == 0 {
                 tx.execute("DELETE FROM priority_gap_stage WHERE generation=?1", [&retired])?;
             }
-            tx.commit()?;
             Ok(true)
         }).await?;
         if !more {
@@ -162,26 +160,37 @@ impl RankedGap {
     }
 }
 
+fn preparation_reader(
+    path: &std::path::Path,
+    deadline: Instant,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Connection> {
+    let setup = db::ReadSetup {
+        deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
+        cancelled: Default::default(),
+        steps: Default::default(),
+    };
+    let stopped = move || Instant::now() >= deadline || *shutdown.borrow();
+    let db = Database::read_until(path, Duration::ZERO, &setup, stopped.clone())?;
+    db.progress_handler(1000, Some(stopped));
+    Ok(db)
+}
+
 async fn prepare(
     path: PathBuf,
     writer: writer::Writer,
     expected_dataset: String,
     nightly: Option<String>,
+    deadline: Instant,
 ) -> Result<()> {
-    let deadline = Instant::now() + WORK_LIMIT;
     let shutdown = writer.stopping();
     let stopped = || Instant::now() >= deadline || *shutdown.borrow();
-    let (captured, sides, through) = {
+    let (captured, sides, through, input) = {
         let scope_path = path.clone();
         let expected_day = nightly.clone();
         let stop = shutdown.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut db = Database::read_with_busy_timeout(&scope_path, Duration::ZERO)?;
-            let sql_stop = stop.clone();
-            db.progress_handler(
-                1000,
-                Some(move || Instant::now() >= deadline || *sql_stop.borrow()),
-            );
+            let mut db = preparation_reader(&scope_path, deadline, stop.clone())?;
             let tx = db.transaction()?;
             let captured = basis(&tx)?;
             ensure!(captured.dataset == expected_dataset, db::DatasetMismatch);
@@ -190,12 +199,19 @@ async fn prepare(
                 catalog::Stale
             );
             let sides = combined::capture(&tx, &|| Instant::now() >= deadline || *stop.borrow())?;
-            Ok((captured, sides, games::pattern_high_water(&tx)?))
+            let through = games::pattern_high_water(&tx)?;
+            tx.commit()?;
+            ensure!(
+                Instant::now() < deadline && !*stop.borrow(),
+                optional_read::Unavailable
+            );
+            let input =
+                serde_json::to_vec(&std::collections::BTreeMap::from([("combined", &sides)]))?;
+            Ok((captured, sides, through, input))
         })
         .await??
     };
-    let input = serde_json::to_vec(&json!({"combined":sides}))?;
-    let encoded_basis = serde_json::to_string(&captured)?;
+    ensure!(!stopped(), optional_read::Unavailable);
     let archive_revision = captured.archive;
     let openings = captured.openings;
     let variants = captured.variants;
@@ -204,12 +220,7 @@ async fn prepare(
     let archive = tokio::task::spawn_blocking(move || {
         let stopped = || Instant::now() >= deadline || *game_stop.borrow();
         let project = || -> Result<_> {
-            let mut db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
-            let sql_stop = game_stop.clone();
-            db.progress_handler(
-                1000,
-                Some(move || Instant::now() >= deadline || *sql_stop.borrow()),
-            );
+            let mut db = preparation_reader(&path, deadline, game_stop.clone())?;
             let tx = db.transaction()?;
             ensure!(
                 crate::opening_book::revision(&tx)? == openings
@@ -231,17 +242,14 @@ async fn prepare(
         let observed = project().ok();
         (sides, observed)
     });
-    let wait_until = Instant::now() + Duration::from_secs(180);
+    let wait_until = deadline.min(Instant::now() + Duration::from_secs(180));
     let model = loop {
+        if stopped() {
+            break None;
+        }
         match super::scan::model(&input, shutdown.clone(), deadline).await {
             Ok(output) => {
-                let parsed =
-                    tokio::task::spawn_blocking(move || combined::ModelReport::decode(&output))
-                        .await?;
-                if let Err(error) = &parsed {
-                    eprintln!("Priority Gaps Maia report unavailable: {error:#}");
-                }
-                break parsed.ok();
+                break Some(output);
             }
             Err(error)
                 if matches!(
@@ -252,7 +260,9 @@ async fn prepare(
             {
                 let mut stop = shutdown.clone();
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = tokio::time::sleep_until(wait_until.min(Instant::now() + Duration::from_secs(5)).into()) => {
+                        if Instant::now() >= wait_until { break None; }
+                    }
                     _ = stop.changed() => break None,
                 }
             }
@@ -262,13 +272,22 @@ async fn prepare(
             }
         }
     };
+    // Even a cancelled model must join its physical archive peer before releasing the permit.
     let (sides, archive) = archive.await?;
+    ensure!(!stopped(), optional_read::Unavailable);
     let project_stop = shutdown.clone();
     let authority = captured.authoring();
     let (rows, summary) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let (evidence, summary) = combined::projection(sides, model, archive, &|| {
-            Instant::now() >= deadline || *project_stop.borrow()
-        })?;
+        let stopped = || Instant::now() >= deadline || *project_stop.borrow();
+        ensure!(!stopped(), optional_read::Unavailable);
+        let model = model.and_then(|output| {
+            let parsed = combined::ModelReport::decode(&output);
+            if let Err(error) = &parsed {
+                eprintln!("Priority Gaps Maia report unavailable: {error:#}");
+            }
+            parsed.ok()
+        });
+        let (evidence, summary) = combined::projection(sides, model, archive, &stopped)?;
         let mut rows = evidence
             .into_iter()
             .map(RankedGap::combined)
@@ -276,40 +295,53 @@ async fn prepare(
         for row in &mut rows {
             row.authority = Some(authority.clone());
         }
+        ensure!(!stopped(), optional_read::Unavailable);
         rows.sort_by(compare_rows);
-        Ok((rows, summary))
+        let mut encoded_bytes = 0;
+        let mut encoded = Vec::with_capacity(rows.len());
+        for row in rows {
+            ensure!(!stopped(), optional_read::Unavailable);
+            let entry = serde_json::to_string(&row)?;
+            encoded_bytes += entry.len();
+            ensure!(
+                encoded_bytes <= combined::MAX_OUTPUT_BYTES,
+                "Priority gap projection exceeds its byte budget"
+            );
+            encoded.push(entry);
+        }
+        Ok((encoded, summary))
     })
     .await??;
     ensure!(!stopped(), optional_read::Unavailable);
-    reclaim(&writer, deadline).await?;
+    publish(&writer, deadline, captured, nightly, rows, summary).await
+}
+
+async fn publish(
+    writer: &writer::Writer,
+    deadline: Instant,
+    captured: Basis,
+    nightly: Option<String>,
+    rows: Vec<String>,
+    summary: Vec<combined::SideSummary>,
+) -> Result<()> {
+    reclaim(writer, deadline).await?;
     let generation = format!("{:032x}", rand::random::<u128>());
     let key = generation.clone();
     writer
-        .optional_until(
-            deadline.min(Instant::now() + Duration::from_secs(2)),
-            move |db| {
-                db.execute(
-                    "INSERT INTO priority_gap_stage(generation) VALUES(?1)",
-                    [&key],
-                )?;
-                Ok(())
-            },
-        )
+        .optional_transaction(deadline, move |tx| {
+            tx.execute(
+                "INSERT INTO priority_gap_stage(generation) VALUES(?1)",
+                [&key],
+            )?;
+            Ok(())
+        })
         .await?;
-    let mut encoded_bytes = 0usize;
-    for (batch, chunk) in rows.chunks(96).enumerate() {
-        let entries = chunk
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<Result<Vec<_>, _>>()?;
-        encoded_bytes += entries.iter().map(String::len).sum::<usize>();
-        ensure!(
-            encoded_bytes <= combined::MAX_OUTPUT_BYTES,
-            "Priority gap projection exceeds its byte budget"
-        );
+    let total = rows.len();
+    let mut rows = rows.into_iter();
+    for batch in 0..total.div_ceil(96) {
+        let entries = rows.by_ref().take(96).collect::<Vec<_>>();
         let key = generation.clone();
-        writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), move |db| {
-            let tx = db.transaction()?;
+        writer.optional_transaction(deadline, move |tx| {
             let next = batch * 96 + entries.len();
             ensure!(tx.execute(
                 "UPDATE priority_gap_stage SET next_ordinal=?2 WHERE generation=?1 AND next_ordinal=?3 AND published=0",
@@ -318,17 +350,15 @@ async fn prepare(
             for (index, data) in entries.into_iter().enumerate() {
                 tx.execute("INSERT INTO priority_gap_row VALUES(?1,?2,?3)", (&key, batch * 96 + index, data))?;
             }
-            tx.commit()?;
             Ok(())
         }).await?;
     }
     let summary = serde_json::to_string(
         &json!({"sides":summary,"prepared_at":chrono::Utc::now().to_rfc3339()}),
     )?;
-    let total = rows.len();
-    writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), move |db| {
-        let tx = db.transaction()?;
-        ensure!(basis(&tx)? == captured, catalog::Stale);
+    let encoded_basis = serde_json::to_string(&captured)?;
+    writer.optional_transaction(deadline, move |tx| {
+        ensure!(basis(tx)? == captured, catalog::Stale);
         ensure!(tx.execute(
             "UPDATE priority_gap_stage SET published=1 WHERE generation=?1 AND next_ordinal=?2 AND published=0",
             (&generation, total),
@@ -342,7 +372,6 @@ async fn prepare(
                 "UPDATE coverage_nightly SET status='ready' WHERE singleton=1 AND day=?1 AND status='preparing'", [day],
             )? == 1, catalog::Stale);
         }
-        tx.commit()?;
         Ok(())
     }).await
 }
@@ -525,6 +554,7 @@ fn selected_owner(
 }
 
 pub(crate) async fn refresh(path: PathBuf, writer: writer::Writer, dataset: String) -> ApiResult {
+    let deadline = Instant::now() + WORK_LIMIT;
     let actual = optional_read::read_value(
         optional_read::Reader::CoverageGaps,
         path.clone(),
@@ -538,7 +568,7 @@ pub(crate) async fn refresh(path: PathBuf, writer: writer::Writer, dataset: Stri
     if let Ok(permit) = PREPARATION.try_acquire() {
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = prepare(path, writer, dataset, None).await {
+            if let Err(error) = prepare(path, writer, dataset, None, deadline).await {
                 eprintln!("Priority gap preparation unavailable: {error:#}");
             }
         });
@@ -564,13 +594,46 @@ pub(crate) async fn run_nightly(
     dataset: String,
     day: String,
 ) -> Result<()> {
-    let Ok(_permit) = PREPARATION.try_acquire() else {
+    run_nightly_until(path, writer, dataset, day, Instant::now() + WORK_LIMIT).await
+}
+
+async fn run_nightly_until(
+    path: PathBuf,
+    writer: writer::Writer,
+    dataset: String,
+    day: String,
+    deadline: Instant,
+) -> Result<()> {
+    let Ok(permit) = PREPARATION.try_acquire() else {
         return Ok(());
     };
-    let claim_day = day.clone();
-    let deadline = || Instant::now() + Duration::from_secs(2);
-    let claimed = writer
-        .optional_until(deadline(), move |db| {
+    // A dropped scheduler waiter cannot release the slot while a claimed
+    // transaction, blocking capture or model reaper still owns physical work.
+    tokio::spawn(async move {
+        let _permit = permit;
+        if !claim(&writer, day.clone(), deadline).await? {
+            return Ok(());
+        }
+        let result = prepare(path, writer.clone(), dataset, Some(day.clone()), deadline).await;
+        if result.is_err() && Instant::now() < deadline && !*writer.stopping().borrow() {
+            writer
+                .optional_transaction(deadline, move |tx| {
+                    tx.execute(
+                        "UPDATE coverage_nightly SET status='unavailable' WHERE singleton=1 AND day=?1 AND status='preparing'",
+                        [day],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+        }
+        // An interrupted 'preparing' claim remains eligible on the next probe.
+        result
+    }).await?
+}
+
+async fn claim(writer: &writer::Writer, claim_day: String, deadline: Instant) -> Result<bool> {
+    writer
+        .optional_transaction(deadline, move |db| {
             ensure!(
                 crate::daily_store::day_at(chrono::Utc::now().timestamp())? == claim_day,
                 catalog::Stale
@@ -582,23 +645,7 @@ pub(crate) async fn run_nightly(
                 [&claim_day],
             )? == 1)
         })
-        .await?;
-    if !claimed {
-        return Ok(());
-    }
-    let result = prepare(path, writer.clone(), dataset, Some(day.clone())).await;
-    if result.is_err() && !*writer.stopping().borrow() {
-        writer
-            .optional_until(deadline(), move |db| {
-                db.execute(
-                    "UPDATE coverage_nightly SET status='unavailable' WHERE singleton=1 AND day=?1",
-                    [day],
-                )?;
-                Ok(())
-            })
-            .await?;
-    }
-    result
+        .await
 }
 
 pub(crate) fn nightly_due(db: &Connection, day: &str) -> Result<bool> {
@@ -798,6 +845,10 @@ fn compare_rows(a: &RankedGap, b: &RankedGap) -> std::cmp::Ordering {
         .then_with(|| a.color.cmp(&b.color))
     })
 }
+
+#[cfg(test)]
+#[path = "priority_deadline_tests.rs"]
+mod deadline_tests;
 
 #[cfg(test)]
 mod tests {

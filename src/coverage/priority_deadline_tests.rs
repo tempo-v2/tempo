@@ -1,0 +1,187 @@
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(3)
+}
+
+#[tokio::test]
+async fn publication_rejects_expired_cancelled_and_stale_work() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("publish.sqlite");
+    let db = Database::init(&path)?;
+    let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+    let captured = basis(&db)?;
+    let day = captured.day.clone();
+    let dataset = captured.dataset.clone();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = writes.clone();
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "priority_gap_head" {
+            match observed.fetch_add(1, Ordering::SeqCst) {
+                // Pause after SQLite changed the head, before commit.
+                1 => std::thread::sleep(Duration::from_millis(60)),
+                2 => {
+                    stop.send_replace(true);
+                }
+                _ => {}
+            }
+        }
+    }));
+    let (writer, thread) = writer::Writer::start_joinable(db, None, shutdown)?;
+    let head = || {
+        reader.query_row("SELECT generation FROM priority_gap_head", [], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    publish(&writer, deadline(), captured, None, vec![], vec![]).await?;
+    let previous = head()?;
+    assert!(claim(&writer, day.clone(), deadline()).await?);
+    let mut stale = basis(&reader)?;
+    stale.archive += 1;
+    let rejected = publish(
+        &writer,
+        deadline(),
+        stale,
+        Some(day.clone()),
+        vec![],
+        vec![],
+    )
+    .await
+    .unwrap_err();
+    assert!(rejected.is::<catalog::Stale>());
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    for expected in [2, 3] {
+        let result = publish(
+            &writer,
+            deadline(),
+            basis(&reader)?,
+            Some(day.clone()),
+            vec!["{}".to_owned(); 97],
+            vec![],
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(writes.load(Ordering::SeqCst), expected);
+        assert_eq!(head()?, previous);
+        assert_eq!(nightly_state(&reader)?.unwrap()["status"], "preparing");
+        assert_eq!(
+            reader.query_row(
+                "SELECT count(*) FROM priority_gap_stage WHERE published=0 AND next_ordinal=97",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            reader.query_row("SELECT count(*) FROM priority_gap_row", [], |r| r
+                .get::<_, i64>(0))?,
+            97
+        );
+    }
+    writer.close();
+    thread.join().unwrap()?;
+    let response = list(
+        path,
+        Page {
+            dataset,
+            offset: 0,
+            generation: Some(previous.clone()),
+        },
+        |_| Ok(vec![]),
+    )
+    .await
+    .map_err(|e| e.0)?;
+    let report: Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 8192).await?)?;
+    assert_eq!(report["status"], "ready");
+    assert_eq!(report["generation"], previous);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nightly_expiry_preserves_recoverable_claim_and_drains_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("nightly.sqlite");
+    let db = Database::init(&path)?;
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
+        cancel.send_replace(true);
+    })));
+    assert!(preparation_reader(&path, deadline(), cancelled.clone()).is_err());
+    assert!(*cancelled.borrow());
+    let captured = basis(&db)?;
+    let day = captured.day.clone();
+    let dataset = captured.dataset.clone();
+    db.execute(
+        "INSERT INTO coverage_nightly VALUES(1,?1,'preparing')",
+        [&day],
+    )?;
+    let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, hold) = mpsc::channel();
+    let mut entered = Some(entered);
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "coverage_nightly"
+            && let Some(signal) = entered.take()
+        {
+            let _ = signal.send(());
+            let _ = hold.recv_timeout(Duration::from_secs(3));
+        }
+    }));
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let (writer, thread) = writer::Writer::start_joinable(db, None, shutdown)?;
+    assert!(
+        run_nightly_until(
+            path.clone(),
+            writer.clone(),
+            dataset.clone(),
+            day.clone(),
+            Instant::now()
+        )
+        .await
+        .is_err()
+    );
+    let until = Instant::now() + Duration::from_millis(250);
+    let waiter = tokio::spawn(run_nightly_until(
+        path,
+        writer.clone(),
+        dataset,
+        day.clone(),
+        until,
+    ));
+    tokio::time::timeout(Duration::from_secs(2), waiting).await??;
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    tokio::time::sleep_until(until.into()).await;
+    assert!(PREPARATION.try_acquire().is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), drain())
+            .await
+            .is_err()
+    );
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(2), drain()).await?;
+    assert!(nightly_due(&reader, &day)?);
+    assert!(claim(&writer, day.clone(), deadline()).await?);
+    publish(
+        &writer,
+        deadline(),
+        captured,
+        Some(day.clone()),
+        vec![],
+        vec![],
+    )
+    .await?;
+    assert_eq!(nightly_state(&reader)?.unwrap()["status"], "ready");
+    assert!(!nightly_due(&reader, &day)?);
+    assert!(!claim(&writer, day, deadline()).await?);
+    writer.close();
+    thread.join().unwrap()?;
+    Ok(())
+}
