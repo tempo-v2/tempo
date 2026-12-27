@@ -575,7 +575,9 @@ Games records performance independently of exercise collection, Study,
 holds and grading. Qualification supplies a typed outcome, played move,
 proved solution, motif and revision per learner turn. Games keeps one fact
 per game and ply. A complete negative supersedes older material. An exact
-short mate supersedes material. Replays have zero effects. Missing evidence
+short mate supersedes material. An accepted engine mate invalidates a
+material result in either arrival order. Only a proved short mate supplies
+a mate opportunity. Replays have zero effects. Missing evidence
 cannot establish completion.
 
 A proved answer is found. An unrelated material alternative within 30 CP
@@ -620,7 +622,9 @@ September 1, 2026 onward, respecting permanent retirement. Unfinished work
 retains its receipt. The Runner offers eight staged addresses per second
 to the existing qualification worker, checking eligibility again. A proved
 alternative counts under the family actually played. If it needs additional
-proof, a separate receipt allows normal Games review to proceed.
+proof, a separate receipt allows normal Games review to proceed. If
+direct admission fails, the paced intake retains the scores and checked
+defenses before the ordinary review can compact its evidence.
 Retained v1 jobs report only accepted misses and skip extra proofs for equally
 good play. Their work does not certify complete current-detector coverage.
 Staging checks the saved position and legal move order against each accepted

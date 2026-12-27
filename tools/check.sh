@@ -417,6 +417,7 @@ case "${1:-develop}" in
     check_boundary stalled_cache_reads_and_writes_do_not_trap_engine_results -p tempo-stockfish-analysis --test contract
     check_boundary separate_lane_does_not_wait_for_an_unfinished_exact_search -p tempo-stockfish-analysis --test contract
     check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
+    check_boundary capture_publication::simplest::retained_mate_tests::retained_long_mate_excludes_current_material_trend_in_both_orders
     check_boundary capture_publication::simplest::retained_mate_tests::schema_95_migration_preserves_empty_verdict_authority_without_worker_replay
     check_boundary capture_publication::simplest::retained_mate_tests::older_scored_mate_fences_both_destinations
     check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
