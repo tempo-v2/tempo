@@ -169,40 +169,76 @@ export function editableTacticCapture(dataset) {
   return pending("readonly", (store) => store.get(["capture-draft", dataset]));
 }
 
-export function saveEditableTacticCapture(dataset, draft) {
-  return pending("readwrite", (store) => {
-    const command = store.get(["capture", dataset]);
-    command.onsuccess = () => {
-      if (command.result) return;
-      const key = ["capture-draft", dataset];
-      if (draft) store.put(draft, key);
-      else store.delete(key);
+// Older clients wrote unversioned drafts. Compare their entire saved value;
+// every new write adds a revision, even for an identical rejected input.
+async function changeCapture(dataset, expected, command, next) {
+  const key = ["capture", dataset];
+  const draftKey = ["capture-draft", dataset];
+  let occupied = false;
+  await pending("readwrite", store => {
+    const prior = store.get(key);
+    prior.onsuccess = () => {
+      if (prior.result) {
+        occupied = !command || prior.result.request !== command.request;
+        return;
+      }
+      const draft = store.get(draftKey);
+      draft.onsuccess = () => {
+        if (JSON.stringify(draft.result ?? null) !== JSON.stringify(expected ?? null)) {
+          occupied = true;
+          return;
+        }
+        if (command) store.add(command, key);
+        if (next) store.put({ ...next, revision: crypto.randomUUID() }, draftKey);
+        else if (draft.result) store.delete(draftKey);
+      };
     };
+  });
+  if (occupied) throw Object.assign(new Error("Capture changed in another tab. Reopen Capture to check the previous puzzle."), {
+    code: "capture_draft_occupied",
   });
 }
 
-export function saveTacticCapture(command) {
-  const key = ["capture", command.dataset];
-  return pending("readwrite", (store, transaction) => {
-    const prior = store.get(key);
-    prior.onsuccess = () => {
-      if (!prior.result) {
-        store.add(command, key);
-        store.delete(["capture-draft", command.dataset]);
-      } else if (prior.result.request !== command.request) transaction.abort();
-    };
-  });
+export function saveEditableTacticCapture(dataset, draft, expected) {
+  return changeCapture(dataset, expected, null, draft);
 }
 
-export function resolveTacticCapture(command, draft) {
+export function saveTacticCapture(command, expected) {
+  return changeCapture(command.dataset, expected, command, null);
+}
+
+// Start fetch while the readonly transaction still excludes other tabs'
+// writers. Release the transaction without waiting for network delivery.
+export async function dispatchTacticCapture(command, send) {
+  let response;
+  await pending("readonly", store => {
+    const current = store.get(["capture", command.dataset]);
+    current.onsuccess = () => {
+      if (JSON.stringify(current.result) !== JSON.stringify(command)) return;
+      response = send();
+      response.catch(() => {});
+    };
+  });
+  if (!response) throw Object.assign(new Error("Capture changed in another tab. Reopen Capture to check the save."), {
+    code: "capture_superseded",
+  });
+  return response;
+}
+
+export async function resolveTacticCapture(command, draft) {
   const key = ["capture", command.dataset];
-  return pending("readwrite", (store) => {
+  let retained = null;
+  await pending("readwrite", store => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (prior.result?.request === command.request) {
+      if (JSON.stringify(prior.result) === JSON.stringify(command)) {
         store.delete(key);
-        if (draft) store.put(draft, ["capture-draft", command.dataset]);
+        if (draft) {
+          retained = { ...draft, revision: crypto.randomUUID() };
+          store.put(retained, ["capture-draft", command.dataset]);
+        }
       }
     };
   });
+  return retained;
 }

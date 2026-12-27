@@ -639,7 +639,44 @@ pub(crate) fn visit_book_routes(
     let mut query = db.prepare(
         "SELECT id,base,color FROM opening_variant ORDER BY id LIMIT ?1",
     )?;
-    let mut rows = query.query([budget.scope_lookahead()])?;
+    let rows = query.query([budget.scope_lookahead()])?;
+    visit_book_rows(db, stopped, &budget, rows, BookProjection::Paths(&mut visit))
+}
+
+/// Paste review needs only this side's live branches. Seek each published
+/// base through (base,color,name) before charging or hydrating any variant.
+pub(crate) fn visit_color_book_routes(
+    db: &Connection,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(chess::Route, usize) -> Result<()>,
+) -> Result<()> {
+    let bases = catalog::repertoire_ids_for_color(db, color)?;
+    ensure!(bases.len() <= catalog::REPERTOIRE_PAGE, crate::optional_read::Unavailable);
+    let budget = BranchCaptureBudget::new();
+    let mut query = db.prepare(
+        "SELECT id,base,color FROM opening_variant WHERE base=?1 AND color=?2 LIMIT ?3",
+    )?;
+    for base in bases {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        let rows = query.query((base, color, budget.scope_lookahead()))?;
+        visit_book_rows(db, stopped, &budget, rows, BookProjection::Positions(&mut visit))?;
+    }
+    Ok(())
+}
+
+enum BookProjection<'a> {
+    Positions(&'a mut dyn FnMut(chess::Route, usize) -> Result<()>),
+    Paths(&'a mut dyn FnMut(&str, &str, chess::Route, Option<Inherited<'_>>) -> Result<()>),
+}
+
+fn visit_book_rows(
+    db: &Connection,
+    stopped: &dyn Fn() -> bool,
+    budget: &BranchCaptureBudget,
+    mut rows: rusqlite::Rows<'_>,
+    mut projection: BookProjection<'_>,
+) -> Result<()> {
     while let Some(row) = rows.next()? {
         budget.scopes(1)?;
         ensure!(!stopped(), crate::optional_read::Unavailable);
@@ -654,7 +691,7 @@ pub(crate) fn visit_book_routes(
         if anchors.is_empty() {
             continue;
         }
-        let book = match resolve_lines(db, base, color, &local, &anchors, stopped, Some(&budget)) {
+        let book = match resolve_lines(db, base, color, &local, &anchors, stopped, Some(budget)) {
             Ok(book) => book,
             Err(error) if error.is::<UnreachableOverride>() => continue,
             Err(error) => return Err(error),
@@ -672,7 +709,19 @@ pub(crate) fn visit_book_routes(
                 continue;
             }
             line.route.moves.truncate(end);
-            let endpoint = match book.scope(&line.route, color) {
+            let scope = book.scope(&line.route, color);
+            // Rejoining a base adds no position edges. Only path consumers
+            // need anchor walks, named witnesses or generated continuations.
+            let visit = match &mut projection {
+                BookProjection::Positions(emit) => {
+                    if matches!(scope, Ok(Scope::Shared(_) | Scope::Variant(_))) {
+                        emit(line.route, line.start_at)?;
+                    }
+                    continue;
+                }
+                BookProjection::Paths(visit) => visit,
+            };
+            let endpoint = match scope {
                 Ok(Scope::Shared(_)) => {
                     budget.plies(end)?;
                     let key = chess::position_id(&chess::board_at(&line.route, end)?);
@@ -703,6 +752,7 @@ pub(crate) fn visit_book_routes(
             }
             visit(id, color, line.route, None)?;
         }
+        let BookProjection::Paths(visit) = &mut projection else { continue };
         if rejoins.is_empty() {
             continue;
         }

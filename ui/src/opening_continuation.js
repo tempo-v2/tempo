@@ -88,3 +88,24 @@ export function settleLineSave(dataset, id, request, accepted) {
     ? (accepted ? null : { ...current, saveRequest: null })
     : current);
 }
+
+export function isContinuationSaveReceipt(receipt, request) {
+  const scope = receipt?.repertoire;
+  return typeof receipt?.id === "string" && Boolean(receipt.id.trim()) &&
+    typeof scope?.id === "string" && Boolean(scope.id.trim()) &&
+    ["white", "black"].includes(scope.color) && scope.color === request.color &&
+    (request.destination.kind === "new" || scope.id === request.destination.repertoire_id);
+}
+
+const continuationSaveRejections = new Map([
+  ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409],
+  ["opening_answer_withheld", 409], ["content_over_budget", 413],
+]);
+
+export function isContinuationSaveRejection(error) {
+  const status = continuationSaveRejections.get(error.code);
+  if (status === undefined || status !== error.status || !error.serverMessage?.trim()) return false;
+  return error.code !== "opening_reply_conflict" || error.replies === undefined ||
+    (typeof error.replies?.saved === "string" && Boolean(error.replies.saved.trim()) &&
+      typeof error.replies?.proposed === "string" && Boolean(error.replies.proposed.trim()));
+}
