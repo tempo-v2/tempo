@@ -4,12 +4,14 @@ import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from "re
 import { api, disposableAttempt, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
-import { playerColor, scanPlan, scanTurns, terminalGap } from "./paste_review.js";
+import { playerColor, scanPlan, scanState, scanTurns, terminalGap } from "./paste_review.js";
+import { restoreRecords, forgetReview, loadReview, saveReview } from "./paste_checkpoint.js";
 import { PasteSave } from "./paste_save.jsx";
 import { moveCue } from "./sounds.js";
 import { arrowBrush } from "./arrow_presentation.js";
 
 export function PasteReview({ dataset, sounds, close }) {
+  const [saved, setSaved] = useState(() => loadReview(dataset, position));
   const [pgn, setPgn] = useState("");
   const [source, setSource] = useState(null);
   const [color, setColor] = useState(null);
@@ -45,6 +47,7 @@ export function PasteReview({ dataset, sounds, close }) {
       const signal = controller.signal;
       const game = await disposableAttempt("games/preview-pgn", { pgn }, signal, 12000);
       signal.throwIfAborted();
+      setSaved(null);
       setSource(game);
       // The manual picker is available as soon as the PGN is parsed.
       if (game.white?.trim() || game.black?.trim()) {
@@ -61,27 +64,38 @@ export function PasteReview({ dataset, sounds, close }) {
   }
   return <section aria-label="Review a game">
     <div className="page-heading"><h1>Review a game</h1>
-      {source && <button onClick={() => { setSource(null); choose(null); setPgn(""); }}>New game</button>}
+      {source && <button onClick={() => { setSaved(loadReview(dataset, position)); setSource(null); choose(null); setPgn(""); }}>New game</button>}
       <button onClick={close}>Back to Games</button></div>
     {!source ? <form onSubmit={event => { event.preventDefault(); void parse(); }}>
-      <p>Temporary review. Only lines and cards you save will be kept.</p>
+      <p>This browser keeps the latest game and analysis for 24 hours after progress. Starting another review replaces it.</p>
+      {saved && <div className="controls">
+        <button type="button" disabled={busy} onClick={() => {
+          const current = loadReview(dataset, position);
+          setSaved(current);
+          if (current) { setSource({ route: current.route }); setColor(current.color); }
+          else setError("This review has expired or is unavailable.");
+        }}>Resume review</button>
+        <button type="button" disabled={busy} onClick={() => {
+          if (forgetReview(dataset)) setSaved(null);
+          else setError("Could not clear this review from browser storage.");
+        }}>Clear review</button>
+      </div>}
       <label>Game PGN<textarea rows={8} readOnly={busy} value={pgn} onInput={event => setPgn(event.target.value)} /></label>
       <button disabled={busy || !pgn.trim()}>{busy ? "Reading game…" : "Review game"}</button>
       {error && <p role="alert">{error}</p>}
     </form> : !color ? <><h2>Which side did you play?</h2>
       {["white", "black"].map(side => <button key={side} onClick={() => choose(side)}>
         {side === "white" ? "White" : "Black"} {source[side]}</button>)}</> :
-      <Lookup key={color} {...{ dataset, color, sounds }} route={source.route} change={() => setColor(null)} />}
+      <Lookup key={color} {...{ dataset, color, sounds, saved }} route={source.route} change={() => setColor(null)} />}
   </section>;
 }
 
-function Lookup({ dataset, color, route, sounds, change }) {
+function Lookup({ dataset, color, route, sounds, change, saved }) {
   const [book, setBook] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
-      const result = await api("games/preview", { dataset, color, ...route },
-        AbortSignal.any([signal, AbortSignal.timeout(15000)]), { requireJson: true });
+      const result = await disposableAttempt("games/preview", { dataset, color, ...route }, signal, 15000);
       if (!signal.aborted) setBook(result);
     } catch {
       if (!signal.aborted) setBook({ kind: "unavailable" });
@@ -93,58 +107,136 @@ function Lookup({ dataset, color, route, sounds, change }) {
       book.kind === "unsupported" ? <p role="alert">Repertoire review requires a game from the standard starting position.</p> :
       book.kind === "unavailable" ? <p role="alert">Repertoire comparison unavailable. <button
         onClick={() => { setBook(null); setRetry(retry + 1); }}>Retry</button></p> :
-        <Session {...{ dataset, color, route, sounds, book }} />}
+        <Session {...{ dataset, color, route, sounds, book, saved }} />}
   </>;
 }
 
-function useScan(plan, route) {
-  const progress = useRef({ checked: 0 });
-  const [state, update] = useState(progress.current);
-  const [failed, fail] = useState(false);
-  const [attempt, retry] = useState(0);
-  useEffect(() => {
-    // One budget per start or explicit Resume, including visibility changes.
-    if (!plan.turns.length) return;
-    const budgetMs = 120_000;
-    const deadline = Date.now() + budgetMs;
-    const expires = performance.now() + budgetMs;
-    const remaining = () => Math.min(deadline - Date.now(), expires - performance.now());
-    const expiry = new AbortController();
-    // Expiry settles the UI even if fetch ignores cancellation. A visibility
-    // change alone still waits for the previous delivery before resuming.
+function waitForRetry(signal, ms) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
     const timer = setTimeout(() => {
-      expiry.abort();
-      fail(true);
-    }, budgetMs);
-    const stop = visibleRead(async signal => {
-      const until = AbortSignal.any([signal, expiry.signal]);
-      const evaluate = async (ply, depth) => {
-        const input = { fen: route.fen, moves: route.moves.slice(0, ply), played: route.moves[ply], depth };
-        if (remaining() <= 0) throw new Error("Scan expired");
-        const result = await api("games/evaluate", input, until, { requireJson: true });
-        if (remaining() <= 0) throw new Error("Scan expired");
-        return result;
-      };
-      try {
-        await scanTurns(plan, progress.current, evaluate, value => { progress.current = value; update(value); }, until);
-      } catch {
-        if (!signal.aborted) fail(true);
-      } finally {
-        if (!signal.aborted || progress.current.checked === plan.turns.length) clearTimeout(timer);
-      }
-    });
-    return () => {
+      signal.removeEventListener("abort", cancel);
+      resolve();
+    }, ms);
+    function cancel() {
       clearTimeout(timer);
-      stop();
-    };
-  }, [plan, route, attempt]);
-  return { ...state, failed, resume() { fail(false); retry(attempt + 1); } };
+      reject(signal.reason);
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+  });
 }
 
-function Session({ dataset, color, route, sounds, book }) {
+function useScan(plan, route, history, dataset, color, book, saved) {
+  const [state, update] = useState(() => scanState(plan,
+    restoreRecords(saved, route, color, book, plan, history)));
+  const progress = useRef(state);
+  const [temporary, setTemporary] = useState(false);
+  const [message, status] = useState("Starting Stockfish");
+  const [paused, pause] = useState(false);
+  const [attempt, retry] = useState(0);
+  const [failed, fail] = useState(false);
+  useLayoutEffect(() => {
+    if (paused) return;
+    let controller;
+    // One bounded pass. A return after a long suspension starts a fresh pass.
+    const deadline = Date.now() + 120000;
+    const expires = performance.now() + 120000;
+    function remaining() {
+      const ms = Math.ceil(Math.min(deadline - Date.now(), expires - performance.now()));
+      if (ms <= 0) throw Object.assign(new Error("Analysis incomplete · time limit reached"), { stopScan: true });
+      return ms;
+    }
+    const stop = () => controller?.abort();
+    const publish = value => {
+      progress.current = value;
+      update(value);
+      setTemporary(!saveReview(dataset, route, color, book, value.records));
+    };
+    if (!progress.current.records.length && !progress.current.checked) publish(progress.current);
+    if (progress.current.checked === plan.turns.length) return;
+    const timer = setTimeout(() => {
+      stop();
+      status("Analysis incomplete · time limit reached");
+      fail(true);
+    }, 120_000);
+    async function run(signal) {
+      const evaluate = async (ply, depth, pass) => {
+        const label = moveLabel(history[ply]);
+        const input = { fen: route.fen, moves: route.moves.slice(0, ply), played: route.moves[ply], depth };
+        for (let i = 0; ; i++) {
+          signal.throwIfAborted();
+          status((pass || i ? "Retrying " : "Checking ") + label + " at depth " + depth);
+          try {
+            const result = await disposableAttempt("games/evaluate", input, signal,
+              Math.min(remaining(), depth === 12 ? 15000 : 65000));
+            remaining();
+            return result;
+          } catch (error) {
+            signal.throwIfAborted();
+            remaining();
+            const busy = error.status === 503;
+            const network = error instanceof TypeError;
+            if (!busy && !network) throw error;
+            if (i === 3) throw Object.assign(new Error(busy ? "Stockfish busy" : "Connection interrupted"), { stopScan: true });
+            status((busy ? "Waiting for Stockfish" : "Reconnecting") + " · " + label);
+            await waitForRetry(signal, Math.min(remaining(), 1000 * 2 ** i));
+          }
+        }
+      };
+      try {
+        await scanTurns(plan, progress.current, evaluate, publish, signal);
+        if (progress.current.checked === plan.turns.length) clearTimeout(timer);
+        else if (!signal.aborted) {
+          status("Analysis incomplete");
+          fail(true);
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          status(error.message);
+          fail(true);
+        }
+      }
+    }
+    function refresh(event) {
+      if (event?.type === "pageshow" && !event.persisted) return;
+      stop();
+      if (document.hidden || progress.current.checked === plan.turns.length) return;
+      fail(false);
+      if (event?.type === "offline" || window.navigator.onLine === false) {
+        status("Offline · waiting to reconnect");
+        return;
+      }
+      if (event && (Date.now() >= deadline || performance.now() >= expires)) {
+        retry(value => value + 1);
+        return;
+      }
+      controller = new AbortController();
+      void run(controller.signal);
+    }
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("online", refresh);
+    window.addEventListener("offline", refresh);
+    window.addEventListener("pagehide", stop);
+    window.addEventListener("pageshow", refresh);
+    refresh();
+    return () => {
+      stop();
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("offline", refresh);
+      window.removeEventListener("pagehide", stop);
+      window.removeEventListener("pageshow", refresh);
+    };
+  }, [plan, route, history, dataset, color, book, attempt, paused]);
+  return { ...state, temporary, message, paused, failed, pause: () => pause(true),
+    resume() { fail(false); pause(false); retry(value => value + 1); } };
+}
+
+function Session({ dataset, color, route, sounds, book, saved }) {
   const history = useMemo(() => position(route).history({ verbose: true }), [route]);
   const plan = useMemo(() => scanPlan(history, color, book), [history, color, book]);
-  const scan = useScan(plan, route);
+  const scan = useScan(plan, route, history, dataset, color, book, saved);
   const [selection, select] = useState({ id: 0 });
   const departure = history[book.ply];
   const start = book.kind === "covered" ? history.length : book.ply + Number(departure.color !== color[0]);
@@ -153,17 +245,20 @@ function Session({ dataset, color, route, sounds, book }) {
     moveLabel(departure) + (book.kind === "miss" ? " · Repertoire miss" : " · Outside repertoire");
   const same = scan.first && scan.first.ply === scan.ending?.ply;
   const pick = hit => select(old => ({ id: old.id + 1, hit }));
-  const stop = (name, hit) => hit ? <button onClick={() => pick(hit)} aria-pressed={selection.hit === hit}>
-    {name} · {moveLabel(history[hit.ply])} · {hit.mate ? (hit.mate === "allowed" ? "Allowed mate" : "Missed mate") : hit.loss + " cp"}
-  </button> : <span>{name} · {finished ? "No mistake found" : scan.failed ? "Incomplete" : "Checking…"}</span>;
+  const stop = (name, hit) => hit ? <button onClick={() => pick(hit)} aria-pressed={selection.hit?.ply === hit.ply}>
+    {hit.provisional ? "Mistake (earlier moves pending)" : name} · {moveLabel(history[hit.ply])} · {hit.mate ? (hit.mate === "allowed" ? "Allowed mate" : "Missed mate") : hit.loss + " cp"}
+  </button> : <span>{name} · {finished ? "No mistake found" : scan.failed ? "Incomplete" : scan.paused ? "Paused" : "Checking…"}</span>;
   return <>
     <div className="controls">
       <button aria-pressed={!selection.hit} onClick={() => pick()}>Opening · {opening}</button>
       {stop(same ? "First mistake · Endgame" : "First mistake", scan.first)}
       {!same && (plan.ending ? stop("Endgame mistake", scan.ending) : <span>Endgame not reached</span>)}
     </div>
-    <p role="status">{scan.failed ? <>Analysis incomplete. <button onClick={scan.resume}>Resume</button></> :
-      finished ? "Analysis complete" : "Stockfish is checking your moves"} · {scan.checked} of {plan.turns.length} checked</p>
+    <p role="status">{finished ? "Analysis complete" : scan.paused ? "Analysis paused" : scan.message}
+      {" · "}{scan.checked} of {plan.turns.length} checked{" "}
+      {!finished && (scan.paused || scan.failed ? <button onClick={scan.resume}>Resume</button> :
+        <button onClick={scan.pause}>Pause</button>)}</p>
+    {scan.temporary && <p>Browser storage unavailable. Progress is only available while this review stays open.</p>}
     <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
       start={selection.hit?.ply ?? start} hit={selection.hit} />
   </>;

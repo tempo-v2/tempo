@@ -133,7 +133,7 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release(Response.json({loss:130})));
-  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/evaluate",...Array(4).fill("/api/games/preview")]);
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/evaluate",...Array(3).fill("/api/games/preview"),"/api/games/evaluate","/api/games/preview"]);
   assert.deepEqual(attempts, ["d2d4","e2e4",null,null]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
@@ -166,9 +166,13 @@ test("claimable 50-move draws allow gap replies, automatic draws and mate do not
   assert.ok(terminalGap(new Chess("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"), [], 0));
 });
 
-async function submitPreview(t, headers, serve) {
+async function submitPreview(t, headers, serve, custom) {
   const {Component, root, document, window} = await mountGames(t);
-  const route = {fen:new Chess().fen(), moves:["e2e4","e7e5","g1f3","b8c6","f1b5"]};
+  const storage = new Map();
+  Object.defineProperty(window, "localStorage", { configurable:true, value:{
+    getItem:key=>storage.get(key), setItem:(key,value)=>storage.set(key,value), removeItem:key=>storage.delete(key)
+  }});
+  const route = custom ?? {fen:new Chess().fen(), moves:["e2e4","e7e5","g1f3","b8c6","f1b5"]};
   t.mock.method(globalThis, "fetch", async (path, options) => {
     if (path === "/api/context") return Response.json({dataset:"demo"});
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
@@ -185,7 +189,7 @@ async function submitPreview(t, headers, serve) {
     field.dispatchEvent(new window.Event("input",{bubbles:true}));
   });
   await act(async () => document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
-  return {tap, text: () => document.body.textContent};
+  return {tap, storage, text: () => document.body.textContent};
 }
 
 test("manual side selection stays available and retires a late account match", async t => {
@@ -204,7 +208,7 @@ test("manual side selection stays available and retires a late account match", a
   assert.match(text(), /Playing as black/);
 });
 
-test("anonymous preview skips settings and one busy evaluation waits for explicit Resume", async t => {
+test("anonymous preview skips settings and one busy evaluation retries automatically", async t => {
   const calls = [];
   const {tap, text} = await submitPreview(t, {}, (path, options) => {
     if (path === "/api/settings") { calls.push("settings"); return Response.json({}); }
@@ -213,9 +217,9 @@ test("anonymous preview skips settings and one busy evaluation waits for explici
   });
   assert.deepEqual(calls, []);
   await tap("White");
-  assert.match(text(), /Analysis incomplete.*Resume.*1 of 2 checked/);
+  assert.match(text(), /Waiting for Stockfish.*1 of 2 checked/);
   assert.deepEqual(calls, ["g1f3","f1b5"]);
-  await tap("Resume");
+  await act(async () => new Promise(resolve => setTimeout(resolve, 1100)));
   assert.deepEqual(calls, ["g1f3","f1b5","f1b5"]);
   assert.match(text(), /Analysis complete/);
 });
@@ -234,10 +238,10 @@ test("one deadline spans quick and deep evaluations and fences late scores", asy
   assert.match(text(), /Analysis incomplete.*0 of 2 checked/);
   assert.doesNotMatch(text(), /150 cp/);
   await tap("Resume");
-  assert.deepEqual(calls,[12,20,12,20]);
+  assert.deepEqual(calls,[12,20,20,12]);
 });
 
-test("a busy engine never retries on its own and the opening remains playable", async t => {
+test("a busy engine waits between retries and the opening remains playable", async t => {
   let attempts = 0;
   const {text} = await submitPreview(t, {white:"Me"}, (path) => {
     if (path === "/api/settings") return Response.json({lichess:"Me"});
@@ -246,10 +250,9 @@ test("a busy engine never retries on its own and the opening remains playable", 
     return new Response(null, {status:503});
   });
   assert.match(text(), /What do you play/);
-  assert.match(text(), /Analysis incomplete.*Resume/);
+  assert.match(text(), /Waiting for Stockfish.*Pause/);
   assert.equal(attempts, 1);
 });
-
 test("expiry exposes Resume without waiting for an uncooperative evaluation", async t => {
   const original = globalThis.setTimeout;
   let expire, release, request;
@@ -268,4 +271,94 @@ test("expiry exposes Resume without waiting for an uncooperative evaluation", as
   assert.match(text(), /Analysis incomplete.*Resume/);
   await act(async () => release(Response.json({loss:0})));
   assert.match(text(), /0 of 2 checked/);
+});
+
+test("4 of 21 survives pause, visibility, offline and reopening mid-confirmation", async t => {
+  const moves = Array.from({length:43}, (_, i) => ["g1f3","g8f6","f3g1","f6g8"][i%4]);
+  const calls = [], held = [];
+  let resume = false;
+  const {tap, text, storage} = await submitPreview(t, {}, (path, options) => {
+    assert.equal(path,"/api/games/evaluate");
+    const {moves, depth} = JSON.parse(options.body);
+    calls.push([moves.length, depth]);
+    if (depth === 20 && !resume) return new Promise(resolve => held.push({resolve,signal:options.signal}));
+    return Response.json({loss:moves.length === 10 ? 130 : 0, best:"b1c3"});
+  }, {fen:new Chess().fen(), moves});
+  await tap("White");
+  assert.match(text(), /depth 20.*4 of 21 checked/);
+  await tap("Pause");
+  assert.ok(held[0].signal.aborted);
+  assert.match(text(), /Analysis paused/);
+  await act(async()=>held[0].resolve(Response.json({loss:0})));
+  await tap("Resume");
+  const hide = value => act(async()=>{
+    Object.defineProperty(document, "hidden", {value, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  await hide(true);
+  assert.ok(held[1].signal.aborted);
+  await hide(false);
+  const connection = online => act(async()=>{
+    window.dispatchEvent(new window.Event(online ? "online" : "offline"));
+  });
+  await connection(false);
+  assert.match(text(), /Offline/);
+  await connection(true);
+  assert.equal(held.length,4);
+  await tap("Back to Games");
+  assert.ok(held[3].signal.aborted);
+  await tap("Review a game");
+  resume = true;
+  await tap("Resume review");
+  assert.match(text(), /Analysis complete.*21 of 21 checked/);
+  assert.match(text(), /130 cp/);
+  assert.deepEqual(calls.filter(([,d])=>d===12).map(([ply])=>ply),Array.from({length:21},(_,i)=>2*i+2));
+  assert.deepEqual(calls.filter(([,d])=>d===20),Array(5).fill([10,20]));
+  await tap("New game");
+  await tap("Resume review");
+  assert.match(text(), /130 cp/);
+  assert.equal(calls.length,26);
+  await tap("New game");
+  await tap("Clear review");
+  assert.equal(storage.size,0);
+  assert.doesNotMatch(text(), /Resume review/);
+});
+
+test("skip persistent gaps, preserve later findings and retry only missing scores", async t => {
+  const calls = [];
+  let ok = false;
+  const {tap,text} = await submitPreview(t, {}, (path, options) => {
+    const {played,depth} = JSON.parse(options.body);
+    calls.push([played,depth]);
+    if (!ok && played === "g1f3") return new Response(null,{status:504});
+    return Response.json({loss:played === "g1f3" ? 200 : 120,best:"d2d4"});
+  });
+  await tap("White");
+  assert.match(text(), /earlier moves pending.*120 cp/);
+  assert.match(text(), /Analysis incomplete.*1 of 2 checked.*Resume/);
+  assert.doesNotMatch(text(),/No mistake found/);
+  ok = true;
+  await tap("Resume");
+  assert.match(text(), /First mistake.*200 cp/);
+  assert.match(text(), /Analysis complete/);
+  assert.deepEqual(calls,[["g1f3",12],["f1b5",12],["f1b5",20],["g1f3",12],["g1f3",12],["g1f3",20]]);
+});
+
+test("expired and changed repertoire checkpoints cannot supply completed work", async t => {
+  let count = 0;
+  const {tap,storage,text} = await submitPreview(t, {}, () => {
+    count++;
+    return Response.json({loss:0});
+  });
+  await tap("White");
+  const [key, raw] = [...storage][0];
+  storage.set(key,JSON.stringify({...JSON.parse(raw),boundary:"changed"}));
+  await tap("New game");
+  await tap("Resume review");
+  assert.equal(count,4);
+  await tap("New game");
+  storage.set(key,JSON.stringify({...JSON.parse(raw),expires:1}));
+  await tap("Resume review");
+  assert.match(text(),/expired/);
+  assert.equal(storage.size,0);
 });

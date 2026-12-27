@@ -28,19 +28,58 @@ function candidate(score) {
   return score.loss >= 100;
 }
 
-// Check in order so a missing score cannot silently promote a later finding.
+// Each entry corresponds to a planned turn. A pending confirmation preserves
+// the depth-12 decision. Only completed entries count toward coverage.
+export function scanState(plan, records = []) {
+  let checked = 0, first, ending, gap = false, endGap = false;
+  for (const [index, turn] of plan.turns.entries()) {
+    const entry = records[index];
+    if (!entry?.done) {
+      gap = true;
+      endGap ||= turn.ending;
+      continue;
+    }
+    checked++;
+    if (entry.hit) {
+      first ??= { ...entry.hit, ...turn, provisional: gap };
+      if (turn.ending) ending ??= { ...entry.hit, ...turn, provisional: endGap };
+    }
+  }
+  return { checked, first, ending, records };
+}
+
 export async function scanTurns(plan, previous, evaluate, publish, signal) {
-  let state = previous;
-  for (const turn of plan.turns.slice(previous.checked)) {
-    signal.throwIfAborted();
-    const quick = await evaluate(turn.ply, 12);
-    signal.throwIfAborted();
-    const deep = candidate(quick) ? await evaluate(turn.ply, 20) : null;
-    signal.throwIfAborted();
-    const hit = deep && candidate(deep) ? { ...turn, ...deep } : null;
-    state = { checked: state.checked + 1, first: state.first ?? hit,
-      ending: state.ending ?? (turn.ending ? hit : null) };
-    publish(state);
+  const records = [...(previous.records ?? [])];
+  const save = (index, entry) => {
+    records[index] = entry;
+    publish(scanState(plan, [...records]));
+  };
+  // Give later turns a chance before retrying gaps. Never treat a failed
+  // evaluation as a clean move or promote a later hit to a definitive first.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [index, turn] of plan.turns.entries()) {
+      if (records[index]?.done) continue;
+      signal.throwIfAborted();
+      let entry;
+      try {
+        if (!records[index]?.confirm) {
+          const quick = await evaluate(turn.ply, 12, pass);
+          signal.throwIfAborted();
+          if (candidate(quick)) save(index, { confirm: true });
+          else entry = { done: true };
+        }
+        if (!entry) {
+          const deep = await evaluate(turn.ply, 20, pass);
+          signal.throwIfAborted();
+          entry = { done: true, hit: candidate(deep) ? deep : null };
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (error.stopScan) throw error;
+        continue;
+      }
+      save(index, entry);
+    }
   }
 }
 
