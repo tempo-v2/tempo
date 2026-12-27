@@ -292,6 +292,7 @@ fn compare(
             return Ok(());
         }
         let mut answers = branches.cloned().unwrap_or_default();
+        let mut ungraded = Vec::new();
         for id in &books {
             if !has(id, None)? {
                 continue;
@@ -301,17 +302,22 @@ fn compare(
                 chess::parse_move(board, &reply)?;
                 answers.insert(reply);
             } else {
-                // A terminal marker is a true gap. Setup or held decisions are
-                // covered routes without an available answer for practice.
-                for legal in chess::legal(board) {
-                    if has(id, Some(&legal))? {
+                ungraded.push(id);
+            }
+        }
+        if answers.is_empty() {
+            // Distinguish a terminal marker from setup-only support only if
+            // no independent repertoire supplies a published reply.
+            let moves = chess::legal(board);
+            for id in ungraded {
+                for legal in &moves {
+                    if has(id, Some(legal))? {
                         result.kind = Kind::Unavailable;
                         return Ok(());
                     }
                 }
             }
-        }
-        if !answers.is_empty() {
+        } else {
             result.kind = Kind::Miss;
             result.answers = answers.into_iter().collect();
         }
@@ -421,6 +427,29 @@ mod tests {
             assert_eq!(reader.total_changes(), 0);
             Ok(view)
         };
+        let setup = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Setup".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main,
+                start_at: 2,
+            },
+            None,
+        )?;
+        // The old early return would veto the independent d4 reply.
+        let root = chess::position_id(&chess::position("")?);
+        assert!(catalog::coverage_reply_move(&db, &setup, "white", &root)?.is_none());
+        assert!(!opening_edges::support(&db, &setup, "white", &root, Some("e2e4"), 1)?.is_empty());
+        assert_eq!(lookup("1. c4", &[], false)?.kind, Kind::Miss);
+        let mut game = input(&db, "white", "1. c4")?;
+        game.practice = Some(Practice {
+            revision: lookup("1. c4", &[], false)?.revision,
+            ply: 0,
+            movement: None,
+        });
+        let shown = compare(&db, game, 1, &Branches::default(), &[], &|| false)?;
+        assert_eq!(shown.answers, ["d2d4"]);
         let transposed = "1. d4 g6 2. c4 Nf6 3. Nc3 Bg7 4. e4";
         assert!(lookup(transposed, &[], true).is_err());
         assert_eq!(lookup(transposed, &[], false)?.kind, Kind::Covered);
