@@ -458,3 +458,10 @@ timeout, oversize and failure. It kills and reaps a stalled reader at the
 250 ms status deadline or the remaining Explorer request deadline. Durable
 token changes continue to hold the slot through the physical write, and
 shutdown waits for that write before closing the writer.
+
+Before publishing the writer connection, Store verifies that the registered
+database path still refers to the opened database. Explorer receives its
+dataset and file identity by value. It performs no credential directory
+lookup during startup. Only an explicit operation may open that directory.
+Maia stops delivering at its deadline even while the physical slot is still
+occupied by termination and reaping.

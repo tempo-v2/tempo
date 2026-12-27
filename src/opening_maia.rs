@@ -51,7 +51,32 @@ pub(crate) async fn read_from(route: crate::chess::Route, start: Instant) -> Res
             .await
             .unwrap_or(View::Unavailable)
     });
-    Ok(run.await?)
+    deliver(run, deadline).await
+}
+
+async fn deliver(run: tokio::task::JoinHandle<View>, deadline: Instant) -> Result<View> {
+    match timeout_at(deadline, run).await {
+        Ok(result) if Instant::now() < deadline => Ok(result?),
+        _ => Ok(View::Unavailable),
+    }
+}
+
+#[tokio::test]
+async fn delivery_expires_before_physical_release() -> Result<()> {
+    let slot = test_hold().await;
+    let (release, held) = tokio::sync::oneshot::channel();
+    let run = tokio::spawn(async move {
+        let _physical = slot;
+        let _ = held.await;
+        View::Terminal
+    });
+    let reply = timeout_at(Instant::now() + Duration::from_secs(1),
+        deliver(run, Instant::now() + Duration::from_millis(20))).await??;
+    assert!(matches!(reply, View::Unavailable));
+    assert!(SLOT.try_acquire().is_err());
+    release.send(()).unwrap();
+    timeout_at(Instant::now() + Duration::from_secs(1), drain()).await?;
+    Ok(())
 }
 
 async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instant) -> Result<View> {

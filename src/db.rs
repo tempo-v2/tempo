@@ -2148,7 +2148,17 @@ pub fn dataset(db: &Connection) -> Result<String> {
     Ok(db.query_row(DATASET_SQL, [], |r| r.get(0))?)
 }
 
-pub(crate) fn opened_file_is_current(db: &Connection) -> Result<bool> {
+/// Fence the writer and its readers to one file before publishing the
+/// connection. A replaced pathname must not split writes and reads.
+pub(crate) fn registered_identity(path: &Path, db: &Connection) -> Result<(String, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    let dataset = dataset(db)?;
+    let file = std::fs::metadata(path)?;
+    ensure!(opened_file_is_current(db)?, "The registered database changed during startup");
+    Ok((dataset, (file.dev(), file.ino())))
+}
+
+fn opened_file_is_current(db: &Connection) -> Result<bool> {
     use rusqlite::ffi;
     let mut moved: std::ffi::c_int = 0;
     // The live connection owns the handle throughout this call. HAS_MOVED

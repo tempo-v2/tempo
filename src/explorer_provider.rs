@@ -59,8 +59,15 @@ struct DatabaseAddress {
     metadata: at::Stat,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ADDRESS_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DatabaseAddress {
     fn open(database: &Path) -> Result<Self> {
+        #[cfg(test)]
+        ADDRESS_OPENS.set(ADDRESS_OPENS.get() + 1);
         let name = database.file_name().context("Missing database filename")?;
         let parent_path = database.parent().context("Missing database directory")?;
         ensure!(parent_path.is_absolute(), crate::optional_read::Unavailable);
@@ -278,6 +285,11 @@ impl Endpoint {
     pub(crate) fn new(database: PathBuf, dataset: &str) -> Result<Self> {
         ensure!(!dataset.is_empty(), crate::optional_read::Unavailable);
         let file = DatabaseAddress::open(&database)?.file_identity();
+        Self::registered(database, dataset, file)
+    }
+
+    pub(crate) fn registered(database: PathBuf, dataset: &str, file: (u64, u64)) -> Result<Self> {
+        ensure!(!dataset.is_empty(), crate::optional_read::Unavailable);
         let credential_name =
             blake3::Hasher::new_derive_key("Tempo Lean Lichess Explorer credential")
                 .update(&(dataset.len() as u64).to_le_bytes())
@@ -299,10 +311,6 @@ impl Endpoint {
         let database = DatabaseAddress::open(&self.database)?;
         ensure!(database.file_identity() == self.file, ProfileChanged);
         Ok(database)
-    }
-
-    pub(crate) fn verify_registration(&self) -> Result<()> {
-        self.active_address().map(|_| ())
     }
 
     #[cfg(test)]
@@ -628,6 +636,43 @@ mod tests {
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
         assert!(!endpoint.connection(None).await?.configured);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_explorer_setup_leaves_health_and_context_available() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let path = root.path().canonicalize()?.join("registered.sqlite");
+        let dataset = crate::db::dataset(&crate::Database::init(&path)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (stop, stopping) = tokio::sync::oneshot::channel();
+        let (notify, pid) = tokio::sync::oneshot::channel();
+        *STOP_READER.lock().unwrap() = Some(notify);
+        // This current-thread runtime also polls serve_on. No synchronous
+        // Explorer directory walk may occur on the startup thread.
+        let before = ADDRESS_OPENS.get();
+        let server = tokio::spawn(crate::serve_on(
+            path, listener, None, true, async { let _ = stopping.await; },
+            crate::start_study_preparation,
+        ));
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(6)).build()?;
+        let read = tokio::spawn(client.post(format!("{origin}/api/openings/explorer"))
+            .json(&serde_json::json!({"dataset":dataset,"fen":crate::chess::fen(&crate::chess::position("")?)})).send());
+        let pid = tokio::time::timeout(Duration::from_secs(5), pid).await??;
+        for (route, field, value) in [("health","status","ready"),("context","dataset",dataset.as_str())] {
+            let reply = client.get(format!("{origin}/api/{route}")).send().await?
+                .error_for_status()?.json::<serde_json::Value>().await?;
+            assert_eq!(reply[field], value);
+            assert_eq!(CREDENTIAL_SLOT.available_permits(), 0);
+        }
+        assert_eq!(ADDRESS_OPENS.get(), before);
+        let result = read.await??.json::<serde_json::Value>().await?;
+        assert_eq!(result["kind"], "unavailable");
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         Ok(())
     }
 

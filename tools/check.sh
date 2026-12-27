@@ -399,6 +399,8 @@ case "${1:-develop}" in
     check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
     check_boundary opening_edit::tests::shared_reply_locates_one_current_authored_route
     check_boundary opening_edit::tests::reactivating_an_archived_route_preserves_the_editing_lines_label
+    check_boundary opening_maia::delivery_expires_before_physical_release
+    check_boundary explorer_provider::tests::stalled_explorer_setup_leaves_health_and_context_available
     check_boundary explorer_provider::tests::stalled_reader_is_reaped_even_after_disconnect
     check_boundary explorer_provider::tests::credential_is_private_and_exposes_only_connection_status
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias

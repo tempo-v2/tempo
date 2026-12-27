@@ -1975,20 +1975,6 @@ async fn serve(db: PathBuf, port: u16, without_worker: bool) -> Result<()> {
     .await
 }
 
-fn registered_explorer(
-    database: &Path,
-    connection: &rusqlite::Connection,
-) -> Result<explorer_provider::Endpoint> {
-    let dataset = db::dataset(connection)?;
-    let endpoint = explorer_provider::Endpoint::new(database.to_owned(), &dataset)?;
-    ensure!(
-        db::opened_file_is_current(connection)?,
-        "The registered database file changed during Lichess Explorer setup"
-    );
-    endpoint.verify_registration()?;
-    Ok(endpoint)
-}
-
 async fn serve_on(
     db: PathBuf,
     listener: tokio::net::TcpListener,
@@ -2021,14 +2007,9 @@ async fn serve_on(
     // finish. Keep the same lock until the service has drained them all.
     let _shutdown_lock = database_lock.try_clone()?;
     let connection = Database::init(&db)?;
+    let (dataset, file) = db::registered_identity(&db, &connection)?;
     queue_store::invalidate_saved_order(&connection)?;
-    let explorer = match registered_explorer(&db, &connection) {
-        Ok(endpoint) => Some(endpoint),
-        Err(error) => {
-            eprintln!("Lichess Explorer unavailable: {error:#}");
-            None
-        }
-    };
+    let explorer = explorer_provider::Endpoint::registered(db.clone(), &dataset, file).ok();
     let activity = if cfg!(test) {
         None
     } else {
@@ -3100,7 +3081,7 @@ mod preview_tests {
         // contents into the later independent check of the replacement.
         original.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
         let original_dataset = db::dataset(&original)?;
-        assert!(registered_explorer(&database, &original).is_ok());
+        assert!(db::registered_identity(&database, &original).is_ok());
 
         let replacement = root.join("replacement.sqlite3");
         let replaced_dataset = db::dataset(&Database::init(&replacement)?)?;
@@ -3110,7 +3091,7 @@ mod preview_tests {
         // The connection still supplies A's metadata while the filename now
         // addresses B's inode, as in a replacement during service setup.
         assert_eq!(db::dataset(&original)?, original_dataset);
-        let rejected = registered_explorer(&database, &original);
+        let rejected = db::registered_identity(&database, &original);
         assert!(
             rejected.is_err(),
             "Explorer setup must reject a split registration"
@@ -3119,7 +3100,7 @@ mod preview_tests {
         drop(original);
         let current = Database::init(&database)?;
         assert_eq!(db::dataset(&current)?, replaced_dataset);
-        assert!(registered_explorer(&database, &current).is_ok());
+        assert!(db::registered_identity(&database, &current).is_ok());
         Ok(())
     }
 
