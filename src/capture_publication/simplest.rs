@@ -746,12 +746,13 @@ pub(crate) struct Review {
     opportunity: Option<Opportunity>,
     unresolved: bool,
     defer_alternative: bool,
+    variations: Option<recheck::Variations>,
     missed: Option<Missed>,
     verified_fork: Option<forks::ForkRoot>,
     better_capture: Option<String>,
 }
 
-fn family(motif: &Motif) -> Family {
+pub(super) fn family(motif: &Motif) -> Family {
     match motif {
         Motif::Capture => Family::HangingPiece,
         Motif::Fork(_) => Family::Fork,
@@ -1135,6 +1136,9 @@ pub(crate) fn prepare(
             }
         } else {
             review.defer_alternative = true;
+            // The primary capture already qualifies. A missing optional
+            // variation may only delay the separate played-root check.
+            review.variations = Some(recheck::Variations::played(db, id, work, lines, &found.played)?);
         }
     }
     let check_exchange = match progress.reviewed {
@@ -1147,6 +1151,9 @@ pub(crate) fn prepare(
             "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
         )?;
         let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+        if let Some(review) = &mut review {
+            review.variations = saved.map(|raw| recheck::Variations::prepared(work, raw));
+        }
         let played_exchange = near_played && candidates.roots.iter().any(|candidate|
             candidate.gain > 0 && candidate.witness.first() == Some(&found.played));
         match exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)? {
@@ -1497,7 +1504,7 @@ pub(crate) fn apply(
             let eligible = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
             if eligible && review.defer_alternative {
-                recheck::defer_alternative(tx, id)?;
+                recheck::defer_alternative(tx, id, work, review.variations.as_ref())?;
             } else if eligible {
                 record_observation(tx, &found, review)?;
             } else {

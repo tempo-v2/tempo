@@ -257,30 +257,119 @@ pub(crate) fn admit_rechecks(tx: &Transaction<'_>) -> Result<tempo_activity_wire
     Ok(admissions)
 }
 
+/// Exchange evidence belongs to one immutable addressed score generation.
+/// A clean primary capture may skip the exchange check entirely. If its
+/// alternative witness cannot be read, preserve all other validated scores
+/// and let the paced worker reacquire only that played variation.
+pub(super) struct Variations {
+    token: String,
+    kind: FindingKind,
+    evidence: EvidenceSource,
+}
+
+enum EvidenceSource {
+    Saved(String),
+    RetryPlayed {
+        legal: String,
+        scores: String,
+        cursor: usize,
+    },
+}
+
+impl Variations {
+    pub(super) fn prepared(work: &Work, raw: String) -> Self {
+        Self {
+            token: work.token.clone(),
+            kind: work.kind,
+            evidence: EvidenceSource::Saved(raw),
+        }
+    }
+
+    pub(super) fn played(
+        db: &Connection,
+        id: i64,
+        work: &Work,
+        lines: &[Root],
+        played: &str,
+    ) -> Result<Self> {
+        if let Ok(Some(raw)) = db.query_row(
+            "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        ) {
+            return Ok(Self::prepared(work, raw));
+        }
+        let mut retained: Vec<_> = lines.iter().filter(|r| r.first_move != played).collect();
+        retained.sort_unstable_by(|a, b| a.first_move.cmp(&b.first_move));
+        let mut legal: Vec<_> = retained.iter().map(|r| r.first_move.as_str()).collect();
+        legal.push(played);
+        Ok(Self {
+            token: work.token.clone(),
+            kind: work.kind,
+            evidence: EvidenceSource::RetryPlayed {
+                legal: serde_json::to_string(&legal)?,
+                scores: serde_json::to_string(&retained)?,
+                cursor: retained.len(),
+            },
+        })
+    }
+}
+
 /// Copy only addressed evidence for an unproved played alternative, before
 /// advancing the ordinary review cursor. If direct admission fails, the
 /// paced intake must retain the evidence before the ordinary receipt compacts.
 /// Both paths copy checked defenses before the review marker is written.
 /// The new receipt owns a fresh token and starts its exchange counter at zero.
-pub(super) fn defer_alternative(tx: &Transaction<'_>, id: i64) -> Result<()> {
+pub(super) fn defer_alternative(
+    tx: &Transaction<'_>,
+    id: i64,
+    work: &Work,
+    variations: Option<&Variations>,
+) -> Result<()> {
+    let saved = if let Some(variations) = variations {
+        ensure!(
+            variations.token == work.token && variations.kind == work.kind,
+            StaleWork
+        );
+        match &variations.evidence {
+            EvidenceSource::Saved(raw) => Some(raw),
+            EvidenceSource::RetryPlayed {
+                legal,
+                scores,
+                cursor,
+            } => {
+                let staged = tx.execute(
+                    "INSERT OR REPLACE INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,
+                        legal,engine,scores,cursor,exchange_progress)
+                     SELECT game_id,ply,position_id,played,fen,candidates,?3,engine,?4,?5,exchange_progress
+                     FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0",
+                    params![id, SHARED_MATERIAL_VERSION, legal, scores, cursor],
+                )?;
+                ensure!(staged == 1, "Tactical alternative was not staged");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     tx.execute_batch("SAVEPOINT defer_alternative")?;
     if let Err(error) = tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
             archive,engine,scores,exchange_variations,cursor,exchange_progress)
          SELECT game_id,ply,?2,position_id,played,fen,candidates,legal,
-            1,engine,scores,exchange_variations,cursor,exchange_progress
+            1,engine,scores,?4,cursor,exchange_progress
          FROM simple_game_tactic_work WHERE id=?1 AND revision=?3 AND outcome IS NULL AND review_saved=0
          ON CONFLICT(game_id,ply,revision) DO NOTHING",
-        params![id,RECHECK_SLOT,SHARED_MATERIAL_VERSION],
+        params![id,RECHECK_SLOT,SHARED_MATERIAL_VERSION,saved],
     ) {
         tx.execute_batch("ROLLBACK TO defer_alternative")?;
         let staged = tx.execute(
             "INSERT OR REPLACE INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,
                 legal,engine,scores,exchange_variations,cursor,exchange_progress)
              SELECT game_id,ply,position_id,played,fen,candidates,
-                legal,engine,scores,exchange_variations,cursor,exchange_progress
+                legal,engine,scores,?3,cursor,exchange_progress
              FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0",
-            params![id, SHARED_MATERIAL_VERSION],
+            params![id, SHARED_MATERIAL_VERSION,saved],
         )?;
         ensure!(staged == 1, "Tactical alternative was not staged");
         eprintln!("Staged tactical alternative for retry after admission failed: {error}");

@@ -39,6 +39,21 @@ fn trend(db: &Connection, game: &str) -> Result<(String, String, String)> {
     )?)
 }
 
+fn deny_variation_read(db: &Connection) {
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "simple_game_tactic_work",
+            column_name: "exchange_variations",
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert!(
+        db.prepare("SELECT exchange_variations FROM simple_game_tactic_work WHERE id=1")
+            .is_err()
+    );
+}
+
 fn deny_unrelated(db: &Connection) {
     db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
         AuthAction::Read { table_name, .. }
@@ -413,7 +428,9 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
                     ON simple_game_tactic_work WHEN NEW.archive=1
                     BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
                 )?;
+                deny_variation_read(&tx);
                 apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+                tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
                 assert_eq!(
                     games::missed_tactics::material_verdict_revision(&tx, played, 0)?,
                     2
@@ -591,7 +608,9 @@ fn verified_nonpreferred_roots_count_the_played_family() -> Result<()> {
         )?;
         let work = occurrence(&tx, id)?.unwrap().work;
         let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+        deny_variation_read(&tx);
         apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert_eq!(
             games::missed_tactics::material_verdict_revision(&tx, played, 0)?,
             2
@@ -608,6 +627,80 @@ fn verified_nonpreferred_roots_count_the_played_family() -> Result<()> {
         );
         tx.commit()?;
     }
+    Ok(())
+}
+
+#[test]
+fn unavailable_alternate_variation_retries_only_the_played_exchange() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("retry-variation.sqlite3"))?;
+    let tx = db.transaction()?;
+    let game = "alternate-exchange";
+    let fen = "6k1/r7/4p3/3r4/5N2/8/8/R5K1 w - - 0 1";
+    let board = chess::position(fen)?;
+    let played = "f4d5";
+    let mut finding = example(fen, played, &["a1a7"])?;
+    finding.exchange = Some(crate::scanner::ExchangeCandidates {
+        start: fen.into(),
+        history: vec![],
+        complete: true,
+        roots: vec![crate::scanner::ExchangeCandidate {
+            gain: 2,
+            witness: vec![played.into(), "e6d5".into()],
+        }],
+    });
+    games::test_puzzle_game(&tx, game, Some("2026.09.01"))?;
+    record(&tx, 2, game, &finding, false)?;
+    let id = tx.last_insert_rowid();
+    let frame = scores(&board, &[("a1a7", 400), (played, 390)]);
+    tx.execute("UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture',exchange_variations=?4 WHERE id=?1",
+        params![id, frame.len(), serde_json::to_string(&frame)?, r#"{"f4d5":["f4d5","e6d5"]}"#])?;
+    let work = occurrence(&tx, id)?.unwrap().work;
+    deny_variation_read(&tx);
+    let prepared = prepare(
+        &tx,
+        &work,
+        &Evidence::Terminal,
+        &[],
+        Instant::now() + Duration::from_secs(5),
+    )?;
+    // An identical position at a different occurrence has its own receipt.
+    tx.execute_batch("SAVEPOINT other_game")?;
+    games::test_puzzle_game(&tx, "other", Some("2026.09.01"))?;
+    record(&tx, 2, "other", &finding, false)?;
+    let other_id = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture' WHERE id=?1",
+        params![other_id, frame.len(), serde_json::to_string(&frame)?],
+    )?;
+    let other = occurrence(&tx, other_id)?.unwrap().work;
+    let before = tx.total_changes();
+    assert!(apply(&tx, &other, &prepared, PublicationPermit::Probe, 1).is_err());
+    assert_eq!(tx.total_changes(), before);
+    tx.execute_batch("ROLLBACK TO other_game; RELEASE other_game")?;
+    apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+    tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert!(occurrence(&tx, id)?.unwrap().review_saved);
+    assert_eq!(
+        games::missed_tactics::material_verdict_revision(&tx, game, 0)?,
+        2
+    );
+    assert!(trend(&tx, game).is_err());
+    assert_eq!(admit_rechecks(&tx)?.searches, 1);
+    let next = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+    assert_eq!(next["root"], played);
+    assert_eq!(next["exchange_variation"], true);
+    let check: Work = serde_json::from_value(next["work"].clone())?;
+    let (saved, _, cursor) = addressed(&tx, &check)?;
+    assert_eq!(cursor, frame.len() - 1);
+    let prefix: Vec<Root> = serde_json::from_str(&saved.scores)?;
+    assert_eq!(prefix.len(), cursor);
+    assert!(
+        prefix
+            .iter()
+            .zip(&saved.legal)
+            .all(|(root, uci)| root.first_move == *uci)
+    );
     Ok(())
 }
 
