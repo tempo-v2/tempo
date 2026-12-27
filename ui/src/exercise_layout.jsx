@@ -1,8 +1,9 @@
 import React, { useLayoutEffect, useRef, useSyncExternalStore } from "react";
 
-const desktopBoardMedia = window.matchMedia("(min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px)))");
+const desktopQuery = "(min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px)))";
 
 function subscribeDesktopBoard(change) {
+  const desktopBoardMedia = window.matchMedia(desktopQuery);
   if (typeof desktopBoardMedia.addEventListener === "function" &&
       typeof desktopBoardMedia.removeEventListener === "function") {
     desktopBoardMedia.addEventListener("change", change);
@@ -17,7 +18,7 @@ function subscribeDesktopBoard(change) {
 }
 
 export function useDesktopBoard() {
-  return useSyncExternalStore(subscribeDesktopBoard, () => desktopBoardMedia.matches);
+  return useSyncExternalStore(subscribeDesktopBoard, () => window.matchMedia(desktopQuery).matches);
 }
 
 export function useBoardDetails(identity, alwaysScroll = false) {
