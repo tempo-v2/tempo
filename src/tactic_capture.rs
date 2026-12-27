@@ -536,7 +536,7 @@ mod tests {
             let old = review::next(&mut db, next(None))?.expect("ordinary due tactic");
             assert!(matches!(old.activity, Activity::SingleAnswer { .. }));
             let prior = db::learning_snapshot(&db, &card)?;
-            key.apply_with(&mut db, &prepared, |tx, id| queue_store::prepend_capture(tx, id, now))?;
+            guarded_capture(&mut db, &key, &prepared, false, Some(now))?;
             drop(db);
             let mut db = db::Database::init(&path)?;
             let ready = |db: &Connection| -> Result<bool> {
@@ -579,9 +579,29 @@ mod tests {
     }
 
     fn guarded_capture(
-        db: &mut Connection, key: &Key, prepared: &tactic_import::Prepared, new_card: bool,
+        db: &mut Connection, key: &Key, prepared: &tactic_import::Prepared, new_card: bool, reviewed: Option<i64>,
     ) -> Result<Value> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        // The SQLite update hook does not report WITHOUT ROWID tables.
+        // Instrument just those two effect tables with TEMP triggers. Check
+        // total_changes as well so no other invisible writes can escape.
+        db.execute_batch("DROP TABLE IF EXISTS temp.capture_writes; CREATE TEMP TABLE capture_writes(name TEXT);")?;
+        for name in ["capture_recall", "capture_recall_candidates"] {
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                db.execute_batch(&format!("CREATE TEMP TRIGGER IF NOT EXISTS count_{event}_{name}
+                    AFTER {event} ON main.{name} BEGIN INSERT INTO capture_writes VALUES('{event} {name}'); END;"))?;
+            }
+        }
+        let replay = key.receipt(db)?.is_some();
+        db.flush_prepared_statement_cache();
+        let changes = db.total_changes();
+        let effects = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<String,u64>::new()));
+        let rows = effects.clone();
+        db.update_hook(Some(move |op: rusqlite::hooks::Action, schema: &str, table: &str, _: i64| {
+            if schema == "main" {
+                *rows.lock().unwrap().entry(format!("{op:?} {table}")).or_default() += 1;
+            }
+        }));
         db.flush_prepared_statement_cache();
         let mut inserting = false;
         // Exact child keys emitted by SQLite for the cards parent insert.
@@ -691,6 +711,25 @@ mod tests {
                 | (Some("queue_work_invalidate"), "prepared_queue", "active" | "availability_version" | "card_id" | "kind" | "tactic_source")
                 | (Some("study_order_pending_delete") | Some("study_order_pending_insert"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")
             )));
+            let allowed = allowed || (reviewed.is_some() && ctx.database_name == Some("main")
+                && matches!((ctx.accessor, table_name, column_name),
+                    (None, "prepared_queue", "active" | "availability_version" | "card_id" | "due_at" | "kind" | "reserved" | "tactic_hold_until" | "tactic_source")
+                    | (None, "queue_issued", "card_id")
+                    | (None, "queue_pending", "available_after" | "card_id" | "immediate" | "obligation")
+                    | (Some("capture_candidate_marker_insert"), "capture_recall", "card_id")
+                    | (Some("capture_candidate_marker_insert"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                    | (Some("capture_candidate_pending_insert"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                    | (Some("capture_candidate_pending_insert"), "queue_pending", "card_id")
+                    | (Some("capture_candidate_pending_update"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
+                    | (Some("capture_candidate_pending_update"), "capture_recall_candidates", "card_id")
+                    | (Some("capture_candidate_pending_update"), "queue_pending", "card_id")
+                    | (Some("capture_grant_start"), "capture_grant", "card_id")
+                    | (Some("capture_grant_start"), "capture_recall", "card_id")
+                    | (Some("queue_pending_replaced_focus"), "queue_pending", "accepted_at" | "availability" | "available_after" | "card_id" | "obligation" | "opening_focus")
+                    | (Some("queue_pending_reserve"), "prepared_queue", "card_id")
+                    | (Some("queue_pending_reserve"), "queue_pending", "card_id")
+                    | (Some("study_order_pending_insert"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")
+                    | (Some("study_order_pending_update"), "study_order_state", "basis" | "captured_revision" | "revision" | "singleton")));
             if allowed { Authorization::Allow } else {
                 eprintln!("Denied Capture read: {ctx:?}");
                 Authorization::Deny
@@ -698,8 +737,64 @@ mod tests {
         }));
         assert!(db.prepare("SELECT card_id FROM attempts").is_err());
         assert!(db.prepare("SELECT active FROM study").is_err());
-        let reply = key.apply(db, prepared);
+        if new_card {
+            let mut ticks = 0;
+            db.progress_handler(100, Some(move || { ticks += 1; ticks > 100 }));
+        }
+        let reply = match reviewed {
+            Some(now) => key.apply_with(db, prepared, |tx, id| crate::queue_store::prepend_capture(tx, id, now)),
+            None => key.apply(db, prepared),
+        };
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        if new_card { db.progress_handler(0, None::<fn() -> bool>); }
+        db.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        let mut actual = effects.lock().unwrap();
+        let mut writes = db.prepare("SELECT name FROM capture_writes")?;
+        let mut logged = 0;
+        for name in writes.query_map([], |r| r.get::<_,String>(0))? {
+            *actual.entry(name?).or_default() += 1;
+            logged += 1;
+        }
+        assert_eq!(db.total_changes() - changes, actual.values().sum::<u64>() + logged);
+        let expected: &[(&str,u64)] = if replay || reply.is_err() {
+            &[]
+        } else if new_card {
+            &[
+                ("SQLITE_INSERT cards", 1),
+                ("SQLITE_INSERT lichess_cards", 1),
+                ("SQLITE_INSERT lichess_versions", 1),
+                ("SQLITE_INSERT prepared_queue", 1),
+                ("SQLITE_INSERT tactic_capture_receipts", 1),
+                ("SQLITE_INSERT tactic_import_provenance", 1),
+                ("SQLITE_INSERT tactics", 1),
+                ("SQLITE_UPDATE cards", 1),
+                ("SQLITE_UPDATE daily_clock", 1),
+                ("SQLITE_UPDATE prepared_queue", 1),
+            ]
+        } else if reviewed.is_some() {
+            &[
+                ("INSERT capture_recall", 1),
+                ("INSERT capture_recall_candidates", 1),
+                ("SQLITE_INSERT lichess_cards", 1),
+                ("SQLITE_INSERT lichess_versions", 1),
+                ("SQLITE_INSERT queue_pending", 1),
+                ("SQLITE_INSERT tactic_capture_receipts", 1),
+                ("SQLITE_UPDATE cards", 1),
+                ("SQLITE_UPDATE prepared_queue", 2),
+                ("SQLITE_UPDATE study_order_state", 1),
+            ]
+        } else {
+            &[
+                ("SQLITE_INSERT tactic_capture_receipts", 1),
+                ("SQLITE_UPDATE cards", 1),
+                ("SQLITE_UPDATE daily_clock", 1),
+                ("SQLITE_UPDATE daily_day", 1),
+                ("SQLITE_UPDATE prepared_queue", 1),
+                ("SQLITE_UPDATE study_order_state", 1),
+            ]
+        };
+        let expected = expected.iter().map(|(name,count)| (name.to_string(), *count)).collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(*actual, expected, "Capture wrote outside its addressed effect set");
         reply
     }
 
@@ -751,7 +846,7 @@ mod tests {
                 "CREATE TEMP TRIGGER inspect_study BEFORE INSERT ON main.tactic_capture_receipts
                  BEGIN {sql}; END;"
             ))?;
-            let denied = guarded_capture(&mut db, &key, &prepared, false).unwrap_err();
+            let denied = guarded_capture(&mut db, &key, &prepared, false, None).unwrap_err();
             assert!(matches!(denied.downcast_ref::<rusqlite::Error>(),
                 Some(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
@@ -760,9 +855,9 @@ mod tests {
             db.execute_batch("DROP TRIGGER temp.inspect_study")?;
         }
         db.execute_batch("DROP VIEW temp.hidden_attempt")?;
-        let saved = guarded_capture(&mut db, &key, &prepared, false)?;
+        let saved = guarded_capture(&mut db, &key, &prepared, false, None)?;
         let changes = db.total_changes();
-        assert_eq!(guarded_capture(&mut db, &key, &prepared, false)?, saved);
+        assert_eq!(guarded_capture(&mut db, &key, &prepared, false, None)?, saved);
         assert_eq!(db.total_changes(), changes);
         let finish = movement(2, "g1f3");
         let result = review::move_full_line(&mut db, finish, review::FullLineSurface::Study)?;
@@ -793,13 +888,10 @@ mod tests {
         // A child-table scan would exceed the VM budget by itself.
         db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
                     INSERT INTO attempts(card_id) SELECT ?1 FROM n", [&puzzle.id])?;
-        let mut ticks = 0;
-        db.progress_handler(100, Some(move || { ticks += 1; ticks > 100 }));
-        let added = guarded_capture(&mut db, &new_key, &new_card, true)?;
-        db.progress_handler(0, None::<fn() -> bool>);
+        let added = guarded_capture(&mut db, &new_key, &new_card, true, None)?;
         assert_eq!(added["id"], new_card.card_id());
         let before_replay = db.total_changes();
-        assert_eq!(guarded_capture(&mut db, &new_key, &new_card, false)?, added);
+        assert_eq!(guarded_capture(&mut db, &new_key, &new_card, false, None)?, added);
         assert_eq!(db.total_changes(), before_replay);
         assert!(crate::capture_recall::granted(&db, &puzzle.id, fresh.attempt)?);
         let Activity::FullLine { puzzle: issued, .. } = fresh.activity else { panic!("missing solution") };
