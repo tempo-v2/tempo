@@ -305,7 +305,7 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
     let board = chess::position(fen)?;
     let frame = serde_json::to_string(&scores(
         &board,
-        &[("a5d5", 400), ("d1d5", 385), ("g1h1", 370), ("g1f1", 369)],
+        &[("a5d5", 400), ("d1d5", 385), ("g1h2", 370), ("g1f1", 369)],
     ))?;
     let variations = json!({"a5d5":["a5d5","e6d5","d1d5","g8f7","g1g2"],
                           "d1d5":["d1d5","e6d5","a5d5","g8f7","g1g2"]});
@@ -313,7 +313,7 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
     for (played, result, probes) in [
         ("a5d5", "found", 1),
         ("d1d5", "found", 2),
-        ("g1h1", "equivalent", 1),
+        ("g1h2", "equivalent", 1),
         ("g1f1", "missed", 1),
     ] {
         let mut finding = example(fen, played, &[])?;
