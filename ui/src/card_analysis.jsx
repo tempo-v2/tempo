@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { readView, visibleRead } from "./api.js";
+import { pendingCardAction } from "./answer-journal.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { AnalyzeLine } from "./edit_opening.jsx";
 import { cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
@@ -158,6 +159,15 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
       async (signal) => {
         setIssue(null);
         try {
+          if (kind === "tactic") {
+            const saved = await pendingCardAction(dataset, "manage").catch(() => null);
+            if (signal.aborted || document.hidden) return;
+            if (saved?.dataset === dataset && saved.action.kind === "remove_tactic" && same(saved.analysisRef, opened.ref)) {
+              setRemoval(saved);
+              setIssue(new Error("Retry to confirm the saved puzzle removal."));
+              return;
+            }
+          }
           const result = await readView("study/card-analysis?" + query, signal);
           if (signal.aborted || document.hidden) return;
           if (result?.dataset !== dataset || (!result.withheld && !result.boards?.length))
@@ -179,9 +189,10 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
       !window.confirm(editor.editable ? "Delete this personal puzzle?" : "Remove this puzzle from Study?")
     )
       return;
-    const command =
-      removal ??
-      cardAction(dataset, { kind: "remove_tactic", target: { card: editor.card, version: editor.version } });
+    const command = removal ?? {
+      ...cardAction(dataset, { kind: "remove_tactic", target: { card: editor.card, version: editor.version } }),
+      analysisRef: opened.ref,
+    };
     setSaving(true);
     setRemoval(command);
     try {

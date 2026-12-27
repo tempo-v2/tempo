@@ -439,7 +439,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let hidden = false;
   Object.defineProperty(document, "hidden", { get: () => hidden });
   const journal = new Map();
-  const scope = ({ action }) => action.kind === "mark" ? "mark" : "study";
+  const scope = ({ action }) => action.kind === "remove_tactic" ? "manage" : action.kind === "mark" ? "mark" : "study";
   const fakeGlobals = {
     window, document,
     HTMLElement: window.HTMLElement,
@@ -497,6 +497,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const buries = [];
   const nextRequests = [];
   const titles = [];
+  const removals = [];
   const analysisReads = [];
   const corrections = [];
   let withheld = false;
@@ -529,6 +530,11 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, captured: 1, games: 1, immediate: 2, preparing: false, opening_order: "standard" });
       case "/api/study/card-action": {
         const command = JSON.parse(options.body);
+        if (command.action.kind === "remove_tactic") {
+          removals.push(command);
+          if (removals.length === 1) throw new TypeError("Removal receipt lost");
+          return Response.json({ kind: "removed" });
+        }
         if (command.action.kind === "bury") {
           buries.push(command);
           if (rejectStaleBury) return Response.json({ code: "stale_attempt" }, { status: 409 });
@@ -915,6 +921,37 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       assert.deepEqual(edits.at(-1),{...boards[1].editor,dataset,fromAnalysis:true,kind:"delete_opening"});
       // This fixture retains a failed Mark across remounts. Only that exact command may retry.
       for (const command of commands.slice(before)) assert.deepEqual(command,commands[0]);
+    });
+
+    await t.test("analysis recovers only its own removal after retirement and a lost receipt", async () => {
+      current = () => fullLine;
+      const board = { color: "black", route: puzzle.solution, ply: 2 };
+      const target = { card: "personal", version: "issued" };
+      analysisBoards = [{ ...board, editor: { kind: "tactic", ...target, editable: true } }];
+      window.confirm = () => true;
+      await remount();
+      await act(async () => click("Analyze this card"));
+      await act(async () => click("Delete"));
+      assert.equal(removals.length, 1);
+      assert.deepEqual(removals[0], { dataset, request: journal.get("manage").request,
+        action: { kind: "remove_tactic", target } });
+      await act(async () => click("Back to Study"));
+      analysisBoards = [board];
+      current = () => ({ ...fullLine, attempt: 21 });
+      await remount();
+      await act(async () => click("Analyze this card"));
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      assert.equal(removals.length, 1);
+      current = () => fullLine;
+      await remount();
+      await act(async () => click("Analyze this card"));
+      const recovery = document.querySelector('[aria-label="Card analysis"]');
+      const retry = [...(recovery?.querySelectorAll("button") ?? [])].find(node => node.textContent === "Retry");
+      assert.ok(retry, "the saved removal must remain recoverable without editor metadata");
+      await act(async () => retry.click());
+      assert.deepEqual(removals, [removals[0], removals[0]]);
+      assert.equal(journal.has("manage"), false);
+      assert.ok(button("Analyze this card"));
     });
   } finally {
     await act(async () => { root.unmount(); });
