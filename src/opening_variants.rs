@@ -640,7 +640,9 @@ pub(crate) fn visit_book_routes(
         "SELECT id,base,color FROM opening_variant ORDER BY id LIMIT ?1",
     )?;
     let rows = query.query([budget.scope_lookahead()])?;
-    visit_book_rows(db, stopped, &budget, rows, &mut visit)
+    visit_book_rows(db, stopped, &budget, rows, &mut |id, side, route, inherited, _| {
+        visit(id, side, route, inherited)
+    })
 }
 
 /// Paste review needs only this side's live branches. Seek each published
@@ -649,7 +651,7 @@ pub(crate) fn visit_color_book_routes(
     db: &Connection,
     color: &str,
     stopped: &dyn Fn() -> bool,
-    mut visit: impl FnMut(&str, &str, chess::Route, Option<Inherited<'_>>) -> Result<()>,
+    mut visit: impl FnMut(chess::Route, usize) -> Result<()>,
 ) -> Result<()> {
     let bases = catalog::repertoire_ids_for_color(db, color)?;
     ensure!(bases.len() <= catalog::REPERTOIRE_PAGE, crate::optional_read::Unavailable);
@@ -660,7 +662,12 @@ pub(crate) fn visit_color_book_routes(
     for base in bases {
         ensure!(!stopped(), crate::optional_read::Unavailable);
         let rows = query.query((base, color, budget.scope_lookahead()))?;
-        visit_book_rows(db, stopped, &budget, rows, &mut visit)?;
+        visit_book_rows(db, stopped, &budget, rows, &mut |_, _, route, _, start_at| {
+            // Generated joins add no new position edges. Only original local
+            // routes carry an authored boundary for learner replies.
+            if let Some(start) = start_at { visit(route, start)?; }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -670,7 +677,7 @@ fn visit_book_rows(
     stopped: &dyn Fn() -> bool,
     budget: &BranchCaptureBudget,
     mut rows: rusqlite::Rows<'_>,
-    visit: &mut impl FnMut(&str, &str, chess::Route, Option<Inherited<'_>>) -> Result<()>,
+    visit: &mut impl FnMut(&str, &str, chess::Route, Option<Inherited<'_>>, Option<usize>) -> Result<()>,
 ) -> Result<()> {
     while let Some(row) = rows.next()? {
         budget.scopes(1)?;
@@ -733,7 +740,7 @@ fn visit_book_rows(
             if let Some((key, ply)) = anchor {
                 replacements.entry(key).or_default().insert(line.route.moves[ply..].to_vec(), endpoint);
             }
-            visit(id, color, line.route, None)?;
+            visit(id, color, line.route, None, Some(line.start_at))?;
         }
         if rejoins.is_empty() {
             continue;
@@ -813,13 +820,13 @@ fn visit_book_rows(
                         if local.moves.len() < chess::MAX_PLIES && let Some(endpoint) = endpoint {
                             pending.push((endpoint.clone(), local.clone()));
                         }
-                        visit(id, color, local, None)?;
+                        visit(id, color, local, None, None)?;
                     }
                 }
                 visit(base, color, path, Some(Inherited {
                     variant: id, line: &source.line, route: &source.route, base_ply: *base_ply,
                     game_ply, start_at: source.start_at,
-                }))?;
+                }), None)?;
             }
         }
     }

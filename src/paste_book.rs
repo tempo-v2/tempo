@@ -68,7 +68,8 @@ struct Basis {
 
 #[derive(Default)]
 struct Branches {
-    edges: HashMap<(&'static str, String), BTreeSet<String>>,
+    edges: HashMap<String, BTreeSet<String>>,
+    replies: HashMap<String, BTreeSet<String>>,
 }
 type Ready = Arc<(Basis, Branches)>;
 static READY: Mutex<Option<Ready>> = Mutex::new(None);
@@ -81,32 +82,26 @@ fn prepare(db: &Connection, basis: Basis, stopped: &dyn Fn() -> bool) -> Result<
     }
     let mut linked = Branches::default();
     let mut remaining = 64_000usize;
-    opening_variants::visit_color_book_routes(
-        db,
-        &basis.color,
-        stopped,
-        |_, side, route, inherited| {
-            // Shared suffixes already have indexed position support in the base.
-            if inherited.is_some() {
-                return Ok(());
-            }
-            let color = match side {
-                "white" => "white",
-                "black" => "black",
-                _ => return Err(Unavailable.into()),
-            };
-            chess::visit_route(&route, |_, board, mv| {
-                ensure!(!stopped() && remaining > 0, Unavailable);
-                remaining -= 1;
+    opening_variants::visit_color_book_routes(db, &basis.color, stopped, |route, start_at| {
+        chess::visit_route(&route, |ply, board, mv| {
+            ensure!(!stopped() && remaining > 0, Unavailable);
+            remaining -= 1;
+            let position = chess::position_id(board);
+            linked
+                .edges
+                .entry(position.clone())
+                .or_default()
+                .insert(chess::uci(mv));
+            if ply >= start_at && chess::color_name(board.turn()) == basis.color {
                 linked
-                    .edges
-                    .entry((color, chess::position_id(board)))
+                    .replies
+                    .entry(position)
                     .or_default()
                     .insert(chess::uci(mv));
-                Ok(())
-            })
-        },
-    )?;
+            }
+            Ok(())
+        })
+    })?;
     ensure!(!stopped(), Unavailable);
     let ready = Arc::new((basis, linked));
     *READY.try_lock().map_err(|_| Unavailable)? = Some(ready.clone());
@@ -273,7 +268,7 @@ fn compare(
             result.ply = 0;
             return Ok(());
         }
-        let branches = linked.edges.get(&(color, position.clone()));
+        let branches = linked.edges.get(&position);
         if branches.is_some_and(|moves| moves.contains(&played)) {
             return Ok(());
         }
@@ -291,7 +286,7 @@ fn compare(
         if chess::color_name(board.turn()) != color {
             return Ok(());
         }
-        let mut answers = branches.cloned().unwrap_or_default();
+        let mut answers = linked.replies.get(&position).cloned().unwrap_or_default();
         let mut ungraded = Vec::new();
         for id in &books {
             if !has(id, None)? {
@@ -308,6 +303,10 @@ fn compare(
         if answers.is_empty() {
             // Distinguish a terminal marker from setup-only support only if
             // no independent repertoire supplies a published reply.
+            if branches.is_some() {
+                result.kind = Kind::Unavailable;
+                return Ok(());
+            }
             let moves = chess::legal(board);
             for id in ungraded {
                 for legal in &moves {
@@ -476,6 +475,93 @@ mod tests {
         use axum::body::to_bytes;
         use serde_json::{Value, json};
         let dir = tempfile::tempdir()?;
+        let setup_path = dir.path().join("setup.sqlite");
+        let setup_db = Database::init(&setup_path)?;
+        let base = catalog::save_opening(
+            &setup_db,
+            &catalog::OpeningInput {
+                name: "Approach".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main,
+                start_at: 2,
+            },
+            None,
+        )?;
+        save(&setup_db, "white", "Independent", "1. d4", None)?;
+        let preview = |pgn: &str, practice: Option<Practice>| {
+            let game = input(&setup_db, "white", pgn);
+            let path = setup_path.clone();
+            async move {
+                let mut game = game?;
+                game.practice = practice;
+                let response = read(path, game).await.map_err(|err| err.0)?;
+                Ok::<Value, anyhow::Error>(serde_json::from_slice(
+                    &to_bytes(response.into_body(), 16_384).await?,
+                )?)
+            }
+        };
+        for linked in [false, true] {
+            if linked {
+                setup_db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('bishop',?1,'white','Bishop')",[&base])?;
+                opening_variants::insert_line(
+                    &setup_db,
+                    "bishop",
+                    &opening_variants::Line {
+                        route: chess::parse_gap_pgn("1. e4 e5 2. Bc4")?.main,
+                        start_at: 2,
+                        replaces: true,
+                    },
+                )?;
+            }
+            let miss = preview("1. c4", None).await?;
+            assert_eq!(miss["kind"], "miss");
+            for movement in [None, Some("e2e4")] {
+                let shown = preview(
+                    "1. c4",
+                    Some(Practice {
+                        revision: miss["revision"].as_str().unwrap().into(),
+                        ply: 0,
+                        movement: movement.map(str::to_owned),
+                    }),
+                )
+                .await?;
+                assert_eq!(
+                    shown["answers"],
+                    if movement.is_none() {
+                        json!(["d2d4"])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
+            if linked {
+                // Negative control: treating the setup edge as a reply
+                // would accept e4 in the very same consumer.
+                let mut bad = Branches::default();
+                let root = chess::position_id(&chess::position("")?);
+                bad.replies.entry(root).or_default().insert("e2e4".into());
+                let mut probe = input(&setup_db, "white", "1. c4")?;
+                probe.practice = Some(Practice {
+                    revision: miss["revision"].as_str().unwrap().into(),
+                    ply: 0,
+                    movement: Some("e2e4".into()),
+                });
+                let leaked = compare(
+                    &setup_db,
+                    probe,
+                    opening_book::game_revision(&setup_db)?,
+                    &bad,
+                    &[],
+                    &|| false,
+                )?;
+                assert!(leaked.answers.contains(&"e2e4".to_owned()));
+            }
+            let bishop = preview("1. e4 e5 2. Bc4", None).await?;
+            assert_eq!(bishop["kind"], if linked { "covered" } else { "miss" });
+            if !linked {
+                assert_eq!(bishop["ply"], 2);
+            }
+        }
         let path = dir.path().join("linked.sqlite");
         let db = Database::init(&path)?;
         let base = save(&db, "black", "Sicilian", "1. e4 c5", None)?;
