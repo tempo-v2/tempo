@@ -1,5 +1,7 @@
 pub(crate) mod interactive;
 mod missed_only;
+mod trend_history;
+mod trend_upgrade;
 
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OpenFlags};
@@ -56,7 +58,8 @@ pub(crate) const TACTIC_STORAGE_SCHEMA: i32 = 114;
 pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
 pub(crate) const CONTRAST_SCHEMA: i32 = 116;
 const CAPTURE_GRANT_SCHEMA: i32 = 117;
-pub(crate) const SCHEMA: i32 = 118;
+const DAILY_ENCOUNTER_SCHEMA: i32 = 118;
+pub(crate) const SCHEMA: i32 = 119;
 const DAILY_ENCOUNTER: &str = include_str!("daily_encounter.sql");
 
 fn check_daily_encounter(db: &Connection) -> Result<()> {
@@ -372,6 +375,7 @@ impl Database {
             check_contrast_layout(&db)?;
             check_capture_grant(&db)?;
             check_daily_encounter(&db)?;
+            trend_upgrade::check(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -1175,11 +1179,12 @@ impl Database {
         }
         if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
         if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
-        if version >= SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
+        if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
+        if version >= SCHEMA { db.execute_batch(crate::games::trends::INSTALL)?; }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         #[cfg(test)]
-        if version < SCHEMA {
+        if version < DAILY_ENCOUNTER_SCHEMA {
             db.execute_batch(&DAILY_ENCOUNTER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         }
         #[cfg(test)]
@@ -1287,14 +1292,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {

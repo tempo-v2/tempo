@@ -183,6 +183,11 @@ pub fn worker(
         }
         if Instant::now() >= next_cutoff_repair {
             next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+            if db.trend_redate_pending().unwrap_or(false)
+                && let Err(error) = writer.archive_write(Instant::now()+CLAIM_WAIT, crate::games::trends::redate)
+                && !turn_can_resume(&error) {
+                eprintln!("Could not refresh tactical dates: {error:#}");
+            }
             if db.cutoff_repair_pending().unwrap_or(false) {
                 match writer.archive_write(Instant::now() + CLAIM_WAIT, crate::game_pipeline::advance_assignments) {
                     Ok(()) => {},

@@ -11,6 +11,7 @@ case "${1:-develop}" in
   typecheck) time cargo check --locked --workspace --tests ;;
   boundary)
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
+    python3 -B -m unittest discover -s tools -p test_stage_trend_history.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
     time cargo test --locked -p opening-study > "$output" || { cat "$output"; exit 1; }
@@ -34,6 +35,14 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary capture_publication::simplest::trend_tests::every_line_and_fork_family_is_graded_by_the_played_move
+    check_boundary capture_publication::simplest::trend_tests::shortest_mate_proof_supersedes_material_even_for_a_played_alternate
+    check_boundary capture_publication::simplest::trend_tests::winning_exchange_checks_the_played_alternative_before_credit
+    check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts
+    check_boundary games::trends::tests::late_mate_replaces_material_and_corrects_both_neighbors
+    check_boundary db::trend_history::tests::retained_observations_validate_learner_and_replay_without_training
+    check_boundary capture_publication::simplest::trend_tests::analytics_recheck_reuses_scores_without_training_or_reopening_review
+    check_boundary capture_publication::simplest::trend_tests::current_review_counts_proved_alternatives_without_requiring_a_puzzle
     check_boundary daily_store::encounter_policy::tests::counts_learner_turn_once_per_game_across_repetitions_and_move_orders
     check_boundary daily_store::encounter_policy::tests::stops_after_ply_thirty_and_keeps_legal_position_rights
     check_boundary daily_store::encounter_policy::tests::seek_pages_keep_completed_days_and_skip_unrelated_invalid_payloads

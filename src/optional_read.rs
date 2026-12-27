@@ -107,6 +107,8 @@ pub enum Reader {
     TacticTitle,
     MoveGlyphs,
     MissedTactics,
+    TacticalTrends,
+    TacticalOpportunities,
     TacticScanStatus,
     GamePuzzleCollection,
     GamePuzzleArchive,

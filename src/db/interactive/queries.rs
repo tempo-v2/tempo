@@ -331,6 +331,8 @@ query!(
     ForkReview,
     games::fork_review::browse
 );
+query!(tactical_trends, games::trends::Query, Value, TacticalTrends, games::trends::browse);
+query!(tactical_opportunities, games::trends::Page, Value, TacticalOpportunities, games::trends::opportunities);
 query!(
     missed_tactics,
     games::missed_tactics::Query,

@@ -85,6 +85,9 @@ impl JobReads {
         games::archive_page(&self.0, after, through, limit)
     }
 
+    pub fn trend_redate_pending(&self)->Result<bool> {
+        Ok(self.0.query_row("SELECT EXISTS(SELECT 1 FROM trend_redate)",[],|r|r.get(0))?)
+    }
     pub fn cutoff_repair_pending(&self)->Result<bool> {crate::game_tactics_cutoff::pending(&self.0)}
     pub fn qualification_pending(&self)->Result<bool> {crate::capture_publication::eligibility::pending(&self.0)}
     pub fn cutoff_reuse_pending(&self)->Result<bool> {crate::capture_publication::eligibility::reuse_pending(&self.0)}

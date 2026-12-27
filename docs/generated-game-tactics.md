@@ -568,3 +568,49 @@ the newest exact publication by indexed seek. Games owns verified evidence,
 Catalog owns training availability and Queue owns invalidation. Review analysis,
 Study attempts and Learning history are never inputs to the collection decision.
 The existing detector job budgets, single writer and retry identities apply.
+
+## Tactical trends (schema 119)
+
+Games records performance independently of exercise collection, Study,
+holds and grading. Qualification supplies a typed outcome, played move,
+proved solution, motif and revision per learner turn. Games keeps one fact
+per game and ply. A complete negative supersedes older material. An exact
+short mate supersedes material. Replays have zero effects. Missing evidence
+cannot establish completion.
+
+A proved answer is found. An unrelated material alternative within 30 CP
+of best is equivalent. Other verified failures are missed. Short mates use
+the proof's accepted roots. Only the first turn of adjacent same-family
+learner chances counts. Group both mate distances together and all forks
+together. A gap starts a new sequence until a verified chance bridges it.
+Count equivalents separately. Accuracy is found / (found + missed), undefined
+without scored chances.
+
+Insertion or replacement updates the addressed start and the next learner
+turn two plies later. Games updates daily totals atomically. Failed optional
+projection writes roll back to a savepoint and flag incomplete coverage.
+Both scan completions and settled material candidates determine coverage.
+Source day corrections use the paced archive writer in 12-fact pages.
+Current scan turns retain 40 material or four mate observations and 128
+trigger-inclusive writes. Activity reports recheck searches through the
+existing worker backlog.
+
+Before stopped migration stage scores with
+`python3 tools/stage_trend_history.py --archive PATH/TO/tactic-predecessor.json --database DATABASE`.
+Keep the original verified archive and remove the derived DATABASE.trend-history
+after verification. The atomic schema 118 upgrade imports verified results,
+reproves archived mates and queues missing settled material evidence from
+September 1, 2026 onward, respecting permanent retirement. Unfinished work
+retains its receipt. Rechecks reuse validated scores or run normal bounded
+qualification without training effects. The archive has no serving dependency.
+
+Games → Tactical trends reads GET /api/games/tactical-trends for a dataset
+and range (30, 90, 365, all) with optional start/end dates. Up to 3,650 days
+plus 179 prior days feed weighted rolling windows. Include verified starts
+during partial periods. Undated games remain separate. On-demand GET
+/api/games/tactical-opportunities takes dataset, dates, revision and optional
+motif, outcome and cursor. Seek 25 starts plus one lookahead with archived
+player names. Stale revisions return 409. Both use individual single physical
+optional read lanes, standard deadline, two million VM steps and 2 MiB output.
+Neither starts work. Refresh every 15 seconds while visible, dispose obsolete
+requests on query change or unmount and replay selected rows at their ply.
