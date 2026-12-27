@@ -1,6 +1,6 @@
 import { score } from "./opening_analysis.jsx";
 import { Chess } from "chess.js";
-import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
+import React, { useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, disposableAttempt, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
@@ -97,6 +97,23 @@ function Lookup({ dataset, color, route, sounds, change }) {
   </>;
 }
 
+// The browser owns one pasted-game delivery, even across side changes and
+// replacement games. Only settlement releases it. Never queue a second scan.
+let evaluating = false;
+const listeners = new Set();
+function subscribeEvaluation(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function setEvaluating(value) {
+  evaluating = value;
+  for (const notify of listeners) notify();
+}
+function Resume({ onClick }) {
+  const busy = useSyncExternalStore(subscribeEvaluation, () => evaluating);
+  return <button disabled={busy} onClick={onClick}>Resume</button>;
+}
+
 function useScan(plan, route) {
   const progress = useRef({ checked: 0 });
   const [state, update] = useState(progress.current);
@@ -121,9 +138,15 @@ function useScan(plan, route) {
       const evaluate = async (ply, depth) => {
         const input = { fen: route.fen, moves: route.moves.slice(0, ply), played: route.moves[ply], depth };
         if (remaining() <= 0) throw new Error("Scan expired");
-        const result = await api("games/evaluate", input, until, { requireJson: true });
-        if (remaining() <= 0) throw new Error("Scan expired");
-        return result;
+        if (evaluating) throw new Error("Previous evaluation still running");
+        setEvaluating(true);
+        try {
+          const result = await api("games/evaluate", input, until, { requireJson: true });
+          if (remaining() <= 0) throw new Error("Scan expired");
+          return result;
+        } finally {
+          setEvaluating(false);
+        }
       };
       try {
         await scanTurns(plan, progress.current, evaluate, value => { progress.current = value; update(value); }, until);
@@ -138,7 +161,7 @@ function useScan(plan, route) {
       stop();
     };
   }, [plan, route, attempt]);
-  return { ...state, failed, resume() { fail(false); retry(attempt + 1); } };
+  return { ...state, failed, resume() { if (!evaluating) { fail(false); retry(attempt + 1); } } };
 }
 
 function Session({ dataset, color, route, sounds, book }) {
@@ -162,7 +185,7 @@ function Session({ dataset, color, route, sounds, book }) {
       {stop(same ? "First mistake · Endgame" : "First mistake", scan.first)}
       {!same && (plan.ending ? stop("Endgame mistake", scan.ending) : <span>Endgame not reached</span>)}
     </div>
-    <p role="status">{scan.failed ? <>Analysis incomplete. <button onClick={scan.resume}>Resume</button></> :
+    <p role="status">{scan.failed ? <>Analysis incomplete. <Resume onClick={scan.resume} /></> :
       finished ? "Analysis complete" : "Stockfish is checking your moves"} · {scan.checked} of {plan.turns.length} checked</p>
     <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
       start={selection.hit?.ply ?? start} hit={selection.hit} />
