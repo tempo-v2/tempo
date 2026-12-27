@@ -16,6 +16,9 @@ case "${1:-develop}" in
       printf '%s\n' 'Bind Drill rejection rendering in the HTTP adapter.' >&2
       exit 1
     fi
+    # The test harness imports Database at the crate root. Compile the
+    # actual server as well so production modules cannot rely on that alias.
+    time cargo check --locked --bin tempo
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT

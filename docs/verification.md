@@ -16,21 +16,6 @@ requires `an_intermediate_target_is_assessed_and_advances_after_correction`
 to execute and pass, so an empty run fails verification. It then requires
 each named Rust case to execute and pass:
 
-- HTTP owns registration and rejection rendering. Application operations
-  consume decoded inputs, passive result types and bounded delivery directly.
-  The upload test exercises malformed JSON through the mounted router and
-  checks the import direction. The rebuild test checks that a successful
-  count and a stale status both carry `Cache-Control: no-store`.
-- HTTP hands the admitted book, anchor or conflict request to the bound
-  Store reader. The mounted browsing case checks per-route capacity,
-  dataset isolation, unchanged database version and callback ownership.
-  Store binds correction commands to the Study or foreground lane.
-  Run `cargo check --locked --bin tempo` to verify production imports
-  without the test harness's root Database alias.
-- Drill registers against its own service. Position ranking gets a database
-  path and a separate permit. Both extractors return typed errors for HTTP
-  rendering. The ingress test checks the registered state and rejection
-  types, then stalls ranking while a recall command runs.
 - Daily preparation reads Queue readiness and priority facts without calling the
   selector. The day worker expires at most 18 due tactic holds per writer turn.
   Including trigger effects, each turn changes at most 128 rows. The test measures
@@ -49,6 +34,21 @@ each named Rust case to execute and pass:
   must report ambiguity and roll back. Hold history alone cannot tell us
   whether the learner later abandoned an offer.
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
+- HTTP owns registration and rejection rendering. Application operations
+  consume decoded inputs, passive result types and bounded delivery directly.
+  The upload test exercises malformed JSON through the mounted router and
+  checks the import direction. The rebuild test checks that a successful
+  count and a stale status both carry `Cache-Control: no-store`.
+- HTTP hands the admitted book, anchor or conflict request to the bound
+  Store reader. The mounted browsing case checks per-route capacity,
+  dataset isolation, unchanged database version and callback ownership.
+  Store binds correction commands to the Study or foreground lane.
+  The boundary runner also checks the production server without the
+  test harness’s root Database alias.
+- Drill registers against its own service. Position ranking gets a database
+  path and a separate permit. Both extractors return typed errors for HTTP
+  rendering. The ingress test checks the registered state and rejection
+  types, then stalls ranking while a recall command runs.
 - Queue planning and selection cannot read Study state.
 - Answer stays bounded with 10,000 unpublished Queue slots.
 - Pending Next and Reveal (Again) use bounded SQLite work with 100,000
