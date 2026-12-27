@@ -256,6 +256,26 @@ test('two-finger marks never play a selected destination or report an illegal mo
       await frame();
     });
     assert.deepEqual(moves, [], 'a coalesced slide also cancels the tap');
+    let top = 0;
+    surface.getBoundingClientRect = () => ({ x: 0, y: top, left: 0, top, right: 400, bottom: top + 400, width: 400, height: 400 });
+    await React.act(async () => {
+      touch(surface, 'touchstart', 225, 175, 0); // e5
+      top = -50; // e4 moves under the stationary finger
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+    });
+    assert.deepEqual(moves, [], 'a pending tap cannot retarget a legal destination');
+    await React.act(async () => {
+      top = 0;
+      touch(surface, 'touchstart', 225, 275, 0); // e3
+      top = -50; // e2 moves under the press before drag initiation
+      touch(surface, 'touchmove', 225, 175, 0);
+      touch(surface, 'touchend', 225, 175, 0);
+      await frame();
+      top = 0;
+    });
+    assert.deepEqual(moves, [], 'a pending press cannot pick up a newly translated piece');
+    assert.deepEqual(rejected, []);
     await mark(225);
     await mark(175);
     assert.deepEqual(moves, []);
