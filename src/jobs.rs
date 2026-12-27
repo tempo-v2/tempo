@@ -988,13 +988,20 @@ impl ProviderCursor {
         self.windows = Some(windows);
     }
 
-    fn advance(&mut self, rejected: usize) -> usize {
+    fn rejection_total(&self, rejected: usize) -> Result<usize> {
+        self.recounted_rejected.unwrap_or_default().checked_add(rejected)
+            .filter(|&total| i64::try_from(total).is_ok())
+            .context("saved provider rejection count exceeds storage limit")
+    }
+
+    fn advance(&mut self, rejected: usize) -> Result<usize> {
+        let total = self.rejection_total(rejected)?;
         self.next += 1;
-        if let Some(total) = self.recounted_rejected.as_mut() {
-            *total += rejected;
-            0
+        if self.recounted_rejected.is_some() {
+            self.recounted_rejected = Some(total);
+            Ok(0)
         } else {
-            rejected
+            Ok(rejected)
         }
     }
 }
@@ -1011,6 +1018,11 @@ fn provider_turn(
     let user = job.username.to_ascii_lowercase();
     let id = job.id;
     let upload = db.upload(id)?;
+    ensure!(upload.is_some() || (job.window_offset == 0 && job.window_rejected == 0),
+        "provider progress has no staged payload");
+    // Each rejected record consumed at least one byte of this attachment.
+    ensure!(job.window_rejected as u64 <= job.window_offset,
+        "provider rejection count exceeds consumed bytes");
     let mut cursor = match db.provider_cursor(id)?.as_deref() {
         Some(json) => serde_json::from_str::<ProviderCursor>(json)?,
         None => {
@@ -1035,6 +1047,7 @@ fn provider_turn(
         }
     };
     ensure!(Instant::now() < deadline, "Provider turn timed out.");
+    let total = cursor.rejection_total(job.window_rejected)?;
     ensure!(cursor.windows.as_ref().is_none_or(|w| w.len() <= providers::MAX_WINDOWS),
         "Provider inventory exceeds window limit");
     if let Some(windows) = &cursor.windows {
@@ -1043,7 +1056,7 @@ fn provider_turn(
     if let Some(file) = &upload {
         let window = cursor.windows.as_ref().and_then(|w| w.get(cursor.next))
             .context("staged provider payload has no current window")?;
-        db.verify_provider_payload(id, file, &window.basis())?;
+        db.verify_provider_payload(id, file, &window.basis(), job.window_offset)?;
         let input = db.payload(file, deadline)?;
         match providers::upload_record(input, job.window_offset, &job.username)? {
             Some((Some(game), offset)) => {
@@ -1054,6 +1067,7 @@ fn provider_turn(
                 return Ok(());
             }
             Some((None, offset)) => {
+                ensure!(total < i64::MAX as usize, "provider rejection count exceeds storage limit");
                 writer.background_until(deadline, move |db| {
                     job_store::reject_staged_record(db, id, offset)
                 })?;
@@ -1099,7 +1113,7 @@ fn provider_turn(
             return Ok(());
         }
     }
-    let rejected = cursor.advance(job.window_rejected);
+    let rejected = cursor.advance(job.window_rejected)?;
     let saved = cursor.encode(deadline)?;
     writer.background_until(deadline, move |db| {
 
@@ -2538,13 +2552,13 @@ mod tests {
             serde_json::from_str(r#"["inserted","original","last"]"#)?,
         );
         assert_eq!(saved.next, 0);
-        assert_eq!(saved.advance(2), 0);
+        assert_eq!(saved.advance(2)?, 0);
         let mut restarted: ProviderCursor = serde_json::from_str(&serde_json::to_string(&saved)?)?;
         assert_eq!(
             serde_json::to_value(&restarted)?["windows"][restarted.next],
             "original"
         );
-        assert_eq!(restarted.advance(3), 0);
+        assert_eq!(restarted.advance(3)?, 0);
         assert_eq!(restarted.recounted_rejected, Some(5));
         let mut lichess: ProviderCursor =
             serde_json::from_str(r#"{"from":0,"through":100,"next":1}"#)?;
@@ -2553,7 +2567,7 @@ mod tests {
             serde_json::from_str(r#"["original","last"]"#)?,
         );
         assert_eq!(lichess.next, 1);
-        assert_eq!(lichess.advance(2), 2);
+        assert_eq!(lichess.advance(2)?, 2);
         Ok(())
     }
 
@@ -2570,7 +2584,7 @@ mod tests {
             let mut fresh: ProviderCursor =
                 serde_json::from_str(r#"{"from":0,"through":100,"next":0}"#)?;
             fresh.freeze(Mutable, serde_json::from_value(serde_json::json!([first]))?);
-            assert_eq!(fresh.advance(2), 2);
+            assert_eq!(fresh.advance(2)?, 2);
             assert_eq!(fresh.recounted_rejected, None);
         }
         Ok(())
@@ -2707,9 +2721,84 @@ mod tests {
 
     #[test]
     fn provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot() -> Result<()> {
+        provider_checkpoint_progress()?;
         migrated_provider_recovery()?;
         staged_provider_recovery(true)?;
         staged_provider_recovery(false)
+    }
+
+    fn provider_checkpoint_progress() -> Result<()> {
+        use crate::game_payload_store;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _runtime = runtime.enter();
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let feed = Feed::new(stop)?;
+        let pgn = b"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0\n";
+        let size = pgn.len();
+        let mut advanced = Vec::new();
+        for (case, attached, offset, rejected, recount) in [
+            ("detached offset", false, 1, 0, None),
+            ("detached rejections", false, 0, 1, None),
+            ("beyond EOF", true, size + 1, 0, None),
+            ("rejection without bytes", true, 0, 1, None),
+            ("recount overflow", true, size, 1, Some(i64::MAX as usize)),
+            ("native recount overflow", true, size, 1, Some(usize::MAX)),
+            ("exact EOF", true, size, 1, Some(2)),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("progress.sqlite3");
+            let mut db = crate::Database::init(&database)?;
+            job_store::save_settings(&mut db, [("lichess".into(), "Learner".into())].into())?;
+            let id = job_store::start(
+                &mut db,
+                NewJob::Command(StartJob { provider: "lichess".into(), operation: "all".into() }),
+                &Admission::Enabled,
+            )?;
+            let file = attached.then_some("staged");
+            if let Some(file) = file {
+                let basis = blake3::hash(b"first").to_hex().to_string();
+                game_payload_store::reserve_output(&db, id, file, &basis, Kind::Provider, size)?;
+                game_payload_store::append(&mut db, file, 0, pgn)?;
+            }
+            let cursor = serde_json::json!({
+                "from":0,"through":1000,"next":usize::from(!attached),
+                "windows":["first"],"recounted_rejected":recount
+            });
+            db.execute(
+                "UPDATE jobs SET cursor=?2,game_payload_id=?3,window_offset=?4,window_rejected=?5 WHERE id=?1",
+                rusqlite::params![id, cursor.to_string(), file, offset, rejected],
+            )?;
+            let job = job_store::next(&mut db, None, true)?.unwrap();
+            let writer = Writer::start(db, None)?;
+            let read = JobReads::open(&database)?;
+            let staging = Staging::start(&database)?;
+            let result = provider_turn(&read, &writer, &feed, &staging, &job,
+                Provider::named(&job.provider).unwrap(), Instant::now() + CLAIM_WAIT);
+            if case != "exact EOF" && result.is_ok() {
+                advanced.push(case);
+                continue;
+            }
+            let db = crate::Database::read(&database)?;
+            let progress: (usize, usize, usize) = db.query_row(
+                "SELECT window_offset,window_rejected,(SELECT count(*) FROM games) FROM jobs WHERE id=?1",
+                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let saved: serde_json::Value = serde_json::from_str(&read.cursor(id)?.unwrap())?;
+            assert!(read.checkpoint("lichess", "learner")?.is_none());
+            if case == "exact EOF" {
+                result?;
+                assert_eq!(progress, (0,0,0));
+                assert!(read.upload(id)?.is_none());
+                assert_eq!(saved["next"], 1);
+                assert_eq!(saved["recounted_rejected"], 3);
+            } else {
+                assert_eq!(progress, (offset,rejected,0), "{case}");
+                assert_eq!(read.upload(id)?.as_deref(), file);
+                assert_eq!(saved, cursor);
+            }
+        }
+        assert!(advanced.is_empty(), "advanced malformed checkpoints: {advanced:?}");
+        Ok(())
     }
 
     fn migrated_provider_recovery() -> Result<()> {

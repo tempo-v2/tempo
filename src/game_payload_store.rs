@@ -163,12 +163,14 @@ pub(crate) fn verify_provider_payload(
     job: i64,
     file: &str,
     basis: &str,
+    offset: u64,
 ) -> Result<()> {
     let matches: bool = db.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM jobs j JOIN game_payload p ON p.id=j.game_payload_id
             WHERE j.id=?1 AND p.id=?2 AND p.output_job=j.id
               AND p.kind='provider' AND p.state=1 AND p.written=p.size
+              AND j.window_offset=?4 AND j.window_offset BETWEEN 0 AND p.size
               AND (p.output_basis=?3 OR (
                 p.grandfathered=1 AND p.output_basis='predecessor' AND EXISTS(
                     SELECT 1 FROM game_payload_legacy_archive a
@@ -176,7 +178,7 @@ pub(crate) fn verify_provider_payload(
                 )
               ))
         )",
-        params![job, file, basis], |r| r.get(0),
+        params![job, file, basis, offset], |r| r.get(0),
     )?;
     ensure!(matches, "staged provider payload does not match the saved window");
     Ok(())

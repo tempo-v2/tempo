@@ -208,7 +208,13 @@ Existing window order and offsets remain authoritative. Oversized inventories
 fail the turn without advancing, truncating or deleting the saved checkpoint.
 Before opening any staged record, Jobs requires a frozen current window.
 Store checks the attached, complete provider payload against its job and
-the adapter's window digest by primary key. A terminal ordinal permits
+the adapter's window digest by primary key. The claimed byte offset must
+match the stored offset and lie within the file, including exact EOF.
+Without an attachment both window counters must be zero before discovery,
+download or completion. Each rejected record consumes at least one byte.
+Jobs checks that the running recount plus the current window's rejections
+fits a SQLite integer before processing and before accepting another rejection.
+A terminal ordinal permits
 completion only without an attachment. A mismatch leaves the payload,
 offset, rejected count and Games archive untouched. Schema 82 migrated
 sidecars lack independent window digests. Only a grandfathered attachment

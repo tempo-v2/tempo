@@ -170,8 +170,8 @@ impl JobReads {
         game_feedback::prepare(&self.0, pair, version, deadline)
     }
 
-    pub fn verify_provider_payload(&self, job: i64, file: &str, basis: &str) -> Result<()> {
-        crate::game_payload_store::verify_provider_payload(&self.0, job, file, basis)
+    pub fn verify_provider_payload(&self, job: i64, file: &str, basis: &str, offset: u64) -> Result<()> {
+        crate::game_payload_store::verify_provider_payload(&self.0, job, file, basis, offset)
     }
 
     pub fn output_basis(&self, job: i64) -> Result<Option<String>> {
