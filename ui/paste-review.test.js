@@ -73,7 +73,7 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
     if (path === "/api/context") return Response.json({dataset:"demo"});
     calls.push(path);
     if(path==="/api/settings") return Response.json({lichess:"learner"});
-    if(path==="/api/openings/pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
+    if(path==="/api/games/preview-pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
     if(path==="/api/games/preview") return Response.json({ply:0,kind:"miss",answers:["e2e4"]});
     if(path==="/api/games/evaluate") {
       assert.equal(JSON.parse(options.body).played,"c2c4");
@@ -94,6 +94,6 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   await tap("Try again");
   await tap("New game");
   await act(async()=>release(Response.json({loss:130})));
-  assert.deepEqual(calls,["/api/settings","/api/openings/pgn","/api/games/preview","/api/games/evaluate"]);
+  assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate"]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 });

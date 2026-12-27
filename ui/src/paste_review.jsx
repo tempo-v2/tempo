@@ -27,7 +27,7 @@ export function PasteReview({ dataset, sounds, close }) {
     try {
       const signal = controller.signal;
       const settings = api("settings", undefined, AbortSignal.any([signal, AbortSignal.timeout(1500)])).catch(() => null);
-      const game = await api("openings/pgn", { pgn, review_game: true }, AbortSignal.any([signal, AbortSignal.timeout(12000)]));
+      const game = await api("games/preview-pgn", { pgn }, AbortSignal.any([signal, AbortSignal.timeout(12000)]));
       const side = playerColor(game, await settings);
       signal.throwIfAborted();
       setSource(game);
@@ -69,6 +69,7 @@ function Lookup({ dataset, color, route, sounds, change }) {
   return <>
     <button onClick={change}>Playing as {color} · Change side</button>
     {!book ? <p role="status">Finding the first departure…</p> :
+      book.kind === "unsupported" ? <p role="alert">Repertoire review requires a game from the standard starting position.</p> :
       book.kind === "unavailable" ? <p role="alert">Repertoire comparison unavailable. <button
         onClick={() => { setBook(null); setRetry(retry + 1); }}>Retry</button></p> :
         <Session {...{ dataset, color, route, sounds, book }} />}
@@ -155,7 +156,7 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
   const prefix = route.moves.slice(0, start);
   const line = branch !== route.moves && ply > start && prefix.every((move, index) => move === branch[index])
     ? path.moves.slice(start) : [];
-  const suggested = hit && line[0] !== hit.best ? [hit.best] : line;
+  const suggested = hit && !line.length ? [hit.best] : line;
   const startGame = useMemo(() => position(route, start), [route, start]);
   const terminal = startGame.isGameOver();
   const san = move => play(new Chess(startGame.fen()), move).san;

@@ -181,16 +181,32 @@ export function saveEditableTacticCapture(dataset, draft) {
   });
 }
 
-export function saveTacticCapture(command) {
+export async function saveTacticCapture(command, { replaceEditable = false } = {}) {
   const key = ["capture", command.dataset];
-  return pending("readwrite", (store, transaction) => {
+  const draftKey = ["capture-draft", command.dataset];
+  let occupied = false;
+  await pending("readwrite", (store, transaction) => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (!prior.result) {
+      if (prior.result) {
+        if (prior.result.request !== command.request) transaction.abort();
+        return;
+      }
+      // Another tab can leave a rejected draft after this dialog opened.
+      // Check ownership and admit the command in one write transaction.
+      const draft = store.get(draftKey);
+      draft.onsuccess = () => {
+        if (draft.result && !replaceEditable) {
+          occupied = true;
+          return;
+        }
         store.add(command, key);
-        store.delete(["capture-draft", command.dataset]);
-      } else if (prior.result.request !== command.request) transaction.abort();
+        if (draft.result) store.delete(draftKey);
+      };
     };
+  });
+  if (occupied) throw Object.assign(new Error("Finish the previous puzzle in Capture before saving another."), {
+    code: "capture_draft_occupied",
   });
 }
 

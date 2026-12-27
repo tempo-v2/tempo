@@ -218,7 +218,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
     };
     try {
       if (!pending) {
-        await saveTacticCapture(command);
+        await saveTacticCapture(command, { replaceEditable: retainsDraft.current });
         setPending(command);
       }
       const endpoint = command.input.id === undefined ? "tactics/capture" : "tactics/capture/lichess";

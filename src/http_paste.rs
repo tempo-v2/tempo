@@ -11,11 +11,21 @@ use tokio::{
     time::{Duration, Instant, timeout_at},
 };
 
+static PREVIEW: Semaphore = Semaphore::const_new(1);
+
 pub(crate) async fn preview(
     State(app): State<application::PastePreview>,
-    Json(input): Json<crate::paste_book::Input>,
+    request: Request,
 ) -> ViewResult {
-    app.call(input).await
+    let Ok(_slot) = PREVIEW.try_acquire() else {
+        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    match timeout_at(deadline, Json::<crate::paste_book::Input>::from_request(request, &())).await {
+        Ok(Ok(Json(input))) => app.call(input).await,
+        Ok(Err(error)) => Ok(error.into_response()),
+        Err(_) => Ok(StatusCode::REQUEST_TIMEOUT.into_response()),
+    }
 }
 
 static SLOT: Semaphore = Semaphore::const_new(1);

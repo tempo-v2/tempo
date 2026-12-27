@@ -1,3 +1,4 @@
+import { saveTacticCapture } from "./src/puzzle-journal.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -104,6 +105,36 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   assert.equal(journal.saved, undefined);
   assert.equal(document.querySelector(".board-display")?.dataset.fen, game.fen());
   assert.equal(document.querySelector("button.primary").disabled, false);
+  // A rejected command in a different tab has just left an editable draft.
+  const writes = [];
+  const other = { input: { pgn: "1. d4 *" } };
+  const db = { close() {}, transaction(_, mode) {
+    assert.equal(mode, "readwrite");
+    const store = {
+      get([kind]) {
+        const read = { result: kind === "capture-draft" ? other : undefined };
+        queueMicrotask(() => read.onsuccess());
+        return read;
+      },
+      add: () => writes.push("add"), delete: () => writes.push("delete"),
+    };
+    const tx = { objectStore: () => store };
+    setTimeout(() => tx.oncomplete(), 0);
+    return tx;
+  } };
+  globalThis.indexedDB = { open() {
+    const request = { result: db };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } };
+  t.after(() => { delete globalThis.indexedDB; });
+  const normalSave = journal.saveTacticCapture;
+  journal.saveTacticCapture = saveTacticCapture;
+  await submit();
+  assert.deepEqual(writes, []);
+  assert.match(document.querySelector('[role="alert"]').textContent, /previous puzzle/);
+  assert.equal(saves.length, 2);
+  journal.saveTacticCapture = normalSave;
   await submit();
   assert.equal(closed, 2);
   assert.equal(journal.saved, null);

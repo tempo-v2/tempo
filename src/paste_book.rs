@@ -32,6 +32,7 @@ enum Kind {
     Gap,
     Miss,
     Unavailable,
+    Unsupported,
 }
 
 #[derive(Serialize, Debug)]
@@ -50,6 +51,7 @@ struct Preview {
 struct Basis {
     path: PathBuf,
     dataset: String,
+    color: String,
     revision: i64,
 }
 
@@ -68,27 +70,32 @@ fn prepare(db: &Connection, basis: Basis, stopped: &dyn Fn() -> bool) -> Result<
     }
     let mut linked = Branches::default();
     let mut remaining = 64_000usize;
-    opening_variants::visit_book_routes(db, stopped, |_, side, route, inherited| {
-        // Shared suffixes already have indexed position support in the base.
-        if inherited.is_some() {
-            return Ok(());
-        }
-        let color = match side {
-            "white" => "white",
-            "black" => "black",
-            _ => return Err(Unavailable.into()),
-        };
-        chess::visit_route(&route, |_, board, mv| {
-            ensure!(!stopped() && remaining > 0, Unavailable);
-            remaining -= 1;
-            linked
-                .edges
-                .entry((color, chess::position_id(board)))
-                .or_default()
-                .insert(chess::uci(mv));
-            Ok(())
-        })
-    })?;
+    opening_variants::visit_color_book_routes(
+        db,
+        &basis.color,
+        stopped,
+        |_, side, route, inherited| {
+            // Shared suffixes already have indexed position support in the base.
+            if inherited.is_some() {
+                return Ok(());
+            }
+            let color = match side {
+                "white" => "white",
+                "black" => "black",
+                _ => return Err(Unavailable.into()),
+            };
+            chess::visit_route(&route, |_, board, mv| {
+                ensure!(!stopped() && remaining > 0, Unavailable);
+                remaining -= 1;
+                linked
+                    .edges
+                    .entry((color, chess::position_id(board)))
+                    .or_default()
+                    .insert(chess::uci(mv));
+                Ok(())
+            })
+        },
+    )?;
     ensure!(!stopped(), Unavailable);
     let ready = Arc::new((basis, linked));
     *READY.try_lock().map_err(|_| Unavailable)? = Some(ready.clone());
@@ -115,9 +122,19 @@ fn snapshot(
     );
     ensure!(db::dataset(db)? == input.dataset, "Tempo library changed");
     let revision = opening_book::game_revision(db)?;
+    // opening_edges indexes only canonical standard-start routes.
+    if chess::fen(&chess::position(&input.fen)?) != chess::fen(&chess::position("")?) {
+        return Ok(Lookup::Complete(Preview {
+            kind: Kind::Unsupported,
+            ply: 0,
+            answers: Vec::new(),
+            revision: revision.to_string(),
+        }));
+    }
     let basis = Basis {
         path,
         dataset: input.dataset.clone(),
+        color: input.color.clone(),
         revision,
     };
     let cached = match prepared {
@@ -434,6 +451,45 @@ mod tests {
         let gap = lookup("1. e4 c5 2. Nf3").await?;
         assert_eq!(gap["kind"], "gap");
         assert_eq!(gap["ply"], 2);
+        drop(_busy);
+
+        // A cold White lookup must never decode a Black route. The original
+        // all-color visitor is the controlled negative against this poison.
+        let white = save(&db, "white", "King pawn", "1. e4", None)?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('white-alt',?1,'white','Queen pawn')",[&white])?;
+        opening_variants::insert_line(
+            &db,
+            "white-alt",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. d4")?.main,
+                start_at: 0,
+                replaces: true,
+            },
+        )?;
+        assert_eq!(
+            db.execute(
+                "UPDATE opening_variant_line SET route='!' WHERE variant='linked'",
+                []
+            )?,
+            1
+        );
+        assert!(opening_variants::visit_book_routes(&db, &|| false, |_, _, _, _| Ok(())).is_err());
+        let response = read(path.clone(), input(&db, "white", "1. d4")?)
+            .await
+            .map_err(|err| err.0)?;
+        let view: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
+        assert_eq!(view["kind"], "covered");
+        // An equally fresh Black lookup must not reuse White's projection.
+        assert!(lookup("1. e4 e5").await.is_err());
+        let mut custom = input(&db, "white", "1. e4 e5 2. Nf3")?;
+        custom.fen = chess::fen(&chess::board_at(
+            &chess::parse_gap_pgn("1. e4 e5")?.main,
+            2,
+        )?);
+        custom.moves.drain(..2);
+        let response = read(path.clone(), custom).await.map_err(|err| err.0)?;
+        let view: Value = serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await?)?;
+        assert_eq!(view["kind"], "unsupported");
         Ok(())
     }
 }
