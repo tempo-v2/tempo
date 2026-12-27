@@ -2714,6 +2714,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(deliveries.at(-1), fresh);
     assert.equal(local.has(journalKey), false);
     assert.ok(button("Study saved line"), "the confirmed line is ready to study");
+    await click("View saved lines");
+    await click("Edit line");
+    await click("Cancel");
+    assert.equal(Boolean(button("Study saved line")), false, "entering an edit retires the last save shortcut before any deletion");
     // An uncertain trim was retained earlier. Browse and Library can both
     // explicitly retry it while a browser lock delays journal admission.
     const retainedTrim = { name: "Retained trim fixture", expectedRepertoire: { id: "saved", color: "white" },

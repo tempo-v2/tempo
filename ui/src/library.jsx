@@ -870,6 +870,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     return true;
   }
   function finishRecoveredEdit(result, entry) {
+    setLastSave(null);
     if (replacementEntry && finishBrowserReplacement(result, entry)) return;
     const scope = result.repertoire;
     notify(entry.name + (["removed", "branch_trimmed"].includes(result.kind) ? " deleted." : " saved."));
@@ -945,6 +946,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
 
   function openEditor(line) {
     if (!canUseLibrary) return;
+    setLastSave(null);
     retainSavedAnalysis(line);
     setConfirmedReply(null);
     cancelSource();
@@ -1010,6 +1012,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       refreshSavedRepertoire({ id: editing.repertoire_id, color: editing.color }, editing.dataset);
     }}
     onSaved={(updated, entry) => {
+      setLastSave(null);
       setEditing(null);
       if (editing.initialMovement) {
         finishBrowserReplacement(updated, entry);
