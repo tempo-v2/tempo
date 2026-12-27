@@ -3051,6 +3051,9 @@
             submit(&mut db, &work, &evidence, test_deadline())?,
             "played_best"
         );
+        assert!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
+            AND first AND motif='Fork' AND outcome='found' AND played=?2 AND solution=?2")?
+            .exists(params![game.game.id, movement])?);
         assert!(catalog::tactics(&db, "")?.is_empty());
         drop(db);
 

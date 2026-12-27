@@ -160,6 +160,28 @@ fn select_material(
         return Ok(None);
     }
 
+    let eligible = lines.iter().filter_map(|line| {
+        if played_only && line.first_move != played { return None; }
+        cp(line.score)
+            .filter(|score| best - score <= tactic_qualification::EQUIVALENT_CP)
+            .map(|score| (&line.first_move, score))
+    });
+    let chosen = select_proof(board, candidates, eligible, deadline)?;
+    Ok(chosen.map(|choice| (choice, best, played_score.order(side).1)))
+}
+
+/// A predecessor verdict already names the unique winning root. No
+/// comparison score is needed to rank proofs of that one move.
+pub(crate) fn verified_root(
+    board: &Chess, candidates: CandidateView<'_>, best: &str, deadline: Instant,
+) -> Result<Option<Choice>> {
+    select_proof(board, candidates, std::iter::once((&best.to_owned(), 0)), deadline)
+}
+
+fn select_proof<'a>(
+    board: &Chess, candidates: CandidateView<'_>,
+    eligible: impl Iterator<Item = (&'a String, i64)> + Clone, deadline: Instant,
+) -> Result<Option<Choice>> {
     let mut chosen: Option<Choice> = None;
     let mut consider = |choice: Choice| {
         if chosen
@@ -169,12 +191,6 @@ fn select_material(
             chosen = Some(choice);
         }
     };
-    let eligible = lines.iter().filter_map(|line| {
-        if played_only && line.first_move != played { return None; }
-        cp(line.score)
-            .filter(|score| best - score <= tactic_qualification::EQUIVALENT_CP)
-            .map(|score| (&line.first_move, score))
-    });
     for (movement, cp) in eligible.clone() {
         if candidates.captures.contains(movement) && !allows_short_mate(board, movement, deadline)?
         {
@@ -259,7 +275,7 @@ fn select_material(
             choice.payoff = proof.payoff;
         }
     }
-    Ok(chosen.map(|choice| (choice, best, played_score.order(side).1)))
+    Ok(chosen)
 }
 
 /// Attribute an already accepted clean capture to a line tactic only when

@@ -525,6 +525,7 @@ pub(crate) enum PreparedMaterial {
     CaptureAnswers(Vec<String>),
     MateTakesPrecedence,
     HangingPieceTakesPrecedence,
+    VerifiedRoot(games::trends::Motif),
     NeedPosition(String),
     NeedForkComparison(Vec<String>),
     Unproved,
@@ -532,6 +533,7 @@ pub(crate) enum PreparedMaterial {
         solution: PublishedExercise,
         label: &'static str,
         class: GameLineClass,
+        motif: games::trends::Motif,
         feedback: LessonFeedback,
     },
 }
@@ -634,6 +636,35 @@ fn pre_precedence_fork_verdict(db: &Connection, work: &Work) -> Result<Option<St
     Ok((work.token == chess::id(&identity)).then_some(outcome))
 }
 
+/// Retained independent detectors saved a unique score winner. Its
+/// geometry alone is insufficient. Use the current legal payoff and
+/// safety tests on that exact move, without asking for new engine work.
+pub(crate) fn retained_opportunity(
+    board: &Chess,
+    forks: &[chess::forks::ForkRoot],
+    lines: &[line_tactics::Root],
+    best: &str,
+    deadline: Instant,
+) -> Result<Option<games::trends::Motif>> {
+    use tactic_qualification::material::{CandidateView, verified_root};
+    let movement = chess::parse_move(board, best)?;
+    let captures = [best.to_owned()];
+    let view = CandidateView {
+        captures: if movement.is_capture() { &captures } else { &[] },
+        forks,
+        lines,
+    };
+    let Some(choice) = verified_root(board, view, best, deadline)? else {
+        return Ok(None);
+    };
+    if !safe_material_route(board, &choice.payoff.movements, &choice.payoff.endings, deadline)?
+        || chess::mates::has_short_mate(board, deadline)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(simplest::family(&choice.motif)))
+}
+
 pub(crate) fn prepare_submission(
     db: &Connection,
     work: &Work,
@@ -712,8 +743,19 @@ pub(crate) fn prepare_submission(
     let Decision::Unique(best) = decision else {
         return Ok(None);
     };
-    if best == candidate.played
-        || allows_short_mate(&board, best, deadline)?
+    let retained_root = || {
+        // This supplemental proof has no effect on the teaching decision.
+        let now = Instant::now();
+        if candidate.recheck || deadline.saturating_duration_since(now) < Duration::from_millis(100) {
+            return None;
+        }
+        retained_opportunity(&board, &candidate.forks, &candidate.line_roots, best,
+            now + Duration::from_millis(25)).ok().flatten().map(PreparedMaterial::VerifiedRoot)
+    };
+    if best == candidate.played {
+        return Ok(retained_root());
+    }
+    if allows_short_mate(&board, best, deadline)?
         || candidate
             .retained_root
             .as_deref()
@@ -729,7 +771,7 @@ pub(crate) fn prepare_submission(
         return Ok(Some(PreparedMaterial::HangingPieceTakesPrecedence));
     }
     if !candidate.recheck && !catalog::can_publish_game_line(db, &work.game, work.ply)? {
-        return Ok(None);
+        return Ok(retained_root());
     }
     if matches!(work.kind, FindingKind::Line(_)) {
         return prepare_line(&board, &candidate, best, engine, followups, deadline);
@@ -762,6 +804,7 @@ pub(crate) fn prepare_submission(
         solution: material_exercise(&card, &board, payoff, "4")?,
         label: root.piece.label(),
         class: GameLineClass::Fork,
+        motif: games::trends::Motif::Fork,
         feedback: LessonFeedback::ForkTargets(targets),
     }))
 }
@@ -811,6 +854,7 @@ fn prepare_line(
         solution: material_exercise(&card, board, proof.payoff, &revision)?,
         label: root.kind.label(),
         class: GameLineClass::Motif(root.kind.route_preference()),
+        motif: simplest::family(&tactic_qualification::material::Motif::Line(root.kind)),
         feedback: LessonFeedback::Arrows(proof.arrows),
     }))
 }
@@ -1210,6 +1254,25 @@ pub(crate) fn publish(
             crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         }
     }
+    if !learner_mate && !accepted_mate && claim != game_mates::MaterialClaim::Held
+        && db::Database::version(tx)? >= 119
+    {
+        use games::trends::{Motif, Outcome, Verdict};
+        let proof = match prepared {
+            Some(PreparedMaterial::VerifiedRoot(motif) | PreparedMaterial::Lesson { motif, .. }) =>
+                verified_move.map(|root| (*motif, root)),
+            Some(PreparedMaterial::HangingPieceTakesPrecedence) =>
+                verified_move.map(|root| (Motif::HangingPiece, root)),
+            Some(PreparedMaterial::CaptureAnswers(answers)) =>
+                answers.first().map(|root| (Motif::HangingPiece, root.as_str())),
+            _ => None,
+        };
+        if let Some((motif, solution)) = proof {
+            let outcome = if solution == candidate.played { Outcome::Found } else { Outcome::Missed };
+            games::trends::record_live(tx, &work.game, work.ply, 0, &candidate.played,
+                Some(Verdict { motif, outcome, solution }))?;
+        }
+    }
     let encoded = serde_json::to_string(evidence)?;
     if work.kind == FindingKind::Capture {
         tx.execute(
@@ -1301,6 +1364,7 @@ fn apply_line_lesson(
             label,
             class,
             feedback,
+            ..
         }) => (solution, label, *class, feedback),
         _ if !catalog::can_publish_game_line(tx, &work.game, work.ply)? => return Ok("kept"),
         _ => return Err(StaleWork.into()),
@@ -1406,6 +1470,7 @@ fn finish_fork_recheck(
         }
         Some(
             PreparedMaterial::Unproved
+            | PreparedMaterial::VerifiedRoot(_)
             | PreparedMaterial::MateTakesPrecedence
             | PreparedMaterial::HangingPieceTakesPrecedence,
         )

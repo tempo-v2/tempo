@@ -217,6 +217,20 @@ pub(crate) enum Motif {
     WinningExchange,
     HangingPiece,
 }
+impl Motif {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Motif::Mate => "Mate",
+            Motif::Fork => "Fork",
+            Motif::Pin => "Pin",
+            Motif::Skewer => "Skewer",
+            Motif::DiscoveredAttack => "Discovered attack",
+            Motif::DiscoveredCheck => "Discovered check",
+            Motif::WinningExchange => "Winning exchange",
+            Motif::HangingPiece => "Hanging piece",
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Found,
@@ -242,16 +256,7 @@ pub(crate) fn record_live(
         return Ok(());
     }
     let value = verdict.map(|v| {
-        let motif = match v.motif {
-            Motif::Mate => "Mate",
-            Motif::Fork => "Fork",
-            Motif::Pin => "Pin",
-            Motif::Skewer => "Skewer",
-            Motif::DiscoveredAttack => "Discovered attack",
-            Motif::DiscoveredCheck => "Discovered check",
-            Motif::WinningExchange => "Winning exchange",
-            Motif::HangingPiece => "Hanging piece",
-        };
+        let motif = v.motif.label();
         let outcome = match v.outcome {
             Outcome::Found => "found",
             Outcome::Missed => "missed",
@@ -324,6 +329,9 @@ fn persist(
     played: &str,
     verdict: Option<(&str, &str, &str)>,
 ) -> Result<()> {
+    if revision == 0 && super::missed_tactics::material_verdict_revision(tx, game, ply)? > 0 {
+        return Ok(());
+    }
     if tx
         .prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2 AND revision>=?3")?
         .exists(params![game, ply, revision])?

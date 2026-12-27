@@ -93,7 +93,12 @@ pub(crate) fn remove_fixture(db: &Connection) -> Result<()> {
         }
     }
     db.execute_batch(
-        "DROP TABLE IF EXISTS qualification_repair;
+        "DROP INDEX IF EXISTS simple_status_review_ready;
+        DROP INDEX IF EXISTS simple_status_review_continuation;
+        DROP INDEX IF EXISTS simple_status_study_ready;
+        DROP INDEX IF EXISTS simple_status_hidden_scope;
+        DROP INDEX IF EXISTS simple_status_cutoff_game_work;
+        DROP TABLE IF EXISTS qualification_repair;
         DROP INDEX IF EXISTS line_retire_pending;
         DROP TABLE IF EXISTS retired_material_game;
         DROP TRIGGER capture_qualification_cutoff_status;
