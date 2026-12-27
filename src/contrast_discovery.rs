@@ -1535,12 +1535,23 @@ mod tests {
         assert!(crate::contrast_queue::prepared(&db, now)?.is_none());
         opening_retry::completed(&db, "other-9")?;
         crate::contrast_queue::prepare(&db, now)?;
+        // A real opening selection leaves its pass snapshot behind after
+        // Queue releases the work. Only the live lease has priority.
+        let opening = queue_store::select(&db, now)?.expect("prepared opening");
+        assert_eq!(opening.kind, "opening");
+        assert!(crate::contrast_queue::prepared(&db, now)?.is_none());
+        queue_store::finish(&db, opening.work, true, now)?;
+        assert_eq!(
+            db.query_row("SELECT work FROM queue_opening_pass", [], |r| r.get::<_, i64>(0))?,
+            opening.work
+        );
         drop(db);
         let mut db = db::Database::open(path)?;
         db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Read {
                 table_name:
-                    "games"
+                    "queue_opening_pass"
+                    | "games"
                     | "opening_session_receipt"
                     | "opening_pattern_evidence"
                     | "openings"
