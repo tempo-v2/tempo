@@ -916,6 +916,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
+      case "/api/spar": return Response.json({ lines: [], games: [] });
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
@@ -2007,9 +2008,17 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Resume or discard the retained opening continuation/);
     await click("Browse");
     await click("Resume line draft");
-    assert.equal(document.querySelector("h1").textContent, "Save analysis line");
     assert.equal(document.querySelector("h1").textContent, "Save analysis line", "blocked ordinary save cannot clear a newer draft view");
     assert.equal(Boolean(button("Retry save")), true);
+    assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
+
+    await click("Play vs computer");
+    await click("Use a saved opening");
+    assert.equal(document.querySelector("h1").textContent, "Openings", "choosing a saved opening does not reopen the parked editor");
+    assert.ok(button("View saved lines"));
+    await click("Browse");
+    await click("Resume line draft");
+    assert.ok(button("Retry save"));
     assert.equal(JSON.parse(session.get(parkedA)).saveRequest.request, "newer-request");
 
     const beforeDetachedPrepare = deliveries.length;

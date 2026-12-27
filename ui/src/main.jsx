@@ -365,6 +365,7 @@ function App({ privateAccess }) {
     setPage("Spar");
   }
   function openSavedOpenings(side) {
+    setDraft(null);
     setLearnSide(side);
     setCreateOpening(false);
     setOpeningStudyBook(null);
