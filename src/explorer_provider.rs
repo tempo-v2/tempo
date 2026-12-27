@@ -367,13 +367,15 @@ impl Endpoint {
     }
 
     pub(crate) async fn moves(self, input: Query, start: tokio::time::Instant) -> Result<View> {
-        if input.dataset != self.dataset {
-            return Ok(View::DatasetChanged);
-        }
         let deadline = start + Duration::from_secs(5);
         if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
-        let view = read(self, input, deadline).await;
-        // Admission, credential absence and a prior backoff can also finish late.
+        // A mismatch retires this source in the browser. It must be as
+        // timely as any provider result, without consulting credentials.
+        let view = if input.dataset != self.dataset {
+            Ok(View::DatasetChanged)
+        } else {
+            read(self, input, deadline).await
+        };
         if tokio::time::Instant::now() >= deadline { return Ok(View::Unavailable); }
         view
     }
@@ -648,6 +650,29 @@ mod tests {
             && std::env::args().any(|arg| arg == "explorer_provider::tests::credential_reader_entry") {
             credential_reader()?;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_explorer_mismatch_cannot_retire_the_source() -> Result<()> {
+        let _exclusive = CREDENTIAL_TEST.lock().await;
+        let file = tempfile::NamedTempFile::new()?;
+        let endpoint = Endpoint::new(file.path().canonicalize()?, "current")?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        let query = |dataset: &str| Query {
+            dataset: dataset.into(),
+            fen: fen.clone(),
+            all_moves: false,
+        };
+        // Exhaust credential admission. A timely mismatch must still fence
+        // the old source, while an expired reply cannot invalidate it.
+        let _held = CREDENTIAL_SLOT.acquire().await?;
+        let now = tokio::time::Instant::now();
+        let expired = now - Duration::from_secs(5);
+        assert!(matches!(endpoint.clone().moves(query("current"), now).await?, View::Busy));
+        assert!(matches!(endpoint.clone().moves(query("prior"), now).await?, View::DatasetChanged));
+        assert!(matches!(endpoint.clone().moves(query("current"), expired).await?, View::Unavailable));
+        assert!(matches!(endpoint.moves(query("prior"), expired).await?, View::Unavailable));
         Ok(())
     }
 

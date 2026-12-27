@@ -405,6 +405,7 @@ case "${1:-develop}" in
     check_boundary opening_maia::expired_route_cannot_deliver_terminal_or_validation_error
     check_boundary opening_maia::expired_supervisor_skips_model_launch
     check_boundary opening_maia::delivery_expires_before_physical_release
+    check_boundary explorer_provider::tests::expired_explorer_mismatch_cannot_retire_the_source
     check_boundary explorer_provider::tests::expired_explorer_credential_is_not_delivered
     check_boundary explorer_provider::tests::expired_explorer_dispatch_does_no_work
     check_boundary explorer_provider::tests::expired_explorer_response_cannot_apply_backoff
