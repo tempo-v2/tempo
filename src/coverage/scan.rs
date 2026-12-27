@@ -354,6 +354,7 @@ fn run(
     mut scan: Scan,
     life: Lifetime,
 ) -> Result<String> {
+    life.check()?;
     ensure!(
         scan.through > 0 && scan.through <= 100 && scan.route.moves.len() <= 200,
         "Choose a horizon from 1 to 100 and a starting line of at most 200 plies."
@@ -492,14 +493,13 @@ pub(super) async fn prepare(
         shutdown,
     };
     let deadline = life.deadline;
-    let worker = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let worker = super::spawn_phase("coverage-scan", permit.into(), move || {
         run(&database, &writer, scan, life)
-    });
+    }).map_err(ApiError)?;
     let result = tokio::time::timeout_at(deadline.into(), worker)
         .await
         .map_err(|_| ApiError(ScanFailure::Timeout.into()))?
-        .map_err(|e| ApiError(e.into()))?;
+        .map_err(ApiError)?;
     drop(owner);
     result.map_err(ApiError)
 }
@@ -507,6 +507,51 @@ pub(super) async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_drains_with_a_saturated_shared_pool() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pool.sqlite");
+        let db = Database::init(&path)?;
+        let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
+        let wrong = format!("{}-other", db::dataset(&db)?);
+        let scan = Scan {
+            repertoire: "test".into(), color: "white".into(), variant: None,
+            dataset: Some(wrong.clone()), through: 2,
+            route: chess::Route { fen: chess::fen(&chess::position("")?), moves: vec![] },
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let (writer, thread) = crate::writer::Writer::start_joinable(db, None, shutdown.clone())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all().max_blocking_threads(1).build()?;
+        let result = runtime.block_on(async {
+            let (release, hold) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            });
+            ready.await?;
+            // Both real consumers must reach the dataset fence without a
+            // model invocation, then release their slots before pool relief.
+            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+                let scan_error = prepare(path.clone(), writer.clone(), shutdown, scan)
+                    .await.unwrap_err();
+                assert!(scan_error.0.is::<db::DatasetMismatch>());
+                let nightly = super::super::priority::run_nightly(path, writer.clone(), wrong, day).await;
+                assert!(nightly.unwrap_err().is::<db::DatasetMismatch>());
+                super::super::drain().await;
+                assert!(!occupied.is_finished());
+            }).await;
+            release.send(())?;
+            occupied.await?;
+            outcome?;
+            Ok::<_, anyhow::Error>(())
+        });
+        writer.close();
+        thread.join().unwrap()?;
+        result
+    }
 
     #[tokio::test]
     async fn report_publication_respects_lock_caller_and_study() -> Result<()> {

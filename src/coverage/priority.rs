@@ -177,6 +177,7 @@ fn preparation_reader(
 }
 
 async fn prepare(
+    permit: super::PhasePermit,
     path: PathBuf,
     writer: writer::Writer,
     expected_dataset: String,
@@ -189,7 +190,7 @@ async fn prepare(
         let scope_path = path.clone();
         let expected_day = nightly.clone();
         let stop = shutdown.clone();
-        tokio::task::spawn_blocking(move || -> Result<_> {
+        super::spawn_phase("coverage-capture", permit.clone(), move || -> Result<_> {
             let mut db = preparation_reader(&scope_path, deadline, stop.clone())?;
             let tx = db.transaction()?;
             let captured = basis(&tx)?;
@@ -208,7 +209,7 @@ async fn prepare(
             let input =
                 serde_json::to_vec(&std::collections::BTreeMap::from([("combined", &sides)]))?;
             Ok((captured, sides, through, input))
-        })
+        })?
         .await??
     };
     ensure!(!stopped(), optional_read::Unavailable);
@@ -217,7 +218,7 @@ async fn prepare(
     let variants = captured.variants;
     let day = captured.day.clone();
     let game_stop = shutdown.clone();
-    let archive = tokio::task::spawn_blocking(move || {
+    let archive = super::spawn_phase("coverage-archive", permit.clone(), move || {
         let stopped = || Instant::now() >= deadline || *game_stop.borrow();
         let project = || -> Result<_> {
             let mut db = preparation_reader(&path, deadline, game_stop.clone())?;
@@ -241,7 +242,7 @@ async fn prepare(
         };
         let observed = project().ok();
         (sides, observed)
-    });
+    })?;
     let wait_until = deadline.min(Instant::now() + Duration::from_secs(180));
     let model = loop {
         if stopped() {
@@ -277,7 +278,7 @@ async fn prepare(
     ensure!(!stopped(), optional_read::Unavailable);
     let project_stop = shutdown.clone();
     let authority = captured.authoring();
-    let (rows, summary) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (rows, summary) = super::spawn_phase("coverage-projection", permit.clone(), move || -> Result<_> {
         let stopped = || Instant::now() >= deadline || *project_stop.borrow();
         ensure!(!stopped(), optional_read::Unavailable);
         let model = model.and_then(|output| {
@@ -310,7 +311,7 @@ async fn prepare(
             encoded.push(entry);
         }
         Ok((encoded, summary))
-    })
+    })?
     .await??;
     ensure!(!stopped(), optional_read::Unavailable);
     publish(&writer, deadline, captured, nightly, rows, summary).await
@@ -567,8 +568,7 @@ pub(crate) async fn refresh(path: PathBuf, writer: writer::Writer, dataset: Stri
     }
     if let Ok(permit) = PREPARATION.try_acquire() {
         tokio::spawn(async move {
-            let _permit = permit;
-            if let Err(error) = prepare(path, writer, dataset, None, deadline).await {
+            if let Err(error) = prepare(permit.into(), path, writer, dataset, None, deadline).await {
                 eprintln!("Priority gap preparation unavailable: {error:#}");
             }
         });
@@ -610,8 +610,8 @@ async fn run_nightly_until(
     // A dropped scheduler waiter cannot release the slot while a claimed
     // transaction, blocking capture or model reaper still owns physical work.
     tokio::spawn(async move {
-        let _permit = permit;
-        let preparation = prepare(path, writer.clone(), dataset, Some(day.clone()), deadline);
+        let permit = super::PhasePermit::new(permit);
+        let preparation = prepare(permit.clone(), path, writer.clone(), dataset, Some(day.clone()), deadline);
         nightly_turn(&writer, day, deadline, preparation).await
     })
     .await?

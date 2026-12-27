@@ -223,6 +223,30 @@ pub use scan::{ScanFailure, start};
 #[cfg(test)]
 pub(crate) use scan::{ProcessFixture, hold_shutdown_reaper};
 
+// Only the admitted scan and Priority Gaps jobs may dispatch a physical
+// phase. Each job runs one such thread at a time, independent of Tokio's
+// shared blocking queue. A dropped waiter cannot release an active phase.
+type PhasePermit = std::sync::Arc<tokio::sync::SemaphorePermit<'static>>;
+
+fn spawn_phase<T: Send + 'static>(
+    name: &'static str,
+    permit: PhasePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<impl Future<Output = Result<T>>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let physical = permit.clone();
+    let worker = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _physical = physical;
+        let _ = send.send(work());
+    })?;
+    Ok(async move {
+        let _permit = permit;
+        let outcome = receive.await;
+        worker.join().map_err(|_| anyhow::anyhow!("{name} panicked"))?;
+        Ok(outcome?)
+    })
+}
+
 #[derive(Default, Deserialize)]
 pub struct Page {
     #[serde(default)]
