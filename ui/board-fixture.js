@@ -89,7 +89,7 @@ export function assertOpponentArrow(board, movement) {
   }), `painted opponent arrow ${movement} on ${board.dataset.orientation} board: ${paths.map(path => path.getAttribute("d")).join("; ")}`);
 }
 
-export function annotateMistake(window) {
+function mistakeTouches(window) {
   const board = window.document.querySelector('[aria-label="Mistake note"] cg-board');
   const hold = { identifier: 0, clientX: 25, clientY: 25 };
   const pen = { identifier: 1, clientX: 225, clientY: 325 };
@@ -99,6 +99,11 @@ export function annotateMistake(window) {
     Object.assign(event, { touches, changedTouches: [changed], targetTouches: touches });
     board.dispatchEvent(event);
   }
+  return { board, hold, pen, end, fire };
+}
+
+export function annotateMistake(window) {
+  const { board, hold, pen, end, fire } = mistakeTouches(window);
   fire("start", hold, hold);
   fire("start", pen, hold, pen);
   fire("move", end, end, hold);
@@ -108,4 +113,24 @@ export function annotateMistake(window) {
   fire("end", hold);
   return board.closest(".tempo-board").dataset.orientation === "black"
     ? [["d7", "d5"], ["d7", null]] : [["e2", "e4"], ["e2", null]];
+}
+
+export async function exerciseMarkingLimit(window, act) {
+  const { hold, fire } = mistakeTouches(window);
+  const tap = n => act(async () => {
+    const point = { identifier: 1, clientX: (n % 8 + .5) * 50, clientY: (Math.floor(n / 8) + .5) * 50 };
+    fire("start", point, hold, point);
+    fire("end", point, hold);
+  });
+  // Keep the initial circle and arrow, filling 30 other squares in one hold.
+  fire("start", hold, hold);
+  for (let n = 1; n <= 30; n++) await tap(n);
+  const note = window.document.querySelector('[aria-label="Mistake note"]');
+  assert.match(note.textContent, /32 markings/);
+  await tap(31);
+  assert.match(note.textContent, /32 markings/);
+  await tap(1);
+  assert.doesNotMatch(note.textContent, /32 markings/, "a rejected mark preserves the modifier for removal");
+  for (let n = 2; n <= 30; n++) await tap(n);
+  fire("end", hold);
 }

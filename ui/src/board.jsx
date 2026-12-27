@@ -264,7 +264,7 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
       drawingWhileLocked={Boolean(onDrawingChange)}
       onDrawingChange={onDrawingChange ? event => {
         if (event.positionIdentity === key && onDrawingChange(event.shapes) === false)
-          ref.current?.clearInput();
+          ref.current?.restoreDrawnShapes();
       } : undefined}
       mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="inset" maxSize={maxBoardSize}

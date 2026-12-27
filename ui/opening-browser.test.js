@@ -9,7 +9,7 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { retainContinuation, settleLineSave } from "./src/opening_continuation.js";
-import { arrowGeometry, annotateMistake, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
+import { arrowGeometry, annotateMistake, exerciseMarkingLimit, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
@@ -428,8 +428,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           holdNote = false;
           await act(async () => render(false));
           await act(async () => click("Add note for Nf3"));
+          const noteBoard = () => document.querySelector('[aria-label="Mistake note"] .tempo-board');
+          const initial = noteBoard().dataset.orientation;
+          await act(async () => pressBoardKey(window, noteBoard().querySelector("cg-board"), "f"));
+          assert.notEqual(noteBoard().dataset.orientation, initial);
           let markings;
           await act(async () => { markings = annotateMistake(window); });
+          assert.notEqual(noteBoard().dataset.orientation, initial, "draft edits preserve a flipped board");
+          await exerciseMarkingLimit(window, act);
           const draft = () => document.querySelector('[aria-label="Mistake note"] textarea');
           await act(async () => {
             draft().value = "My draft";
