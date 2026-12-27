@@ -611,24 +611,40 @@ async fn run_nightly_until(
     // transaction, blocking capture or model reaper still owns physical work.
     tokio::spawn(async move {
         let _permit = permit;
-        if !claim(&writer, day.clone(), deadline).await? {
-            return Ok(());
-        }
-        let result = prepare(path, writer.clone(), dataset, Some(day.clone()), deadline).await;
-        if result.is_err() && Instant::now() < deadline && !*writer.stopping().borrow() {
-            writer
-                .optional_transaction(deadline, move |tx| {
-                    tx.execute(
-                        "UPDATE coverage_nightly SET status='unavailable' WHERE singleton=1 AND day=?1 AND status='preparing'",
-                        [day],
-                    )?;
-                    Ok(())
-                })
-                .await?;
-        }
-        // An interrupted 'preparing' claim remains eligible on the next probe.
-        result
-    }).await?
+        let preparation = prepare(path, writer.clone(), dataset, Some(day.clone()), deadline);
+        nightly_turn(&writer, day, deadline, preparation).await
+    })
+    .await?
+}
+
+async fn nightly_turn(
+    writer: &writer::Writer,
+    day: String,
+    deadline: Instant,
+    preparation: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if !claim(writer, day.clone(), deadline).await? {
+        return Ok(());
+    }
+    let result = preparation.await;
+    // A single writer turn can expire long before preparation does. Leave
+    // its claim recoverable by the next scheduler probe, even on a live day.
+    if let Err(error) = &result
+        && !error.is::<writer::Unavailable>()
+        && Instant::now() < deadline
+        && !*writer.stopping().borrow()
+    {
+        writer
+            .optional_transaction(deadline, move |tx| {
+                tx.execute(
+                    "UPDATE coverage_nightly SET status='unavailable' WHERE singleton=1 AND day=?1 AND status='preparing'",
+                    [day],
+                )?;
+                Ok(())
+            })
+            .await?;
+    }
+    result
 }
 
 async fn claim(writer: &writer::Writer, claim_day: String, deadline: Instant) -> Result<bool> {

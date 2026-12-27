@@ -185,3 +185,122 @@ async fn nightly_expiry_preserves_recoverable_claim_and_drains_worker() -> Resul
     thread.join().unwrap()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn nightly_writer_interruption_retries_before_day_end() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("retry.sqlite");
+    let db = Database::init(&path)?;
+    let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+    let day = basis(&db)?.day;
+    db.execute_batch("CREATE TABLE study_probe(id INTEGER PRIMARY KEY)")?;
+    let mut heads = 0;
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "priority_gap_head" {
+            heads += 1;
+            if heads == 2 {
+                // Only the first nightly head switch exceeds the writer budget.
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }));
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let (writer, thread) = writer::Writer::start_joinable(db, None, shutdown)?;
+    let head = || {
+        reader.query_row("SELECT generation FROM priority_gap_head", [], |r| {
+            r.get::<_, String>(0)
+        })
+    };
+    publish(&writer, deadline(), basis(&reader)?, None, vec![], vec![]).await?;
+    let previous = head()?;
+    let until = deadline();
+    let interrupted = nightly_turn(&writer, day.clone(), until, async {
+        let captured = basis(&reader)?;
+        // Keep preparation suspended until an independent Study write commits.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            writer.study(|db| {
+                db.execute("INSERT INTO study_probe VALUES(1)", [])?;
+                Ok(())
+            }),
+        )
+        .await??;
+        publish(
+            &writer,
+            until,
+            captured,
+            Some(day.clone()),
+            vec!["{}".into()],
+            vec![],
+        )
+        .await
+    })
+    .await
+    .unwrap_err();
+    assert!(interrupted.is::<writer::Unavailable>());
+    assert!(Instant::now() < until);
+    assert_eq!(head()?, previous);
+    assert!(nightly_due(&reader, &day)?);
+    assert_eq!(nightly_state(&reader)?.unwrap()["status"], "preparing");
+    assert_eq!(
+        reader.query_row("SELECT id FROM study_probe", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        reader.query_row(
+            "SELECT count(*) FROM priority_gap_stage WHERE published=0 AND next_ordinal=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+
+    let retry = deadline();
+    nightly_turn(
+        &writer,
+        day.clone(),
+        retry,
+        publish(
+            &writer,
+            retry,
+            basis(&reader)?,
+            Some(day.clone()),
+            vec![],
+            vec![],
+        ),
+    )
+    .await?;
+    assert_ne!(head()?, previous);
+    assert_eq!(nightly_state(&reader)?.unwrap()["status"], "ready");
+    assert!(!nightly_due(&reader, &day)?);
+    assert_eq!(
+        reader.query_row("SELECT count(*) FROM priority_gap_row", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    writer.close();
+    thread.join().unwrap()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn nightly_terminal_failure_finishes_the_day() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("terminal.sqlite");
+    let db = Database::init(&path)?;
+    let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+    let day = basis(&db)?.day;
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let (writer, thread) = writer::Writer::start_joinable(db, None, shutdown)?;
+    let error = nightly_turn(&writer, day.clone(), deadline(), async {
+        Err(db::DatasetMismatch.into())
+    })
+    .await
+    .unwrap_err();
+    assert!(error.is::<db::DatasetMismatch>());
+    assert_eq!(nightly_state(&reader)?.unwrap()["status"], "unavailable");
+    assert!(!nightly_due(&reader, &day)?);
+    writer.close();
+    thread.join().unwrap()?;
+    Ok(())
+}
