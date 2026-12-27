@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { mistakeSan, validNote, validRevision } from "./mistake_values.js";
+import { useDesktopBoard } from "./exercise_layout.jsx";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { commandAttempt, readView, visibleRead } from "./api.js";
 
@@ -147,6 +148,70 @@ function NoteComparison({ label, note }) {
   </>;
 }
 
+function DrawingSurface({ orientation, shapes, change }) {
+  const start = useRef(null);
+  function square(event) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const file = Math.floor(8 * (event.clientX - rect.left) / rect.width);
+    const rank = Math.floor(8 * (event.clientY - rect.top) / rect.height);
+    if (file < 0 || file > 7 || rank < 0 || rank > 7) return null;
+    return orientation === "white" ? "abcdefgh"[file] + (8 - rank) : "hgfedcba"[file] + (rank + 1);
+  }
+  return <div className="note-drawing" onPointerDown={event => {
+    if (!event.isPrimary) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    start.current = square(event);
+  }} onLostPointerCapture={() => { start.current = null; }} onPointerUp={event => {
+    if (!event.isPrimary || !start.current) return;
+    const from = start.current;
+    start.current = null;
+    const end = square(event);
+    if (!end) return;
+    const to = end === from ? null : end;
+    const remaining = shapes.filter(([a, b]) => a !== from || b !== to);
+    if (remaining.length < shapes.length) change(remaining);
+    else if (shapes.length < 32) change([...shapes, [from, to]]);
+  }} />;
+}
+
+// Keep the draft in MistakeNote across rotation and journal recovery.
+// Pending and conflicting commands must leave the journal controls reachable.
+function NoteEditor({ locked, san, board, inputField, actions, cancel, warning }) {
+  const dialog = useRef(null);
+  const [expanded, setExpanded] = useState(false);
+  const modal = !useDesktopBoard() && !locked;
+  useLayoutEffect(() => {
+    if (modal && !expanded) dialog.current.querySelector("textarea").focus({ preventScroll: true });
+  }, [modal, expanded]);
+  useLayoutEffect(() => {
+    if (!modal) return;
+    const node = dialog.current;
+    node.showModal();
+    return () => node.close();
+  }, [modal]);
+  if (!modal) return <fieldset disabled={locked}>{inputField}{board}{actions}</fieldset>;
+  function toggleBoard() {
+    const input = dialog.current.querySelector("textarea");
+    if (!expanded) input.blur();
+    setExpanded(!expanded);
+  }
+  return <dialog ref={dialog} className="move-note" aria-label={"Note for " + san}
+    onCancel={event => { event.preventDefault(); if (expanded) toggleBoard(); else cancel(); }}>
+    <fieldset className={expanded ? "drawing" : ""}>
+      {inputField}
+      <div className="note-preview">
+        {board}
+        {!expanded && <button type="button" aria-label="Expand board to draw arrows" onClick={toggleBoard} />}
+      </div>
+      <div className="note-actions">
+        {actions}
+        <button type="button" onClick={toggleBoard}>{expanded ? "Write" : "Board"}</button>
+      </div>
+      {warning && <div role="alert">{warning}</div>}
+    </fieldset>
+  </dialog>;
+}
+
 export function MistakeNote({ dataset, run, revision, color, browse, active }) {
   const [saved, setSaved] = useState(null);
   const [draft, setDraft] = useState(null);
@@ -213,7 +278,9 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
   const { movement, fen, note, san } = saved;
   const shown = draft ?? note;
   const hasNote = Boolean(note.text || note.shapes.length);
-  const board = <AnnotationBoard route={{ fen, moves: [movement] }} color={color}
+  const board = <AnnotationBoard annotationOverlay={draft && !locked && !conflict ? orientation =>
+    <DrawingSurface key={orientation} orientation={orientation} shapes={draft.shapes}
+      change={shapes => setDraft({ ...draft, shapes })} /> : undefined} route={{ fen, moves: [movement] }} color={color}
     ply={1} onPly={() => {}} shapes={shown.shapes.map(([orig, dest]) => ({ orig, dest, ply: 1 }))}
     editing={Boolean(draft)} onDrawingChange={draft && !locked && !conflict ? shapes => {
       if (shapes.length <= 32) setDraft({ ...draft, shapes: shapes.map(({ orig, dest }) => [orig, dest ?? null]) });
@@ -227,13 +294,16 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
       <button onClick={() => { if (dismiss()) setConflict(false); }}>Keep my draft</button>
       <button onClick={() => { if (dismiss()) { setConflict(false); setDraft(null); } }}>Use saved note</button>
     </div>}
-    {draft ? <fieldset disabled={locked || conflict}>
-      <label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>
-      {board}
+    {draft ? <NoteEditor locked={locked || conflict} san={san} board={board}
+      cancel={() => setDraft(null)}
+      warning={bytes(draft.text) > 4096 || result?.tooLarge ? "Shorten the note to save." :
+        result?.error ? "Couldn’t store the request. Try again." : null}
+      inputField={<label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>}
+      actions={<>
       <button disabled={bytes(draft.text) > 4096} onClick={() => submit(draft)}>Save</button>
       <button onClick={() => setDraft(null)}>Cancel</button>
       {hasNote && <button onClick={() => submit({ text: "", shapes: [] })}>Delete</button>}
-    </fieldset> : <button disabled={locked} onClick={() => setDraft(note)}>{hasNote ? "Edit note" : "Add note for " + san}</button>}
+    </>} /> : <button disabled={locked} onClick={() => setDraft(note)}>{hasNote ? "Edit note" : "Add note for " + san}</button>}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

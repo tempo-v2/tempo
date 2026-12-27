@@ -9,7 +9,7 @@ import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction 
 
 const maxCardMarkings = 32;
 
-export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = false, onDrawingChange, review = false }) {
+export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = false, onDrawingChange, annotationOverlay, review = false }) {
   const shortcutScope = useId();
   const game = position(route, ply);
   const displayedShapes = shapes.filter(shape => shape.ply === ply).map(shape => ({
@@ -20,7 +20,7 @@ export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = fa
   return <div className="card-annotation-board">
     <Board game={game} identity={JSON.stringify([route.fen, route.moves, ply])}
       lastMove={moveSquares(route.moves[ply - 1])} orientation={learnerColor} learnerColor={learnerColor} legal={[]} locked
-      flipIdentity={route} shortcutScope={shortcutScope} timeline={{ ply, end: route.moves.length, seek: onPly }}
+      annotationOverlay={annotationOverlay} flipIdentity={route} shortcutScope={shortcutScope} timeline={{ ply, end: route.moves.length, seek: onPly }}
       threatScope={JSON.stringify([route.fen, route.moves])}
       shapes={editing ? undefined : displayedShapes} drawnShapes={editing ? displayedShapes : undefined}
       onDrawingChange={onDrawingChange} />

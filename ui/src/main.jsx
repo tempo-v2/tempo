@@ -1,3 +1,4 @@
+import { trackMobileViewport } from "./mobile_viewport.js";
 import { Activity } from "./activity.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -84,6 +85,7 @@ const openingTabs = {
 };
 
 function App({ privateAccess }) {
+  useLayoutEffect(trackMobileViewport, []);
   const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
   const [appearance] = useState(createAppearance);

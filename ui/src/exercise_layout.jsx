@@ -32,27 +32,7 @@ export function useBoardDetails(identity, alwaysScroll = false) {
 export function ExerciseLayout({ label, board, top, context, detailIdentity, children }) {
   const studyLayout = Boolean(top);
   const { desktop, ref: detailRef } = useBoardDetails(detailIdentity, studyLayout);
-  const viewportOwner = useRef(null);
-
-  useLayoutEffect(() => {
-    if (!studyLayout || desktop) return;
-    const app = viewportOwner.current.closest("#root > div");
-    const viewport = window.visualViewport;
-    if (!app || !viewport) return;
-    function fitViewport() {
-      // Let the browser handle deliberate zoom and keep the keyboard inside the visible layout.
-      if (viewport.scale !== 1) return;
-      app.style.setProperty("--study-viewport-height", `${viewport.height}px`);
-    }
-    fitViewport();
-    viewport.addEventListener("resize", fitViewport);
-    return () => {
-      viewport.removeEventListener("resize", fitViewport);
-      app.style.removeProperty("--study-viewport-height");
-    };
-  }, [desktop, studyLayout]);
-
-  return <section className={studyLayout ? "study study-main" : "study"} aria-label={label} ref={viewportOwner}>
+  return <section className={studyLayout ? "study study-main" : "study"} aria-label={label}>
     <div className="study-board">{board}</div>
     <div className="study-detail" ref={detailRef} tabIndex={studyLayout || desktop ? 0 : undefined}
       role="region" aria-label={label + " details"}>
