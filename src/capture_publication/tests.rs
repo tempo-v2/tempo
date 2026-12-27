@@ -3012,63 +3012,69 @@
     fn played_best_fork_is_verified_for_browse_without_study_publication() -> Result<()> {
         use crate::games::{self, fork_review};
 
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("db");
-        let mut db = Database::init(&path)?;
-        let fen = "8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1";
-        let movement = "b5d4";
-        let pgn = format!(
-            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Nd4+ 1/2-1/2"
-        );
-        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
-        games::accept_game(&db, &game)?;
-        let board = chess::position(fen)?;
-        let roots = chess::forks::roots(&board, test_deadline())?;
-        db.execute(
-            "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
+        // Both are unique engine choices for Forks. In the first position
+        // a legal defense draws the exchange, so only the second qualifies.
+        for (fen, wins_material) in [
+            ("8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", false),
+            ("8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", true),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("db");
+            let mut db = Database::init(&path)?;
+            let movement = "b5d4";
+            let pgn = format!(
+                "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Nd4+ 1/2-1/2"
+            );
+            let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            games::accept_game(&db, &game)?;
+            let board = chess::position(fen)?;
+            let roots = chess::forks::roots(&board, test_deadline())?;
+            db.execute(
+                "INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots)
              VALUES(?1,0,1,?2,?3,?4,?5)",
-            params![
-                game.game.id,
-                chess::position_id(&board),
-                movement,
-                fen,
-                serde_json::to_string(&roots)?
-            ],
-        )?;
-        let work = next(&db, 0)?.expect("ready fork qualification");
-        assert_eq!(work.kind, FindingKind::Fork);
-        let evidence = fixture_evidence(&work, movement)?;
-        db.execute_batch(
-            "CREATE TEMP TRIGGER deny_fork_fact BEFORE INSERT ON game_fork_review
+                params![
+                    game.game.id,
+                    chess::position_id(&board),
+                    movement,
+                    fen,
+                    serde_json::to_string(&roots)?
+                ],
+            )?;
+            let work = next(&db, 0)?.expect("ready fork qualification");
+            assert_eq!(work.kind, FindingKind::Fork);
+            let evidence = fixture_evidence(&work, movement)?;
+            db.execute_batch(
+                "CREATE TEMP TRIGGER deny_fork_fact BEFORE INSERT ON game_fork_review
              BEGIN SELECT RAISE(ABORT, 'failed review intake'); END;",
-        )?;
-        assert!(submit(&mut db, &work, &evidence, test_deadline()).is_err());
-        assert_eq!(next(&db, 0)?.unwrap().token, work.token);
-        assert_eq!(db.query_row("SELECT count(*) FROM game_fork_review", [], |row| row.get::<_, u64>(0))?, 0);
-        assert_eq!(db.query_row("SELECT verified_move FROM fork_findings", [], |row| row.get::<_, Option<String>>(0))?, None);
-        db.execute_batch("DROP TRIGGER deny_fork_fact;")?;
-        assert_eq!(
-            submit(&mut db, &work, &evidence, test_deadline())?,
-            "played_best"
-        );
-        assert!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
-            AND first AND motif='Fork' AND outcome='found' AND played=?2 AND solution=?2")?
-            .exists(params![game.game.id, movement])?);
-        assert!(catalog::tactics(&db, "")?.is_empty());
-        drop(db);
+            )?;
+            assert!(submit(&mut db, &work, &evidence, test_deadline()).is_err());
+            assert_eq!(next(&db, 0)?.unwrap().token, work.token);
+            assert_eq!(db.query_row("SELECT count(*) FROM game_fork_review", [], |row| row.get::<_, u64>(0))?, 0);
+            assert_eq!(db.query_row("SELECT verified_move FROM fork_findings", [], |row| row.get::<_, Option<String>>(0))?, None);
+            db.execute_batch("DROP TRIGGER deny_fork_fact;")?;
+            assert_eq!(
+                submit(&mut db, &work, &evidence, test_deadline())?,
+                "played_best"
+            );
+            assert_eq!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
+                AND first AND motif='Fork' AND outcome='found' AND played=?2 AND solution=?2")?
+                .exists(params![game.game.id, movement])?, wins_material);
+            assert!(catalog::tactics(&db, "")?.is_empty());
+            drop(db);
 
-        let mut db = Database::init(&path)?;
-        let before = db.total_changes();
-        assert_eq!(
-            submit(&mut db, &work, &evidence, test_deadline())?,
-            "played_best"
-        );
-        assert_eq!(db.total_changes(), before);
-        assert_eq!(status(&db)?["forks"]["published"], 0);
-        let filter = serde_json::from_value(json!({"dataset": db::dataset(&db)?}))?;
-        let page = serde_json::to_value(fork_review::browse(&mut db, filter)?)?;
-        assert_eq!(page["moves"], 1);
-        assert_eq!(page["rows"][0]["movement"], movement);
+            let mut db = Database::init(&path)?;
+            let before = db.total_changes();
+            assert_eq!(
+                submit(&mut db, &work, &evidence, test_deadline())?,
+                "played_best"
+            );
+            assert_eq!(db.total_changes(), before);
+            assert_eq!(status(&db)?["forks"]["published"], 0);
+            let filter = serde_json::from_value(json!({"dataset": db::dataset(&db)?}))?;
+            let page = serde_json::to_value(fork_review::browse(&mut db, filter)?)?;
+            assert_eq!(page["moves"], 1);
+            assert_eq!(page["rows"][0]["movement"], movement);
+        }
         Ok(())
     }
 

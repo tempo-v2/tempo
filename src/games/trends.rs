@@ -39,6 +39,17 @@ pub(crate) fn date(db: &Connection, game: &str, day: Option<NaiveDate>) -> Resul
     Ok(())
 }
 
+/// Recheck admission can stop once Games holds an equal or newer
+/// definitive result, even if the daily aggregate is still being repaired.
+pub(crate) fn settled(db: &Connection, game: &str, ply: usize, revision: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2 AND revision>=?3)
+            OR EXISTS(SELECT 1 FROM trend_pending WHERE game=?1 AND ply=?2 AND revision>=?3)",
+        params![game, ply, revision],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn date_refresh_due(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT redating>0 OR EXISTS(SELECT 1 FROM trend_repair)
