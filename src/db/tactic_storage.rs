@@ -63,11 +63,11 @@ fn upgrade_study_storage(db: &mut Connection) -> Result<()> {
     }
     super::check_capture_grant(&tx)?;
     tx.execute_batch(super::DAILY_ENCOUNTER)?;
-    // Keep today's order and commitments. The next Study day starts with no head.
+    // The current Study day may not have opened yet on this installation.
+    // Suppress personalization on the local cutover date, even with a stale clock.
     tx.execute(
-        "INSERT INTO daily_encounter_head(day,authoring,revision)
-         SELECT day,-1,-1 FROM daily_day WHERE day=(SELECT current_day FROM daily_clock)",
-        [],
+        "INSERT INTO daily_encounter_head(day,authoring,revision) VALUES(?1,-1,-1)",
+        [chrono::Local::now().date_naive().to_string()],
     )?;
     super::check_daily_encounter(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;

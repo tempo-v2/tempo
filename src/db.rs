@@ -2484,9 +2484,10 @@ mod tests {
         let files = tempfile::tempdir()?;
         let path = files.path().join("prior.sqlite");
         let prior = Database::create(&path, CAPTURE_GRANT_SCHEMA)?;
-        prior.execute("UPDATE daily_clock SET current_day='2026-12-27'", [])?;
+        let today = chrono::Local::now().date_naive().to_string();
+        prior.execute("UPDATE daily_clock SET current_day=?1", [&today])?;
         prior.execute("INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
-                       VALUES ('2026-12-27',123,0,10,10,'maia')", [])?;
+                       VALUES (?1,123,0,10,10,'maia')", [&today])?;
         prior.execute_batch("CREATE TABLE main.daily_encounter_head(conflict INTEGER)")?;
         drop(prior);
         assert!(Database::migrate_empty_or_current(&path).is_err());
@@ -2502,9 +2503,27 @@ mod tests {
         assert!(db.query_row(
             "SELECT authoring=-1 AND revision=-1 AND cutoff=123
              AND NOT EXISTS(SELECT 1 FROM daily_encounter)
-             FROM daily_encounter_head JOIN daily_day USING(day) WHERE day='2026-12-27'",
-            [], |row| row.get::<_, bool>(0),
+             FROM daily_encounter_head JOIN daily_day USING(day) WHERE day=?1",
+            [&today], |row| row.get::<_, bool>(0),
         )?);
+        for previous in [None, Some("2000-01-01")] {
+            let path = files.path().join(format!("unopened-{previous:?}.sqlite"));
+            let prior = Database::create(&path, CAPTURE_GRANT_SCHEMA)?;
+            if let Some(day) = previous {
+                prior.execute("UPDATE daily_clock SET current_day=?1", [day])?;
+                prior.execute("INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+                               VALUES (?1,123,0,10,10,'maia')", [day])?;
+            }
+            drop(prior);
+            Database::migrate_empty_or_current(&path)?;
+            let db = Database::init(&path)?;
+            assert!(db.query_row(
+                "SELECT count(*)=1 AND min(day)=?1 AND min(authoring)=-1 AND min(revision)=-1
+                 FROM daily_encounter_head",
+                [&today], |row| row.get::<_, bool>(0),
+            )?);
+            assert_eq!(db.query_row("SELECT current_day FROM daily_clock", [], |row| row.get::<_, Option<String>>(0))?.as_deref(), previous);
+        }
         let fresh = Database::init(&files.path().join("fresh.sqlite"))?;
         check_daily_encounter(&fresh)?;
         assert_eq!(fresh.query_row("SELECT count(*) FROM daily_encounter_head", [], |row| row.get::<_, i64>(0))?, 0);
