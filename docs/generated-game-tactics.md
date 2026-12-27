@@ -599,7 +599,9 @@ a partial transfer cannot mix old and new calendar totals. A newly admitted
 candidate reopens coverage until its authoritative qualification settles.
 Current scan turns retain 40 material or four mate observations and 128
 trigger-inclusive writes. Activity reports recheck searches through the
-existing worker backlog.
+existing worker backlog. Ordinary review and puzzle archive progress
+exclude analytics receipts before the indexed head or date-repair page limit.
+An analytics recheck cannot reopen either completion status or archive controls.
 
 Before stopped migration stage scores with
 `python3 tools/stage_trend_history.py --archive PATH/TO/tactic-predecessor.json --database DATABASE`.
