@@ -1,3 +1,4 @@
+import { LinePractice } from "./line_practice.jsx";
 import { trackMobileViewport } from "./mobile_viewport.js";
 import { Activity } from "./activity.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -124,12 +125,28 @@ function App({ privateAccess }) {
   const openingStudyDelivery = useRef(null);
   useEffect(() => () => openingStudyDelivery.current?.abort(), []);
 
-  function chooseOpeningStudy(opening) {
+  // A disclosed route belongs to this visible visit only. Never retain it
+  // in the Study selection or recover it through a focus receipt.
+  const [practiceTape, setPracticeTape] = useState(null);
+  useLayoutEffect(() => {
+    const clear = () => {
+      if (document.hidden || page !== "Opening study" || openingStudyMode === "recall" || openingStudyMode === "starting") {
+        setPracticeTape(null);
+        setOpeningStudyMode(mode => mode === "practice" ? null : mode);
+      }
+    };
+    clear();
+    document.addEventListener("visibilitychange", clear);
+    return () => document.removeEventListener("visibilitychange", clear);
+  }, [page, openingStudyMode]);
+
+  function chooseOpeningStudy({ route, practiceAt, ...opening }) {
+    setPracticeTape(route || opening.moves ? { route, moves: opening.moves, color: opening.color, name: opening.name, practiceAt } : null);
     openingStudyDelivery.current?.abort();
     openingStudySelection.current = opening;
     setOpeningStudy(opening);
     setOpeningStudyBook(null);
-    setOpeningStudyMode(openingStudyDelivery.current ? "starting" : null);
+    setOpeningStudyMode(openingStudyDelivery.current ? "starting" : practiceAt != null ? "practice" : null);
     setOpeningStudyError(null);
     setPage("Opening study");
   }
@@ -413,7 +430,9 @@ function App({ privateAccess }) {
     <button className="capture-puzzle" aria-haspopup="dialog" onClick={openCapture}>Capture puzzle</button>
     </header>
     <ThreatVisibility value={!captureOpener}><main>
-      {page === "Opening study" && openingStudy && (scopedDrill
+      {page === "Opening study" && openingStudy && (openingStudyMode === "practice" && practiceTape
+        ? <LinePractice selection={practiceTape} onExit={() => setOpeningStudyMode(null)} />
+        : scopedDrill
         ? <Drill opening={openingStudy} onLearn={() => startOpeningIntroductions()} onExit={() => setOpeningStudyMode(null)}
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
         : <section>
@@ -421,6 +440,10 @@ function App({ privateAccess }) {
           <p>{openingStudy.moves ? "From move one through this position · Maia order" : openingStudy.line ? "Saved line" : "Entire repertoire"}</p>
           <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Openings</button>
           {openingStudyError && <p role="alert">{openingStudyError}</p>}
+          {(practiceTape?.route?.moves.length || practiceTape?.moves?.length) > 0 && <div>
+            <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("practice")}>Practise from a chosen move</button>
+            <p>Choose where to start and play to the end without changing reviews.</p>
+          </div>}
           <p>Learn new moves adds them to your reviews. Recall learned moves starts a drill without changing review dates.</p>
           <div className="controls">
             {!openingStudy.moves && !openingStudy.line && <button disabled={openingStudyMode === "starting"} onClick={() => {
@@ -473,6 +496,7 @@ function App({ privateAccess }) {
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
+        onPractice={book => { setOpeningStudyBook(book); setOpeningTab("Library"); }}
         onSparLine={prepareSpar}
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
