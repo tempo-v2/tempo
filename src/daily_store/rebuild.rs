@@ -257,7 +257,13 @@ async fn attempt(
                 }
             };
             match opening_candidate(captured)? {
-                Some(Some(Some(prefix))) => Some((input, prefix)),
+                Some(Some(Some(prefix))) => {
+                    drop(scan);
+                    let mut used = bytes + prefix.iter().map(|entry| entry.decoded_bytes()).sum::<usize>();
+                    let mut input = input;
+                    opening_candidate(input.capture_scores(&tx, &day, &mut used, &stopped).await)?
+                        .map(|()| (input, prefix))
+                }
                 _ => None,
             }
         } else {

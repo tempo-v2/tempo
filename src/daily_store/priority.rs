@@ -787,6 +787,8 @@ pub(super) struct InitialInput {
     member: usize,
     bytes: usize,
     rank_after: String,
+    score_cursor: usize,
+    score_bytes: Option<usize>,
     rank_bytes: usize,
     compile: Option<CompileWork>,
     combined_budget: bool,
@@ -826,6 +828,8 @@ impl InitialInput {
             member: 0,
             bytes: 0,
             rank_after: String::new(),
+            score_cursor: 0,
+            score_bytes: None,
             rank_bytes: 0,
             compile: None,
             combined_budget: false,
@@ -951,6 +955,10 @@ impl InitialInput {
                         break;
                     }
                 }
+            }
+            let bytes = self.score_bytes.get_or_insert(self.bytes + self.rank_bytes);
+            if !input.resume_scores(db, day, bytes, &mut self.score_cursor, stopped).await? {
+                return Ok(false);
             }
             input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
             let mut input = self.rows.take().unwrap();

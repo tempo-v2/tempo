@@ -1873,6 +1873,10 @@ async fn capture_opening_input(
     input.focus = focus;
     bytes += saved_order.keys().map(|key| key.len() + size_of::<(String, usize)>()).sum::<usize>();
     input.saved_order = saved_order;
+    // Manual rebuild must capture its mandatory priority proof first.
+    if !manual_rebuild || !priority {
+        input.capture_scores(db, day, &mut bytes, &stopped).await?;
+    }
     Ok((input, bytes))
 }
 
@@ -1896,6 +1900,61 @@ impl Openings<AuthoredRows> {
             saved_order: HashMap::new(),
             encounters: HashMap::new(),
         }
+    }
+
+    async fn capture_scores(
+        &mut self, db: &Connection, day: &Day, bytes: &mut usize, stopped: &impl AsyncFn() -> bool,
+    ) -> Result<()> {
+        let mut cursor = 0;
+        loop {
+            match self.resume_scores(db, day, bytes, &mut cursor, stopped).await {
+                Err(error) if interrupted(&error) => ensure!(!stopped().await, OpeningProjectionExpired),
+                result => { ensure!(result?, OpeningProjectionExpired); return Ok(()); }
+            }
+        }
+    }
+
+    // Only spare capacity may be used by the optional ranking. Never keep
+    // part of a day, even if an earlier page fit before a worker yield.
+    async fn resume_scores(
+        &mut self, db: &Connection, day: &Day, bytes: &mut usize, cursor: &mut usize,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<bool> {
+        if self.focus.is_some() || day.mode != "maia" {
+            return Ok(true);
+        }
+        let keys = &self.authored.as_ref().expect("ordinary opening projection").keys;
+        while *cursor < keys.len() {
+            if stopped().await {
+                return Ok(false);
+            }
+            let end = (*cursor + BATCH).min(keys.len());
+            let page = serde_json::to_string(&keys[*cursor..end])?;
+            let mut scores = db.prepare_cached(
+                "SELECT c.id,e.score FROM daily_encounter_head h
+                 CROSS JOIN daily_clock d ON d.authoring=h.authoring
+                 CROSS JOIN json_each(?2) member
+                 CROSS JOIN active_cards c ON c.id=member.value
+                 CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
+                 WHERE h.day=?1 AND e.score>0",
+            )?;
+            let batch = scores.query_map((&day.key, &page), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Charge only after the entire page has returned. An interrupted
+            // resumable query must not charge its retry twice.
+            let retained = batch.iter().map(|(key, _)| encounter_bytes(key)).sum::<usize>();
+            if retained > CAPTURE_BYTES.saturating_sub(*bytes) {
+                *bytes -= self.encounters.keys().map(|key| encounter_bytes(key)).sum::<usize>();
+                self.encounters = HashMap::new();
+                *cursor = keys.len();
+                break;
+            }
+            *bytes += retained;
+            self.encounters.extend(batch);
+            *cursor = end;
+        }
+        Ok(true)
     }
 
     fn read_member_page(
@@ -1925,27 +1984,6 @@ impl Openings<AuthoredRows> {
                 row.get::<_, bool>(6)?, row.get::<_, bool>(7)?,
             ))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        // A staged generation without a matching head contributes no evidence.
-        // Keep the same read snapshot and bounded card page as eligibility.
-        if !scoped && day.mode == "maia" {
-            let mut scores = db.prepare_cached(
-                "SELECT c.id,e.score FROM daily_encounter_head h
-                 CROSS JOIN daily_clock d ON d.authoring=h.authoring
-                 CROSS JOIN json_each(?2) member
-                 CROSS JOIN active_cards c ON c.id=member.value
-                 CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
-                 WHERE h.day=?1 AND e.score>0",
-            )?;
-            let batch = scores.query_map((&day.key, &page), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
-            // Charge only after the entire page has returned. An interrupted
-            // resumable query must not charge its retry twice.
-            let retained = batch.iter().map(|(key, _)| encounter_bytes(key)).sum::<usize>();
-            ensure!(retained <= CAPTURE_BYTES - *bytes, Preparing);
-            *bytes += retained;
-            self.encounters.extend(batch);
-        }
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
             if scoped || manual_rebuild {
                 *bytes += 3 * (card.len() + size_of::<(String, i64)>());
@@ -11188,12 +11226,15 @@ mod tests {
             )?;
             assert_eq!(capture(&db)?, unscored + 2 * encounter_bytes(&expected));
             let today = day(&db, &key)?.unwrap();
-            let mut rows = Openings::new_capture(&clock(&db)?);
-            let mut bytes = CAPTURE_BYTES - encounter_bytes(&expected) + 1;
-            let rejected = rows.read_member_page(&db, &today, &[&expected], &HashSet::new(),
-                false, false, true, &mut bytes);
-            assert!(rejected.unwrap_err().is::<Preparing>());
+            let (mut rows, _) = daily_plan::complete_inline(capture_opening_input(
+                &db, &today, &clock(&db)?, true, async || false,
+            ))?;
+            rows.encounters.clear();
+            let mut bytes = CAPTURE_BYTES - encounter_bytes(&expected);
+            daily_plan::complete_inline(rows.capture_scores(&db, &today, &mut bytes, &async || false))?;
             assert!(rows.encounters.is_empty());
+            assert_eq!(bytes, CAPTURE_BYTES - encounter_bytes(&expected));
+            assert_eq!(rows.saved_order.len(), 2);
             prepare_test_day(&mut db, now)?;
             drop(db);
             let mut db = Database::init(&file)?;
