@@ -118,6 +118,22 @@ fn source(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<Option<(Chess,
     Ok(None)
 }
 
+/// A scoreless teaching link or a superseded outcome is not evidence. The
+/// ordinary worker or the staged recheck may replace it; only a gap with
+/// no eligible work marks the game permanently incomplete.
+fn defer_material(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    if tx.prepare("SELECT 1 FROM simple_game_tactic_work
+        WHERE game_id=?1 AND ply=?2 AND revision=?3 AND cutoff_excluded=0 AND outcome IS NOT 'retired'")?
+        .exists(params![game,ply,SHARED_MATERIAL_VERSION])?
+        && !eligibility::material_excluded(tx,game)?
+        && eligibility::eligible(games::archived_source_day(tx,game)?) {
+        tx.execute("INSERT OR IGNORE INTO trend_wait(game,ply) VALUES(?1,?2)",params![game,ply])?;
+    } else {
+        games::trends::incomplete(tx,game)?;
+    }
+    Ok(())
+}
+
 fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
     // Reprove exact mates, including the later "covered" chances which have
     // no lesson. A training demotion says nothing about the played move.
@@ -158,7 +174,7 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
     }
     let mut misses = tx.prepare(
         "SELECT game_id,ply,revision,played,movement,motif,
-         (played_cp IS NULL OR best_cp IS NULL OR best_cp-played_cp>?1)
+         (played_cp IS NOT NULL AND best_cp IS NOT NULL AND best_cp-played_cp>?1)
         FROM missed_game_tactics WHERE mate=0",
     )?;
     let mut rows = misses.query([crate::tactic_qualification::EQUIVALENT_CP])?;
@@ -174,16 +190,16 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         let solution: String = row.get(4)?;
         if game_mates::has_accepted_mate(tx, &game, ply)?
             || game_mates::has_material_mate(tx, &game, ply, &chess::fen(&board), &played)?
-            || games::missed_tactics::material_verdict_revision(tx, &game, ply)? > revision
         {
             continue;
         }
-        if row.get::<_, String>(3)? != played
+        if games::missed_tactics::material_verdict_revision(tx, &game, ply)? > revision
+            || row.get::<_, String>(3)? != played
             || solution == played
             || chess::parse_move(&board, &solution).is_err()
             || !row.get::<_, bool>(6)?
         {
-            games::trends::incomplete(tx, &game)?;
+            defer_material(tx, &game, ply)?;
             continue;
         }
         games::trends::record(
@@ -224,13 +240,7 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         // row until qualified, and missing work cannot establish coverage.
         let revision = games::missed_tactics::material_verdict_revision(tx, &game, ply)?;
         if revision > 1 {
-            if revision != SHARED_MATERIAL_VERSION || !tx.prepare("SELECT 1 FROM simple_game_tactic_work
-                WHERE game_id=?1 AND ply=?2 AND revision=?3 AND cutoff_excluded=0 AND outcome IS NOT 'retired'")?
-                .exists(params![game,ply,revision])?
-                || eligibility::material_excluded(tx,&game)?
-                || !eligibility::eligible(games::archived_source_day(tx,&game)?) {
-                games::trends::incomplete(tx,&game)?;
-            }
+            defer_material(tx, &game, ply)?;
             continue;
         }
         let Some(exercise) = full_line_store::game_exercise(
@@ -437,8 +447,8 @@ mod tests {
             tx.execute("INSERT INTO archived_game_puzzle_membership(game,ply,puzzle,version,found,mate,motif,verified_motif)
                 VALUES(?1,0,'game-puzzle:history','1',1,0,'irrelevant','Hanging piece')",[id])?;
         }
-        tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation)
-            VALUES(?1,0,2,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]')",[&miss])?;
+        tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,best_cp)
+            VALUES(?1,0,2,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]',69,100)",[&miss])?;
         // Explicitly deny reads/writes to training during the conversion.
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let guard = |ctx: AuthContext<'_>| match ctx.action {
@@ -538,6 +548,14 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
         let id = archive(&tx, fen, "1. Ke2")?;
+        games::trends::date(&tx, &id, games::archived_source_day(&tx, &id)?)?;
+        // A historical non-member exercise was projected as a scoreless
+        // review even when the played move was within the equivalent margin.
+        let margin = archive(&tx, fen, "1. Kd2")?;
+        games::trends::date(&tx, &margin, games::archived_source_day(&tx, &margin)?)?;
+        tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,best_cp)
+            VALUES(?1,0,1,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]',NULL,NULL),
+                  (?2,0,1,0,'e1d2','a1a5','Hanging piece','[\"a1a5\"]',70,100)",params![id,margin])?;
         let (line, color) = games::book_game(&tx, &id)?;
         let mut sidecar = vec![];
         scanner::tactic_program(Detector::Simple, 2)?(
@@ -576,6 +594,18 @@ mod tests {
         )?;
         import(&tx, deadline)?;
         import(&tx, deadline)?;
+        assert!(!tx.prepare("SELECT 1 FROM trend_fact")?.exists([])?);
+        assert!(
+            tx.prepare(
+                "SELECT 1 FROM trend_game JOIN trend_wait USING(game)
+            WHERE game=?1 AND failed=0 AND complete=0 AND ply=0"
+            )?
+            .exists([&id])?
+        );
+        assert!(
+            tx.prepare("SELECT 1 FROM trend_game WHERE game=?1 AND failed=1 AND complete=0")?
+                .exists([&margin])?
+        );
         assert!(
             tx.prepare(
                 "SELECT 1 FROM trend_recheck_stage WHERE game=?1 AND ply=0 AND engine='archive'
