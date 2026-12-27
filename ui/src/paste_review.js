@@ -21,11 +21,14 @@ export function scanPlan(history, color, book) {
   return { turns, ending: ending || endgame(history.at(-1).after) };
 }
 
-function candidate(score) {
+// Bump version when the meaning of an evaluation or scan plan changes.
+export const scanRules = Object.freeze({ version: 1, quick: 12, deep: 20, loss: 100 });
+
+export function candidate(score) {
   if (score?.mate === "missed" || score?.mate === "allowed") return true;
   if (score?.loss === null && score.mate === null && score.best) return false;
   if (!Number.isFinite(score?.loss)) throw new Error("Incomplete evaluation");
-  return score.loss >= 100;
+  return score.loss >= scanRules.loss;
 }
 
 // Each entry corresponds to a planned turn. A pending confirmation preserves
@@ -63,13 +66,13 @@ export async function scanTurns(plan, previous, evaluate, publish, signal) {
       let entry;
       try {
         if (!records[index]?.confirm) {
-          const quick = await evaluate(turn.ply, 12, pass);
+          const quick = await evaluate(turn.ply, scanRules.quick, pass);
           signal.throwIfAborted();
           if (candidate(quick)) save(index, { confirm: true });
           else entry = { done: true };
         }
         if (!entry) {
-          const deep = await evaluate(turn.ply, 20, pass);
+          const deep = await evaluate(turn.ply, scanRules.deep, pass);
           signal.throwIfAborted();
           entry = { done: true, hit: candidate(deep) ? deep : null };
         }

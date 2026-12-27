@@ -169,6 +169,8 @@ test("claimable 50-move draws allow gap replies, automatic draws and mate do not
 async function submitPreview(t, headers, serve, custom) {
   const {Component, root, document, window} = await mountGames(t);
   const storage = new Map();
+  Object.defineProperty(navigator, "locks", {configurable:true, value:{request:async (name, options, task) => task()}});
+  t.after(() => { delete navigator.locks; });
   Object.defineProperty(window, "localStorage", { configurable:true, value:{
     getItem:key=>storage.get(key), setItem:(key,value)=>storage.set(key,value), removeItem:key=>storage.delete(key)
   }});
@@ -189,7 +191,7 @@ async function submitPreview(t, headers, serve, custom) {
     field.dispatchEvent(new window.Event("input",{bubbles:true}));
   });
   await act(async () => document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
-  return {tap, document, window, storage, text: () => document.body.textContent};
+  return {tap, Component, document, window, storage, text: () => document.body.textContent};
 }
 
 test("manual side selection stays available and retires a late account match", async t => {
@@ -313,7 +315,9 @@ test("4 of 21 survives pause, visibility, offline and reopening mid-confirmation
       held.push({resolve,signal:options.signal});
       options.signal.addEventListener("abort", () => reject(options.signal.reason), {once:true});
     });
-    return Response.json({loss:moves.length === 10 ? 130 : 0, best:"b1c3"});
+    return Response.json({loss:moves.length === 10 ? 130 : 0, best:"b1c3",mate:null,
+      bestScore:{kind:"centipawns",white:130},playedScore:{kind:"centipawns",white:0},
+      secondScore:{kind:"centipawns",white:0}});
   }, {fen:new Chess().fen(), moves});
   await tap("White");
   assert.match(text(), /depth 20.*4 of 21 checked/);
@@ -392,4 +396,150 @@ test("expired and changed repertoire checkpoints cannot supply completed work", 
   await tap("Resume review");
   assert.match(text(),/expired/);
   assert.equal(storage.size,0);
+});
+
+test("a late timer on a visible sleeping page recovers without a visibility event", async t => {
+  let now = Date.now(), wake;
+  t.mock.method(Date,"now",()=>now);
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args)=>{
+    if (ms === 120000) { wake = fn; return; }
+    return original(fn,ms,...args);
+  });
+  const moves = [];
+  const {tap,text} = await submitPreview(t,{},(path,options)=>{
+    moves.push(JSON.parse(options.body).played);
+    if (moves.length === 2) return new Promise((_,reject)=>{
+      options.signal.addEventListener("abort",()=>reject(options.signal.reason),{once:true});
+    });
+    return Response.json({loss:0});
+  });
+  await tap("White");
+  now += 180000;
+  await act(async()=>wake());
+  assert.match(text(),/Analysis complete/);
+  assert.deepEqual(moves,["g1f3","f1b5","f1b5"]);
+});
+
+for (const action of ["clear","replace"]) test("an older mounted review cannot undo " + action, async t => {
+  let release;
+  const {tap, Component, document, window, storage} = await submitPreview(t,{},()=>{
+    if (!release) return new Promise(resolve => { release = resolve; });
+    return Response.json({loss:0});
+  });
+  await tap("White");
+  const old = [...storage.values()][0];
+  assert.ok(old);
+  const other = document.createElement("div");
+  document.body.append(other);
+  const root = createRoot(other);
+  t.after(async()=>{await act(async()=>root.unmount());});
+  await act(async()=>root.render(createElement(Component,{sounds:{play(){}}})));
+  const click = label => act(async()=>[...other.querySelectorAll("button")].find(b=>b.textContent.trim()===label).click());
+  await click("Review a game");
+  if (action === "clear") await click("Clear review");
+  else {
+    await act(async()=>{
+      const field = other.querySelector("textarea");
+      field.value = "1.e4 e5 2.Nf3 Nc6 3.Bb5 *";
+      field.dispatchEvent(new window.Event("input",{bubbles:true}));
+    });
+    await act(async()=>other.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
+    await click("Black");
+  }
+  const expected = [...storage.values()];
+  if (action === "clear") assert.deepEqual(expected,[]);
+  else assert.equal(JSON.parse(expected[0]).color,"black");
+  await act(async()=>release(Response.json({loss:0})));
+  assert.match(document.querySelector("main").textContent,/Analysis complete.*could not be saved/);
+  assert.deepEqual([...storage.values()],expected);
+});
+import { loadReview, reviewWriter, restoreRecords, saveReview, forgetReview } from "./src/paste_checkpoint.js";
+import { scanRules } from "./src/paste_review.js";
+
+function checkpointFixture(t) {
+  const values = new Map();
+  const localStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  };
+  const old = globalThis.window;
+  globalThis.window = { localStorage };
+  const descriptor = Object.getOwnPropertyDescriptor(navigator, "locks");
+  const locks = { request: async (name, options, execute) => execute() };
+  Object.defineProperty(navigator, "locks", { value: locks, configurable: true });
+  t.after(() => {
+    globalThis.window = old;
+    if (descriptor) Object.defineProperty(navigator, "locks", descriptor);
+    else delete navigator.locks;
+  });
+  const game = new Chess();
+  const route = { fen: game.fen(), moves: ["e2e4", "e7e5", "g1f3"], name: "secret" };
+  for (const move of route.moves) game.move(move);
+  const history = game.history({ verbose: true });
+  const book = { kind: "gap", ply: 0, revision: "current", answers: ["secret"] };
+  const plan = scanPlan(history, "white", book);
+  const open = () => loadReview("x", r => {
+    const position = new Chess(r.fen);
+    for (const move of r.moves) position.move(move);
+  });
+  const save = (writer, records) => saveReview("x", route, "white", book, records, writer);
+  const restore = (saved, side = "white", boundary = book) =>
+    restoreRecords(saved, saved.route, side, boundary, plan, history);
+  return { values, locks, open, save, restore, book };
+}
+
+test("review storage serializes simultaneous owners, coalesces writes and fences replacement and clear", async t => {
+  const { values, locks, open, save, restore } = checkpointFixture(t);
+  const old = reviewWriter("x");
+  const other = reviewWriter("x");
+  let run;
+  const request = locks.request;
+  locks.request = (_, {signal}, execute) => new Promise(resolve => {
+    assert.ok(signal instanceof AbortSignal);
+    run = () => resolve(execute());
+  });
+  const first = save(old, []);
+  const final = save(old, [{confirm:true}]);
+  assert.equal(first, final);
+  run();
+  assert.ok(await final);
+  locks.request = request;
+  assert.equal(await save(other, []), false);
+  const saved = open();
+  assert.doesNotMatch(saved.raw,/secret/);
+  assert.deepEqual(restore(saved), [{confirm:true}]);
+  const resumed = reviewWriter("x", saved);
+  assert.ok(await save(resumed, [{done:true}]));
+  assert.equal(await save(old, []), false);
+  assert.deepEqual(restore(saved), []);
+  assert.equal(await forgetReview("x", saved), false);
+  assert.ok(await forgetReview("x", open()));
+  assert.equal(await save(resumed, [{done:true},{done:true}]), false);
+  assert.equal(values.size, 0);
+  delete locks.request;
+  assert.equal(await save(reviewWriter("x"), []), false);
+});
+
+test("resume checks the rules, side, book revision, legal alternatives and score payload", async t => {
+  const { values, open, save, restore, book } = checkpointFixture(t);
+  const cp = white => ({kind:"centipawns",white});
+  const hit = {loss:scanRules.loss,best:"d2d4",mate:null,bestScore:cp(scanRules.loss),playedScore:cp(0),secondScore:cp(0)};
+  const records = [{done:true,hit},{confirm:true}];
+  assert.ok(await save(reviewWriter("x"),records));
+  const saved = open();
+  assert.deepEqual(restore(saved),records);
+  assert.deepEqual(restore(saved,"black"),[]);
+  assert.deepEqual(restore(saved,"white",{...book,revision:"changed"}),[]);
+  const [key, raw] = [...values][0];
+  const value = JSON.parse(raw);
+  values.set(key, JSON.stringify({...value,boundary:value.boundary.replace('"version":1','"version":0')}));
+  assert.deepEqual(restore(open()),[]);
+  for (const invalid of [{best:"d2d6"},{best:"e2e4"},{best:"d2d4q"},{mate:"allowed"},
+    {loss:scanRules.loss-1},{bestScore:null},{secondScore:{}},{playedScore:{kind:"mate",winner:"white",moves:-1}}]) {
+    value.records[0].hit = {...hit,...invalid};
+    values.set(key, JSON.stringify(value));
+    assert.deepEqual(restore(open()),[null,{confirm:true}]);
+  }
 });

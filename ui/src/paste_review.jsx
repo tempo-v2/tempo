@@ -4,8 +4,8 @@ import React, { useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncEx
 import { api, disposableAttempt, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
-import { playerColor, scanPlan, scanState, scanTurns, terminalGap } from "./paste_review.js";
-import { restoreRecords, forgetReview, loadReview, saveReview } from "./paste_checkpoint.js";
+import { playerColor, scanPlan, scanRules, scanState, scanTurns, terminalGap } from "./paste_review.js";
+import { reviewWriter, restoreRecords, forgetReview, loadReview, saveReview } from "./paste_checkpoint.js";
 import { PasteSave } from "./paste_save.jsx";
 import { moveCue } from "./sounds.js";
 import { arrowBrush } from "./arrow_presentation.js";
@@ -67,7 +67,7 @@ export function PasteReview({ dataset, sounds, close }) {
       {source && <button onClick={() => { setSaved(loadReview(dataset, position)); setSource(null); choose(null); setPgn(""); }}>New game</button>}
       <button onClick={close}>Back to Games</button></div>
     {!source ? <form onSubmit={event => { event.preventDefault(); void parse(); }}>
-      <p>This browser keeps the latest game and analysis for 24 hours after progress. Starting another review replaces it.</p>
+      <p>Resume the latest game in this browser for 24 hours after your last check. Starting another review replaces it.</p>
       {saved && <div className="controls">
         <button type="button" disabled={busy} onClick={() => {
           const current = loadReview(dataset, position);
@@ -75,8 +75,8 @@ export function PasteReview({ dataset, sounds, close }) {
           if (current) { setSource({ route: current.route }); setColor(current.color); }
           else setError("This review has expired or is unavailable.");
         }}>Resume review</button>
-        <button type="button" disabled={busy} onClick={() => {
-          if (forgetReview(dataset)) setSaved(null);
+        <button type="button" disabled={busy} onClick={async () => {
+          if (await forgetReview(dataset, saved)) setSaved(null);
           else setError("Could not clear this review from browser storage.");
         }}>Clear review</button>
       </div>}
@@ -86,11 +86,12 @@ export function PasteReview({ dataset, sounds, close }) {
     </form> : !color ? <><h2>Which side did you play?</h2>
       {["white", "black"].map(side => <button key={side} onClick={() => choose(side)}>
         {side === "white" ? "White" : "Black"} {source[side]}</button>)}</> :
-      <Lookup key={color} {...{ dataset, color, sounds, saved }} route={source.route} change={() => setColor(null)} />}
+      <Lookup key={color} {...{ dataset, color, sounds, saved }} route={source.route} change={() => { setSaved(loadReview(dataset, position)); setColor(null); }} />}
   </section>;
 }
 
 function Lookup({ dataset, color, route, sounds, change, saved }) {
+  const [writer] = useState(() => reviewWriter(dataset, saved));
   const [book, setBook] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -107,7 +108,7 @@ function Lookup({ dataset, color, route, sounds, change, saved }) {
       book.kind === "unsupported" ? <p role="alert">Repertoire review requires a game from the standard starting position.</p> :
       book.kind === "unavailable" ? <p role="alert">Repertoire comparison unavailable. <button
         onClick={() => { setBook(null); setRetry(retry + 1); }}>Retry</button></p> :
-        <Session {...{ dataset, color, route, sounds, book, saved }} />}
+        <Session {...{ dataset, color, route, sounds, book, saved, writer }} />}
   </>;
 }
 
@@ -143,10 +144,11 @@ function waitForRetry(signal, ms) {
   });
 }
 
-function useScan(plan, route, history, dataset, color, book, saved) {
+function useScan(plan, route, history, dataset, color, book, saved, writer) {
   const [state, update] = useState(() => scanState(plan,
     restoreRecords(saved, route, color, book, plan, history)));
   const progress = useRef(state);
+  const delivery = useRef(null);
   const [temporary, setTemporary] = useState(false);
   const [message, status] = useState("Starting Stockfish");
   const [paused, pause] = useState(false);
@@ -154,7 +156,7 @@ function useScan(plan, route, history, dataset, color, book, saved) {
   const [failed, fail] = useState(false);
   useLayoutEffect(() => {
     if (paused) return;
-    let controller, pending, expired = false;
+    let controller, expired = false, offline = window.navigator.onLine === false;
     // One bounded pass. A return after a long suspension starts a fresh pass.
     const deadline = Date.now() + 120000;
     const expires = performance.now() + 120000;
@@ -167,9 +169,9 @@ function useScan(plan, route, history, dataset, color, book, saved) {
     const publish = value => {
       progress.current = value;
       update(value);
-      setTemporary(!saveReview(dataset, route, color, book, value.records));
+      void saveReview(dataset, route, color, book, value.records, writer).then(ok => setTemporary(!ok));
     };
-    if (!progress.current.records.length && !progress.current.checked) publish(progress.current);
+    publish(progress.current);
     if (progress.current.checked === plan.turns.length) return;
     const timer = setTimeout(() => {
       stop();
@@ -178,7 +180,7 @@ function useScan(plan, route, history, dataset, color, book, saved) {
         retry(value => value + 1);
         return;
       }
-      expired = true;
+      expired = !document.hidden && !offline;
       status("Analysis incomplete · time limit reached");
       fail(true);
     }, 120_000);
@@ -190,15 +192,15 @@ function useScan(plan, route, history, dataset, color, book, saved) {
           signal.throwIfAborted();
           status((pass || i ? "Retrying " : "Checking ") + label + " at depth " + depth);
           try {
-            const budget = Math.min(remaining(), depth === 12 ? 15000 : 65000);
+            const budget = Math.min(remaining(), depth === scanRules.quick ? 15000 : 65000);
             if (evaluating) throw Object.assign(new Error("Analysis incomplete · previous check settling"), { stopScan: true });
             setEvaluating(true);
-            pending = api("games/evaluate", input, AbortSignal.any([signal, AbortSignal.timeout(budget)]),
+            delivery.current = api("games/evaluate", input, AbortSignal.any([signal, AbortSignal.timeout(budget)]),
               { requireJson: true }).finally(() => {
-                pending = null;
+                delivery.current = null;
                 setEvaluating(false);
               });
-            const result = await pending;
+            const result = await delivery.current;
             remaining();
             return result;
           } catch (error) {
@@ -229,11 +231,13 @@ function useScan(plan, route, history, dataset, color, book, saved) {
     }
     function refresh(event) {
       if (event?.type === "pageshow" && !event.persisted) return;
-      if (expired) return;
+      if (event?.type === "offline") offline = true;
+      if (event?.type === "online") offline = false;
+      if (expired && event?.type !== "online") return;
       stop();
       if (document.hidden || progress.current.checked === plan.turns.length) return;
       fail(false);
-      if (event?.type === "offline" || window.navigator.onLine === false) {
+      if (offline || window.navigator.onLine === false) {
         status("Offline · waiting to reconnect");
         return;
       }
@@ -243,10 +247,10 @@ function useScan(plan, route, history, dataset, color, book, saved) {
       }
       controller = new AbortController();
       const signal = controller.signal;
-      if (pending) {
+      if (delivery.current) {
         status("Waiting for the previous check");
         const resume = () => { if (!signal.aborted) void run(signal); };
-        void pending.then(resume, resume);
+        void delivery.current.then(resume, resume);
       } else void run(signal);
     }
     document.addEventListener("visibilitychange", refresh);
@@ -264,15 +268,15 @@ function useScan(plan, route, history, dataset, color, book, saved) {
       window.removeEventListener("pagehide", stop);
       window.removeEventListener("pageshow", refresh);
     };
-  }, [plan, route, history, dataset, color, book, attempt, paused]);
+  }, [plan, route, history, dataset, color, book, writer, attempt, paused]);
   return { ...state, temporary, message, paused, failed, pause: () => pause(true),
     resume() { if (evaluating) return; fail(false); pause(false); retry(value => value + 1); } };
 }
 
-function Session({ dataset, color, route, sounds, book, saved }) {
+function Session({ dataset, color, route, sounds, book, saved, writer }) {
   const history = useMemo(() => position(route).history({ verbose: true }), [route]);
   const plan = useMemo(() => scanPlan(history, color, book), [history, color, book]);
-  const scan = useScan(plan, route, history, dataset, color, book, saved);
+  const scan = useScan(plan, route, history, dataset, color, book, saved, writer);
   const [selection, select] = useState({ id: 0 });
   const departure = history[book.ply];
   const start = book.kind === "covered" ? history.length : book.ply + Number(departure.color !== color[0]);
@@ -294,7 +298,7 @@ function Session({ dataset, color, route, sounds, book, saved }) {
       {" · "}{scan.checked} of {plan.turns.length} checked{" "}
       {!finished && (scan.paused || scan.failed ? <Resume onClick={scan.resume} /> :
         <button onClick={scan.pause}>Pause</button>)}</p>
-    {scan.temporary && <p>Browser storage unavailable. Progress is only available while this review stays open.</p>}
+    {scan.temporary && <p>Progress could not be saved in this browser. Keep this review open to continue.</p>}
     <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
       start={selection.hit?.ply ?? start} hit={selection.hit} />
   </>;
