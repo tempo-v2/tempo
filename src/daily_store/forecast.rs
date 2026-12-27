@@ -377,7 +377,7 @@ pub(super) fn publish(
     ))?;
     if let Rank::Personal(proposal) = &rank {
         let retained = proposal.cards.keys().map(|card| encounter_bytes(card)).sum::<usize>();
-        ensure!(retained <= CAPTURE_BYTES - bytes, "Encounter draft exceeds capture budget");
+        ensure!(retained <= input.score_capacity(bytes), "Encounter draft exceeds capture budget");
     }
     tx.commit()?;
     let stopped = || Instant::now() >= deadline || stop.is_some_and(|s| *s.borrow());

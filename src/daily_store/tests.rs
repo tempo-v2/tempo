@@ -7777,12 +7777,13 @@
     #[tokio::test]
     async fn encounter_publication_survives_late_maia() -> Result<()> {
         for personal_first in [true, false] {
-            encounter_delivery_order(personal_first).await?;
+            encounter_delivery_order(personal_first, false).await?;
+            encounter_delivery_order(personal_first, true).await?;
         }
         Ok(())
     }
 
-    async fn encounter_delivery_order(personal_first: bool) -> Result<()> {
+    async fn encounter_delivery_order(personal_first: bool, tight: bool) -> Result<()> {
         let root = tempfile::tempdir()?;
         let file = root.path().join("personal.sqlite3");
         let mut db = Database::init(&file)?;
@@ -7817,7 +7818,33 @@
             let end = Instant::now() + Duration::from_secs(10);
             let work = forecast::claim_today(&file, &writer, daily_forecast::PROFILE, end, None)?.unwrap();
             let read = Database::read(&file)?;
-            if personal_first {
+            struct ResetLimit;
+            impl Drop for ResetLimit {
+                fn drop(&mut self) {
+                    ENCOUNTER_TEST_CAP.set(None);
+                }
+            }
+            let _reset = ResetLimit;
+            if tight {
+                let today = day(&read, &key)?.unwrap();
+                let (rows, mandatory) = daily_plan::complete_inline(capture_opening_input(
+                    &read, &today, &clock(&read)?, false, async || false,
+                ))?;
+                assert!(rows.saved_order.is_empty());
+                let full = work.request.cards.iter().map(|id| ordinal_bytes(id)).sum::<usize>();
+                let evidence = encounter_bytes(&target);
+                assert!(full >= evidence);
+                // Both maps fit separately, but together they exceed the cap by one byte.
+                ENCOUNTER_TEST_CAP.set(Some(mandatory + full + evidence - 1));
+                assert_eq!(rows.score_capacity(mandatory), evidence - 1);
+            }
+            let reject_personal = || {
+                let err = encounters::refresh(&file, &writer, &stop, &key, end).unwrap_err();
+                assert!(err.to_string().contains("Encounter draft exceeds capture budget"), "{err}");
+            };
+            if personal_first && tight {
+                reject_personal();
+            } else if personal_first {
                 // Exercise the real supervisor through admission, the writer
                 // wait on its dedicated thread, and successful activation.
                 let (shutdown, signal) = tokio::sync::watch::channel(false);
@@ -7848,6 +7875,30 @@
             };
             assert_eq!(forecast::submit(&file, &writer, work.ticket, result, now, None)?,
                 daily_forecast::Delivery::Published);
+            if tight {
+                if !personal_first {
+                    reject_personal();
+                }
+                let winner = peek(&read, now)?.unwrap().0;
+                assert_ne!(winner, target);
+                let today = day(&read, &key)?.unwrap();
+                let (rows, charged) = daily_plan::complete_inline(capture_opening_input(
+                    &read, &today, &clock(&read)?, false, async || false,
+                ))?;
+                assert_eq!(rows.saved_order.len(), 2);
+                assert_eq!(rows.score_capacity(charged), encounter_bytes(&target) - 1);
+                let command = serde_json::from_value(json!({
+                    "dataset": db::dataset(&read)?, "day": key,
+                    "request": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                }))?;
+                tokio::runtime::Handle::current().block_on(writer.foreground(move |db| {
+                    rebuild::submit(db, command, true).map(|_| ())
+                }))?;
+                assert!(turn(&file, &writer, now, Lane::Rebuild, &mut None)?);
+                assert_eq!(read.query_row("SELECT state FROM queue_rebuild", [], |r| r.get::<_, String>(0))?, "rebuilt");
+                assert_eq!(peek(&read, now)?.unwrap().0, winner);
+                return Ok(());
+            }
             if !personal_first {
                 assert_ne!(peek(&read, now)?.unwrap().0, target);
                 assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);

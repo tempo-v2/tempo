@@ -1373,6 +1373,9 @@ struct AuthoredRows {
     forecast_replies: Vec<ForecastReply>,
     keys: Vec<String>,
     projection: Projection,
+    // Full authored ordinal cost, less any already charged saved order.
+    // Reserved only when deciding whether optional encounter scores fit.
+    rank_reserve: usize,
     bytes: usize,
 }
 
@@ -1566,6 +1569,7 @@ async fn capture_authored_rows(
         forecast_replies,
         keys,
         projection,
+        rank_reserve: 0,
         bytes,
     })
 }
@@ -1603,6 +1607,7 @@ impl PrerequisiteCapture {
                 forecast_replies: Vec::new(),
                 keys: Vec::new(),
                 projection: Projection::Prerequisites,
+                rank_reserve: 0,
                 bytes: 0,
             }),
             scopes: scope.map(|scope| (scope.repertoire.clone(), scope.color.clone())).into_iter().collect(),
@@ -1686,6 +1691,7 @@ impl PrerequisiteCapture {
                         answers,
                     });
                 }
+                result.rank_reserve += ordinal_bytes(&row.card);
                 result.keys.push(row.card);
             }
         }
@@ -1871,13 +1877,24 @@ async fn capture_opening_input(
     input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
     input.authored = authored;
     input.focus = focus;
-    bytes += saved_order.keys().map(|key| key.len() + size_of::<(String, usize)>()).sum::<usize>();
+    let saved_bytes = saved_order.keys().map(|key| ordinal_bytes(key)).sum::<usize>();
+    bytes += saved_bytes;
+    input.credit_saved_order(saved_bytes);
     input.saved_order = saved_order;
     // Manual rebuild must capture its mandatory priority proof first.
     if !manual_rebuild || !priority {
         input.capture_scores(db, day, &mut bytes, &stopped).await?;
     }
     Ok((input, bytes))
+}
+
+fn ordinal_bytes(key: &str) -> usize {
+    key.len() + size_of::<(String, usize)>()
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENCOUNTER_TEST_CAP: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 fn encounter_bytes(key: &str) -> usize {
@@ -1900,6 +1917,23 @@ impl Openings<AuthoredRows> {
             saved_order: HashMap::new(),
             encounters: HashMap::new(),
         }
+    }
+
+    fn credit_saved_order(&mut self, bytes: usize) {
+        if let Some(rows) = &mut self.authored {
+            rows.rank_reserve = rows.rank_reserve.saturating_sub(bytes);
+        }
+    }
+
+    // Account for max(saved ordinal map, complete current ordinal map) even
+    // when personal evidence arrives first. Never spend this reservation on
+    // mandatory eligibility, priority proofs or actual saved-rank capture.
+    fn score_capacity(&self, used: usize) -> usize {
+        let cap = CAPTURE_BYTES;
+        #[cfg(test)]
+        let cap = ENCOUNTER_TEST_CAP.get().unwrap_or(cap).min(cap);
+        let reserve = self.authored.as_ref().map_or(0, |rows| rows.rank_reserve);
+        cap.saturating_sub(used).saturating_sub(reserve)
     }
 
     async fn capture_scores(
@@ -1944,7 +1978,7 @@ impl Openings<AuthoredRows> {
             // Charge only after the entire page has returned. An interrupted
             // resumable query must not charge its retry twice.
             let retained = batch.iter().map(|(key, _)| encounter_bytes(key)).sum::<usize>();
-            if retained > CAPTURE_BYTES.saturating_sub(*bytes) {
+            if retained > self.score_capacity(*bytes) {
                 *bytes -= self.encounters.keys().map(|key| encounter_bytes(key)).sum::<usize>();
                 self.encounters = HashMap::new();
                 *cursor = keys.len();
@@ -2061,7 +2095,7 @@ async fn capture_saved_order(
     let mut bytes = 0;
     let mut after = String::new();
     let mut insert = |key: String, ordinal: usize| -> Result<()> {
-        bytes += key.len() + size_of::<(String, usize)>();
+        bytes += ordinal_bytes(&key);
         ensure!(bytes <= budget, Preparing);
         saved_order.insert(key, ordinal);
         Ok(())

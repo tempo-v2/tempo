@@ -999,8 +999,10 @@ fn capture_ranks(
     budget: usize,
 ) -> Result<()> {
     for (card, ordinal) in page {
-        *bytes += card.len() + size_of::<(String, usize)>();
+        let cost = super::ordinal_bytes(&card);
+        *bytes += cost;
         ensure!(*bytes <= budget, Preparing);
+        input.credit_saved_order(cost);
         input.saved_order.insert(card, ordinal);
     }
     Ok(())
