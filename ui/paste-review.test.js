@@ -764,3 +764,33 @@ test("comparison retries exhaust after 1/2/4 seconds and cannot outlive the shar
   await tap("Retry");
   assert.match(text(),/Analysis complete/);
 });
+
+for (const repeated of [false,true]) test("retained lookup wakes once without a page event, second suspension " + repeated, async t => {
+  let now = Date.now(), calls = 0, checks = 0, held;
+  t.mock.method(Date,"now",()=>now);
+  const {tap,text} = await submitPreview(t,{},()=>{
+    checks++;
+    return Response.json({loss:0});
+  },undefined,()=>{
+    calls++;
+    if (calls === 2) return new Promise((resolve,reject)=>{ held = {resolve,reject}; });
+    if (calls === 3 && repeated) now += 180000;
+  });
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  assert.equal(calls,2);
+  now += 180000;
+  await act(async()=>{
+    if (repeated) held.reject(new TypeError("connection lost"));
+    else held.resolve(Response.json({kind:"unsupported"}));
+  });
+  assert.equal(calls,3);
+  if (repeated) {
+    assert.match(text(),/comparison unavailable/);
+    await tap("Retry");
+    assert.equal(calls,4);
+  }
+  assert.match(text(),/Analysis complete/);
+  assert.equal(checks,2);
+});

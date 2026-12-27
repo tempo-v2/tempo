@@ -130,6 +130,18 @@ export function PasteReview({ dataset, sounds, close }) {
 // and backoff share one comparison deadline, including suspended wall time.
 async function compareReview(input, signal) {
   const deadline = Date.now() + 15000;
+  try {
+    return await comparisonPass(input, signal, deadline);
+  } catch (error) {
+    // Like the scan timer, allow a delayed wake without a visibility event.
+    // Only one fresh pass, never a late response or an unbounded restart.
+    signal.throwIfAborted();
+    if (Date.now() <= deadline + 2000 || document.hidden || window.navigator.onLine === false) throw error;
+    return comparisonPass(input, signal, Date.now() + 15000);
+  }
+}
+
+async function comparisonPass(input, signal, deadline) {
   const expires = performance.now() + 15000;
   function remaining() {
     signal.throwIfAborted();
