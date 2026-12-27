@@ -1,5 +1,6 @@
 //! Disposable analysis of a single decision. No game, Study or catalog access.
-use crate::{ViewResult, chess, opening_engine, tactic_worker_protocol as wire};
+use crate::http_result::ViewResult;
+use crate::{chess, opening_engine, tactic_worker_protocol as wire};
 use axum::{Json, http::StatusCode, response::IntoResponse};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use serde::Deserialize;

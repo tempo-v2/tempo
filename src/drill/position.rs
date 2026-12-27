@@ -1,15 +1,13 @@
 //! Resolve one browser position to an existing exact Recall or Learn target.
 //! The read owns neither a session nor any durable effects. A result is a
 //! suggestion: exact Recall and daily Focus recheck publication at start.
-use super::Command;
 use crate::{
-    ApiError, catalog, chess,
+    catalog, chess,
     daily_store::focus,
     drill_routes, maia_model, opening_edges,
-    optional_read::{self, Unavailable},
+    optional_read::Unavailable,
 };
 use anyhow::{Result, ensure};
-use axum::{extract::State, response::Response};
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -68,10 +66,10 @@ enum Mode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub(crate) struct Request {
     dataset: String,
     repertoire: String,
-    color: String,
+    pub(super) color: String,
     moves: Vec<String>,
     revision: i64,
     mode: Mode,
@@ -81,7 +79,7 @@ struct Request {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Choice {
+pub(super) struct Choice {
     line: String,
     exact: bool,
     score: String,
@@ -98,7 +96,7 @@ impl Choice {
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Reply {
+pub(super) enum Reply {
     Changed,
     Withheld,
     Page {
@@ -114,7 +112,7 @@ struct Candidate {
     anchor: usize,
 }
 
-struct Page {
+pub(super) struct Page {
     previous: Option<Choice>,
     candidates: Vec<Candidate>,
     after: Option<String>,
@@ -123,7 +121,7 @@ struct Page {
 // A protected address is withheld. Unrelated protected siblings are removed
 // before hydration, eligibility checks and ranking. The scan can yield
 // earlier than a full page without disclosing its internal seek key.
-fn capture(
+pub(super) fn capture(
     db: &Connection,
     request: &Request,
     withheld: &[String],
@@ -275,7 +273,7 @@ fn capture(
 // keeps comparison identical across Rust and JS, at most 2560 bytes.
 // Each probability is rounded to one basis point. Missing predictions are
 // neutral ties; the indexed line order resolves equal scores deterministically.
-fn rank(
+pub(super) fn rank(
     page: Page,
     color: &str,
     mut predict: impl FnMut(
@@ -331,63 +329,10 @@ fn rank(
     })
 }
 
-// Position ranking never acquires an active Drill command permit. The
-// optional route owns its ingress and worker until physical completion.
-#[derive(Clone)]
-pub(super) struct Source(pub(super) std::path::PathBuf);
-
-impl axum::extract::FromRef<crate::application::App> for Source {
-    fn from_ref(app: &crate::application::App) -> Self {
-        Self(app.drill.database.clone())
-    }
-}
-
-pub(super) struct Ranking(Command<Request>);
-
-impl<S: Send + Sync> axum::extract::FromRequest<S> for Ranking {
-    type Rejection = Response;
-    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
-        Command::receive(request, state, optional_read::Reader::DrillPosition)
-            .await
-            .map(Self)
-    }
-}
-
-pub(super) async fn resolve(
-    State(Source(database)): State<Source>,
-    Ranking(Command {
-        input,
-        admission,
-        ..
-    }): Ranking,
-) -> Result<Response, ApiError> {
-    admission
-        .project(
-            database,
-            optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let page = {
-                    let tx = db.transaction()?;
-                    let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                    match capture(&tx, &input, &withheld, stopped)? {
-                        Ok(page) => page,
-                        Err(reply) => return Ok(reply),
-                    }
-                };
-                // Release the snapshot before reading Maia. The operation
-                // deadline rejects the page instead of scoring a partial cache.
-                rank(page, &input.color, maia_model::History::distribution, stopped)
-            },
-            optional_read::encode,
-        )
-        .await
-        .map(crate::json_view::json_view)
-        .map_err(ApiError)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optional_read;
     use crate::db::Database;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 

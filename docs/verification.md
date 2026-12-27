@@ -44,6 +44,21 @@ each named Rust case to execute and pass:
   must report ambiguity and roll back. Hold history alone cannot tell us
   whether the learner later abandoned an offer.
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
+- HTTP owns registration and rejection rendering. Application operations
+  consume decoded inputs, passive result types and bounded delivery directly.
+  The upload test exercises malformed JSON through the mounted router and
+  checks the import direction. The rebuild test checks that a successful
+  count and a stale status both carry `Cache-Control: no-store`.
+- HTTP hands the admitted book, anchor or conflict request to the bound
+  Store reader. The mounted browsing case checks per-route capacity,
+  dataset isolation, unchanged database version and callback ownership.
+  Store binds correction commands to the Study or foreground lane.
+  The boundary runner also checks the production server without the
+  test harness’s root Database alias.
+- Drill registers against its own service. Position ranking gets a database
+  path and a separate permit. Both extractors return typed errors for HTTP
+  rendering. The ingress test checks the registered state and rejection
+  types, then stalls ranking while a recall command runs.
 - Queue planning and selection cannot read Study state.
 - Answer stays bounded with 10,000 unpublished Queue slots.
 - Pending Next and Reveal (Again) use bounded SQLite work with 100,000
@@ -169,6 +184,12 @@ patterns regression keeps its 5,000-step query ceiling. A cold reader with an
 oversized schema must fail before invoking its consumer. Delivery timeout
 retains physical admission until the worker exits.
 
+Personal tactic edits retain the earlier of the verification deadline and the
+two-second setup cap. The required tactic edit setup test expires that deadline
+or signals cancellation at the first SQLite VM step. Both must interrupt SQLite
+before identity validation. The same invalid request without interruption must
+reach identity validation and reject there, before PGN parsing.
+
 ### Provider inventory recovery
 
 The provider adapter supplies the registered account keys, archive provenance
@@ -266,6 +287,12 @@ zero and nonzero mapping limits and exercises credential status on the
 original, the substituted copy, and the restored original.
 
 ### Paste Review and Spar engine deadlines
+
+The mounted Spar game test checks the command and optional review capabilities
+extracted from its runtime. With both review slots occupied, play through
+checkmate, retry each move and compare the response to the persisted receipt.
+The game must advance exactly once per accepted move. Study effects remain
+independent of Spar and its optional analysis.
 
 Paste preview and evaluation each admit one 16 KiB request without queuing.
 Both must deliver an extraction within one second of ingress. An expired

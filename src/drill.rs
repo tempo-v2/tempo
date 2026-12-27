@@ -1,16 +1,11 @@
 //! Disposable, ungraded repertoire repetitions. Sessions live only in this runtime.
-mod position;
-
+pub(crate) mod ingress;
+pub(crate) mod position;
+mod storage;
 use crate::{
-    ApiError, application::App, catalog, chess, drill_routes as route, drill_signals, optional_read,
+    catalog, chess, drill_routes as route, drill_signals, optional_read,
 };
 use anyhow::{Context, Result, ensure};
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, FromRef, FromRequest, Request, State},
-    response::{IntoResponse, Response},
-    routing::post,
-};
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -62,11 +57,6 @@ struct Slot {
     state: Arc<Mutex<Option<Session>>>,
 }
 
-impl FromRef<App> for Service {
-    fn from_ref(app: &App) -> Self {
-        app.drill.clone()
-    }
-}
 impl Service {
     fn slot(&self, id: &str, create: bool) -> Result<Arc<Mutex<Option<Session>>>> {
         ensure!(
@@ -108,7 +98,7 @@ impl Service {
     }
 }
 #[derive(Deserialize)]
-struct StartRequest {
+pub(crate) struct StartRequest {
     session_id: String,
     color: String,
     repertoire_id: Option<String>,
@@ -150,24 +140,24 @@ struct Start {
 }
 
 #[derive(Deserialize)]
-struct Filter {
+pub(crate) struct Filter {
     #[serde(flatten)]
     cursor: Cursor,
     repertoire_ids: Vec<String>,
 }
 #[derive(Deserialize, Serialize)]
-struct Cursor {
+pub(crate) struct Cursor {
     incarnation: String,
     session_id: String,
     revision: u64,
 }
 #[derive(Deserialize)]
-struct Resume {
+pub(crate) struct Resume {
     session_id: String,
     incarnation: Option<String>,
 }
 #[derive(Deserialize)]
-struct Move {
+pub(crate) struct Move {
     #[serde(flatten)]
     cursor: Cursor,
     uci: String,
@@ -216,47 +206,6 @@ struct Session {
     view: View,
     last_action: Option<Action>,
     last_revision: Option<u64>,
-}
-
-// Filter requests carry a list of IDs. Other commands retain their 1 KiB bound.
-const FILTER_BODY_LIMIT: usize = 64 * 1024;
-
-pub(super) fn routes() -> Router<App> {
-    Router::new()
-        .route(
-            "/api/drill/position",
-            post(position::resolve).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
-        )
-        .route(
-            "/api/drill/start",
-            post(start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
-        )
-        .route(
-            "/api/drill/filter",
-            post(filter).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
-        )
-        .route(
-            "/api/drill/move",
-            post(play).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/drill/reveal",
-            post(reveal).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/drill/restart",
-            post(restart).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route(
-            "/api/drill/continue",
-            post(continue_page).layer(DefaultBodyLimit::max(1024)),
-        )
-        .route("/api/drill/stop-cursor", post(stop_cursor).layer(DefaultBodyLimit::max(1024)))
-        .route("/api/drill/resume", post(resume).layer(DefaultBodyLimit::max(1024)))
-        .route(
-            "/api/drill/stop",
-            post(stop).layer(DefaultBodyLimit::max(1024)),
-        )
 }
 
 #[derive(Clone)]
@@ -620,43 +569,6 @@ impl Session {
     }
 }
 
-// Acquire before the first body frame. SQL operations transfer the same permit
-// to their physical worker, which retains it after caller cancellation.
-struct Command<T> {
-    input: T,
-    admission: optional_read::Admission,
-    deadline: Instant,
-}
-
-impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for Command<T> {
-    type Rejection = Response;
-    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
-        Self::receive(request, state, optional_read::Reader::Drill).await
-    }
-}
-
-impl<T: serde::de::DeserializeOwned + Send> Command<T> {
-    async fn receive<S: Send + Sync>(
-        request: Request,
-        state: &S,
-        reader: optional_read::Reader,
-    ) -> Result<Self, Response> {
-        let deadline = Instant::now() + optional_read::DEADLINE;
-        let admission = optional_read::Admission::new(reader, deadline)
-            .map_err(|e| ApiError(e).into_response())?;
-        let Json(input) =
-            tokio::time::timeout_at(deadline.into(), Json::from_request(request, state))
-                .await
-                .map_err(|_| ApiError(optional_read::Unavailable.into()).into_response())?
-                .map_err(IntoResponse::into_response)?;
-        Ok(Self {
-            input,
-            admission,
-            deadline,
-        })
-    }
-}
-
 fn publish(
     state: &mut Option<Session>,
     next: Session,
@@ -670,247 +582,13 @@ fn publish(
     Ok(view)
 }
 
-async fn start(
-    State(service): State<Service>,
-    Command {
-        input, admission, ..
-    }: Command<StartRequest>,
-) -> Result<Response, ApiError> {
-    if !matches!(input.color.as_str(), "white" | "black") {
-        return Err(ApiError(anyhow::anyhow!("Invalid drill color")));
-    }
-    if input.repertoire_id.is_some() && input.repertoire_ids.is_some() {
-        return Err(ApiError(anyhow::anyhow!("Send one repertoire filter")));
-    }
-    let ids = input
-        .repertoire_ids
-        .unwrap_or_else(|| input.repertoire_id.into_iter().collect());
-    if input
-        .line
-        .as_ref()
-        .is_some_and(|line| input.dataset.is_none() || line.is_empty() || line.len() > 128)
-        || input.dataset.as_ref().is_some_and(|dataset| {
-            dataset.is_empty() || dataset.len() > 64 || ids.len() != 1 || ids[0].len() > 128
-        })
-    {
-        return Err(ApiError(anyhow::anyhow!(
-            "Selected recall requires a dataset and one repertoire"
-        )));
-    }
-    let source = Start {
-        session_id: input.session_id,
-        color: input.color,
-        scope: Scope::new(ids).map_err(ApiError)?,
-        line: input.line,
-        dataset: input.dataset,
-    };
-    let slot = service.slot(&source.session_id, true).map_err(ApiError)?;
-    admission
-        .project(
-            service.database,
-            optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let mut saved = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
-                let tx = db.transaction()?;
-                if let Some(expected) = &source.dataset {
-                    crate::db::check_dataset(&tx, expected)?;
-                }
-                let read = Read {
-                    draw: rand::random,
-                    db: &tx,
-                };
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                if let Some(existing) = saved.as_mut() {
-                    ensure!(
-                        existing.initial_scope == source.scope
-                            && existing.source.color == source.color
-                            && existing.source.line == source.line
-                            && existing.source.dataset == source.dataset,
-                        Conflict::Revision
-                    );
-                    if let Some(root) = &existing.root {
-                        if !read.current(existing, root)? {
-                            let mut next = existing.clone();
-                            next.reset(&read, Some(root.repertoire.clone()), false)?;
-                            next.view.revision += 1;
-                            next.last_action = None;
-                            return publish(&mut saved, next, &withheld, stopped);
-                        }
-                    }
-                    existing.check_disclosure(&withheld, stopped)?;
-                    return Ok(existing.view.clone());
-                }
-                let id = source.session_id.clone();
-                publish(&mut saved, Session::new(&read, source, id)?, &withheld, stopped)
-            },
-            optional_read::encode,
-        )
-        .await
-        .map(crate::json_view::json_view)
-        .map_err(ApiError)
-}
-async fn run(
-    service: Service,
-    admission: optional_read::Admission,
-    cursor: Cursor,
-    action: Action,
-) -> Result<Response, ApiError> {
-    let slot = service.slot(&cursor.session_id, false).map_err(ApiError)?;
-    admission
-        .project(
-            service.database,
-            optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
-                let saved = state.as_mut().ok_or(Conflict::Expired)?;
-                ensure!(
-                    saved.view.incarnation == cursor.incarnation,
-                    Conflict::Expired
-                );
-                let mut next = saved.clone();
-                let tx = db.transaction()?;
-                if let Some(expected) = &next.source.dataset {
-                    crate::db::check_dataset(&tx, expected)?;
-                }
-                let read = Read {
-                    draw: rand::random,
-                    db: &tx,
-                };
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                // Check before interpreting a guess so correct and incorrect
-                // guesses cannot be distinguished at a protected decision.
-                next.check_disclosure(&withheld, stopped)?;
-                next.execute(&read, cursor.revision, action)?;
-
-                publish(&mut state, next, &withheld, stopped)
-            },
-            optional_read::encode,
-        )
-        .await
-        .map(crate::json_view::json_view)
-        .map_err(ApiError)
-}
-async fn filter(State(s): State<Service>, cmd: Command<Filter>) -> Result<Response, ApiError> {
-    let scope = Scope::new(cmd.input.repertoire_ids).map_err(ApiError)?;
-    run(s, cmd.admission, cmd.input.cursor, Action::Filter(scope)).await
-}
-async fn play(State(s): State<Service>, cmd: Command<Move>) -> Result<Response, ApiError> {
-    run(
-        s,
-        cmd.admission,
-        cmd.input.cursor,
-        Action::Move(cmd.input.uci),
-    )
-    .await
-}
-async fn reveal(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
-    run(s, cmd.admission, cmd.input, Action::Reveal).await
-}
-async fn restart(State(s): State<Service>, cmd: Command<Cursor>) -> Result<Response, ApiError> {
-    run(s, cmd.admission, cmd.input, Action::Restart).await
-}
-async fn continue_page(
-    State(s): State<Service>,
-    cmd: Command<Cursor>,
-) -> Result<Response, ApiError> {
-    run(s, cmd.admission, cmd.input, Action::Continue).await
-}
-/// Read the existing session, including after a lost reply. Unlike Start,
-/// this cannot allocate a new session or reset its issued route.
-async fn resume(State(service): State<Service>, cmd: Command<Resume>) -> Result<Response, ApiError> {
-    let slot = service.slot(&cmd.input.session_id, false).map_err(ApiError)?;
-    cmd.admission
-        .project(
-            service.database,
-            optional_read::VM_BUDGET,
-            move |db, stopped| {
-                let state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
-                let session = state.as_ref().ok_or(Conflict::Expired)?;
-                ensure!(
-                    cmd.input.incarnation.as_ref().is_none_or(|id| id == &session.view.incarnation),
-                    Conflict::Expired
-                );
-                let tx = db.transaction()?;
-                if let Some(expected) = &session.source.dataset {
-                    crate::db::check_dataset(&tx, expected)?;
-                }
-                // Resume is read-only. Refuse a stale presentation without
-                // replacing the cursor needed to stop the old repetition.
-                if let Some(root) = &session.root {
-                    let read = Read { db: &tx, draw: rand::random };
-                    ensure!(read.current(session, root)?, Conflict::Expired);
-                }
-                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                session.check_disclosure(&withheld, stopped)?;
-                Ok(session.view.clone())
-            },
-            optional_read::encode,
-        )
-        .await
-        .map(crate::json_view::json_view)
-        .map_err(ApiError)
-}
-
-// Stop recovery addresses a disposable session, never its exercise. Do
-// not allocate, extend the idle lifetime or open a database to return it.
-async fn stop_cursor(
-    State(service): State<Service>,
-    cmd: Command<Resume>,
-) -> Result<Json<Cursor>, ApiError> {
-    let slots = service.sessions.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
-    let slot = slots.get(&cmd.input.session_id)
-        .filter(|slot| slot.touched.elapsed() < IDLE_LIMIT)
-        .ok_or_else(|| ApiError(Conflict::Expired.into()))?;
-    let state = slot.state.try_lock().map_err(|_| ApiError(optional_read::Unavailable.into()))?;
-    let session = state.as_ref().ok_or_else(|| ApiError(optional_read::Unavailable.into()))?;
-    let view = &session.view;
-    if cmd.input.incarnation.as_ref().is_some_and(|id| id != &view.incarnation) {
-        return Err(ApiError(Conflict::Expired.into()));
-    }
-    if Instant::now() >= cmd.deadline {
-        return Err(ApiError(optional_read::Unavailable.into()));
-    }
-    Ok(Json(Cursor {
-        session_id: cmd.input.session_id,
-        incarnation: view.incarnation.clone(),
-        revision: view.revision,
-    }))
-}
-
-async fn stop(
-    State(s): State<Service>,
-    cmd: Command<Cursor>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let mut slots = s
-        .sessions
-        .try_lock()
-        .map_err(|_| ApiError(optional_read::Unavailable.into()))?;
-    let cursor = &cmd.input;
-    if let Some(slot) = slots.get(&cursor.session_id) {
-        let state = slot
-            .state
-            .try_lock()
-            .map_err(|_| ApiError(optional_read::Unavailable.into()))?;
-        let session = state
-            .as_ref()
-            .ok_or_else(|| ApiError(Conflict::Expired.into()))?;
-        if session.view.incarnation != cursor.incarnation {
-            return Err(ApiError(Conflict::Expired.into()));
-        }
-        if session.view.revision != cursor.revision {
-            return Err(ApiError(Conflict::Revision.into()));
-        }
-    }
-    if Instant::now() >= cmd.deadline {
-        return Err(ApiError(optional_read::Unavailable.into()));
-    }
-    slots.remove(&cursor.session_id);
-    Ok(Json(serde_json::json!({"stopped":true})))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::ingress::*;
+    use crate::http_result::ApiError;
+    use axum::extract::FromRef;
+    use axum::{Router, routing::post};
     use drill_signals::Signal;
     #[tokio::test]
     async fn resume_missing_session_does_not_allocate_a_replacement() -> Result<()> {
@@ -935,6 +613,12 @@ mod tests {
     async fn position_ingress_does_not_block_recall() -> Result<()> {
         use serde_json::{Value, json};
         use tokio::io::AsyncWriteExt;
+        // Production registration must accept only Drill state. Position
+        // ranking below also mounts without any registry at all.
+        let _: Router<Service> = crate::http_drill::routes();
+        fn typed_rejection<T: axum::extract::FromRequest<Service, Rejection = ApiError>>() {}
+        typed_rejection::<Command<Resume>>();
+        typed_rejection::<Ranking>();
         let _drill = HTTP_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("rank-admission.sqlite3");
@@ -944,15 +628,17 @@ mod tests {
         }))?, None)?;
         db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
         // This registration cannot supply a Drill session registry.
-        let ranking = Router::new()
-            .route("/position", post(position::resolve))
-            .with_state(position::Source(path.clone()));
+        let service = Service::new(path);
+        // Each mounted handler must work with only its own opaque operation.
         let router = Router::new()
-            .route("/start", post(start))
-            .route("/move", post(play))
-            .route("/resume", post(resume))
-            .with_state(Service::new(path))
-            .merge(ranking);
+            .route("/position", post(resolve))
+            .with_state(storage::Source::from_ref(&service))
+            .merge(Router::new().route("/start", post(start))
+                .with_state(storage::Begin::from_ref(&service)))
+            .merge(Router::new().route("/move", post(play))
+                .with_state(storage::Advance::from_ref(&service)))
+            .merge(Router::new().route("/resume", post(resume))
+                .with_state(storage::Recover::from_ref(&service)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
@@ -980,7 +666,10 @@ mod tests {
         let cursor = json!({"session_id":session["session_id"],"incarnation":session["incarnation"],
             "revision":session["revision"],"uci":"e2e4"});
         assert_eq!(send("resume", &cursor).await?, session);
-        assert_eq!(send("move", &cursor).await?["status"], "complete");
+        let completed = send("move", &cursor).await?;
+        assert_eq!(completed["status"], "complete");
+        assert_eq!(send("move", &cursor).await?, completed);
+        assert_eq!(send("resume", &cursor).await?, completed);
         assert_eq!(position.available_permits(), 0, "position request is still receiving");
         assert_eq!(drill.available_permits(), 1);
         drop(stream);
@@ -1009,8 +698,8 @@ mod tests {
         let dataset = crate::db::dataset(&db)?;
         let service = Service::new(path.clone());
         let ranking = Router::new()
-            .route("/position", post(position::resolve))
-            .with_state(position::Source(path));
+            .route("/position", post(resolve))
+            .with_state(storage::Source::from_ref(&service));
         let router = Router::new()
             .route("/start", post(start))
             .route("/move", post(play))

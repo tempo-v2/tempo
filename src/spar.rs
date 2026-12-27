@@ -458,85 +458,98 @@ fn browse(db: &Connection, query: Browse) -> Result<Value> {
     Ok(json!({"lines":lines,"games":games}))
 }
 
-pub(crate) async fn read(path: PathBuf, query: Browse) -> crate::ViewResult {
+pub(crate) async fn read(path: PathBuf, query: Browse) -> crate::http_result::ViewResult {
     crate::optional_read::read(crate::optional_read::Reader::Spar, path, move |db| {
         browse(db, query)
     })
     .await
     .map(crate::json_view::json_view)
-    .map_err(crate::ApiError)
+    .map_err(crate::http_result::ApiError)
 }
-pub(crate) async fn command(
+/// Only this owner can open a Spar command snapshot or submit its transaction.
+pub(crate) struct CommandStore {
     path: PathBuf,
     writer: writer::Writer,
-    command: Command,
     authorize_prefix: PrefixAuthorization,
-) -> crate::ApiResult {
-    let mut selected = None;
-    if let Action::Opponent { game: id, revision } = &command.action {
-        let query = command.clone();
-        let id = id.clone();
-        let revision = *revision;
-        let prepared = crate::optional_read::read_value(
-            crate::optional_read::Reader::Spar,
-            path,
-            move |db, _| {
-                validate(db, &query)?;
-                if let Some(saved) = receipt(db, &query)? {
-                    return Ok((Some(saved), None));
+}
+
+impl CommandStore {
+    pub(crate) fn new(
+        path: PathBuf,
+        writer: writer::Writer,
+        authorize_prefix: PrefixAuthorization,
+    ) -> Self {
+        Self { path, writer, authorize_prefix }
+    }
+
+    pub(crate) async fn execute(self, command: Command) -> crate::http_result::ApiResult {
+        let Self { path, writer, authorize_prefix } = self;
+        let mut selected = None;
+        if let Action::Opponent { game: id, revision } = &command.action {
+            let query = command.clone();
+            let id = id.clone();
+            let revision = *revision;
+            let prepared = crate::optional_read::read_value(
+                crate::optional_read::Reader::Spar,
+                path,
+                move |db, _| {
+                    validate(db, &query)?;
+                    if let Some(saved) = receipt(db, &query)? {
+                        return Ok((Some(saved), None));
+                    }
+                    let game = game(db, &id)?;
+                    if game.revision != revision || game.result.is_some() || game.learner_turn()? {
+                        return Ok((
+                            Some(json!({"kind":"rejected","error":"Stale opponent turn"})),
+                            None,
+                        ));
+                    }
+                    Ok((None, game.free.then_some(game.route)))
+                },
+            )
+            .await
+            .map_err(crate::http_result::ApiError)?;
+            if let (Some(saved), _) = prepared {
+                return Ok(axum::Json(saved));
+            }
+            if let (_, Some(route)) = prepared {
+                let legal =
+                    chess::legal(&chess::board_at(&route, route.moves.len()).map_err(crate::http_result::ApiError)?);
+                if let Ok(opening_maia::View::Ready { probabilities }) = opening_maia::read(route).await
+                {
+                    let draw = rand::random::<f64>();
+                    let movement = sample(&probabilities, &legal, draw).map_err(crate::http_result::ApiError)?;
+                    let evidence = ModelEvidence {
+                        profile: opening_maia::profile_identity(),
+                        distribution: blake3::hash(
+                            &serde_json::to_vec(&probabilities)
+                                .map_err(|e| crate::http_result::ApiError(e.into()))?,
+                        )
+                        .to_hex()
+                        .to_string(),
+                        draw: draw.to_string(),
+                        probability: probabilities[&movement].to_string(),
+                    };
+                    selected = Some(ModelChoice { movement, evidence });
+                } else {
+                    return Ok(axum::Json(json!({"kind":"opponent_unavailable"})));
                 }
-                let game = game(db, &id)?;
-                if game.revision != revision || game.result.is_some() || game.learner_turn()? {
-                    return Ok((
-                        Some(json!({"kind":"rejected","error":"Stale opponent turn"})),
-                        None,
-                    ));
-                }
-                Ok((None, game.free.then_some(game.route)))
-            },
-        )
-        .await
-        .map_err(crate::ApiError)?;
-        if let (Some(saved), _) = prepared {
-            return Ok(axum::Json(saved));
-        }
-        if let (_, Some(route)) = prepared {
-            let legal =
-                chess::legal(&chess::board_at(&route, route.moves.len()).map_err(crate::ApiError)?);
-            if let Ok(opening_maia::View::Ready { probabilities }) = opening_maia::read(route).await
-            {
-                let draw = rand::random::<f64>();
-                let movement = sample(&probabilities, &legal, draw).map_err(crate::ApiError)?;
-                let evidence = ModelEvidence {
-                    profile: opening_maia::profile_identity(),
-                    distribution: blake3::hash(
-                        &serde_json::to_vec(&probabilities)
-                            .map_err(|e| crate::ApiError(e.into()))?,
-                    )
-                    .to_hex()
-                    .to_string(),
-                    draw: draw.to_string(),
-                    probability: probabilities[&movement].to_string(),
-                };
-                selected = Some(ModelChoice { movement, evidence });
-            } else {
-                return Ok(axum::Json(json!({"kind":"opponent_unavailable"})));
             }
         }
+        Ok(axum::Json(
+            writer
+                .foreground(move |db| apply_authorized(db, command, selected, authorize_prefix))
+                .await
+                .or_else(|error| {
+                    if error.is::<writer::BeforeCommitRollback>() {
+                        Ok(json!({"kind":"rejected","error":error.root_cause().to_string()}))
+                    } else {
+                        Err(error)
+                    }
+                })
+                .map_err(crate::http_result::ApiError)?,
+        ))
     }
-    Ok(axum::Json(
-        writer
-            .foreground(move |db| apply_authorized(db, command, selected, authorize_prefix))
-            .await
-            .or_else(|error| {
-                if error.is::<writer::BeforeCommitRollback>() {
-                    Ok(json!({"kind":"rejected","error":error.root_cause().to_string()}))
-                } else {
-                    Err(error)
-                }
-            })
-            .map_err(crate::ApiError)?,
-    ))
 }
 
 #[derive(Deserialize)]
@@ -636,7 +649,7 @@ pub(crate) async fn prepare_report(
     path: PathBuf,
     writer: writer::Writer,
     input: ReportRequest,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let dataset = input.dataset.clone();
     let result = crate::optional_read::read_value(
         crate::optional_read::Reader::SparReport,
@@ -644,7 +657,7 @@ pub(crate) async fn prepare_report(
         move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped)),
     )
     .await
-    .map_err(crate::ApiError)?;
+    .map_err(crate::http_result::ApiError)?;
     let saved = result;
     let result = writer
         .submit(true, move |db| {
@@ -672,10 +685,10 @@ pub(crate) async fn prepare_report(
                 Ok(serde_json::from_str::<Value>(&persisted)?)
             })
         })
-        .map_err(crate::ApiError)?
+        .map_err(crate::http_result::ApiError)?
         .wait()
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
     Ok(axum::Json(result))
 }
 
@@ -690,7 +703,7 @@ pub(crate) async fn prepare_evidence(
     path: PathBuf,
     writer: writer::Writer,
     input: EvidenceRequest,
-) -> crate::ApiResult {
+) -> crate::http_result::ApiResult {
     let dataset = input.dataset.clone();
     let id = input.game.clone();
     let evidence = crate::optional_read::read_value(
@@ -713,7 +726,7 @@ pub(crate) async fn prepare_evidence(
         },
     )
     .await
-    .map_err(crate::ApiError)?;
+    .map_err(crate::http_result::ApiError)?;
     writer
         .submit(true, move |db| {
             writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
@@ -731,10 +744,10 @@ pub(crate) async fn prepare_evidence(
                 crate::spar_analysis::publish(tx, &id, &evidence)
             })
         })
-        .map_err(crate::ApiError)?
+        .map_err(crate::http_result::ApiError)?
         .wait()
         .await
-        .map_err(crate::ApiError)?;
+        .map_err(crate::http_result::ApiError)?;
     Ok(axum::Json(json!({"kind":"complete"})))
 }
 
@@ -742,7 +755,7 @@ pub(crate) async fn prepare_evidence(
 mod tests {
     use super::*;
     fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
-        apply_authorized(db, command, selected, crate::application::authorize_spar_prefix)
+        apply_authorized(db, command, selected, crate::db::interactive::opening_reads::authorize_spar_prefix)
     }
     fn command(dataset: &str, request: &str, action: Action) -> Command {
         Command {
@@ -1178,6 +1191,12 @@ mod tests {
             writer.clone(),
             None,
         ));
+        // Check the precise capabilities of the production route extracted from
+        // this mounted runtime. A raw path, writer or prefix callback cannot fit.
+        use axum::extract::FromRef;
+        let crate::application::SparCommand { commands, review: offer } =
+            crate::application::SparCommand::from_ref(&app);
+        let _: (CommandStore, review::Offer) = (commands, offer);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
@@ -1207,13 +1226,30 @@ mod tests {
             let start: Value = post(body).await?.error_for_status()?.json().await?;
             assert_eq!(start["route"]["moves"],json!([]));
             let move_body = |request:&str,kind:&str,revision:i64,movement:Option<&str>| json!({"dataset":dataset,"request":request,"kind":kind,"game":"game-start","revision":revision,"movement":movement});
+            // Neither a live ply nor a finished-game offer can be admitted.
+            let unavailable = (review::hold_slot().await, review::hold_finished_wait().await);
             for (index, movement) in ["f2f3","e7e5","g2g4","d8h4"].iter().enumerate() {
                 let body = move_body(&format!("move-{index}"), if index%2==0 {"move"} else {"opponent"},index as i64,Some(movement));
                 let accepted: Value = post(body.clone()).await?.error_for_status()?.json().await?;
                 assert_eq!(accepted["revision"],index+1);
                 assert_eq!(post(body).await?.error_for_status()?.json::<Value>().await?,accepted);
+                let db = db::Database::read(&path)?;
+                let saved: String = db.query_row(
+                    "SELECT response FROM spar_receipts WHERE request=?1",
+                    [format!("move-{index}")], |row| row.get(0),
+                )?;
+                assert_eq!(serde_json::from_str::<Value>(&saved)?, accepted);
+                assert_eq!(game(&db, "game-start")?.revision, index as i64 + 1);
                 if index==3 { assert_eq!(accepted["result"],"black wins by checkmate"); }
             }
+            drop(unavailable);
+            // Restoring optional admission cannot change the receipt either.
+            let replay = move_body("move-3", "opponent", 3, Some("d8h4"));
+            let restored: Value = post(replay).await?.error_for_status()?.json().await?;
+            let saved: String = db::Database::read(&path)?.query_row(
+                "SELECT response FROM spar_receipts WHERE request='move-3'", [], |row| row.get(0),
+            )?;
+            assert_eq!(restored, serde_json::from_str::<Value>(&saved)?);
             let evidence: Value = client.post(format!("{endpoint}/spar/evidence")).json(&json!({"dataset":dataset,"game":"game-start","ply":0})).send().await?.error_for_status()?.json().await?;
             assert_eq!(evidence["kind"],"complete");
             let report: Value = client.post(format!("{endpoint}/spar/report")).json(&json!({"dataset":dataset,"game":"game-start"})).send().await?.error_for_status()?.json().await?;
@@ -1449,7 +1485,7 @@ mod tests {
             },
         );
         let started = Instant::now();
-        let accepted = super::command(path.clone(), writer.clone(), intent.clone(), crate::application::authorize_spar_prefix)
+        let accepted = CommandStore::new(path.clone(), writer.clone(), crate::db::interactive::opening_reads::authorize_spar_prefix).execute(intent.clone())
             .await
             .map_err(|e| e.0)?
             .0;
@@ -1464,7 +1500,7 @@ mod tests {
         assert_eq!(current.model_moves.len(), 1);
         assert_eq!(current.model_moves[0].ply, 1);
         assert_eq!(
-            super::command(path, writer, intent, crate::application::authorize_spar_prefix)
+            CommandStore::new(path, writer, crate::db::interactive::opening_reads::authorize_spar_prefix).execute(intent)
                 .await
                 .map_err(|e| e.0)?
                 .0,

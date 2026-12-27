@@ -107,8 +107,9 @@ SQLite steps and a 2 MiB serialized reply. Browser
 request bodies are capped at 24 KiB for book pages and 16 KiB for anchors
 and conflict queries. The browser coalesces book reads and applies a reply
 only to its originating dataset, route, and repertoire. It refreshes on mount,
-visibility return or Retry, with no polling. The book lookup reads only
-dataset and published repertoire facts. It does not need game import, PGN
+visibility return or Retry, with no polling. Store checks the dataset, asks Study for protected positions, and reads published
+repertoire facts in one snapshot. A page cursor with a different disclosure
+basis requires a fresh lookup. It does not need game import, PGN
 interpretation, Learning, Queue, Stockfish, Maia or Lichess.
 
 ## Optional analysis

@@ -1,7 +1,8 @@
 //! Openings owns the review address, engine interpretation and confirmed edit.
 use crate::db::interactive::opening_authoring;
+use crate::http_result::{ApiError, ApiResult, ViewResult};
 use crate::{
-    ApiError, ApiResult, ViewResult, json_view::json_view, catalog, chess, db, gap_pgn,
+    json_view::json_view, catalog, chess, db, gap_pgn,
     opening_engine, opening_replacement, optional_read, repertoire_similarity as similarity,
     tactic_worker_protocol as wire, writer,
 };
@@ -713,7 +714,17 @@ pub async fn analyze(
     compare_addressed(database, engine, move |db| load_pair(db, &address)).await
 }
 
-pub(crate) async fn compare_addressed(
+pub(crate) async fn compare_published(
+    database: PathBuf,
+    engine: Option<opening_engine::Endpoint>,
+    input: CompareTargets,
+) -> ViewResult {
+    compare_addressed(database, engine, move |db| {
+        input.resolve(db, &crate::study_disclosure::withheld_opening_positions(db)?)
+    }).await
+}
+
+async fn compare_addressed(
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
     load: impl Fn(&Connection) -> Result<[catalog::AuthoredReplyPosition; 2]> + Send + Sync + 'static,
