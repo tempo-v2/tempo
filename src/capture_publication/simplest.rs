@@ -154,6 +154,20 @@ enum PendingScope {
     Collection,
 }
 
+/// Only ordinary qualification and collection receipts can hold up review
+/// or archive completion. Exclude rechecks before any head or page limit.
+fn status_source(_db: &Connection, index: &str) -> Result<String> {
+    // Predecessor fixtures have neither analytics receipts nor status indexes.
+    #[cfg(test)]
+    if db::Database::version(_db)? < 119 {
+        return Ok(format!("simple_game_tactic_work INDEXED BY simple_tactic_{index} WHERE"));
+    }
+    Ok(format!(
+        "simple_game_tactic_work INDEXED BY simple_status_{index} WHERE revision<>{} AND",
+        recheck::RECHECK_SLOT
+    ))
+}
+
 /// During an eligible date correction the old flag can hide real work. Inspect
 /// only addressed dirty eligible games and bounded unfinished-row pages. More
 /// unexplored addresses mean the exact optional status is unavailable.
@@ -165,11 +179,11 @@ fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
         if cutoff::material_excluded(db, game)? {
             continue;
         }
-        let mut query = db.prepare_cached(
+        let mut query = db.prepare_cached(&format!(
             "SELECT archive,review_saved,collection_detector_revision IS NOT NULL
-            FROM simple_game_tactic_work INDEXED BY simple_tactic_hidden_scope
-            WHERE game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2",
-        )?;
+             FROM {} game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2",
+            status_source(db, "hidden_scope")?
+        ))?;
         let rows = query
             .query_map(params![game, PAGE + 1], |r| {
                 Ok((
@@ -210,7 +224,10 @@ fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
         if cutoff::material_excluded(db, game)? {
             continue;
         }
-        let mut query=db.prepare_cached("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
+        let mut query = db.prepare_cached(&format!(
+            "SELECT id FROM {} game_id=?1 AND id>?2 ORDER BY id LIMIT ?3",
+            status_source(db, "cutoff_game_work")?
+        ))?;
         let work = query
             .query_map(params![game, after_work, PAGE + 1], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -223,10 +240,14 @@ fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
     Ok(false)
 }
 
-fn pending_heads(db: &Connection, queries: &[&str], scope: PendingScope) -> Result<bool> {
+fn pending_heads(db: &Connection, queries: &[(&str, &str)], scope: PendingScope) -> Result<bool> {
     let mut stale = false;
-    for sql in queries {
-        match pending_head(db, sql)? {
+    for &(index, condition) in queries {
+        let sql = format!(
+            "SELECT game_id FROM {} cutoff_excluded=0 AND outcome IS NULL AND {condition} LIMIT 1",
+            status_source(db, index)?
+        );
+        match pending_head(db, &sql)? {
             Some(true) => return Ok(true),
             Some(false) => stale = true,
             None => {}
@@ -3258,16 +3279,24 @@ mod retained_mate_tests;
 
 /// Games review finishes when the verdict is saved. Study work can continue afterward.
 pub(crate) fn review_pending(db: &Connection) -> Result<bool> {
-    pending_heads(db,&[
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0 LIMIT 1",
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0 LIMIT 1",
-    ],PendingScope::Review)
+    pending_heads(
+        db,
+        &[
+            ("review_ready", "review_saved=0 AND cursor=0"),
+            ("review_continuation", "review_saved=0 AND cursor>0"),
+        ],
+        PendingScope::Review,
+    )
 }
 
 pub(crate) fn archive_shared_pending(db: &Connection) -> Result<bool> {
-    pending_heads(db,&[
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=0 AND cursor=0 LIMIT 1",
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=0 AND cursor>0 LIMIT 1",
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=1 LIMIT 1",
-    ],PendingScope::Archive)
+    pending_heads(
+        db,
+        &[
+            ("review_ready", "archive=1 AND review_saved=0 AND cursor=0"),
+            ("review_continuation", "archive=1 AND review_saved=0 AND cursor>0"),
+            ("study_ready", "archive=1 AND review_saved=1"),
+        ],
+        PendingScope::Archive,
+    )
 }

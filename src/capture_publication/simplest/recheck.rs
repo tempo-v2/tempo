@@ -95,7 +95,26 @@ fn reusable(
     Ok(missing)
 }
 
+// SQLite requires the literal partial-index predicate at statement preparation.
+// Keep these status-only indexes separate from scheduling and activity, where
+// analytics must remain visible. Collection receipts retain their own slot.
+const _: () = assert!(RECHECK_SLOT == 9223372036854775806);
 pub(crate) const RECHECK_INSTALL: &str = "
+CREATE INDEX IF NOT EXISTS simple_status_review_ready
+ ON simple_game_tactic_work(archive,retry_at,id)
+ WHERE revision<>9223372036854775806 AND cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0;
+CREATE INDEX IF NOT EXISTS simple_status_review_continuation
+ ON simple_game_tactic_work(archive,retry_at,id)
+ WHERE revision<>9223372036854775806 AND cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0;
+CREATE INDEX IF NOT EXISTS simple_status_study_ready
+ ON simple_game_tactic_work(archive,retry_at,id)
+ WHERE revision<>9223372036854775806 AND cutoff_excluded=0 AND outcome IS NULL AND review_saved=1;
+CREATE INDEX IF NOT EXISTS simple_status_hidden_scope
+ ON simple_game_tactic_work(game_id,id)
+ WHERE revision<>9223372036854775806 AND cutoff_excluded=1 AND outcome IS NULL;
+CREATE INDEX IF NOT EXISTS simple_status_cutoff_game_work
+ ON simple_game_tactic_work(game_id,id) WHERE revision<>9223372036854775806;
+
 CREATE TABLE IF NOT EXISTS trend_recheck_stage (
     game TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
     ply INTEGER NOT NULL CHECK(ply BETWEEN 0 AND 1023),
