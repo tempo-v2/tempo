@@ -198,3 +198,11 @@ Stopped migration installs empty grants. Schema 116 lacks proof of which
 confirmation an active review was issued for. Finish that attempt and
 preserve its receipt, then require a newly issued visit for credit. Never
 reconstruct authority from reservation history or rewrite past answers.
+
+Provider metadata is limited to 256 KiB per response. The adapter accepts at most
+1,024 archive entries or generated month windows, coalesces repeated discovery
+months and checks the turn deadline through expansion. Game downloads retain
+their 32 MiB limit. Jobs admits at most 256 KiB of encoded checkpoint data before
+writer submission. Store enforces that byte ceiling on save and recovery.
+Existing window order and offsets remain authoritative. Oversized inventories
+fail the turn without advancing, truncating or deleting the saved checkpoint.

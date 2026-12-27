@@ -57,6 +57,10 @@ impl JobReads {
         game_pipeline::prepare_mate_review_recovery(&self.0, job, deadline)
     }
 
+    pub fn provider_cursor(&self, id: i64) -> Result<Option<String>> {
+        job_store::provider_cursor(&self.0, id)
+    }
+
     pub fn cursor(&self, id: i64) -> Result<Option<String>> {
         job_store::cursor(&self.0, id)
     }

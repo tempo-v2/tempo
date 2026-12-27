@@ -972,6 +972,13 @@ struct ProviderCursor {
 }
 
 impl ProviderCursor {
+    fn encode(&self, deadline: Instant) -> Result<String> {
+        let saved = serde_json::to_string(self)?;
+        ensure!(saved.len() <= job_store::MAX_PROVIDER_CURSOR, "Provider inventory exceeds checkpoint byte limit");
+        ensure!(Instant::now() < deadline, "Provider turn timed out.");
+        Ok(saved)
+    }
+
     fn freeze(&mut self, order: providers::InventoryOrder, windows: Vec<providers::Window>) {
         // A predecessor ordinal is safe only if rediscovery preserves order.
         if matches!(order, providers::InventoryOrder::Mutable) && self.next != 0 {
@@ -1023,7 +1030,7 @@ fn provider_turn(
             None => {}
         }
     }
-    let mut cursor = match db.cursor(id)?.as_deref() {
+    let mut cursor = match db.provider_cursor(id)?.as_deref() {
         Some(json) => serde_json::from_str::<ProviderCursor>(json)?,
         None => {
             let previous = if job.operation == "new" {
@@ -1045,10 +1052,13 @@ fn provider_turn(
             }
         }
     };
+    ensure!(Instant::now() < deadline, "Provider turn timed out.");
+    ensure!(cursor.windows.as_ref().is_none_or(|w| w.len() <= providers::MAX_WINDOWS),
+        "Provider inventory exceeds window limit");
     if cursor.windows.is_none() {
         let windows = provider.windows(feed, &user, cursor.from, cursor.through, deadline)?;
         cursor.freeze(provider.inventory_order(), windows);
-        let saved = serde_json::to_string(&cursor)?;
+        let saved = cursor.encode(deadline)?;
         writer.background_until(deadline, move |db| {
 
             job_store::checkpoint_provider_window(db, id, &saved, None, 0)
@@ -1079,7 +1089,7 @@ fn provider_turn(
             window.retrieve(feed, deadline)
         })?;
         if let Some(file) = file {
-            let saved = serde_json::to_string(&cursor)?;
+            let saved = cursor.encode(deadline)?;
             writer.background_until(deadline, move |db| {
                 job_store::checkpoint_provider_window(db, id, &saved, Some(&file), 0)
             })?;
@@ -1087,7 +1097,7 @@ fn provider_turn(
         }
     }
     let rejected = cursor.advance(job.window_rejected);
-    let saved = serde_json::to_string(&cursor)?;
+    let saved = cursor.encode(deadline)?;
     writer.background_until(deadline, move |db| {
 
         job_store::checkpoint_provider_window(db, id, &saved, None, rejected)
@@ -2576,6 +2586,47 @@ mod tests {
             daily_sync_day(tomorrow.and_hms_opt(8, 0, 0).unwrap()),
             tomorrow
         );
+    }
+
+    #[test]
+    fn provider_inventory_limits_preserve_checkpoint() -> Result<()> {
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("empty-window.sqlite3");
+        let mut db = crate::Database::init(&database)?;
+        let cursor = serde_json::json!({
+            "from":0,"through":1000,"next":1025,"windows":vec!["x"; 1025]
+        });
+        job_store::save_settings(&mut db, [("chesscom".into(), "Learner".into())].into())?;
+        let id = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "chesscom".into(), operation: "new".into() }),
+            &Admission::Enabled,
+        )?;
+        db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id,cursor.to_string()])?;
+        let job = job_store::next(&mut db, None, true)?.unwrap();
+        let oversized = "a".repeat(job_store::MAX_PROVIDER_CURSOR + 1);
+        let writes = db.total_changes();
+        assert!(job_store::checkpoint_provider_window(&mut db, id, &oversized, None, 0).is_err());
+        assert_eq!(db.total_changes(), writes);
+        db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id,oversized])?;
+        assert!(job_store::provider_cursor(&db, id).is_err());
+        db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id,cursor.to_string()])?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let read = JobReads::open(&database)?;
+        let staging = Staging::start(&database)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let feed = Feed::new(stop)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let result = provider_turn(&read, &writer, &feed, &staging, &job, Provider::named(&job.provider).unwrap(), deadline);
+        assert!(matches!(result, Err(ref e) if e.to_string().contains("inventory exceeds")), "{result:?}");
+        assert_eq!(read.cursor(id)?.unwrap(), cursor.to_string());
+        assert!(read.checkpoint("chesscom", "learner")?.is_none());
+        let lichess = Provider::named("lichess").unwrap();
+        assert!(lichess.windows(&feed, "learner", 0, 4_000_000_000_000, deadline).is_err());
+        Ok(())
     }
 
     #[test]

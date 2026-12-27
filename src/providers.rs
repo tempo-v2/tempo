@@ -5,6 +5,8 @@ use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+pub const MAX_WINDOWS: usize = 1024;
+const MAX_METADATA: usize = 256 * 1024;
 const MAX_DOWNLOAD: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 pub struct Stopping;
@@ -33,7 +35,7 @@ impl Feed {
         Ok(Self { client, stop })
     }
 
-    fn text(&self, request: RequestBuilder, deadline: Instant) -> Result<String> {
+    fn text(&self, request: RequestBuilder, deadline: Instant, limit: usize) -> Result<String> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(!remaining.is_zero(), "Provider turn timed out.");
         let mut stop = self.stop.clone();
@@ -47,8 +49,8 @@ impl Feed {
                     let mut response = request.timeout(remaining).send().await?.error_for_status()?;
                     let mut body = Vec::new();
                     while let Some(chunk) = response.chunk().await? {
-                        ensure!(chunk.len() <= MAX_DOWNLOAD - body.len(),
-                            "the provider response exceeded 32 MiB");
+                        ensure!(chunk.len() <= limit - body.len(),
+                            "the provider response exceeded {limit} bytes");
                         body.extend_from_slice(&chunk);
                     }
                     Ok(String::from_utf8(body)?)
@@ -73,7 +75,7 @@ impl Window {
             feed.client
                 .get(self.0.as_str())
                 .header("Accept", "application/x-chess-pgn"),
-            deadline,
+            deadline, MAX_DOWNLOAD,
         )?;
         // Retain original bytes for checkpointed record offsets.
         Ok(if pgn.trim().is_empty() { Vec::new() } else { pgn.into_bytes() })
@@ -160,7 +162,7 @@ impl Provider {
                 let text = feed.text(
                     feed.client
                         .get(format!("https://lichess.org/api/user/{user}")),
-                    deadline,
+                    deadline, MAX_METADATA,
                 )?;
                 Ok(serde_json::from_str::<LichessProfile>(&text)?.created_at)
             }
@@ -177,26 +179,8 @@ impl Provider {
     ) -> Result<Vec<Window>> {
         let urls = if matches!(self.0, Backend::ChessCom) {
             let root = format!("https://api.chess.com/pub/player/{user}/games/");
-            let list = feed.text(feed.client.get(format!("{root}archives")), deadline)?;
-            let mut months = serde_json::from_str::<ChessComArchives>(&list)?.archives;
-            months.sort();
-            months
-                .into_iter()
-                .filter_map(|url| {
-                    let suffix = url.rsplit('/').take(2).collect::<Vec<_>>();
-                    let [month, year] = suffix.as_slice() else {
-                        return None;
-                    };
-                    let date = chrono::NaiveDate::from_ymd_opt(
-                        year.parse().ok()?,
-                        month.parse().ok()?,
-                        1,
-                    )?;
-                    let next = date.checked_add_months(chrono::Months::new(1))?;
-                    (epoch(next) > from && epoch(date) <= through)
-                        .then(|| Window(format!("{root}{year}/{month}/pgn")))
-                })
-                .collect::<Vec<_>>()
+            let list = feed.text(feed.client.get(format!("{root}archives")), deadline, MAX_METADATA)?;
+            archive_windows(&root, &list, from, through, deadline)?
         } else {
             let mut month = month_start(from)?;
             let mut urls = vec![];
@@ -207,13 +191,36 @@ impl Provider {
                     .context("invalid next month")?;
                 let from = epoch(month).max(from);
                 let window_end = (epoch(next) - 1).min(through);
+                ensure!(urls.len() < MAX_WINDOWS, "Provider inventory exceeds {MAX_WINDOWS} windows");
                 urls.push(Window(format!("https://lichess.org/api/games/user/{user}?since={from}&until={window_end}&variant=standard&clocks=false&evals=false&opening=false")));
                 month = next;
             }
             urls
         };
+        ensure!(Instant::now() < deadline, "Provider turn timed out.");
         Ok(urls)
     }
+}
+
+fn archive_windows(root: &str, list: &str, from: i64, through: i64, deadline: Instant) -> Result<Vec<Window>> {
+    ensure!(Instant::now() < deadline, "Provider turn timed out.");
+    let mut months = serde_json::from_str::<ChessComArchives>(list)?.archives;
+    ensure!(months.len() <= MAX_WINDOWS, "Provider inventory exceeds {MAX_WINDOWS} windows");
+    months.sort();
+    let mut windows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for url in months {
+        ensure!(Instant::now() < deadline, "Provider turn timed out.");
+        let mut suffix = url.rsplit('/');
+        let (Some(month), Some(year)) = (suffix.next(), suffix.next()) else { continue };
+        let (Ok(y), Ok(m)) = (year.parse(), month.parse()) else { continue };
+        let Some(date) = chrono::NaiveDate::from_ymd_opt(y, m, 1) else { continue };
+        let Some(next) = date.checked_add_months(chrono::Months::new(1)) else { continue };
+        if epoch(next) > from && epoch(date) <= through && seen.insert(date) {
+            windows.push(Window(format!("{root}{year}/{month}/pgn")));
+        }
+    }
+    Ok(windows)
 }
 
 pub fn upload_record<R: std::io::Read + std::io::Seek>(
@@ -232,6 +239,16 @@ pub fn upload_record<R: std::io::Read + std::io::Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_inventory_limits_archive_expansion() -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let list = |n| serde_json::json!({"archives": vec!["2026/01"; n]}).to_string();
+        assert_eq!(archive_windows("root/", &list(1024), 0, i64::MAX, deadline)?.len(), 1);
+        assert!(archive_windows("root/", &list(1025), 0, i64::MAX, deadline).is_err());
+        assert!(archive_windows("root/", &list(1), 0, i64::MAX, Instant::now()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn provider_body_reads_share_the_turn_deadline() -> Result<()> {

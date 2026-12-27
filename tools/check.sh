@@ -40,6 +40,8 @@ case "${1:-develop}" in
     check_boundary db::tactic_storage::contrast_upgrade::schema_116_pending_answers_survive_capture_grants
     check_boundary jobs::tests::empty_provider_window_advances_only_the_saved_cursor
     check_boundary tactic_capture::tests::promotion_preserves_confirmation_across_earlier_answers
+    check_boundary jobs::tests::provider_inventory_limits_preserve_checkpoint
+    check_boundary providers::tests::provider_inventory_limits_archive_expansion
     check_boundary jobs::tests::inventory_recovery_uses_order_not_window_names
     check_boundary jobs::tests::predecessor_chesscom_cursor_reconciles_changed_window_inventory
     check_boundary job_store::tests::registered_accounts_share_sync_and_retry_admission

@@ -979,6 +979,18 @@ pub fn yield_turn(
     Ok(())
 }
 
+pub(crate) const MAX_PROVIDER_CURSOR: usize = 256 * 1024;
+
+pub(crate) fn provider_cursor(db: &Connection, id: i64) -> Result<Option<String>> {
+    let (oversized, cursor): (bool, Option<String>) = db.query_row(
+        "SELECT coalesce(octet_length(cursor)>?2,0),
+                CASE WHEN octet_length(cursor)<=?2 THEN cursor END FROM jobs WHERE id=?1",
+        params![id, MAX_PROVIDER_CURSOR], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(!oversized, "Provider inventory exceeds checkpoint byte limit");
+    Ok(cursor)
+}
+
 /// Rotate after acquiring or finishing a provider window. The file and cursor change together.
 pub fn checkpoint_provider_window(
     db: &mut Connection,
@@ -987,6 +999,7 @@ pub fn checkpoint_provider_window(
     upload: Option<&str>,
     rejected: usize,
 ) -> Result<()> {
+    ensure!(cursor.len() <= MAX_PROVIDER_CURSOR, "Provider inventory exceeds checkpoint byte limit");
     let tx = db.transaction()?;
     ensure!(
         tx.execute(
