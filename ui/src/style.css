@@ -1132,3 +1132,18 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .note-drawing { display: none; }
 .move-note .drawing .note-drawing { display: block; position: absolute; inset: 0; pointer-events: auto; touch-action: none; }
 .move-note .note-preview > button:is(:hover, :active) { background: transparent; }
+
+@media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {
+  .position-note[open]:has(form) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .25rem;
+  }
+  .position-note:has(form) h2 { position: absolute; clip-path: inset(50%); }
+  .position-note form { display: contents; }
+  .position-note :is(label, p) { flex: 1 0 100%; margin: 0; }
+  .position-note textarea { display: block; height: clamp(3rem, calc(var(--usable) - 6rem), 18rem); }
+  .position-note .controls { margin: 0; }
+  .position-note button { min-height: 44px; padding-inline: .45rem; }
+}

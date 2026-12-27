@@ -9,11 +9,15 @@ const { outputFiles } = await build({
     import {createRoot} from "react-dom/client";
     import "@tempo-v2/core-components/styles.css";
     import "./src/style.css";
+    import {PositionNote} from "./src/position_note.jsx";
     import {MistakeNote, MistakeSaveJournal} from "./src/mistake_note.jsx";
     import {ExerciseLayout} from "./src/exercise_layout.jsx";
     import {trackMobileViewport} from "./src/mobile_viewport.js";
     trackMobileViewport();
-    createRoot(document.querySelector("#root")).render(<div><main>
+    const root = createRoot(document.querySelector("#root"));
+    window.openPosition = () => root.render(<PositionNote address={{dataset:"test", game:"a", ply:1}}
+      onClose={() => root.unmount()} />);
+    root.render(<div><main>
       <MistakeSaveJournal dataset="test">
         <ExerciseLayout top={<span>Study</span>} board={<div/>}>
           <MistakeNote dataset="test" run={1} revision={1} color="white" active />
@@ -33,6 +37,9 @@ for (const engine of [chromium, webkit]) {
       const request = route.request();
       if (request.isNavigationRequest()) return route.fulfill({ contentType: "text/html",
         body: '<meta name="viewport" content="width=device-width, initial-scale=1"><div id="root"></div>' });
+      if (request.url().includes("/games/archive/")) return route.fulfill({
+        json: { game: "a", ply: 1, revision: 1, text: "A private note" },
+      });
       if (request.method() === "POST") {
         writes.push(request.postDataJSON());
         return route.fulfill({ json: { request: writes.at(-1).request, revision: 2 } });
@@ -96,5 +103,15 @@ for (const engine of [chromium, webkit]) {
     await click("Edit note");
     await click("Cancel");
     assert.equal(writes.length, 1);
+    await page.evaluate(() => {
+      Object.assign(visualViewport, {height: 160, offsetTop: 25}).dispatchEvent(new Event("resize"));
+      window.openPosition();
+    });
+    await page.getByRole("button", {name:"Save note"}).waitFor();
+    for (const element of await page.locator(".position-note textarea, .position-note button").all()) {
+      const box = await element.boundingBox();
+      assert.ok(box.y >= 25 && box.y + box.height <= 185, JSON.stringify(box));
+    }
+    await click("Close");
   } finally { await browser.close(); }
 }
