@@ -229,7 +229,7 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor, readParkedDraft,
-  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire, onContinueReply }) {
+  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, onSparLine, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -360,6 +360,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   useEffect(() => {
     if (gameDraft) draftHeading.current?.focus();
   }, []);
+  const [lastSave, setLastSave] = useState(null);
   const [savedRevision, setSavedRevision] = useState(0);
   useLayoutEffect(() => sounds.cancel, [sounds, opening, color]);
   const savedBranchVisible = !draftBranch || (canUseLibrary && list.rows.some(line =>
@@ -762,6 +763,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     } finally { if (mounted.current) setBusy(false); }
     if (!originActive()) return;
     notify("Line is in your repertoire. New responses enter the next daily queue.");
+    if (!browserDataset && result?.id && result.repertoire?.id) {
+      setLastSave({ draft, destination, selection: { dataset, repertoire: result.repertoire.id, line: result.id, name: request.name, color: request.color } });
+    }
     if (browserDataset) return;
     if (fromGame) {
       setCreating(false);
@@ -1174,6 +1178,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           actions: { label: "Actions", render: line => <div className="repertoire-actions">
             {onStudyOpening && <button type="button" disabled={!canUseLibrary}
               aria-label={"Study line " + line.name} className="study-link" onClick={() => studyLine(line)}>Study line</button>}
+            {onSparLine && line.route.fen === initial.fen && line.route.moves.length > 0 && line.route.moves.length <= 64 &&
+              <button type="button" disabled={!canUseLibrary} onClick={() => onSparLine({
+                dataset, repertoire: line.repertoire_id, color: line.color, moves: line.route.moves, name: line.name,
+              })}>Play this line vs computer</button>}
             <button type="button" disabled={lineEditBlocked}
             aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button></div> },
         }} />
@@ -1189,8 +1197,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           color: { label: "Practice side", compare: (a, b) => a.color.localeCompare(b.color),
             render: entry => entry.color === "white" ? "White" : "Black" },
           actions: { label: "Actions", render: entry => <div className="repertoire-actions">
-            <button type="button" disabled={!canUseLibrary} aria-label={"Browse moves in " + entry.example_line + " (" + entry.color + ")"}
-              onClick={() => browseRepertoire(entry)}>Browse moves</button>
+            <button type="button" disabled={!canUseLibrary} aria-label={"View saved lines in " + entry.example_line + " (" + entry.color + ")"}
+              onClick={() => browseRepertoire(entry)}>View saved lines</button>
             {onStudyOpening && <button type="button" disabled={!canUseLibrary}
               aria-label={"Study repertoire " + entry.example_line + " (" + entry.color + ")"}
               className="study-link" onClick={() => studyRepertoire(entry)}>Study repertoire</button>}
@@ -1392,6 +1400,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               ? "Play your reply on the board or ask Stockfish for suggestions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
             {replacementSaved && <p role="status">Reply replaced. Continue on the board or use Stockfish to find the next move.</p>}
+            {lastSave?.draft === draft && lastSave.destination === destination && lastSave.selection.dataset === dataset &&
+              lastSave.selection.name === displayedName && lastSave.selection.color === color && onStudyOpening && canUseLibrary && !busy && !holdDraft &&
+              <p>Saved {lastSave.selection.name}. <button type="button" className="primary" onClick={() => onStudyOpening(lastSave.selection)}>Study saved line</button></p>}
             {!saveSuperseded && <button className={reviewReply ? undefined : "primary"} disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
               draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
               {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}
@@ -1436,13 +1447,13 @@ const tacticBacklogs = [
   { source: "games", label: "From your games" },
 ];
 
-export function Tactics({ openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
+export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
   playbackDelayMs, onBacklogStudy, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
   const [page, setPage] = useState(gamePuzzleJump ? "games" : "packs");
   const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
-  const openingCapture = Boolean(libraryJump && captured?.id === libraryJump);
-  const visiblePage = openingCapture ? "library" : page;
+  const openingCapture = Boolean(libraryJump && captured?.id === libraryJump.id);
+  const visiblePage = openingCapture ? libraryJump.tab : page;
   const backlog = tacticBacklogs.find(item => item.source === visiblePage && (visiblePage !== "games" || gameTab === "study"));
   useEffect(() => {
     if (!backlog || !onBacklogStudy) return;
@@ -1451,10 +1462,10 @@ export function Tactics({ openGame, sounds, captured, overlayOpen, libraryJump, 
   }, [backlog, onBacklogStudy]);
   useLayoutEffect(() => {
     if (!openingCapture) return;
-    setPage("library");
-    libraryButton.current?.focus();
+    setPage(libraryJump.tab);
+    if (libraryJump.tab === "library") libraryButton.current?.focus();
     onLibraryJump(null);
-  }, [openingCapture, onLibraryJump]);
+  }, [openingCapture, libraryJump, onLibraryJump]);
   return <section aria-label="Tactics">
     <h1>Tactics</h1>
     <nav className="section-nav" aria-label="Tactics">
@@ -1463,17 +1474,21 @@ export function Tactics({ openGame, sounds, captured, overlayOpen, libraryJump, 
         <button key={source} aria-pressed={visiblePage === source} onClick={() => setPage(source)}>{label}</button>)}
       <button ref={libraryButton} aria-pressed={visiblePage === "library"} onClick={() => setPage("library")}>Puzzle library</button>
     </nav>
-    {visiblePage === "packs" && <TacticPacks sounds={sounds} overlayOpen={overlayOpen} />}
-    {visiblePage === "library" && <TacticLibrary sounds={sounds} captured={captured} />}
+    {visiblePage === "packs" && <TacticPacks onCapture={onCapture} sounds={sounds} overlayOpen={overlayOpen} />}
+    {visiblePage === "library" && <>
+      <p>Preview puzzles here. To solve a puzzle you saved, choose Captured.</p>
+      <TacticLibrary sounds={sounds} captured={captured} />
+    </>}
     {visiblePage === "games" && <>
       <div className="controls view-switch" role="group" aria-label="Game tactics view">
         <button aria-pressed={gameTab === "puzzles"} onClick={() => setGameTab("puzzles")}>Puzzles</button>
         <button aria-pressed={gameTab === "study"} onClick={() => setGameTab("study")}>Scheduled Study</button>
       </div>
+      <p>Puzzles lets you practise now. Scheduled Study follows your review dates.</p>
       {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
         startAt={gamePuzzleJump} onJumpSettled={settled => onGamePuzzleJump?.(current => current === settled ? null : current)} />}
     </>}
-    {backlog && <Study key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
+    {backlog && <Study onCapture={onCapture} key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
       onOpenGame={openGame} onEditCard={onEditCard} />}
   </section>;

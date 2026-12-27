@@ -106,3 +106,23 @@ test("Capture previews the server's inferred start and saves without a setup cho
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });
+
+test("a chosen Black start keeps only the requested main-line suffix in importer notation", async () => {
+  const { outputFiles: [bundle] } = await build({
+    entryPoints: [fileURLToPath(new URL("./src/puzzle_start.jsx", import.meta.url))],
+    bundle: true, platform: "node", format: "cjs", external: ["react"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(
+    createRequire(import.meta.url), module, module.exports);
+  const { gameStarts, selectedPuzzle } = module.exports;
+  const moves = gameStarts('[Event "Club"]\n\n1. f3 e5 2. g4 Qh4# 0-1');
+  const mate = selectedPuzzle(moves, 3);
+  assert.match(mate, /\[FEN "rnbqkbnr\/pppp1ppp\/8\/4p3\/6P1\/5P2\/PPPPP2P\/RNBQKBNR b KQkq - 0 2"\]/);
+  assert.match(mate, /\n2\.\.\. Qh4# \*$/);
+  assert.deepEqual(gameStarts(mate).map(m => m.san), ["Qh4#"]);
+  assert.deepEqual(gameStarts(selectedPuzzle(moves, 2)).map(m => m.san), ["g4", "Qh4#"]);
+  assert.equal(selectedPuzzle(gameStarts("1. f3 e5 2. g4 Qh4# *"), 3), mate);
+  assert.throws(() => gameStarts("1. e4 (1. d4) e5 *"), /one main line/);
+  assert.throws(() => gameStarts("x".repeat(8193)), /8 KiB/);
+});

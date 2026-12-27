@@ -26,6 +26,7 @@ function RepertoireChoices({dataset, color, value, onChange}) {
       {value && !books.some(book=>book.id===value) && <option value={value}>Selected repertoire</option>}
       {books.map(book=><option key={book.id} value={book.id}>{book.example_line}</option>)}
     </select></label>
+    {!value && books.length === 1 && <button type="button" onClick={() => onChange(books[0].id)}>Use {books[0].example_line}</button>}
     {more && <button disabled={busy} onClick={()=>load(true)}>More repertoires</button>}
     {error && <button disabled={busy} onClick={()=>load(error.append)}>Retry repertoires</button>}
   </>;
@@ -190,7 +191,7 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
   </section>;
 }
 
-export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
+export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
   const [dataset, setDataset] = useState(null);
   const [color, setColor] = useState("white");
   const [catalog, setCatalog] = useState({ lines: [], games: [] });
@@ -208,7 +209,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     if (!dataset || !initialRoute) return;
     if (dataset === initialRoute.dataset) {
       setColor(initialRoute.color);
-      setDraft({...blank(initialRoute.color), repertoire:initialRoute.repertoire});
+      setDraft({...blank(initialRoute.color), repertoire:initialRoute.repertoire, name:initialRoute.name ?? ""});
       chooseRouteMoves(initialRoute.moves);
       setPicker(true);
     }
@@ -481,7 +482,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     return <p>{label} · {status} {value.ply !== undefined && <button onClick={()=>{ setReviewRoute(null); setPly(value.ply); setAnalysisOpen(true); }}>Review ply {value.ply+1}</button>}</p>;
   }
   return <section>
-    <h1>Spar</h1>
+    <h1>Spar against Maia</h1>
     {error && <p role="alert">{error}</p>}
     {pending && !busy && <button onClick={() => send(pending,true)}>Retry saved request</button>}
     {recoveryGame && !game && <button disabled={busy || Boolean(pending)} onClick={()=>resume(recoveryGame)}>Refresh saved game</button>}
@@ -489,7 +490,12 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
       <label>Side <select disabled={busy || Boolean(pending)} value={color} onChange={e=>{setColor(e.target.value);setSelected("");setDraft(null);setLineAfter("");}}>
         <option value="white">White</option><option value="black">Black</option>
       </select></label>
-      <label>Named line <select value={selected} onChange={e=>setSelected(e.target.value)}>
+      <p>Rehearse your moves from memory. Maia replies along the saved line until it ends or you deviate. Then play freely.</p>
+      {onOpenings && !draft && !selectedLine && <p>
+        <button className="primary" disabled={busy || Boolean(pending)} onClick={onOpenings}>Use a saved opening</button>
+        {" "}Choose View saved lines, then Play this line vs computer.
+      </p>}
+      <label>Saved Spar line <select value={selected} onChange={e=>setSelected(e.target.value)}>
         <option value="">Choose a line</option>{visibleLines.map(line=><option key={line.id} value={line.id}>{line.name}</option>)}
       </select></label>
       {visibleLines.length === 51 && <button onClick={()=>{setLineAfter(visibleLines.at(-1).id);setSelected("");}}>More lines</button>}
@@ -499,16 +505,18 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
       <button onClick={()=>edit(blank(color))}>Create custom line</button>
       <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
       {draft && <div>
+        <p>Give this Spar line a name and select the repertoire it belongs to. Save the line, then choose Start game.</p>
         <label>Name <input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
         <RepertoireChoices key={JSON.stringify([dataset,draft.color])} dataset={dataset} color={draft.color}
           value={draft.repertoire} onChange={repertoire=>{setDraft({...draft,repertoire}); if(picker)chooseRouteMoves([]);}}/>
         {picker ? <>
+          <p>Play both sides on the board or choose moves below it to adjust the sequence before saving.</p>
           <RoutePicker dataset={dataset} draft={draft} moves={routeMoves} onMoves={chooseRouteMoves}
             onBasis={setRouteBasis} refresh={routeRefresh} onManual={()=>{setPicker(false);setText("");setRouteBasis(null);}}/>
           <button disabled={!routeBasis || !draft.name.trim() || !routeMoves.length || busy || Boolean(pending)}
             onClick={()=>send({kind:"save_line",route_basis:routeBasis,line:{...draft,moves:routeMoves}})}>Save as Spar line</button>
         </> : <>
-        <label>Moves (UCI, e.g. e2e4 e7e5) <input value={text} onChange={e=>setText(e.target.value)}/></label>
+        <label>Play both sides on the board or enter moves as coordinates (e.g. e2e4 e7e5) <input value={text} onChange={e=>setText(e.target.value)}/></label>
         {preview ? <ChessBoard game={preview} orientation={color} learnerColor={color} identity="spar-preview" lastMove={moveSquares(text.trim().split(/\s+/).at(-1))}
           locked={preview.isGameOver()} legal={preview.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??""))}
           onMove={movement=>setText(value=>[value.trim(),movement].filter(Boolean).join(" "))}/> : <p>Invalid move sequence</p>}
@@ -525,6 +533,7 @@ export function Spar({ initialRoute, onInitialRouteUsed } = {}) {
     </>}
     {game && <>
       <h2>{game.line.name}</h2>
+      {!game.result && !game.free && <p>{learnerTurn ? "Play your next opening move from memory." : "Maia plays the other side."} The game starts on move one. A different move starts free play immediately. <strong>{game.route.moves.length} of {game.line.moves.length} half-moves played.</strong></p>}
       <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")} · {game.free ? "Free play" : "Named line"}</p>
       <ChessBoard game={board} identity={game.id} orientation={game.line.color} learnerColor={game.line.color} lastMove={moveSquares(route.moves[displayedPly - 1])} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/>
       {!game.result && <>

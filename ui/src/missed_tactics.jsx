@@ -80,7 +80,7 @@ export function MissedTactics({ dataset, selected, open, onDatasetChanged }) {
     {!visible && <p role="status">Loading missed tactics…</p>}
     {visible?.error && <p role="alert">{visible.error}{" "}
       <button onClick={() => setRetry(count => count + 1)}>Retry</button></p>}
-    {data?.rows.length === 0 && <p>No confirmed misses on this page.</p>}
+    {data?.rows.length === 0 && <p>No confirmed misses on this page. This scan finds tactical opportunities, not every mistake. Open a game to review your moves.</p>}
     {data?.rows.length > 0 && <ul>{data.rows.map(row => <li key={row.id + ":" + row.ply}>
       <button type="button" aria-pressed={selected?.id === row.id && selected.ply === row.ply}
         onClick={() => open({ ...row, dataset })}>

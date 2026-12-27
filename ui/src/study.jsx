@@ -374,7 +374,7 @@ function readOpeningFocusLabel() {
   catch { return null; }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
+export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onLearn, onDrill, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
   const desktop = useDesktopBoard();
   const [actionMenuOpen, setActionMenuOpen] = useState(false);
   const actionMenuShown = useRef(false);
@@ -452,7 +452,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return visibleRead(async signal => {
       try {
         const address = new URLSearchParams({ dataset: recoveryDataset });
-        const { focus: value } = await readView("study/opening-focus?" + address, signal);
+        const { focus: value } = await retryView(() => readView("study/opening-focus?" + address, signal), signal);
         if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
         if (!value || value.dataset !== recoveryDataset) {
           focusContextBasis.current = null;
@@ -491,7 +491,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       let availability = null;
       try {
         const address = new URLSearchParams({ dataset });
-        const reply = await readView("study/opening-focus/availability?" + address, signal);
+        const reply = await retryView(() => readView("study/opening-focus/availability?" + address, signal), signal);
         if (reply?.request === request && typeof reply.unseen === "boolean") availability = { ...reply, dataset };
       } catch { /* Failed optional reads leave availability unknown. */ }
       if (!signal.aborted && hasCurrentDataset(dataset)) setFocusAvailability(availability);
@@ -692,9 +692,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     cancelRecovery();
     clearStaleDataset();
     dismissStudyNotice();
+    const firstDataset = !recoveryBasis.current;
     recoveryBasis.current = dataset;
     focusContextBasis.current = null;
     rememberFocus(null);
+    // The launch receipt already identifies this retry. Observing the same
+    // focus later is not a change of scope. Only a status read supplies facts.
+    if (firstDataset && openingFocusSelection?.dataset === dataset && openingFocusSelection.focusRequest) {
+      focusBasis.current = { dataset, request: openingFocusSelection.focusRequest };
+    }
     setFocusAvailability(null);
     setFocusStatusFailed(false);
     setLastTactic(null);
@@ -770,7 +776,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     } catch (error) {
       if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
       error.studyNext = payload;
-      if (retryableDelivery(error)) error.nextRecovery = { retries, focusRequest };
+      if (retryableDelivery(error) || (error.code === "study_unavailable" && retries < 2)) error.nextRecovery = { retries, focusRequest };
       throw error;
     }
     try { return decodeStudyReply(body, payload.dataset); }
@@ -1425,7 +1431,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
     onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
   const actionIdentity = JSON.stringify([recoveryDataset, opening ? attemptKey : studyDecision(card), focus?.request, focus?.day]);
-  const openingAttention = opening && ((Boolean(error) && !requiredReadUnavailable && retryDelay === undefined || failedMark || recoveryError || focusStatusFailed || focusError)
+  const openingAttention = opening && ((Boolean(error) && !requiredReadUnavailable && retryDelay === undefined || failedMark || recoveryError || focusError)
     ? "Study action needs attention"
     : opening.phase === "changed" ? "Next card available"
     : opening.phase === "correction" ? "Correction available"
@@ -1499,7 +1505,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {noteButton && !showingTacticResult && <div className="controls">{noteButton}</div>}
   </>;
   const focusControls = <>
-    {focusStatusFailed && <p role="status">Could not check focused Study.{" "}
+    {focusStatusFailed && <p role="status">Could not check focused Study. {opening && "You can still play the move on this board. "}{" "}
       <button onClick={() => setFocusStatusAttempt(attempt => attempt + 1)}>Retry focused study status</button></p>}
     {focus && <section className="study-action" aria-label="Focused opening study">
       <h2>{focusName ? `Learning new moves from ${focusName}`
@@ -1607,7 +1613,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {!waitingForCard && loaded && !card && !error && <div className="study-action">
       <p role="status">{focus && scopeUnseen === false
         ? "You’ve learned the available moves in this selection." : emptyResult?.dataset === recoveryDataset
-          ? tacticBacklog ? "No due or new puzzles are ready in this backlog."
+          ? tacticBacklog ? "No puzzles in this group are ready for review or learning right now."
             : focus ? scopeUnseen === false ? "You’ve learned the available moves in this selection." : "No new moves from this selection are ready now."
             : "No study cards are ready now."
           : "Check whether study cards are ready."}</p>
@@ -1616,6 +1622,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           if (focus) setFocusAvailabilityAttempt(attempt => attempt + 1);
           void next();
         }} disabled={pending || Boolean(staleDataset)}>Check again</button>
+        {onDrill && focus && scopeUnseen === false && <button className="primary" onClick={() => onDrill(Boolean(selectionMatchesFocus))}>Drill learned moves</button>}
+        {onLearn && <button onClick={onLearn}>Learn a saved opening</button>}
         {onAddOpening && <button onClick={onAddOpening}>Add an opening</button>}
         {onBrowseTactics && <button onClick={onBrowseTactics}>Browse tactics</button>}
         {onCapture && <button onClick={onCapture}>Capture puzzle</button>}

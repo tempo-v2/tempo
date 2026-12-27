@@ -265,7 +265,7 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
       target: { card: savedRemoval.command.card }, title: savedRemoval.name,
     })}>Resume opening deletion</button>}
     {!selected && !page && !issue && <p role="status">Loading marked cards…</p>}
-    {!selected && page?.length === 0 && <p>No marked cards on this page.</p>}
+    {!selected && page?.length === 0 && <p>No marked cards on this page. Choose Mark during Study to find a card here later.</p>}
     {!selected && page?.length > 0 && <TempoDataTable label="Marked cards" rows={page}
       rowKey={item => item.id} maxRows={30} columnOrder={["card", "version"]}
       columns={{

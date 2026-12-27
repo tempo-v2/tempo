@@ -1359,7 +1359,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openPatternEvidence();
     await click("Replay game");
     assert.equal(document.querySelector("h1").textContent, "Games");
-    assert.equal(Boolean(button("Review a game before importing")), true);
+    assert.equal(Boolean(button("Review PGN in Openings before importing")), true);
     assert.deepEqual(feedbackRequests, [
       { operation: "choices", dataset: "A" }, { operation: "opening review", dataset: "A" },
     ]);
@@ -1594,7 +1594,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     await openLibrary();
     assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
-    await click("Browse moves");
+    await click("View saved lines");
     assert.deepEqual(savedLineReads, [{ expected: "A", after: null, basis: "" }]);
     assert.match(document.body.textContent, /A saved line 0/);
     await click("Add a line");
@@ -1814,7 +1814,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     dataset = "A";
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("A saved line 0");
     await click("Analyze position");
     await act(async () => document.querySelector(".analysis-pgn a").click());
@@ -1832,7 +1832,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     dataset = "A";
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     assert.match(document.body.textContent, /A repertoire/);
     await click("Add a line");
     await click("Analyze position");
@@ -1857,7 +1857,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     dataset = "A";
     foreignSavedLinePage = true;
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /Foreign saved line/);
     foreignSavedLinePage = false;
@@ -2056,7 +2056,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     const confirmed = { id: "accepted-retry", repertoire: { id: "saved", color: "white" } };
 
     await holdBrowserRetry("paused-in-saved-lines");
-    await click("Browse moves");
+    await click("View saved lines");
     assert.equal(document.querySelector("h3").textContent, "Saved lines");
     await act(async () => resolveOpeningSave(Response.json(confirmed)));
     assert.equal(local.has(journalKey), false);
@@ -2065,7 +2065,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(Boolean(button("Resume line draft")), false);
 
     await holdBrowserRetry("paused-then-resumed");
-    await click("Browse moves");
+    await click("View saved lines");
     await click("Resume line draft");
     await act(async () => resolveOpeningSave(Response.json(confirmed)));
     assert.equal(document.querySelector("h1").textContent, "Openings", "returning to the draft does not regain its original presentation");
@@ -2153,7 +2153,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     holdConflictRead = true;
     await click("Review reply replacement");
     assert.equal(button("Add line").disabled, false, "manual Save remains available during the optional preview");
-    await click("Browse moves");
+    await click("View saved lines");
     holdConflictRead = false;
     await act(async () => releaseConflictRead());
     assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late preview cannot open Edit line from the shelf");
@@ -2175,7 +2175,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await submit("Add line");
     assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "definite add rejection settles before optional preview");
     assert.equal(button("Add line").disabled, false, "post-rejection preview leaves manual Save available");
-    await click("Browse moves");
+    await click("View saved lines");
     holdConflictRead = false;
     await act(async () => releaseConflictRead());
     assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the post-rejection preview");
@@ -2344,7 +2344,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     acceptedStartMode = true;
     replacementCase = "accepted";
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("Edit line");
     await click("2… Nc6");
     await click("Show all legal moves");
@@ -2451,7 +2451,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await submit("Add line");
     assert.equal(deliveries.at(-1).name, "My analysis");
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("A saved line 0");
     await click("Analyze position");
     await click("Paste PGN");
@@ -2473,7 +2473,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     acceptedStartMode = false;
     await openLibrary();
-    await click("Browse moves");
+    await click("View saved lines");
     await click("A saved line 0");
     await click("e5");
     await click("Branch here");
@@ -2660,7 +2660,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(local.has(journalKey), false);
     assert.equal(document.querySelector("h1").textContent, "Openings", "ordinary accepted authoring stays in the repertoire library");
 
-    await click("Browse moves");
+    await click("View saved lines");
     await click("Add a line");
     if (button("Analyze position")) await click("Analyze position");
     if (button("Paste PGN")) await click("Paste PGN");

@@ -414,7 +414,7 @@ test("mounted Opening study settles the original start before starting a differe
         assert.equal(document.querySelectorAll(".app-header button[aria-haspopup=dialog]").length, 1);
         await click("Repertoires");
         assert.equal(document.querySelector('nav[aria-label="Openings"] [aria-pressed=true]').textContent, "Repertoires");
-        const browse = "Browse moves in Italian (white)";
+        const browse = "View saved lines in Italian (white)";
         await until(() => button(browse), "repertoire choices are available");
         await click(browse);
         const study = "Study line " + name;

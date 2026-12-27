@@ -642,7 +642,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             await openMenu();
             await until(() => document.querySelector("dialog[open]")?.textContent.includes("Saved opening note"),
               "the actions menu shows the saved note");
-            assert.match(document.querySelector("dialog[open]").textContent, /Play b4/);
+            assert.match(document.querySelector(".study-context").textContent, /Play b4/);
             assert.equal(notesReads, 1);
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
             assertNoActiveCount();
@@ -790,6 +790,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
     let focus = null;
     let observedNextScopes = [];
     let focusStops = 0;
+    let delayFocus;
     const http = t.mock.method(globalThis, "fetch", async (path, options) => {
       switch (new URL(path, "http://tempo.test").pathname) {
         case "/api/context": return Response.json({ dataset });
@@ -801,6 +802,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             focus = null;
             return Response.json({ request, active: false });
           }
+          if (delayFocus) await delayFocus.promise;
           return Response.json({ focus });
         }
         case "/api/study/opening-focus/availability": return Response.json({ request: focus?.request, unseen: true });
@@ -886,6 +888,22 @@ test("mounted Study delivers the same opening commands and effects for every tit
       await until(() => button("Reveal answer"), "command recovery refreshes Study on dataset change");
       await act(() => new Promise(resolve => setTimeout(resolve, 400)));
       assert.equal(deliveries, 1, "the old Next is retired when its dataset is invalidated");
+
+      // A freshly accepted launch reaches the client before its status read.
+      replacement = false;
+      preparingDeliveries = 1;
+      deliveries = 0;
+      observedNextScopes = [];
+      focus = { dataset, request: "just-started", day,
+        scope: { repertoire: "italian", color: "white", line: "selected" }, remaining_slots: 1, paused: false };
+      delayFocus = Promise.withResolvers();
+      await act(async () => root.render(createElement(Notifications, null,
+        createElement(Study, { key: "launched", sounds, openingFocusSelection: { dataset, focusRequest: focus.request } }))));
+      await until(() => deliveries === 1, "Next arrives before the launch status");
+      await act(async () => delayFocus.resolve());
+      delayFocus = null;
+      await until(() => button("Reveal answer"), "the same launch still retries Next automatically");
+      assert.deepEqual(observedNextScopes, ["just-started", "just-started"]);
 
       for (const change of ["end", "peer"]) {
         replacement = false;

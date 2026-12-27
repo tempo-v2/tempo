@@ -6,7 +6,7 @@ import "./style.css";
 import { Study } from "./study.jsx";
 import { Spar } from "./spar.jsx";
 import { Drill } from "./drill.jsx";
-import { commandAttempt, readView } from "./api.js";
+import { commandAttempt, readView, readViewWithRetry } from "./api.js";
 import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
@@ -77,7 +77,7 @@ async function settleOpeningStart(journal, saved, intent) {
   return { receipt };
 }
 
-const tabs = { Study: "Daily study", Drill: "Drill", Spar: "Spar", Openings: "Openings", Tactics: "Tactics", Games: "Games", Activity: "Activity", Settings: "Settings" };
+const tabs = { Study: "Daily study", Drill: "Drill", Spar: "Play vs computer", Openings: "Openings", Tactics: "Tactics", Games: "Games", Activity: "System activity", Settings: "Settings" };
 const openingTabs = {
   Browse: "Browse", Library: "Repertoires", "Opening Patterns": "Opening Patterns",
   Gaps: "Coverage gaps", "Review similar positions": "Review similar positions",
@@ -211,7 +211,7 @@ function App({ privateAccess }) {
       const context = await readView("context", delivery.signal);
       if (!stillSelected()) return;
       if (context?.dataset !== dataset) throw new Error("The Study dataset changed. Choose the opening again.");
-      const basis = await readView("study/opening-focus?" + new URLSearchParams({ dataset }), delivery.signal);
+      const basis = await readViewWithRetry("study/opening-focus?" + new URLSearchParams({ dataset }), delivery.signal);
       if (!stillSelected()) return;
       const intent = { action: "start", request: crypto.randomUUID().replaceAll("-", ""),
         dataset, repertoire, color, line, expected: basis.revision, day: basis.day };
@@ -352,12 +352,22 @@ function App({ privateAccess }) {
     setCaptureOpener(null);
     requestAnimationFrame(() => captureOpener?.focus({ preventScroll: true }));
   }
-  function viewCaptured(puzzle) {
+  function viewCaptured(puzzle, tab = "library") {
     setCaptured(puzzle);
-    setLibraryJump(puzzle.id);
+    setLibraryJump({ id: puzzle.id, tab });
     showOn("page");
     setCaptureOpener(null);
     setPage("Tactics");
+  }
+  function prepareSpar(route) {
+    setSparRoute(route);
+    setPage("Spar");
+  }
+  function openSavedOpenings() {
+    setCreateOpening(false);
+    setOpeningStudyBook(null);
+    setOpeningTab("Library");
+    setPage("Openings");
   }
   function addOpening(route) {
     setCreateOpening(true);
@@ -405,6 +415,7 @@ function App({ privateAccess }) {
           <p>{openingStudy.moves ? "From move one through this position · Maia order" : openingStudy.line ? "Saved line" : "Entire repertoire"}</p>
           <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Openings</button>
           {openingStudyError && <p role="alert">{openingStudyError}</p>}
+          <p>Learn new moves adds them to your reviews. Recall learned moves starts a drill without changing review dates.</p>
           <div className="controls">
             {!openingStudy.moves && !openingStudy.line && <button disabled={openingStudyMode === "starting"} onClick={() => {
               setOpeningStudyBook({ id: openingStudy.repertoire, color: openingStudy.color,
@@ -418,7 +429,7 @@ function App({ privateAccess }) {
             </button>
           </div>
         </section>)}
-      {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
+      {page === "Drill" && <Drill onLearn={openSavedOpenings} overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
       {page === "Study" && openingEdit?.kind === "opening" && <StudyOpeningEditor target={openingEdit} sounds={sounds} onAuthor={authorSavedAnalysis}
         onCancel={() => setOpeningEdit(null)}
         onPendingSave={() => { setOpeningEdit(null); setMarked(null); setOpeningTab("Library"); setPage("Openings"); }}
@@ -439,7 +450,12 @@ function App({ privateAccess }) {
         openingFocusSelection={openingStudy} onOpeningFocusStop={openingStudy ? () => setPage("Opening study") : undefined}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         showLichessAnalysis={!privateAccess}
-        onAddOpening={() => addOpening(null)}
+        onAddOpening={() => addOpening(null)} onLearn={openSavedOpenings}
+        onDrill={scoped => {
+          if (!scoped) { setPage("Drill"); return; }
+          setOpeningStudyMode("recall");
+          setPage("Opening study");
+        }}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
       {page === "Openings" && <nav className="section-nav" aria-label="Openings">{Object.entries(openingTabs).map(([t, label]) =><button key={t} aria-pressed={openingTab===t} onClick={()=> {
         if (t === "Library" && openingTab !== t && isContinuationDraft(draft)) setDraft(null);
@@ -451,15 +467,15 @@ function App({ privateAccess }) {
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
-        onSparLine={route=>{setSparRoute(route);setPage("Spar");}}
+        onSparLine={prepareSpar}
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
-      {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
+      {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onCreate={() => addOpening(null)} onGames={() => setPage("Games")} onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <OpeningGaps start={coverageStart}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })}
         onSettings={openExplorerSettings} onDurableDenial={onCoverageSaveDenied} />}
-      {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
-      {page === "Openings" && openingTab==="Library" && <Openings key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
+      {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency onCreate={() => addOpening(null)} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
+      {page === "Openings" && openingTab==="Library" && <Openings onSparLine={prepareSpar} key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinueReply={start => { openBoard(); setAnalysisStart(start); }}
         onContinuationDraft={parkDraft} readParkedDraft={readParkedDraft}
@@ -467,13 +483,13 @@ function App({ privateAccess }) {
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
         onBrowserReplacementSettled={browserReplacementSettled}
         continuationSettlement={continuationSettlement} onContinuationSaveSettled={continuationSaveSettled} onSaved={() => setDraft(null)} />}
-      {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
+      {page === "Tactics" && <Tactics onCapture={openCapture} sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} captured={captured}
         gamePuzzleJump={gamePuzzleJump} onGamePuzzleJump={setGamePuzzleJump}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
         onBacklogStudy={setBacklogStudySource}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
-      {page === "Spar" && <Spar initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
+      {page === "Spar" && <Spar onOpenings={openSavedOpenings} initialRoute={sparRoute} onInitialRouteUsed={()=>setSparRoute(null)} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} onPracticeTactic={practiceGameTactic} settings={() => setPage("Settings")} />}
       {page === "Activity" && <Activity />}

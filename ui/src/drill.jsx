@@ -7,12 +7,12 @@ import { useRepertoirePages } from "./repertoire_pages.js";
 import { useLearningFeedback } from "./learning_feedback.jsx";
 import { openingPause } from "./opening_playback.js";
 
-export function Drill({ overlayOpen, playbackDelayMs, opening, onExit }) {
+export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }) {
   const [color, choose] = useState(() => {
     try { return sessionStorage.getItem("tempo.drill.color"); } catch { return null; }
   });
   const practiceColor = opening?.color ?? color;
-  return practiceColor ? <Session color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
+  return practiceColor ? <Session onLearn={onLearn} color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section className="drill-start">
       <h1>Drill openings</h1>
@@ -121,7 +121,7 @@ function drillPlayback(view, operation, body, issued) {
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
-function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
+function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
   // Position Review is launch-scoped. Library and general Drill retain
@@ -312,7 +312,7 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
-    {opening && <p>Recall introduced moves without changing your review schedule.</p>}
+    {opening && <p>Recall learned moves without changing your review schedule.</p>}
     {!opening && <button aria-expanded={filterOpen} disabled={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}
@@ -324,10 +324,12 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
       <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Correct the move" />
-      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No introduced lines match this drill.",
+      : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No learned lines match this drill. Choose Study repertoire, then Learn new moves before drilling.",
         wrong: "Try again.", reset: "Repertoire changed. Starting again.",
         playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
+      {onLearn && view?.status === "empty" && !busy && !stopping && !failure &&
+        <button onClick={onLearn}>Learn a saved opening</button>}
       {playing && !view.revealed_uci && <button disabled={locked} onClick={() => command("reveal")}>Show move</button>}
       {view && view.status !== "preparing" && <button disabled={busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || Boolean(view.revealed_uci) || cue.waiting}
         onClick={() => command("restart")}>

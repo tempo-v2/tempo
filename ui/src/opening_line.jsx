@@ -424,7 +424,10 @@ export function OpeningLineBoard({
     disabled: blocked || held || animating || motion.queued,
     onClick: () => send({ kind: "leave" }),
   };
-  const context = <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>;
+  const context = <><h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
+      {line.role === "teach" && line.phase === "prompt" && !moving && !motion.previewed &&
+        <p role="status">Play {play(new Chess(card.fen), shown).san} on the board. Select {shown.slice(0, 2)}, then {shown.slice(2, 4)}.</p>}
+    </>;
   return <>
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
       {!moving && (correction ? <>
@@ -437,9 +440,6 @@ export function OpeningLineBoard({
     </ExerciseLayout>
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
       onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}
-    {actionsOpen && line.role === "teach" && !moving && <ActionMenuSlot group="exercise">
-      <p>Play {play(new Chess(card.fen), shown).san}</p>
-    </ActionMenuSlot>}
     {!complete && !changed && !missed && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
     {!changed && cardActions?.(moving || held || blocked || missed)}
     {actionsOpen && visibleResult && (annotations?.played.length > 0 || !badges && annotations?.move.length > 0) &&

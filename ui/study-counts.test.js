@@ -130,7 +130,7 @@ test("Study shows provisional counts without granting them queue or command auth
     await mount();
     assert.doesNotMatch(summary(), /Updating counts…/);
     assert.doesNotMatch(summary(), /\d+ new|\d+ reviews/);
-    assert.equal(button("Add more").disabled, true, "unknown counts do not invent a Study day");
+    assert.equal(button("Add more today").disabled, true, "unknown counts do not invent a Study day");
     assert.equal(button("Reveal answer").disabled, false);
 
     // The split is synthetic; the reported live response only established the combined 656.
@@ -139,7 +139,7 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles/);
     assert.doesNotMatch(summary(), /Updating/);
     assert.equal(button("Reveal answer").disabled, false);
-    await act(async () => button("Add more").click());
+    await act(async () => button("Add more today").click());
     assert.equal(button("Add cards").disabled, false,
       "a fresh preparing response retains Add more's existing admission behavior");
     assert.deepEqual(commands, [], "displaying provisional counts does not select or grade work");
@@ -236,7 +236,7 @@ test("Study shows provisional counts without granting them queue or command auth
     await refresh();
     assert.doesNotMatch(summary(), /Updating counts…/, "a settled empty response has no refresh in progress");
     assert.doesNotMatch(summary(), /19 new|373 reviews/, "a day with no published row clears the earlier snapshot");
-    assert.equal(button("Add more").disabled, true);
+    assert.equal(button("Add more today").disabled, true);
     totals = { ...completeTotals, day: "2026-12-09", new: { at_least: 0 }, preparing: true };
     await refresh();
     assert.match(summary(), /— new/);
@@ -248,7 +248,7 @@ test("Study shows provisional counts without granting them queue or command auth
     await refresh();
     assert.match(summary(), /Updating counts…/);
     assert.doesNotMatch(summary(), /999|19 new|373 reviews/);
-    assert.equal(button("Add more").disabled, true);
+    assert.equal(button("Add more today").disabled, true);
     assert.equal(button("Add cards").disabled, true);
     assert.deepEqual(commands, [], "a foreign summary cannot issue Study commands");
 
@@ -258,11 +258,13 @@ test("Study shows provisional counts without granting them queue or command auth
     totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: true, order_has_work: null };
     await mount();
     assert.match(summary(), /0 new · 0 reviews · 0 captured puzzles · 0 game puzzles/);
+    assert.match(main.textContent, /Reconnecting to Study/);
+    for (const delay of [180, 330]) await act(async () => waitForTimer(delay));
     assert.match(main.textContent, /Study can’t load another card right now/);
     assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
-    assert.deepEqual(commands, [{ path: "/api/study/next", body: { after: null, dataset } }]);
+    assert.deepEqual(commands, Array(3).fill({ path: "/api/study/next", body: { after: null, dataset } }));
     await refresh();
-    assert.equal(commands.length, 1, "provisional zero counts cannot drive another selection");
+    assert.equal(commands.length, 3, "provisional zero counts cannot drive another selection");
 
     totals = { ...totals, day: "2026-12-09", new: { at_least: 0 }, reviews: { at_least: 0 },
       captured: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 0 } };
@@ -270,7 +272,7 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(summary(), /— new · — reviews · — captured puzzles · — game puzzles.*Updating counts…/);
     assert.match(main.textContent, /Study can’t load another card right now/);
     assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
-    assert.equal(commands.length, 1, "incomplete lower bounds cannot drive another selection");
+    assert.equal(commands.length, 3, "incomplete lower bounds cannot drive another selection");
 
     await act(async () => root.render(null));
     commands.length = 0;
@@ -313,7 +315,7 @@ test("Study shows provisional counts without granting them queue or command auth
 
       assert.match(main.querySelector(".study-detail").textContent, /White to move/);
       assert.ok(dialog.contains(button("Reveal answer")));
-      assert.equal(inline("Add more"), false);
+      assert.equal(inline("Add more today"), false);
       const readCount = reads.length;
       await click(trigger);
       assert.equal(opened(), true);
@@ -328,7 +330,7 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.equal(reads.length, readCount);
 
       await click(trigger);
-      await click(button("Add more"));
+      await click(button("Add more today"));
       assert.equal(opened(), false);
       assert.equal(document.activeElement.localName, "select");
       const form = main.querySelector("form[aria-label='Add cards for today']");
@@ -338,7 +340,7 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.equal(addition.body.quantity, 5);
       assert.match(main.querySelector(".study-detail").textContent, /Reconnecting to confirm your addition/);
       await click(trigger);
-      assert.equal(button("Add more").disabled, true);
+      assert.equal(button("Add more today").disabled, true);
       await act(async () => setDesktop(true));
       assert.equal(main.querySelector(".floating-action-dialog"), null);
       assert.ok(inline("Reveal answer"));
