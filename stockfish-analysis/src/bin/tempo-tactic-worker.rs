@@ -1987,10 +1987,10 @@ done
         for depth in [12, 20] {
             let (mut client, server) = UnixStream::pair()?;
             let body = wire::EngineRequest {
-                fen: "1r4k1/5ppp/8/8/8/8/5PPP/1R4K1 w - - 1 2".into(),
+                fen: "1r4k1/5pp1/7p/8/8/7P/5PP1/1R4K1 w - - 1 2".into(),
                 mode: wire::EngineMode::HistoryRoots {
                     history: wire::PositionHistory {
-                        start: "r5k1/5ppp/8/8/8/8/5PPP/1R4K1 b - - 0 1".into(),
+                        start: "r5k1/5pp1/7p/8/8/7P/5PP1/1R4K1 b - - 0 1".into(),
                         moves: vec!["a8b8".into()],
                     },
                     remaining_ms: if depth == 12 { wire::PREVIEW_MILLIS } else { wire::CONFIRM_MILLIS },
@@ -2016,9 +2016,9 @@ done
                 other => panic!("expected a finite score for {movement}, got {other:?}"),
             };
             let best = cp("b1b8");
-            let played = cp("h2h3");
+            let played = cp("g2g3");
             assert!(best - played >= 100);
-            eprintln!("depth {depth}, {} roots, Rxb8+ {best}, h3 {played}", lines.len());
+            eprintln!("depth {depth}, {} roots, Rxb8+ {best}, g3 {played}", lines.len());
             assert_eq!(admission.available_permits(), 1);
         }
         Ok(())
