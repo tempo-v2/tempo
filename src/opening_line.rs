@@ -1660,17 +1660,21 @@ pub(crate) fn analysis_decision(
         .optional()?;
     let index = match saved {
         Some(index) => index,
-        None => {
-            let run = load(db, false)?.ok_or(Conflict::Attempt)?;
-            ensure!(
-                run.id == id
-                    && run.state.revision == revision
-                    && run.state.phase == Phase::Prompt
-                    && run.state.role == Some(Role::Teach),
-                Conflict::Attempt
-            );
-            run.state.index
-        }
+        // Teach discloses the current move before any receipt exists. Match the
+        // exact prompt before reading its bounded exercise, including on resume.
+        None => db
+            .query_row(
+                "SELECT json_extract(r.state,'$.index')
+                 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+                 WHERE c.singleton=1 AND r.id=?1
+                   AND json_extract(r.state,'$.revision')=?2
+                   AND json_extract(r.state,'$.phase')='prompt'
+                   AND json_extract(r.state,'$.role')='teach'",
+                (id, revision),
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Conflict::Attempt)?,
     };
     let encoded: String = db.query_row(
         "SELECT exercise FROM opening_session_run WHERE id=?1 AND octet_length(exercise)<=?2",

@@ -1473,6 +1473,71 @@ mod tests {
     }
 
     #[test]
+    fn analysis_teach_checks_the_address_before_reading_issued_content() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("analysis-teach.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Teach analysis".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        prepare(&mut db, now)?;
+        let issued = next(&mut db, now)?.unwrap();
+        let view = serde_json::to_value(&issued)?;
+        assert_eq!(view["opening"]["role"], "teach");
+        let run = view["opening"]["run"].as_i64().unwrap();
+        let revision = view["opening"]["revision"].as_i64().unwrap();
+        let query = |id, revision| AnalysisQuery {
+            dataset: issued.dataset.clone(),
+            kind: AnalysisKind::Opening,
+            id,
+            revision: Some(revision),
+        };
+        let writes = db.total_changes();
+        for allow_payload in [true, false] {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "opening_session_run",
+                    column_name,
+                } if !matches!(column_name, "id" | "state" | "day")
+                    && !(allow_payload && column_name == "exercise") =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }));
+            if allow_payload {
+                let replay = analysis(&mut db, query(run, revision))?;
+                assert_eq!(replay["boards"][0]["route"]["moves"][0], "e2e4");
+                assert_eq!(replay["boards"][0]["editor"]["kind"], "opening");
+            } else {
+                for invalid in [query(run + 1, revision), query(run, revision + 1)] {
+                    let error = analysis(&mut db, invalid).unwrap_err();
+                    assert!(
+                        matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Attempt)),
+                        "{error:#}"
+                    );
+                }
+            }
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+        assert_eq!(db.total_changes(), writes);
+        Ok(())
+    }
+
+    #[test]
     fn analysis_uses_the_issued_opening_after_leave() -> Result<()> {
         let files = tempfile::tempdir()?;
         let mut db = db::Database::init(&files.path().join("analysis.sqlite3"))?;
