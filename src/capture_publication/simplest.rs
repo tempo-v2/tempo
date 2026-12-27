@@ -1007,7 +1007,7 @@ pub(crate) fn prepare(
     }
 
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
-    let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared || reviewing, deadline)?;
+    let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared, deadline)?;
     let grouped_captures = if shared && chosen.as_ref().is_some_and(|(choice, _, _)|
         candidates.captures.contains(&choice.payoff.movements[0]))
     {
@@ -1043,12 +1043,12 @@ pub(crate) fn prepare(
     };
     let near_played = played.is_some_and(|root|
         lines[0].score.order(side).1 - root.score.order(side).1 <= tactic_qualification::EQUIVALENT_CP);
-    let alternate_material = near_played && (candidates.captures.contains(&found.played)
+    let alternate_material = shared && !found.review_saved && near_played && (candidates.captures.contains(&found.played)
         || candidates.forks.iter().any(|f| f.movement == found.played)
         || candidates.lines.iter().any(|l| l.movement == found.played))
         && review.as_ref().and_then(|r| r.opportunity.as_ref())
             .is_some_and(|o| o.outcome == Outcome::Equivalent);
-    if alternate_material && (rechecking || reviewing) {
+    if alternate_material && rechecking {
         let actual = material::played_material(&board, CandidateView {
             captures: &candidates.captures, forks: &candidates.forks, lines: &candidates.lines,
         }, lines, &found.played, deadline).map_err(|error| {
@@ -1434,7 +1434,6 @@ pub(crate) fn apply(
         }
         Prepared::Review(review) => {
             ensure!(!found.recheck(), StaleWork);
-            record_observation(tx, &found, review)?;
             if review.learner_mate {
                 if catalog::active_game_material(tx, &work.game, work.ply)? {
                     permit.require()?;
@@ -1828,7 +1827,15 @@ fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Res
         return games::missed_tactics::withdraw_material_review(tx, game, *ply);
     }
     save_review_marks(tx, found, review)?;
-    save_missed_review(tx, found, review.missed.as_ref())
+    save_missed_review(tx, found, review.missed.as_ref())?;
+    // Predecessor reviews stop before proving any equivalent played move.
+    // Only an accepted miss carries an observation, never a negative fact.
+    if found.revision == 1 && review.missed.is_some() && review.opportunity.as_ref()
+        .is_some_and(|opportunity| opportunity.outcome == Outcome::Missed)
+    {
+        record_observation(tx, found, review)?;
+    }
+    Ok(())
 }
 
 fn save_review_marks(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {

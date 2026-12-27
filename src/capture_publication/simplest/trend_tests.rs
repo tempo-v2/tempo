@@ -530,3 +530,61 @@ fn verified_nonpreferred_roots_count_the_played_family() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn predecessor_reviews_preserve_the_near_best_short_circuit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("retained.sqlite3"))?;
+    let board = chess::position(FEN)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (game, played, other, miss) in [
+        ("converted", "a1a5", 100, false),
+        ("tied", "e1e2", 370, false),
+        ("miss", "e1e2", 369, true),
+    ] {
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, game, Some("2026.09.01"))?;
+        let finding = example(FEN, played, &["a1a5"])?;
+        record(&tx, 1, game, &finding, false)?;
+        let id = tx.last_insert_rowid();
+        let lines = scores(&board, &[("a1a5", 400), ("e1e2", other)]);
+        tx.execute(
+            "UPDATE simple_game_tactic_work SET scores=?2,cursor=?3,engine='fixture' WHERE id=?1",
+            params![id, serde_json::to_string(&lines)?, lines.len()],
+        )?;
+        let found = occurrence(&tx, id)?.unwrap();
+        let candidates = serde_json::from_str(&found.candidates)?;
+        // Controlled negative. Turning on full proof for a predecessor would
+        // consume the expired proof deadline even for already equivalent play.
+        if !miss {
+            assert!(
+                best_material(&board, &candidates, &lines, played, true, Instant::now()).is_err()
+            );
+            assert!(
+                best_material(&board, &candidates, &lines, played, false, Instant::now())?
+                    .is_none()
+            );
+        }
+        let prepared = prepare(&tx, &found.work, &Evidence::Terminal, &[], deadline)?;
+        let Prepared::Review(review) = &prepared else {
+            anyhow::bail!("Missing predecessor review")
+        };
+        assert_eq!(review.opportunity.is_some(), miss);
+        assert!(!review.defer_alternative);
+        apply(&tx, &found.work, &prepared, PublicationPermit::Probe, 0)?;
+        assert_eq!(
+            tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1")?
+                .exists([game])?,
+            miss
+        );
+        if miss {
+            assert_eq!(trend(&tx, game)?.1, "missed");
+        }
+        assert!(
+            !tx.prepare("SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND revision<>1")?
+                .exists([game])?
+        );
+        tx.commit()?;
+    }
+    Ok(())
+}
