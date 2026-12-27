@@ -24,7 +24,7 @@ async function reviewComponent() {
   return module.exports.Games;
 }
 import { installBoardGeometry } from "./board-fixture.js";
-import { playerColor, scanPlan, scanTurns } from "./src/paste_review.js";
+import { playerColor, scanPlan, scanTurns, terminalGap } from "./src/paste_review.js";
 
 test("select only unambiguous players and skip the missed book turn", () => {
   const game = new Chess();
@@ -67,12 +67,17 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   t.after(async()=>{await act(async()=>root.unmount());});
   const Component = await reviewComponent();
   const calls = [];
-  let release;
+  let release, repeated;
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/context") return Response.json({dataset:"demo"});
     calls.push(path);
     if(path==="/api/settings") return Response.json({lichess:"learner"});
+    if (repeated) {
+      if (path === "/api/games/preview-pgn") return Response.json({ white: "Learner", route: repeated });
+      if (path === "/api/games/preview") return Response.json({ ply: repeated.moves.length - (repeated.moves.at(-1) === "e2e4" ? 2 : 1), kind: "gap", answers: [] });
+      if (path === "/api/games/evaluate") return Response.json({ loss: 0 });
+    }
     if(path==="/api/games/preview-pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
     if(path==="/api/games/preview") return Response.json({ply:0,kind:"miss",answers:["e2e4"]});
     if(path==="/api/games/evaluate") {
@@ -96,4 +101,32 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   await act(async()=>release(Response.json({loss:130})));
   assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate"]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
+
+  // Two knight cycles leave a claimable draw, but White continued with e4.
+  for (const [cycles, canAdd] of [[2, true], [4, false]]) {
+    const game = new Chess();
+    for (let i = 0; i < cycles; i++) {
+      for (const move of ["Nf3", "Nf6", "Ng1", "Ng8"]) game.move(move);
+    }
+    if (canAdd) game.move("e4");
+    repeated = { fen: new Chess().fen(), moves: game.history({ verbose: true }).map(move => move.lan) };
+    await act(async () => {
+      const input = document.querySelector("textarea");
+      input.value = game.pgn();
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await act(async () => document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true })));
+    assert.match(document.body.textContent, /Extend your repertoire/);
+    assert.equal(document.body.textContent.includes("Add to repertoire"), canAdd);
+    await tap("New game");
+  }
+});
+
+test("claimable 50-move draws allow gap replies, automatic draws and mate do not", () => {
+  for (const [clock, terminal] of [[100, false], [149, false], [150, true]]) {
+    const game = new Chess(new Chess().fen().replace(" 0 1", ` ${clock} 80`));
+    assert.equal(terminalGap(game, [], 0), terminal);
+  }
+  assert.ok(terminalGap(new Chess("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), [], 0));
+  assert.ok(terminalGap(new Chess("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"), [], 0));
 });

@@ -43,3 +43,17 @@ export async function scanTurns(plan, previous, evaluate, publish, signal) {
     publish(state);
   }
 }
+
+// Include only the prefix before the review position. The player may have
+// continued without claiming either a threefold or a 50-move draw.
+export function terminalGap(game, history, start) {
+  const fen = game.fen();
+  if (game.isInsufficientMaterial() || !game.moves().length || Number(fen.split(" ")[4]) >= 150) return true;
+  const identity = value => value.split(" ", 4).join(" ");
+  const current = identity(fen);
+  let occurrences = 1;
+  for (let ply = 0; ply < start; ply++) {
+    if (identity(history[ply].before) === current && ++occurrences === 5) return true;
+  }
+  return false;
+}

@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
-import { playerColor, scanPlan, scanTurns } from "./paste_review.js";
+import { playerColor, scanPlan, scanTurns, terminalGap } from "./paste_review.js";
 import { PasteSave } from "./paste_save.jsx";
 import { moveCue } from "./sounds.js";
 import { arrowBrush } from "./arrow_presentation.js";
@@ -158,7 +158,7 @@ function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit 
     ? path.moves.slice(start) : [];
   const suggested = hit && !line.length ? [hit.best] : line;
   const startGame = useMemo(() => position(route, start), [route, start]);
-  const terminal = startGame.isGameOver();
+  const terminal = useMemo(() => gap && terminalGap(startGame, history, start), [gap, startGame, history, start]);
   const san = move => play(new Chess(startGame.fen()), move).san;
   function reset(practice) {
     setBranch(route.moves); seek(start); hide(practice); say(""); analyze(false);
