@@ -3,7 +3,7 @@ use crate::db::interactive::opening_authoring;
 use crate::opening_replacement::receipt;
 use crate::http_result::{ApiError, ApiResult};
 use crate::{
-    Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
+    db::Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
 };
 use anyhow::{Context, Result, ensure};
 use axum::Json;

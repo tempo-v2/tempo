@@ -602,3 +602,19 @@ mod tests {
         Ok(())
     }
 }
+
+// The nightly task checks both owners against one snapshot before scheduling.
+pub(crate) fn nightly_gaps(path: PathBuf) -> anyhow::Result<Option<(String, String)>> {
+    let db = db::Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
+    let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
+    nightly_gap_request(&db, day)
+}
+
+pub(crate) fn nightly_gap_request(db: &rusqlite::Connection, day: String) -> anyhow::Result<Option<(String, String)>> {
+    let tx = db.unchecked_transaction()?;
+    if !crate::coverage::priority::nightly_due(&tx, &day)?
+        || !crate::daily_store::order_published_for_day(&tx, &day)? {
+        return Ok(None);
+    }
+    Ok(Some((crate::db::dataset(&tx)?, day)))
+}

@@ -1,5 +1,5 @@
 use crate::http_result::{ApiError, ApiResult, ViewResult};
-use crate::{Database, catalog, chess, optional_read};
+use crate::{db::Database, catalog, chess, optional_read};
 use anyhow::{Context, Result, ensure};
 use axum::Json;
 #[cfg(test)]

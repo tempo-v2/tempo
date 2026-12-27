@@ -2,7 +2,7 @@
 use super::CURRENT_MODEL;
 use super::{Forecast, Projection, Scan, revision};
 use crate::http_result::{ApiError, ApiResult};
-use crate::{Database, catalog, chess, db};
+use crate::{db::Database, catalog, chess, db};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, http::StatusCode};
 use rusqlite::{Connection, TransactionBehavior};

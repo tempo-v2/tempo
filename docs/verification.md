@@ -21,6 +21,12 @@ each named Rust case to execute and pass:
   The upload test exercises malformed JSON through the mounted router and
   checks the import direction. The rebuild test checks that a successful
   count and a stale status both carry `Cache-Control: no-store`.
+- HTTP hands the admitted book, anchor or conflict request to the bound
+  Store reader. The mounted browsing case checks per-route capacity,
+  dataset isolation, unchanged database version and callback ownership.
+  Store binds correction commands to the Study or foreground lane.
+  Run `cargo check --locked --bin tempo` to verify production imports
+  without the test harness's root Database alias.
 - Drill registers against its own service. Position ranking gets a database
   path and a separate permit. Both extractors return typed errors for HTTP
   rendering. The ingress test checks the registered state and rejection

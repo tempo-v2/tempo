@@ -742,7 +742,7 @@ pub(crate) async fn prepare_evidence(
 mod tests {
     use super::*;
     fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
-        apply_authorized(db, command, selected, crate::application::authorize_spar_prefix)
+        apply_authorized(db, command, selected, crate::db::interactive::opening_reads::authorize_spar_prefix)
     }
     fn command(dataset: &str, request: &str, action: Action) -> Command {
         Command {
@@ -1449,7 +1449,7 @@ mod tests {
             },
         );
         let started = Instant::now();
-        let accepted = super::command(path.clone(), writer.clone(), intent.clone(), crate::application::authorize_spar_prefix)
+        let accepted = super::command(path.clone(), writer.clone(), intent.clone(), crate::db::interactive::opening_reads::authorize_spar_prefix)
             .await
             .map_err(|e| e.0)?
             .0;
@@ -1464,7 +1464,7 @@ mod tests {
         assert_eq!(current.model_moves.len(), 1);
         assert_eq!(current.model_moves[0].ply, 1);
         assert_eq!(
-            super::command(path, writer, intent, crate::application::authorize_spar_prefix)
+            super::command(path, writer, intent, crate::db::interactive::opening_reads::authorize_spar_prefix)
                 .await
                 .map_err(|e| e.0)?
                 .0,

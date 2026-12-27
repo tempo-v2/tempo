@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 
 use crate::http_result::{ApiError, ApiResult, ViewResult};
-use crate::{Database, catalog, db, games, optional_read, writer};
+use crate::{db::Database, catalog, db, games, optional_read, writer};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};

@@ -548,3 +548,41 @@ pub(crate) fn card_analysis(
         read: crate::study_card_actions::analysis,
     }
 }
+
+
+pub(crate) fn prepare_tactic_edit(
+    database: PathBuf,
+    input: crate::study_card_actions::TacticEdit,
+    deadline: std::time::Instant,
+    stopped: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> anyhow::Result<Result<(
+    crate::study_card_actions::TacticEditKey,
+    crate::study_card_actions::TacticEditChange<crate::tactic_import::Parsed>,
+), crate::study_card_actions::Receipt>> {
+    let read = crate::db::Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
+    read.progress_handler(1000, Some(move || stopped()));
+    let tx = read.unchecked_transaction()?;
+    input.prepare(&tx, Some(deadline), Some(cancelled))
+}
+
+pub(crate) fn answer_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {
+    StudyCommand {
+        writer,
+        apply: |db, input| review::correct_tactic(db, input, "answer", true),
+    }
+}
+
+pub(crate) fn study_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {
+    StudyCommand {
+        writer,
+        apply: |db, input| review::correct_tactic(db, input, "puzzle", true),
+    }
+}
+
+pub(crate) fn practice_correction(writer: Writer) -> Command<crate::tactic_correction::Command, crate::study::CorrectionView> {
+    Command {
+        writer,
+        apply: |db, input| review::correct_tactic(db, input, "puzzle", false),
+    }
+}

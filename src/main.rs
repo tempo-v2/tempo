@@ -127,6 +127,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+#[cfg(test)]
 use db::Database;
 use fs2::FileExt;
 #[cfg(test)]
@@ -1859,7 +1860,7 @@ async fn serve_on(
     // A writer failure can release its descriptor before the other owners
     // finish. Keep the same lock until the service has drained them all.
     let _shutdown_lock = database_lock.try_clone()?;
-    let connection = Database::init(&db)?;
+    let connection = db::Database::init(&db)?;
     let (dataset, file) = db::registered_identity(&db, &connection)?;
     queue_store::invalidate_saved_order(&connection)?;
     let explorer = file.and_then(|id| explorer_provider::Endpoint::registered(db.clone(), &dataset, id).ok());
@@ -2655,7 +2656,7 @@ fn tactic_engine_endpoint(path: &Path) -> Option<opening_engine::Endpoint> {
 
 async fn print_tactic_audit(path: &str, after: &str) -> Result<()> {
     let path = Path::new(path);
-    let page = tactic_audit::load(&mut Database::read(path)?, after)?;
+    let page = tactic_audit::load(&mut db::Database::read(path)?, after)?;
     let endpoint = tactic_engine_endpoint(path);
     let report = tactic_audit::evaluate(page, endpoint.as_ref()).await;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2690,9 +2691,9 @@ async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
     let apply = || -> Result<String> {
         let _lock = lock_database(path)
             .map_err(|error| tactic_import::Rejection::unavailable(error.to_string()))?;
-        let mut database = Database::open_with_busy_timeout(path, Duration::ZERO)?;
+        let mut database = db::Database::open_with_busy_timeout(path, Duration::ZERO)?;
         ensure!(
-            Database::version(&database)? == db::SCHEMA,
+            db::Database::version(&database)? == db::SCHEMA,
             "Migrate the Tempo database before importing tactics."
         );
         ensure!(
@@ -2745,33 +2746,33 @@ async fn main() -> Result<()> {
         [command, db, backup] if command == "migrate-tactic-storage" => {
             let path = Path::new(db);
             let _lock = lock_database(path)?;
-            let source = Database::read(path)?;
-            if Database::version(&source)? < db::TACTIC_STORAGE_SCHEMA {
+            let source = db::Database::read(path)?;
+            if db::Database::version(&source)? < db::TACTIC_STORAGE_SCHEMA {
                 job_store::check_material_upgrade(&source)?;
             }
             drop(source);
-            Database::migrate_tactic_storage(path, Path::new(backup))
+            db::Database::migrate_tactic_storage(path, Path::new(backup))
         }
         [command, db] if command == "migrate-games" => {
             let path = Path::new(db);
             let _lock = lock_database(path)?;
-            Database::migrate_empty_or_current(path)
+            db::Database::migrate_empty_or_current(path)
         }
         [command, db, artifact] if command == "import-lichess-packs" => {
             let path = Path::new(db);
             let _lock = lock_database(path)?;
-            let mut database = Database::init(path)?;
+            let mut database = db::Database::init(path)?;
             let report = lichess_catalog::import(&mut database, Path::new(artifact))?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         [command, db] if command == "export-game-tactic-depth-cohort" => {
-            let db = Database::read(Path::new(db))?;
+            let db = db::Database::read(Path::new(db))?;
             println!("{}", tactic_depth_benchmark::cohort(&db)?);
             Ok(())
         }
         [command, db] if command == "audit-game-material" => {
-            let db = Database::read(Path::new(db))?;
+            let db = db::Database::read(Path::new(db))?;
             let snapshot = db.unchecked_transaction()?;
             capture_publication::audit_game_material(&snapshot, |card| {
                 println!("{}", serde_json::to_string(card)?);
@@ -2796,7 +2797,7 @@ async fn main() -> Result<()> {
         }
         [command, db, kind, input] if command == "import-content" => {
             let _lock = lock_database(Path::new(db))?;
-            let mut database = Database::init(Path::new(db))?;
+            let mut database = db::Database::init(Path::new(db))?;
             let input = std::io::BufReader::new(std::fs::File::open(input)?);
             let id = match kind.as_str() {
                 "opening" => {
