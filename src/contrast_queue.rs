@@ -180,7 +180,9 @@ pub(crate) fn prepared(db: &Connection, now: i64) -> Result<Option<Offer>> {
     if !queue_projection::prepared(db)?
         || daily_store::focus::active_request(db, &today)?.is_some()
         || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queue_issued) OR EXISTS(SELECT 1 FROM queue_opening_pass)",
+            // Opening passes outlive their lease for continuation. Only
+            // issued work reserves the turn after Study checks for resume.
+            "SELECT EXISTS(SELECT 1 FROM queue_issued)",
             [],
             |r| r.get::<_, bool>(0),
         )?

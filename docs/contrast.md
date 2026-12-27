@@ -86,6 +86,14 @@ to the daily order, considering at most eight rows in each of three lanes
 addressed prepared offer, and continues ordinary work on stale or missing
 optional content. No search, game lookup or history reconstruction runs in Next.
 
+At an unscoped Daily Next boundary, an active exercise resumes first.
+Queue holds a prepared comparison for a live lease, focused opening request,
+immediate priority or unavailable order. A retained opening pass describes
+possible continuations only. Its presence after release or restart cannot
+reserve the next turn. Otherwise the fresh comparison precedes ordinary
+work. The lease atomically requires ten completed cards since the last
+Daily comparison and limits introductions to five per local day.
+
 Discovery, manual membership and Daily hydration read introduction by
 addressed Learning row existence. Opening schedule revisions have no effect.
 
