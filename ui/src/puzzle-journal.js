@@ -169,56 +169,58 @@ export function editableTacticCapture(dataset) {
   return pending("readonly", (store) => store.get(["capture-draft", dataset]));
 }
 
-export function saveEditableTacticCapture(dataset, draft) {
-  return pending("readwrite", (store) => {
-    const command = store.get(["capture", dataset]);
-    command.onsuccess = () => {
-      if (command.result) return;
-      const key = ["capture-draft", dataset];
-      if (draft) store.put(draft, key);
-      else store.delete(key);
-    };
-  });
-}
-
-export async function saveTacticCapture(command, { replaceEditable = false } = {}) {
-  const key = ["capture", command.dataset];
-  const draftKey = ["capture-draft", command.dataset];
+// Older clients wrote unversioned drafts. Compare their entire saved value;
+// every new write adds a revision, even for an identical rejected input.
+async function changeCapture(dataset, expected, command, next) {
+  const key = ["capture", dataset];
+  const draftKey = ["capture-draft", dataset];
   let occupied = false;
-  await pending("readwrite", (store, transaction) => {
+  await pending("readwrite", store => {
     const prior = store.get(key);
     prior.onsuccess = () => {
       if (prior.result) {
-        if (prior.result.request !== command.request) transaction.abort();
+        occupied = !command || prior.result.request !== command.request;
         return;
       }
-      // Another tab can leave a rejected draft after this dialog opened.
-      // Check ownership and admit the command in one write transaction.
       const draft = store.get(draftKey);
       draft.onsuccess = () => {
-        if (draft.result && !replaceEditable) {
+        if (JSON.stringify(draft.result ?? null) !== JSON.stringify(expected ?? null)) {
           occupied = true;
           return;
         }
-        store.add(command, key);
-        if (draft.result) store.delete(draftKey);
+        if (command) store.add(command, key);
+        if (next) store.put({ ...next, revision: crypto.randomUUID() }, draftKey);
+        else if (draft.result) store.delete(draftKey);
       };
     };
   });
-  if (occupied) throw Object.assign(new Error("Finish the previous puzzle in Capture before saving another."), {
+  if (occupied) throw Object.assign(new Error("Capture changed in another tab. Reopen Capture to check the previous puzzle."), {
     code: "capture_draft_occupied",
   });
 }
 
-export function resolveTacticCapture(command, draft) {
+export function saveEditableTacticCapture(dataset, draft, expected) {
+  return changeCapture(dataset, expected, null, draft);
+}
+
+export function saveTacticCapture(command, expected) {
+  return changeCapture(command.dataset, expected, command, null);
+}
+
+export async function resolveTacticCapture(command, draft) {
   const key = ["capture", command.dataset];
-  return pending("readwrite", (store) => {
+  let retained = null;
+  await pending("readwrite", store => {
     const prior = store.get(key);
     prior.onsuccess = () => {
       if (prior.result?.request === command.request) {
         store.delete(key);
-        if (draft) store.put(draft, ["capture-draft", command.dataset]);
+        if (draft) {
+          retained = { ...draft, revision: crypto.randomUUID() };
+          store.put(retained, ["capture-draft", command.dataset]);
+        }
       }
     };
   });
+  return retained;
 }

@@ -27,7 +27,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
   const fileRead = useRef(null);
   const preview = useRef(null);
   const sending = useRef(false);
-  const retainsDraft = useRef(false);
+  const retainedDraft = useRef(null);
   const [dataset, setDataset] = useState(null);
   const [loadError, setLoadError] = useState("");
   const [loadRetry, setLoadRetry] = useState(0);
@@ -63,7 +63,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
     try { return gameStarts(input); } catch { return null; }
   }, [detectedFormat, solverStart, hasPgn, tooLarge, pending, original, input, format]);
   const choosing = Boolean(gameMoves && !reading && (startMode === "choose" ||
-    (startMode === "auto" && gameMoves.length > 2 && !retainsDraft.current)));
+    (startMode === "auto" && gameMoves.length > 2 && !retainedDraft.current)));
   const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
 
@@ -97,7 +97,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
         setFormatChoice(draft.format ?? null);
         setSetupChoice(draft.first_move_is_setup ?? null);
         if (editable) {
-          retainsDraft.current = true;
+          retainedDraft.current = editable;
           setError(editable.message);
           setVerification(editable.verification);
           if (editable.verification) optionsPanel.current.open = true;
@@ -186,14 +186,18 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
 
   async function dismiss() {
     if (sending.current) return;
-    if (dataset && !pending && retainsDraft.current) {
+    if (dataset && !pending && retainedDraft.current) {
       sending.current = true;
       setBusy(true);
       try {
         await saveEditableTacticCapture(dataset, input.trim() ? {
           input: draftInput(), message: error, verification,
-        } : null);
+        } : null, retainedDraft.current);
       } catch (failure) {
+        if (failure.code === "capture_draft_occupied") {
+          retainedDraft.current = null;
+          setDataset(null);
+        }
         setError(failure.message);
         return;
       } finally {
@@ -218,7 +222,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
     };
     try {
       if (!pending) {
-        await saveTacticCapture(command, { replaceEditable: retainsDraft.current });
+        await saveTacticCapture(command, retainedDraft.current);
         setPending(command);
       }
       const endpoint = command.input.id === undefined ? "tactics/capture" : "tactics/capture/lichess";
@@ -252,7 +256,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
         setError("Puzzle saved. Retry to clear the pending save from this browser.");
         return;
       }
-      retainsDraft.current = false;
+      retainedDraft.current = null;
       if (solverDraft) { onClose(); return; }
       setPending(null);
       setOriginal(null);
@@ -269,10 +273,9 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
           || failure.code === "capture_conflict" || failure.code === "capture_dataset_changed") {
         try {
           const keep = failure.code !== "capture_dataset_changed";
-          await resolveTacticCapture(command, keep ? {
+          retainedDraft.current = await resolveTacticCapture(command, keep ? {
             input: command.input, message: failure.message, verification: failure.verification ?? null,
           } : null);
-          retainsDraft.current = keep;
           setPending(null);
           if (!keep) setDataset(null);
           if (failure.verification) {

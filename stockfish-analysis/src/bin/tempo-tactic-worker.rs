@@ -1987,13 +1987,13 @@ done
         for depth in [12, 20] {
             let (mut client, server) = UnixStream::pair()?;
             let body = wire::EngineRequest {
-                fen: "7k/8/6K1/8/8/8/8/R7 b - - 1 1".into(),
+                fen: "1r4k1/5ppp/8/8/8/8/5PPP/1R4K1 w - - 1 2".into(),
                 mode: wire::EngineMode::HistoryRoots {
                     history: wire::PositionHistory {
-                        start: "7k/8/8/6K1/8/8/8/R7 w - - 0 1".into(),
-                        moves: vec!["g5g6".into()],
+                        start: "r5k1/5ppp/8/8/8/8/5PPP/1R4K1 b - - 0 1".into(),
+                        moves: vec!["a8b8".into()],
                     },
-                    remaining_ms: wire::CONFIRM_MILLIS,
+                    remaining_ms: if depth == 12 { wire::PREVIEW_MILLIS } else { wire::CONFIRM_MILLIS },
                     depth,
                 },
             };
@@ -2011,8 +2011,14 @@ done
                 anyhow::bail!("No complete history frame at depth {depth}");
             };
             assert_eq!(actual, depth);
-            assert_eq!(lines.len(), 1);
-            assert_eq!(lines[0].first_move, "h8g8");
+            let cp = |movement: &str| match lines.iter().find(|line| line.first_move == movement).unwrap().score {
+                wire::Score::Centipawns { white } => white,
+                other => panic!("expected a finite score for {movement}, got {other:?}"),
+            };
+            let best = cp("b1b8");
+            let played = cp("h2h3");
+            assert!(best - played >= 100);
+            eprintln!("depth {depth}, {} roots, Rxb8+ {best}, h3 {played}", lines.len());
             assert_eq!(admission.available_permits(), 1);
         }
         Ok(())

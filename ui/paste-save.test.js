@@ -1,4 +1,4 @@
-import { saveTacticCapture } from "./src/puzzle-journal.js";
+import { saveTacticCapture, saveEditableTacticCapture, resolveTacticCapture } from "./src/puzzle-journal.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -107,19 +107,30 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   assert.equal(document.querySelector("button.primary").disabled, false);
   // A rejected command in a different tab has just left an editable draft.
   const writes = [];
-  const other = { input: { pgn: "1. d4 *" } };
+  let currentCommand;
+  let other = { input: { pgn: "1. d4 *" } };
   const db = { close() {}, transaction(_, mode) {
     assert.equal(mode, "readwrite");
+    let outstanding = 0;
     const store = {
       get([kind]) {
-        const read = { result: kind === "capture-draft" ? other : undefined };
-        queueMicrotask(() => read.onsuccess());
+        outstanding++;
+        const read = { result: kind === "capture-draft" ? other : currentCommand };
+        queueMicrotask(() => {
+          read.onsuccess();
+          if (--outstanding === 0) tx.oncomplete();
+        });
         return read;
       },
-      add: () => writes.push("add"), delete: () => writes.push("delete"),
+      add(command) { writes.push("add"); currentCommand = command; },
+      put(draft) { writes.push("put"); other = draft; },
+      delete([kind]) {
+        writes.push("delete");
+        if (kind === "capture-draft") other = undefined;
+        else currentCommand = undefined;
+      },
     };
     const tx = { objectStore: () => store };
-    setTimeout(() => tx.oncomplete(), 0);
     return tx;
   } };
   globalThis.indexedDB = { open() {
@@ -134,6 +145,26 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   assert.deepEqual(writes, []);
   assert.match(document.querySelector('[role="alert"]').textContent, /previous puzzle/);
   assert.equal(saves.length, 2);
+  const legacy = structuredClone(other);
+  const rejected = { dataset: "test", request: "reject", input: legacy.input };
+  await saveTacticCapture(rejected, legacy);
+  const original = await resolveTacticCapture(rejected, legacy);
+  assert.ok(original?.revision);
+  // A second tab submits and gets the same rejection, creating a new identity.
+  const replacement = { ...rejected, request: "replacement" };
+  await saveTacticCapture(replacement, structuredClone(original));
+  const latest = await resolveTacticCapture(replacement, legacy);
+  assert.notEqual(latest.revision, original.revision);
+  writes.length = 0;
+  for (const stale of [legacy, original]) {
+    await assert.rejects(saveTacticCapture(rejected, stale), /previous puzzle/);
+    await assert.rejects(saveEditableTacticCapture("test", legacy, stale), /previous puzzle/);
+    await assert.rejects(saveEditableTacticCapture("test", null, stale), /previous puzzle/);
+  }
+  assert.deepEqual(writes, []);
+  assert.deepEqual(other, latest);
+  await saveEditableTacticCapture("test", null, latest);
+  assert.equal(other, undefined);
   journal.saveTacticCapture = normalSave;
   await submit();
   assert.equal(closed, 2);
