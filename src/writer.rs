@@ -18,6 +18,7 @@ const REQUIRED_RESERVED: usize = 1;
 const GENERAL_WAITING: usize = WAITING - STUDY_RESERVED - REQUIRED_RESERVED;
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
 const FOREGROUND_TURNS: usize = 4;
+pub(crate) const OPTIONAL_APPLY_BUDGET: Duration = Duration::from_millis(25);
 const ARCHIVE_ADMISSION_WAIT: Duration = Duration::from_millis(15);
 const ARCHIVE_APPLY_BUDGET: Duration = Duration::from_millis(10);
 
@@ -65,15 +66,7 @@ pub(crate) fn bounded_transaction<T>(
         };
         match outcome {
             Ok(outcome) => {
-                let started = Instant::now();
-                let committed = tx.commit();
-                observe_sqlite_outcome(
-                    Operation::DatabaseCommit,
-                    started.elapsed(),
-                    committed.is_ok(),
-                    committed.as_ref().err().and_then(rusqlite::Error::sqlite_error),
-                );
-                committed?;
+                commit_observed(tx)?;
                 Ok(outcome)
             }
             Err(error) => {
@@ -86,6 +79,88 @@ pub(crate) fn bounded_transaction<T>(
     })();
     db.busy_timeout(Duration::from_millis(wait))?;
     result
+}
+
+fn commit_observed(tx: Transaction<'_>) -> Result<()> {
+    let started = Instant::now();
+    let committed = tx.commit();
+    observe_sqlite_outcome(
+        Operation::DatabaseCommit,
+        started.elapsed(),
+        committed.is_ok(),
+        committed.as_ref().err().and_then(rusqlite::Error::sqlite_error),
+    );
+    committed?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum OptionalTurn {
+    Projection,
+    Archive,
+}
+
+impl OptionalTurn {
+    fn limits(self) -> (Duration, Duration) {
+        match self {
+            Self::Projection => (WAIT_LIMIT, OPTIONAL_APPLY_BUDGET),
+            Self::Archive => (ARCHIVE_ADMISSION_WAIT, ARCHIVE_APPLY_BUDGET),
+        }
+    }
+}
+
+// The physical writer owns the connection's progress and commit hooks. Forecast
+// callbacks decide whether stale work rolls back. All optional callers share
+// this guard, including BEGIN, COMMIT and the wait for SQLite's write lock.
+fn optional_turn<T>(
+    db: &mut Connection,
+    deadline: Instant,
+    stopping: watch::Receiver<bool>,
+    cancel: Option<watch::Receiver<bool>>,
+    apply: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    let expired = move || Instant::now() >= deadline || *stopping.borrow()
+        || cancel.as_ref().is_some_and(|stop| *stop.borrow());
+    ensure!(!expired(), Unavailable);
+    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.progress_handler(100, Some(expired.clone()));
+    db.commit_hook(Some(expired.clone()));
+    let result = if expired() { Err(Unavailable.into()) } else { apply(db) };
+    db.commit_hook(None::<fn() -> bool>);
+    db.progress_handler(0, None::<fn() -> bool>);
+    db.busy_timeout(Duration::from_millis(wait))?;
+    // A successful commit is authoritative, even if delivery runs late.
+    if let Err(error) = &result
+        && let Some(sql) = error.downcast_ref::<rusqlite::Error>()
+        && (matches!(sql.sqlite_error_code(), Some(
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        )) || sql.sqlite_error().is_some_and(|e| e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_COMMITHOOK)
+            || (expired() && sql.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)))
+    {
+        return Err(Unavailable.into());
+    }
+    result
+}
+
+fn apply_optional<T>(
+    db: &mut Connection,
+    apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match apply(&tx) {
+        Ok(result) => {
+            commit_observed(tx)?;
+            Ok(result)
+        }
+        Err(error) => {
+            // An interrupted statement may already have rolled the transaction back.
+            if !tx.is_autocommit() {
+                tx.rollback()?;
+            }
+            Err(error)
+        }
+    }
 }
 
 fn observe_sqlite_outcome(
@@ -113,7 +188,7 @@ fn observe_sqlite_outcome(
 }
 
 type Apply =
-    Box<dyn FnOnce(&mut Connection, bool, &watch::Receiver<bool>) -> Option<String> + Send>;
+    Box<dyn FnOnce(&mut Connection, Option<Instant>, &watch::Receiver<bool>) -> Option<String> + Send>;
 
 fn deliver<T>(
     send: oneshot::Sender<Result<T>>,
@@ -407,7 +482,8 @@ impl Writer {
                     // Do not let shutdown complete between observing the
                     // running state and claiming its last possible write.
                     let shutdown = proposal.shutdown.as_ref().map(watch::Receiver::borrow);
-                    let claimed = Instant::now() < proposal.deadline
+                    let started = Instant::now();
+                    let claimed = started < proposal.deadline
                         && !shutdown.as_ref().is_some_and(|stopping| **stopping)
                         && proposal
                             .claim
@@ -419,9 +495,8 @@ impl Writer {
                             )
                             .is_ok();
                     drop(shutdown);
-                    let started = Instant::now();
                     let wait_ms = tempo_activity_wire::millis(started.saturating_duration_since(proposal.enqueued));
-                    let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    let failure = (proposal.apply)(&mut db, claimed.then_some(started), &stopping);
                     emit(Event::Timing(Timing {
                         operation: Operation::DatabaseWrite,
                         outcome: if !claimed { Outcome::Timeout } else { Outcome::Handled },
@@ -591,7 +666,7 @@ impl Writer {
             claim: claim.clone(),
             shutdown: shutdown.clone(),
             apply: Box::new(move |db, timely, stop| {
-                let result = if timely {
+                let result = if timely.is_some() {
                     apply(db)
                 } else {
                     Err(Unavailable.into())
@@ -618,7 +693,7 @@ impl Writer {
         shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admission = self.submit_optional(deadline, shutdown, apply)?;
+        let admission = self.submit_optional(OptionalTurn::Projection, deadline, shutdown, apply)?;
         let runtime = tokio::runtime::Handle::current();
         match shutdown {
             Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
@@ -633,30 +708,33 @@ impl Writer {
         apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let stop = self.stopping();
-        let admission_deadline = deadline.min(Instant::now() + ARCHIVE_ADMISSION_WAIT);
-        self.forecast(admission_deadline, Some(&stop), move |db| {
-            let apply_deadline = deadline.min(Instant::now() + ARCHIVE_APPLY_BUDGET);
-            bounded_transaction(db, apply_deadline, apply)
-        })
+        let admission = self.submit_optional(OptionalTurn::Archive, deadline, Some(&stop), move |db| {
+            apply_optional(db, apply)
+        })?;
+        tokio::runtime::Handle::current().block_on(admission.wait_until_shutdown(stop))
     }
 
-    pub(crate) async fn optional_until<T: Send + 'static>(
+    pub(crate) async fn optional_transaction<T: Send + 'static>(
         &self,
         deadline: Instant,
-        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let shutdown = self.stopping();
-        self.submit_optional(deadline, Some(&shutdown), apply)?
-            .wait_until_shutdown(shutdown).await
+        self.submit_optional(OptionalTurn::Projection, deadline, Some(&shutdown), move |db| {
+            apply_optional(db, apply)
+        })?.wait_until_shutdown(shutdown).await
     }
 
     fn submit_optional<T: Send + 'static>(
         &self,
-        deadline: Instant,
+        turn: OptionalTurn,
+        operation_deadline: Instant,
         shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
-        let deadline = deadline.min(Instant::now() + WAIT_LIMIT);
+        let (wait, budget) = turn.limits();
+        let deadline = operation_deadline.min(Instant::now() + wait);
+        let cancel = shutdown.cloned();
         let claim = Arc::new(AtomicU8::new(WAITING_FOR_CLAIM));
         let (send, reply) = oneshot::channel();
         {
@@ -682,8 +760,8 @@ impl Writer {
                 claim: claim.clone(),
                 shutdown: shutdown.cloned(),
                 apply: Box::new(move |db, timely, stop| {
-                    let result = if timely {
-                        apply(db)
+                    let result = if let Some(started) = timely {
+                        optional_turn(db, operation_deadline.min(started + budget), stop.clone(), cancel, apply)
                     } else {
                         Err(Unavailable.into())
                     };
@@ -788,6 +866,98 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn optional_commit_rejects_late_changes_and_restores_writer() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.busy_timeout(Duration::from_millis(1234))?;
+        db.execute_batch("CREATE TABLE changes(id INTEGER PRIMARY KEY)")?;
+        let writer = Writer::start(db, None)?;
+        let late = writer.optional_transaction(Instant::now() + WAIT_LIMIT, |tx| {
+            assert_eq!(tx.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?, 0);
+            tx.execute("INSERT INTO changes VALUES(1)", [])?;
+            std::thread::sleep(Duration::from_millis(35));
+            Ok(())
+        }).await;
+        assert!(late.unwrap_err().is::<Unavailable>());
+        writer.foreground(|db| {
+            assert!(db.is_autocommit());
+            assert_eq!(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?, 1234);
+            // Enough steps to catch a leaked progress handler, then a real commit.
+            db.execute_batch("WITH RECURSIVE items(x) AS (VALUES(1) UNION ALL
+                SELECT x+1 FROM items WHERE x<100) INSERT INTO changes SELECT x FROM items")?;
+            Ok(())
+        }).await?;
+        writer.optional_transaction(Instant::now() + WAIT_LIMIT, |tx| {
+            assert_eq!(tx.execute("DELETE FROM changes", [])?, 100);
+            Ok(())
+        }).await
+    }
+
+    #[tokio::test]
+    async fn optional_sql_interrupt_releases_the_claim_for_study() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE changes(id INTEGER PRIMARY KEY)")?;
+        let writer = Writer::start(db, None)?;
+        let (claimed, entered) = oneshot::channel();
+        let optional = tokio::spawn({
+            let writer = writer.clone();
+            async move {
+                writer.optional_transaction(Instant::now() + WAIT_LIMIT, move |tx| {
+                    tx.execute("INSERT INTO changes VALUES(1)", [])?;
+                    claimed.send(()).unwrap();
+                    let err = tx.query_row(
+                        "WITH RECURSIVE items(x) AS (VALUES(1) UNION ALL
+                         SELECT x+1 FROM items WHERE x<2000000) SELECT sum(x) FROM items",
+                        [], |row| row.get::<_, i64>(0),
+                    ).unwrap_err();
+                    assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+                    Err::<(), _>(err.into())
+                }).await
+            }
+        });
+        entered.await?;
+        writer.study(|db| {
+            assert!(db.is_autocommit());
+            assert_eq!(db.execute("INSERT INTO changes VALUES(1)", [])?, 1);
+            Ok(())
+        }).await?;
+        assert!(optional.await?.unwrap_err().is::<Unavailable>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_archive_honors_shorter_budget_and_shutdown() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE changes(id INTEGER PRIMARY KEY)")?;
+        let (shutdown, stop) = watch::channel(false);
+        let (writer, thread) = Writer::start_joinable(db, None, stop)?;
+        tokio::task::spawn_blocking({
+            let writer = writer.clone();
+            move || {
+                for cancel in [false, true] {
+                    let shutdown = shutdown.clone();
+                    let result = writer.archive_write(Instant::now() + WAIT_LIMIT, move |tx| {
+                        tx.execute("INSERT INTO changes VALUES(1)", [])?;
+                        if cancel {
+                            shutdown.send_replace(true);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        Ok(())
+                    });
+                    assert!(result.unwrap_err().is::<Unavailable>());
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        }).await??;
+        writer.foreground(|db| {
+            assert_eq!(db.execute("INSERT INTO changes VALUES(1)", [])?, 1);
+            Ok(())
+        }).await?;
+        writer.close();
+        thread.join().unwrap()
+    }
 
     #[tokio::test]
     async fn shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply()
