@@ -34,6 +34,12 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary writer::tests::optional_commit_rejects_late_changes_and_restores_writer
+    check_boundary writer::tests::optional_sql_interrupt_releases_the_claim_for_study
+    check_boundary writer::tests::optional_archive_honors_shorter_budget_and_shutdown
+    check_boundary coverage::priority::deadline_tests::publication_rejects_expired_cancelled_and_stale_work
+    check_boundary coverage::priority::deadline_tests::nightly_expiry_preserves_recoverable_claim_and_drains_worker
+    check_boundary db::interactive::optional_isolation::study_progresses_under_optional_pressure
     check_boundary daily_store::encounter_policy::tests::counts_learner_turn_once_per_game_across_repetitions_and_move_orders
     check_boundary daily_store::encounter_policy::tests::stops_after_ply_thirty_and_keeps_legal_position_rights
     check_boundary daily_store::encounter_policy::tests::seek_pages_keep_completed_days_and_skip_unrelated_invalid_payloads
