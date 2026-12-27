@@ -1902,6 +1902,40 @@ thread_local! {
     static ENCOUNTER_TEST_CAP: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+// SQLite reports the innermost CTE name, which a different query can
+// reuse. Instrument the single fixed statement as well for SQL guard tests.
+#[cfg(test)]
+thread_local! {
+    static PREPARING_ENCOUNTERS: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn preparing_encounters() -> bool {
+    PREPARING_ENCOUNTERS.get()
+}
+
+fn published_encounters(db: &Connection) -> rusqlite::Result<rusqlite::CachedStatement<'_>> {
+    #[cfg(test)]
+    let _probe = {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { PREPARING_ENCOUNTERS.set(false); }
+        }
+        PREPARING_ENCOUNTERS.set(true);
+        Reset
+    };
+    db.prepare_cached(
+        "WITH published_encounters AS (
+         SELECT c.id,e.score FROM daily_encounter_head h
+         CROSS JOIN daily_clock d ON d.authoring=h.authoring
+         CROSS JOIN json_each(?2) member
+         CROSS JOIN active_cards c ON c.id=member.value
+         CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
+         WHERE h.day=?1 AND e.score>0)
+         SELECT id,score FROM published_encounters",
+    )
+}
+
 fn encounter_bytes(key: &str) -> usize {
     key.len() + size_of::<(String, f64)>()
 }
@@ -1972,16 +2006,7 @@ impl Openings<AuthoredRows> {
             }
             let end = (*cursor + BATCH).min(keys.len());
             let page = serde_json::to_string(&keys[*cursor..end])?;
-            let mut scores = db.prepare_cached(
-                "WITH published_encounters AS (
-                 SELECT c.id,e.score FROM daily_encounter_head h
-                 CROSS JOIN daily_clock d ON d.authoring=h.authoring
-                 CROSS JOIN json_each(?2) member
-                 CROSS JOIN active_cards c ON c.id=member.value
-                 CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
-                 WHERE h.day=?1 AND e.score>0)
-                 SELECT id,score FROM published_encounters",
-            )?;
+            let mut scores = published_encounters(db)?;
             let batch = scores.query_map((&day.key, &page), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;

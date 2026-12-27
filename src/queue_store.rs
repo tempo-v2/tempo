@@ -1830,6 +1830,7 @@ mod tests {
                 // to preparation. No raw staging reads or archive revision.
                 "daily_encounter" | "daily_encounter_head" => {
                     matches!(operation, QueueOperation::Prepare)
+                        && daily_store::preparing_encounters()
                         && event.accessor == Some("published_encounters")
                         && matches!((table_name, column_name),
                             ("daily_encounter", "day" | "position" | "score")
@@ -2629,6 +2630,7 @@ mod tests {
         }).is_err());
         for sql in [
             "SELECT score FROM daily_encounter",
+            "WITH published_encounters AS (SELECT score FROM daily_encounter) SELECT * FROM published_encounters",
             "SELECT authoring FROM daily_encounter_head",
             "WITH published_encounters AS (SELECT revision FROM daily_encounter_head) SELECT * FROM published_encounters",
             "SELECT game_ir FROM games",
