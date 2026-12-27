@@ -6,18 +6,21 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     db.prepare(
         "SELECT game,ply,revision,played,motif,outcome,solution,first,day FROM main.trend_fact",
     )?;
-    db.prepare("SELECT game,ply,position_id,played,fen,candidates,legal,engine,scores,exchange_variations,cursor FROM main.trend_recheck_stage")?;
+    db.prepare("SELECT game,ply,position_id,played,fen,candidates,legal,engine,scores,exchange_variations,cursor,exchange_progress FROM main.trend_recheck_stage")?;
     db.prepare("SELECT game,ply,revision,played,motif,outcome,solution FROM main.trend_pending")?;
     db.prepare("SELECT day,motif,found,missed,equivalent FROM main.trend_daily")?;
     db.prepare("SELECT game,day,complete,failed FROM main.trend_game")?;
     ensure!(
         db.query_row(
-            "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND name IN
-        ('trend_add','trend_remove','trend_game_added','trend_game_changed','trend_date_dirty','trend_date_ready','trend_repair_dirty','trend_repair_ready',
-         'trend_pending_dirty','trend_pending_ready')",
+            "SELECT count(*)=8 AND NOT EXISTS(
+                SELECT 1 FROM main.sqlite_schema WHERE type='trigger' AND name IN
+                ('trend_repair_dirty','trend_pending_dirty'))
+            FROM main.sqlite_schema WHERE type='trigger' AND name IN
+            ('trend_add','trend_remove','trend_game_added','trend_game_changed',
+             'trend_date_dirty','trend_date_ready','trend_repair_ready','trend_pending_ready')",
             [],
-            |r| r.get::<_, usize>(0)
-        )? == 10,
+            |r| r.get::<_, bool>(0)
+        )?,
         "Incomplete tactical projections"
     );
     Ok(())

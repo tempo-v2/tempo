@@ -41,7 +41,8 @@ pub(crate) fn date(db: &Connection, game: &str, day: Option<NaiveDate>) -> Resul
 
 pub(crate) fn date_refresh_due(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT redating>0 FROM trend_head WHERE singleton=1",
+        "SELECT redating>0 OR EXISTS(SELECT 1 FROM trend_repair)
+            OR EXISTS(SELECT 1 FROM trend_pending) FROM trend_head WHERE singleton=1",
         [],
         |r| r.get(0),
     )?)
@@ -422,13 +423,12 @@ pub(crate) struct Query {
 }
 fn basis(db: &Connection, dataset: &str) -> Result<i64> {
     ensure!(dataset == crate::db::dataset(db)?, super::DatasetChanged);
-    let (revision, redating): (i64, i64) = db.query_row(
-        "SELECT revision,redating FROM trend_head WHERE singleton=1",
+    ensure!(!date_refresh_due(db)?, crate::optional_read::Unavailable);
+    Ok(db.query_row(
+        "SELECT revision FROM trend_head WHERE singleton=1",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    ensure!(redating == 0, crate::optional_read::Unavailable);
-    Ok(revision)
+        |r| r.get(0),
+    )?)
 }
 pub(crate) fn browse(db: &mut Connection, q: Query) -> Result<Value> {
     let tx = db.transaction()?;
@@ -717,6 +717,10 @@ mod tests {
         let mut reader = db::Database::read(&path)?;
         reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Read {
+                table_name: "trend_repair" | "trend_pending",
+                column_name: "",
+            } => Authorization::Allow,
+            AuthAction::Read {
                 table_name,
                 column_name,
                 ..
@@ -733,6 +737,8 @@ mod tests {
             }
             _ => Authorization::Allow,
         }));
+        assert!(reader.prepare("SELECT game FROM trend_repair").is_err());
+        assert!(reader.prepare("SELECT outcome FROM trend_pending").is_err());
         let before = browse(&mut reader, chart(&dataset))?;
         assert_eq!(before["days"][0]["found"], 26);
         let rev = before["revision"].as_i64().unwrap();
@@ -848,6 +854,12 @@ mod recovery_tests {
     use super::*;
     #[test]
     fn missing_initial_projection_is_fenced_until_repaired() -> Result<()> {
+        verify_date_repair("BEFORE INSERT ON trend_game")?;
+        verify_date_repair("BEFORE UPDATE ON trend_head")
+    }
+
+    fn verify_date_repair(fault: &str) -> Result<()> {
+        use crate::{chess, game_pipeline, games};
         let files = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&files.path().join("fence.db"))?;
         let dataset = crate::db::dataset(&db)?;
@@ -863,9 +875,17 @@ mod recovery_tests {
         intake_date(&tx, "first", day)?;
         scan(&tx, "first", true, true, std::iter::empty())?;
         scan(&tx, "first", false, true, std::iter::empty())?;
-        tx.execute_batch("CREATE TEMP TRIGGER fail_first BEFORE INSERT ON trend_game BEGIN SELECT RAISE(ABORT,'unavailable'); END;")?;
-        super::super::test_puzzle_game(&tx, "second", Some("2026.09.01"))?;
-        intake_date(&tx, "second", day)?;
+        tx.execute_batch(&format!(
+            "CREATE TEMP TRIGGER fail_first {fault} BEGIN SELECT RAISE(ABORT,'unavailable'); END;"
+        ))?;
+        let text =
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"2026.09.01\"]\n\n1. e4 e5 1/2-1/2";
+        let candidate =
+            games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(id) = games::accept_game(&tx, &candidate)? else {
+            anyhow::bail!("expected a new game")
+        };
+        game_pipeline::refresh_eligibility(&tx, &id, true)?;
         tx.commit()?;
         assert_eq!(
             db.query_row("SELECT count(*) FROM games", [], |r| r.get::<_, usize>(0))?,
@@ -894,6 +914,11 @@ mod recovery_tests {
 
     #[test]
     fn accepted_mate_replays_before_reporting_resumes() -> Result<()> {
+        verify_mate_repair("BEFORE INSERT ON trend_daily WHEN NEW.motif='Mate'")?;
+        verify_mate_repair("BEFORE UPDATE ON trend_head")
+    }
+
+    fn verify_mate_repair(fault: &str) -> Result<()> {
         use crate::{chess, db, game_mates, games, scanner};
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::time::{Duration, Instant};
@@ -934,10 +959,10 @@ mod recovery_tests {
                 solution: "a1a2",
             }),
         )?;
-        tx.execute_batch(
-            "CREATE TEMP TRIGGER reject_mate BEFORE INSERT ON trend_daily
-            WHEN NEW.motif='Mate' BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
-        )?;
+        let previous = basis(&tx, &dataset)?;
+        tx.execute_batch(&format!(
+            "CREATE TEMP TRIGGER reject_mate {fault} BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+        ))?;
         assert_eq!(game_mates::publish_shared(&tx, "a", &finding)?, 1);
         tx.commit()?;
         assert!(
@@ -991,6 +1016,20 @@ mod recovery_tests {
             json!([{"day":"2026-09-01","motif":"Mate","found":1,"missed":0,"equivalent":0}])
         );
         assert_eq!(chart["pending"], 0);
+        let stale = Page {
+            dataset: dataset.clone(),
+            revision: previous,
+            start: "2026-09-01".into(),
+            end: "2026-09-30".into(),
+            motif: None,
+            outcome: None,
+            cursor: None,
+        };
+        assert!(
+            opportunities(&mut db, stale)
+                .unwrap_err()
+                .is::<RevisionChanged>()
+        );
         assert!(
             db.prepare(
                 "SELECT 1 FROM trend_fact WHERE game='a' AND ply=0 AND revision=100

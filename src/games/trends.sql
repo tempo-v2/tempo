@@ -60,13 +60,12 @@ END;
 CREATE TRIGGER IF NOT EXISTS trend_date_ready AFTER DELETE ON trend_redate BEGIN
  UPDATE trend_head SET redating=redating-1,revision=revision+1;
 END;
--- Independent of the projection row, including its first failed insert.
+-- Recovery must remain writable even when updating trend_head fails.
+-- Insertion itself fences readers via EXISTS. Only successful removal
+-- advances the cursor revision, in the same transaction as the repair.
 CREATE TABLE IF NOT EXISTS trend_repair(game TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS trend_repair_dirty AFTER INSERT ON trend_repair BEGIN
- UPDATE trend_head SET redating=redating+1;
-END;
 CREATE TRIGGER IF NOT EXISTS trend_repair_ready AFTER DELETE ON trend_repair BEGIN
- UPDATE trend_head SET redating=redating-1,revision=revision+1;
+ UPDATE trend_head SET revision=revision+1;
 END;
 
 -- A failed projection retains the accepted result, including complete
@@ -81,9 +80,6 @@ CREATE TABLE IF NOT EXISTS trend_pending(
          'Winning exchange','Hanging piece','Unclassified') AND solution<>'')),
  PRIMARY KEY(game,ply)
 ) STRICT, WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS trend_pending_dirty AFTER INSERT ON trend_pending BEGIN
- UPDATE trend_head SET redating=redating+1;
-END;
 CREATE TRIGGER IF NOT EXISTS trend_pending_ready AFTER DELETE ON trend_pending BEGIN
- UPDATE trend_head SET redating=redating-1,revision=revision+1;
+ UPDATE trend_head SET revision=revision+1;
 END;

@@ -596,6 +596,10 @@ checks. It clears that receipt only when the projection or a superseding
 revision commits. Failed date or scan updates retain a separate game marker
 for restoring the current date and marking coverage incomplete. Tactical
 reads stay unavailable while any recovery or date transfer is pending.
+Writing a recovery receipt never updates the chart revision. Games checks
+each receipt table for presence only, together with the date transfer signal,
+for both read freshness and Runner readiness. Removing a receipt advances
+the chart revision in the repair transaction so old cursors cannot resume.
 Both scan completions and settled material candidates determine coverage.
 Source day corrections use the paced archive writer in 12-fact pages.
 During a date change only tactical reporting returns view unavailable, so

@@ -246,7 +246,8 @@ mod trend_tests {
         let mut db = Database::init(&path)?;
         let reader = Database::read(&path)?;
         reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Read { table_name: "trend_head", column_name: "redating" | "singleton", .. } => Authorization::Allow,
+            AuthAction::Read { table_name: "trend_head", column_name: "redating" | "singleton", .. }
+            | AuthAction::Read { table_name: "trend_pending" | "trend_repair", column_name: "", .. } => Authorization::Allow,
             AuthAction::Read { .. } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
@@ -261,6 +262,8 @@ mod trend_tests {
         // The former scheduling query cannot run with the signal-only capability.
         let forbidden = reader.0.query_row("SELECT EXISTS(SELECT 1 FROM trend_redate)", [], |r|r.get::<_,bool>(0));
         assert!(forbidden.is_err());
+        assert!(reader.0.prepare("SELECT game FROM trend_repair").is_err());
+        assert!(reader.0.prepare("SELECT outcome FROM trend_pending").is_err());
         let tx = db.transaction()?;
         games::trends::redate(&tx)?;
         tx.commit()?;
