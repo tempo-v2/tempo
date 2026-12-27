@@ -41,6 +41,7 @@ case "${1:-develop}" in
     check_boundary db::tactic_storage::contrast_upgrade::schema_117_pending_answers_survive_personal_order
     check_boundary daily_store::tests::encounter_order_reaches_study_without_interactive_score_reads
     check_boundary daily_store::tests::encounter_publication_survives_late_maia
+    check_boundary daily_store::tests::encounter_capture_bounds_schema_resolution_by_original_deadline_and_stop
     check_boundary daily_store::tests::encounter_writer_does_not_wait_on_sqlite_or_commit_late
     check_boundary game_puzzles::tests::capture_confirmation_preserves_newer_game_miss
     check_boundary tactic_capture::tests::same_publication_promotion_accepts_without_using_the_earlier_review

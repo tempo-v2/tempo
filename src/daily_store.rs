@@ -2697,7 +2697,15 @@ fn capture_before(
         Instant::now() < deadline && !stop.is_some_and(|stop| *stop.borrow()),
         crate::writer::Unavailable
     );
-    let db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    let setup = db::ReadSetup {
+        deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
+        cancelled: Arc::default(),
+        steps: Arc::default(),
+    };
+    let shutdown = stop.cloned();
+    let db = Database::read_until(path, Duration::ZERO, &setup, move || {
+        shutdown.as_ref().is_some_and(|stop| *stop.borrow())
+    })?;
     limit_capture(&db, deadline, stop);
     #[cfg(test)]
     tests::install_worker_read_guard(&db);
@@ -11058,6 +11066,28 @@ mod tests {
         assert!(peek(&db, now + 120)?.is_none());
         prepare_test_day(&mut db, now + 86_400)?;
         assert_eq!(peek(&db, now + 86_400)?.unwrap().0, "newly-active");
+        Ok(())
+    }
+
+    #[test]
+    fn encounter_capture_bounds_schema_resolution_by_original_deadline_and_stop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("setup.sqlite3");
+        Database::init(&path)?;
+        let end = Instant::now() + Duration::from_millis(100);
+        db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        })));
+        assert!(capture_before(&path, end, None).is_err());
+        assert!(db::FIRST_SETUP_STEP.take().is_none());
+
+        let (cancel, stop) = tokio::sync::watch::channel(false);
+        db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
+            cancel.send_replace(true);
+        })));
+        assert!(capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop)).is_err());
+        assert!(*stop.borrow());
+        capture_before(&path, Instant::now() + READ_BUDGET, None)?;
         Ok(())
     }
 

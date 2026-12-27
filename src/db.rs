@@ -248,6 +248,11 @@ pub(crate) struct ReadSetup {
     pub(crate) steps: Arc<AtomicU32>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIRST_SETUP_STEP: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 impl ReadSetup {
     fn check(&self) -> Result<()> {
         ensure!(Instant::now() < self.deadline && !self.cancelled.load(Ordering::Relaxed),
@@ -256,17 +261,28 @@ impl ReadSetup {
     }
 
     pub(crate) fn resolve(&self, db: &Connection) -> Result<()> {
+        self.resolve_until(db, || false)
+    }
+
+    fn resolve_until(&self, db: &Connection, stopped: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
         self.check()?;
+        ensure!(!stopped(), "Read setup interrupted");
+        let stop = stopped.clone();
         let deadline = self.deadline;
         let cancelled = self.cancelled.clone();
         let count = self.steps.clone();
         db.progress_handler(1, Some(move || {
             let steps = count.fetch_add(1, Ordering::Relaxed) + 1;
-            steps >= READ_SETUP_STEPS || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline
+            #[cfg(test)]
+            if steps == 1 && let Some(probe) = FIRST_SETUP_STEP.take() {
+                probe();
+            }
+            steps >= READ_SETUP_STEPS || cancelled.load(Ordering::Relaxed) || Instant::now() >= deadline || stop()
         }));
         let result = Database::require_complete_schema(db);
         db.progress_handler(0, None::<fn() -> bool>);
         result?;
+        ensure!(!stopped(), "Read setup interrupted");
         ensure!(self.steps.load(Ordering::Relaxed) < READ_SETUP_STEPS, "Read setup exceeded its VM budget");
         self.check()
     }
@@ -310,11 +326,21 @@ impl Database {
     }
 
     pub(crate) fn read_with_setup(path: &Path, busy_timeout: Duration, setup: &ReadSetup) -> Result<Connection> {
+        Self::read_until(path, busy_timeout, setup, || false)
+    }
+
+    pub(crate) fn read_until(
+        path: &Path,
+        busy_timeout: Duration,
+        setup: &ReadSetup,
+        stopped: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> Result<Connection> {
         setup.check()?;
+        ensure!(!stopped(), "Read setup interrupted");
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout.min(setup.deadline.saturating_duration_since(Instant::now())))?;
         Self::configure_connection_policies(&db)?;
-        setup.resolve(&db)?;
+        setup.resolve_until(&db, stopped)?;
         Ok(db)
     }
 
