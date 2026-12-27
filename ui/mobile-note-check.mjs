@@ -83,14 +83,14 @@ for (const engine of [chromium, webkit]) {
       }
     }
     await click("Expand board to draw arrows");
-    const surface = await page.locator(".note-drawing").boundingBox();
+    const surface = await page.locator(".drawing cg-board").boundingBox();
     const point = (file, rank) => [surface.x + surface.width * (file + .5) / 8,
       surface.y + surface.height * (8.5 - rank) / 8];
-    await page.touchscreen.tap(...point(2, 3));
+    await page.mouse.click(...point(2, 3), {button: "right"});
     await page.mouse.move(...point(7, 2));
-    await page.mouse.down();
+    await page.mouse.down({button: "right"});
     await page.mouse.move(...point(7, 3));
-    await page.mouse.up();
+    await page.mouse.up({button: "right"});
     await click("Write");
     assert.equal(await page.locator("textarea").evaluate(node => node === document.activeElement), true);
     assert.equal(await page.locator("textarea").inputValue(), draft);
