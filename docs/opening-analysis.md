@@ -460,8 +460,14 @@ token changes continue to hold the slot through the physical write, and
 shutdown waits for that write before closing the writer.
 
 Before publishing the writer connection, Store verifies that the registered
-database path still refers to the opened database. Explorer receives its
-dataset and file identity by value. It performs no credential directory
-lookup during startup. Only an explicit operation may open that directory.
+database path still refers to the opened database. The path can name a
+temporary replacement even when SQLite subsequently sees the original.
+Store obtains device and inode from the writer's own SQLite file mapping
+and compares them to the registered path. A mismatch rejects startup.
+If the host cannot identify the mapping, Explorer is unavailable and
+the core service still starts subject to SQLite's moved-file check.
+Explorer receives the path, dataset and verified file identity by value.
+It performs no credential directory lookup during startup. Only an
+explicit operation may open that directory.
 Maia stops delivering at its deadline even while the physical slot is still
 occupied by termination and reaping.

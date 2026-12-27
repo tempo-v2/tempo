@@ -2009,7 +2009,7 @@ async fn serve_on(
     let connection = Database::init(&db)?;
     let (dataset, file) = db::registered_identity(&db, &connection)?;
     queue_store::invalidate_saved_order(&connection)?;
-    let explorer = explorer_provider::Endpoint::registered(db.clone(), &dataset, file).ok();
+    let explorer = file.and_then(|id| explorer_provider::Endpoint::registered(db.clone(), &dataset, id).ok());
     let activity = if cfg!(test) {
         None
     } else {
@@ -3068,6 +3068,48 @@ mod preview_tests {
             assert_eq!(body["code"],code);
         }
         assert_eq!(send(None).await?,expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explorer_registration_cannot_mix_a_restored_writer_and_a_sampled_copy() -> Result<()> {
+        let _exclusive = explorer_provider::CREDENTIAL_TEST.lock().await;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let database = root.join("active.sqlite3");
+        let copy = root.join("copy.sqlite3");
+        let original = Database::init(&database)?;
+        original.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        std::fs::copy(&database, &copy)?;
+        let dataset = db::dataset(&original)?;
+        assert_eq!(db::dataset(&Database::read(&copy)?)?, dataset);
+
+        // Deterministically supply the two observations from an A -> B -> A
+        // replacement. The pathname sample sees B while SQLite sees its
+        // original, still-current A. Even the copied dataset is identical.
+        assert!(
+            db::registered_identity(&copy, &original).is_err(),
+            "Explorer registered a copied file under the writer's dataset"
+        );
+
+        for limit in [0_i64, 65536] {
+            original.pragma_update(None, "mmap_size", limit)?;
+            let (registered, file) = db::registered_identity(&database, &original)?;
+            assert_eq!(registered, dataset);
+            assert_eq!(original.pragma_query_value(None, "mmap_size", |row| row.get::<_, i64>(0))?, limit);
+            let endpoint = explorer_provider::Endpoint::registered(
+                database.clone(), &registered, file.context("Missing writer registration")?,
+            )?;
+            endpoint.clone().connection(None).await?;
+            let backup = root.join("original.sqlite3");
+            std::fs::rename(&database, &backup)?;
+            std::fs::rename(&copy, &database)?;
+            let status = endpoint.clone().connection(None).await;
+            std::fs::rename(&database, &copy)?;
+            std::fs::rename(&backup, &database)?;
+            assert!(status.is_err(), "Copied dataset inherited the registered credential address");
+            endpoint.connection(None).await?;
+        }
         Ok(())
     }
 

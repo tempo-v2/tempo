@@ -206,3 +206,22 @@ their 32 MiB limit. Jobs admits at most 256 KiB of encoded checkpoint data befor
 writer submission. Store enforces that byte ceiling on save and recovery.
 Existing window order and offsets remain authoritative. Oversized inventories
 fail the turn without advancing, truncating or deleting the saved checkpoint.
+
+### Writer registration
+
+Store reads one dataset row, samples the registered path, and checks the
+opened main database before publishing the writer. Once per startup, it
+requests a 4 KiB SQLite VFS mapping limit and a single byte at offset zero.
+No byte is dereferenced. The Darwin probe reads one kernel region record.
+The Linux probe reads at most 1 MiB of this process's mapping metadata.
+The VFS reference and previous mapping limit must be restored before
+publishing. The probe performs no data writes and opens no credentials.
+When mapping identity is unavailable, the service keeps SQLite's moved-file
+guard and leaves Explorer unavailable. A pathname sample alone never
+authorizes a credential address.
+
+The registration regression pairs a sample from a byte-identical database
+copy with the original connection. This reproduces the observations from a
+replacement followed by restoration during registration. It checks both
+zero and nonzero mapping limits and exercises credential status on the
+original, the substituted copy, and the restored original.

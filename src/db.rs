@@ -2148,14 +2148,110 @@ pub fn dataset(db: &Connection) -> Result<String> {
     Ok(db.query_row(DATASET_SQL, [], |r| r.get(0))?)
 }
 
-/// Fence the writer and its readers to one file before publishing the
-/// connection. A replaced pathname must not split writes and reads.
-pub(crate) fn registered_identity(path: &Path, db: &Connection) -> Result<(String, (u64, u64))> {
+/// Store registers the current writer before handing it to the writer thread.
+/// A pathname can temporarily name another file even if SQLite's later
+/// HAS_MOVED check sees the original again. Only publish the identity taken
+/// from the open connection. A VFS without mapping support disables Explorer.
+pub(crate) fn registered_identity(path: &Path, db: &Connection) -> Result<(String, Option<(u64, u64)>)> {
     use std::os::unix::fs::MetadataExt;
     let dataset = dataset(db)?;
     let file = std::fs::metadata(path)?;
-    ensure!(opened_file_is_current(db)?, "The registered database changed during startup");
-    Ok((dataset, (file.dev(), file.ino())))
+    let opened = opened_file_identity(db)?;
+    ensure!(
+        opened.is_none_or(|id| id == (file.dev(), file.ino())) && opened_file_is_current(db)?,
+        "The registered database changed during startup"
+    );
+    Ok((dataset, opened))
+}
+
+/// Inspect the backing vnode of a single SQLite mapping without opening a
+/// second descriptor (closing one can release SQLite's POSIX locks). No
+/// mapped bytes are read. Each successful fetch is paired with an unfetch.
+fn opened_file_identity(db: &Connection) -> Result<Option<(u64, u64)>> {
+    use rusqlite::ffi;
+    use std::{ffi::c_void, ptr::null_mut};
+    let mut file: *mut ffi::sqlite3_file = null_mut();
+    // SAFETY: the unpublished connection is exclusively used by startup and
+    // outlives the borrowed VFS handle. The public v3 methods take a live
+    // file and writable output slots, and no other SQLite call intervenes.
+    unsafe {
+        let status = ffi::sqlite3_file_control(
+            db.handle(), c"main".as_ptr(), ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&mut file as *mut *mut ffi::sqlite3_file).cast(),
+        );
+        if status != ffi::SQLITE_OK || file.is_null() {
+            return Ok(None);
+        }
+        let methods = (*file).pMethods;
+        if methods.is_null() || (*methods).iVersion < 3 {
+            return Ok(None);
+        }
+        let (Some(fetch), Some(unfetch), Some(control)) =
+            ((*methods).xFetch, (*methods).xUnfetch, (*methods).xFileControl)
+        else { return Ok(None) };
+        // MMAP_SIZE exchanges its argument with the previous VFS limit.
+        let mut limit: i64 = 4096;
+        let exchange = |size: &mut i64| control(file, ffi::SQLITE_FCNTL_MMAP_SIZE, (size as *mut i64).cast());
+        if exchange(&mut limit) != ffi::SQLITE_OK {
+            return Ok(None);
+        }
+        let mut address: *mut c_void = null_mut();
+        let mapped = fetch(file, 0, 1, &mut address) == ffi::SQLITE_OK && !address.is_null();
+        let identity = mapped.then(|| mapping_identity(address as u64)).flatten();
+        let released = !mapped || unfetch(file, 0, address) == ffi::SQLITE_OK;
+        ensure!(exchange(&mut limit) == ffi::SQLITE_OK && released, "Could not restore SQLite mapping");
+        Ok(identity)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mapping_identity(address: u64) -> Option<(u64, u64)> {
+    // Darwin <sys/proc_info.h> proc_regionwithpathinfo. libc supplies the
+    // vnode part. The region's public statistics precede address and size.
+    #[repr(C)]
+    struct Region {
+        statistics: [u64; 10],
+        address: u64,
+        size: u64,
+        vnode: libc::vnode_info_path,
+    }
+    const PROC_PIDREGIONPATHINFO: i32 = 8;
+    // SAFETY: all fields have integer representations. Require the kernel
+    // to fill this exact record and to identify the requested region.
+    unsafe {
+        let mut region: Region = std::mem::zeroed();
+        let bytes = size_of::<Region>() as i32;
+        let written = libc::proc_pidinfo(
+            libc::getpid(), PROC_PIDREGIONPATHINFO, address,
+            (&mut region as *mut Region).cast(), bytes,
+        );
+        let stat = region.vnode.vip_vi.vi_stat;
+        (written == bytes && region.address == address && stat.vst_ino != 0)
+            .then_some((stat.vst_dev as u64, stat.vst_ino))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mapping_identity(address: u64) -> Option<(u64, u64)> {
+    use std::io::{BufRead, BufReader, Read};
+    let maps = std::fs::File::open("/proc/self/maps").ok()?;
+    for line in BufReader::new(maps.take(1024 * 1024)).lines() {
+        let line = line.ok()?;
+        let mut fields = line.split_ascii_whitespace();
+        let (start, _) = fields.next()?.split_once('-')?;
+        if u64::from_str_radix(start, 16).ok()? == address {
+            let (major, minor) = fields.nth(2)?.split_once(':')?;
+            let device = libc::makedev(u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
+            let inode = fields.next()?.parse().ok()?;
+            return (inode != 0).then_some((device, inode));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn mapping_identity(_: u64) -> Option<(u64, u64)> {
+    None
 }
 
 fn opened_file_is_current(db: &Connection) -> Result<bool> {
