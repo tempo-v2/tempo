@@ -983,6 +983,7 @@ pub(crate) const MAX_PROVIDER_CURSOR: usize = 256 * 1024;
 
 #[derive(PartialEq)]
 pub(crate) struct ProviderProgress {
+    job: i64,
     pub cursor: Option<String>,
     pub upload: Option<String>,
     pub rejected: usize,
@@ -994,8 +995,9 @@ pub(crate) fn provider_cursor(db: &Connection, id: i64) -> Result<ProviderProgre
     let (oversized, progress): (bool, ProviderProgress) = db.query_row(
         "SELECT coalesce(octet_length(cursor)>?2,0),
                 CASE WHEN octet_length(cursor)<=?2 THEN cursor END,
-                game_payload_id,rejected,window_offset,window_rejected FROM jobs WHERE id=?1",
+                game_payload_id,rejected,window_offset,window_rejected FROM jobs WHERE id=?1 AND status='running'",
         params![id, MAX_PROVIDER_CURSOR], |r| Ok((r.get(0)?, ProviderProgress {
+            job: id,
             cursor: r.get(1)?,
             upload: r.get(2)?,
             rejected: r.get(3)?,
@@ -1007,30 +1009,53 @@ pub(crate) fn provider_cursor(db: &Connection, id: i64) -> Result<ProviderProgre
     Ok(progress)
 }
 
-/// Fence the exact progress on which Jobs admitted one more rejected record.
-pub(crate) fn reject_provider_record(
-    db: &mut Connection,
-    id: i64,
-    expected: &ProviderProgress,
-    next: u64,
-) -> Result<()> {
-    let tx = db.transaction()?;
-    ensure!(provider_cursor(&tx, id)? == *expected, "provider checkpoint changed");
-    staged_record(&tx, id, next, true)?;
-    tx.commit()?;
-    Ok(())
+impl ProviderProgress {
+    fn require_current(&self, tx: &Transaction<'_>) -> Result<()> {
+        ensure!(provider_cursor(tx, self.job)? == *self, "provider checkpoint changed");
+        Ok(())
+    }
+
+    /// Jobs supplies its effective ordinary or recount total. Games supplies
+    /// the acceptance decision inside the same transaction as the byte delta.
+    pub(crate) fn record(
+        &self,
+        tx: &Transaction<'_>,
+        next: u64,
+        total: usize,
+        rejected: bool,
+    ) -> Result<()> {
+        self.require_current(tx)?;
+        ensure!(!rejected || total < i64::MAX as usize, "provider rejection count exceeds storage limit");
+        staged_record(tx, self.job, next, rejected)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        db: &mut Connection,
+        provider: &str,
+        username: &str,
+        checkpoint: (i64, usize),
+    ) -> Result<()> {
+        let tx = db.transaction()?;
+        self.require_current(&tx)?;
+        complete_in(&tx, self.job, provider, username, Some(checkpoint))?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 /// Rotate after acquiring or finishing a provider window. The file and cursor change together.
-pub fn checkpoint_provider_window(
+pub(crate) fn checkpoint_provider_window(
     db: &mut Connection,
-    id: i64,
+    expected: &ProviderProgress,
     cursor: &str,
     upload: Option<&str>,
     rejected: usize,
 ) -> Result<()> {
     ensure!(cursor.len() <= MAX_PROVIDER_CURSOR, "Provider inventory exceeds checkpoint byte limit");
     let tx = db.transaction()?;
+    expected.require_current(&tx)?;
+    let id = expected.job;
     ensure!(
         tx.execute(
             "UPDATE jobs SET game_payload_id=?2,window_offset=0,window_rejected=0

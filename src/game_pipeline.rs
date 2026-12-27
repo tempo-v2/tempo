@@ -48,14 +48,13 @@ pub(crate) fn advance_tactic_reuse(tx: &rusqlite::Transaction<'_>) -> Result<()>
     Ok(())
 }
 
-pub fn archive_staged_record(
+pub fn archive_replayed_upload(
     db: &mut Connection,
     game: &Candidate,
-    source: ImportSource,
     job: i64,
     offset: u64,
 ) -> Result<()> {
-    archive_game(db, game, source, job, |tx, rejected| {
+    archive_game(db, game, ImportSource::Pgn, job, |tx, rejected| {
         job_store::staged_record(tx, job, offset, rejected)
     })
 }
@@ -78,7 +77,7 @@ pub(crate) fn refresh_eligibility(
     Ok((was_excluded, eligible))
 }
 
-fn archive_game(
+pub(crate) fn archive_game(
     db: &mut Connection,
     game: &Candidate,
     source: ImportSource,

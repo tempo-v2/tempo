@@ -743,13 +743,7 @@ fn run(
                 Some((Some(game), next)) => {
                     return writer.background_until(deadline, move |db| {
                         if replay {
-                            game_pipeline::archive_staged_record(
-                                db,
-                                &game,
-                                crate::games::ImportSource::Pgn,
-                                id,
-                                next,
-                            )
+                            game_pipeline::archive_replayed_upload(db, &game, id, next)
                         } else {
                             game_pipeline::archive_upload(db, &game, id, next)
                         }
@@ -1061,22 +1055,21 @@ fn provider_turn(
             .context("staged provider payload has no current window")?;
         db.verify_provider_payload(id, file, &window.basis(), job.window_offset)?;
         let input = db.payload(file, deadline)?;
-        match providers::upload_record(input, job.window_offset, &job.username)? {
-            Some((Some(game), offset)) => {
-                let source = provider.source();
-                writer.background_until(deadline, move |db| {
-                    game_pipeline::archive_staged_record(db, &game, source, id, offset)
-                })?;
-                return Ok(());
-            }
-            Some((None, offset)) => {
-                ensure!(total < i64::MAX as usize, "provider rejection count exceeds storage limit");
-                writer.background_until(deadline, move |db| {
-                    job_store::reject_provider_record(db, id, &progress, offset)
-                })?;
-                return Ok(());
-            }
-            None => {}
+        if let Some((game, offset)) = providers::upload_record(input, job.window_offset, &job.username)? {
+            let source = provider.source();
+            return writer.background_until(deadline, move |db| {
+                let checkpoint = |tx: &rusqlite::Transaction<'_>, rejected| {
+                    progress.record(tx, offset, total, rejected)
+                };
+                if let Some(game) = game {
+                    game_pipeline::archive_game(db, &game, source, id, checkpoint)
+                } else {
+                    let tx = db.transaction()?;
+                    checkpoint(&tx, true)?;
+                    tx.commit()?;
+                    Ok(())
+                }
+            });
         }
     }
     if cursor.windows.is_none() {
@@ -1085,7 +1078,7 @@ fn provider_turn(
         let saved = cursor.encode(deadline)?;
         writer.background_until(deadline, move |db| {
 
-            job_store::checkpoint_provider_window(db, id, &saved, None, 0)
+            job_store::checkpoint_provider_window(db, &progress, &saved, None, 0)
         })?;
         return Ok(());
     }
@@ -1101,7 +1094,7 @@ fn provider_turn(
         );
         return writer.background_until(deadline, move |db| {
 
-            job_store::complete(db, id, &provider, &user, Some(checkpoint))
+            progress.finish(db, &provider, &user, checkpoint)
         });
     };
     if upload.is_none() {
@@ -1111,7 +1104,7 @@ fn provider_turn(
         if let Some(file) = file {
             let saved = cursor.encode(deadline)?;
             writer.background_until(deadline, move |db| {
-                job_store::checkpoint_provider_window(db, id, &saved, Some(&file), 0)
+                job_store::checkpoint_provider_window(db, &progress, &saved, Some(&file), 0)
             })?;
             return Ok(());
         }
@@ -1120,7 +1113,7 @@ fn provider_turn(
     let saved = cursor.encode(deadline)?;
     writer.background_until(deadline, move |db| {
 
-        job_store::checkpoint_provider_window(db, id, &saved, None, rejected)
+        job_store::checkpoint_provider_window(db, &progress, &saved, None, rejected)
     })
 }
 
@@ -2627,7 +2620,8 @@ mod tests {
         let job = job_store::next(&mut db, None, true)?.unwrap();
         let oversized = "a".repeat(job_store::MAX_PROVIDER_CURSOR + 1);
         let writes = db.total_changes();
-        assert!(job_store::checkpoint_provider_window(&mut db, id, &oversized, None, 0).is_err());
+        let expected = job_store::provider_cursor(&db, id)?;
+        assert!(job_store::checkpoint_provider_window(&mut db, &expected, &oversized, None, 0).is_err());
         assert_eq!(db.total_changes(), writes);
         db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id,oversized])?;
         assert!(job_store::provider_cursor(&db, id).is_err());
@@ -2724,15 +2718,22 @@ mod tests {
 
     #[test]
     fn provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot() -> Result<()> {
-        provider_rejection_limit(true)?;
-        provider_rejection_limit(false)?;
+        for recount in [false, true] {
+            provider_rejection_limit(recount, Record::Conflict)?;
+            provider_rejection_limit(recount, Record::Invalid)?;
+            provider_rejection_limit(recount, Record::New)?;
+            provider_rejection_limit(recount, Record::Duplicate)?;
+        }
         provider_checkpoint_progress()?;
         migrated_provider_recovery()?;
         staged_provider_recovery(true)?;
         staged_provider_recovery(false)
     }
 
-    fn provider_rejection_limit(recount: bool) -> Result<()> {
+    #[derive(Debug, Clone, Copy)]
+    enum Record { Invalid, Conflict, New, Duplicate }
+
+    fn provider_rejection_limit(recount: bool, record: Record) -> Result<()> {
         use crate::game_payload_store;
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("rejection-limit.sqlite3");
@@ -2743,7 +2744,25 @@ mod tests {
             NewJob::Command(StartJob { provider: "lichess".into(), operation: "all".into() }),
             &Admission::Enabled,
         )?;
-        let pgn = b"[Variant \"Atomic\"]\n[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
+        let normal = "[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
+        let incoming = match record {
+            Record::Invalid => format!("[Variant \"Atomic\"]\n{normal}"),
+            Record::Conflict => normal.replace("1-0", "0-1"),
+            Record::New | Record::Duplicate => normal.to_owned(),
+        };
+        let pgn = incoming.as_bytes();
+        let prior_games = if matches!(record, Record::Duplicate | Record::Conflict) {
+            let seed = providers::upload_record(std::io::Cursor::new(normal), 0, "Learner")?.unwrap().0.unwrap();
+            assert!(matches!(crate::games::accept_game(&db, &seed)?, crate::games::Acceptance::Added(_)));
+            let candidate = providers::upload_record(std::io::Cursor::new(pgn), 0, "Learner")?.unwrap().0.unwrap();
+            let tx = db.transaction()?;
+            let decision = crate::games::accept_game(&tx, &candidate)?;
+            assert!(matches!((record, decision),
+                (Record::Conflict, crate::games::Acceptance::ConflictingOutcome)
+                | (Record::Duplicate, crate::games::Acceptance::Existing(_))));
+            tx.rollback()?;
+            1
+        } else { 0 };
         let basis = blake3::hash(b"first").to_hex().to_string();
         game_payload_store::reserve_output(&db, id, "staged", &basis, Kind::Provider, pgn.len())?;
         game_payload_store::append(&mut db, "staged", 0, pgn)?;
@@ -2776,7 +2795,16 @@ mod tests {
             Ok(())
         });
         let result = turn(&job);
-        assert_eq!(counts()?, (i64::MAX,0,0,0), "advanced overflowing rejection, recount={recount}");
+        if matches!(record, Record::New | Record::Duplicate) {
+            result?;
+            assert_eq!(counts()?, (i64::MAX,0,pgn.len() as u64,1));
+            let accepted: (i64, i64) = db.query_row(
+                "SELECT added,existing FROM jobs WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(accepted, if prior_games == 0 { (1,0) } else { (0,1) });
+            return Ok(());
+        }
+        assert_eq!(counts()?, (i64::MAX,0,0,prior_games), "advanced overflowing {record:?}, recount={recount}");
         assert!(result.unwrap_err().to_string().contains("rejection count exceeds"));
         assert_eq!(read.upload(id)?.as_deref(), Some("staged"));
         assert_eq!(read.cursor(id)?, Some(checkpoint(i64::MAX)));
@@ -2784,11 +2812,26 @@ mod tests {
         let stale = read.provider_cursor(id)?;
         limit(i64::MAX)?;
         writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
-            let result = job_store::reject_provider_record(db, id, &stale, 1);
-            assert!(result.unwrap_err().to_string().contains("provider checkpoint changed"));
+            let changed = |result: Result<()>| {
+                assert!(result.unwrap_err().to_string().contains("provider checkpoint changed"));
+            };
+            let tx = db.transaction()?;
+            changed(stale.record(&tx, 1, i64::MAX as usize - 1, true));
+            tx.rollback()?;
+            changed(job_store::checkpoint_provider_window(db, &stale, "changed", None, 0));
+            changed(stale.finish(db, "lichess", "learner", (1000, 0)));
+            let fresh = "[White \"Learner\"]\n[Date \"2026.12.02\"]\n[Black \"Other\"]\n\n1. d4 d5 1-0\n";
+            let game = providers::upload_record(std::io::Cursor::new(fresh), 0, "Learner")?.unwrap().0.unwrap();
+            changed(game_pipeline::archive_game(db, &game, Provider::named("lichess").unwrap().source(),
+                id, |tx, rejected| stale.record(tx, 1, i64::MAX as usize - 1, rejected)));
+            assert_eq!(db.query_row("SELECT count(*) FROM job_games WHERE job_id=?1", [id],
+                |row| row.get::<_, i64>(0))?, 0);
             Ok(())
         })?;
-        assert_eq!(counts()?, (i64::MAX,0,0,0));
+        assert_eq!(counts()?, (i64::MAX,0,0,prior_games));
+        assert!(read.checkpoint("lichess", "learner")?.is_none());
+        assert_eq!(read.upload(id)?.as_deref(), Some("staged"));
+        assert_eq!(read.cursor(id)?, Some(checkpoint(i64::MAX)));
         limit(i64::MAX - 1)?;
         turn(&job)?;
         let next = || writer.background_until(Instant::now() + CLAIM_WAIT, |db| {
@@ -2799,18 +2842,18 @@ mod tests {
         assert!(eof.window_offset > 0);
         limit(i64::MAX)?;
         assert!(turn(&eof).unwrap_err().to_string().contains("rejection count exceeds"));
-        assert_eq!(counts()?, (i64::MAX,1,eof.window_offset,0));
+        assert_eq!(counts()?, (i64::MAX,1,eof.window_offset,prior_games));
         assert_eq!(read.upload(id)?.as_deref(), Some("staged"));
         assert_eq!(read.cursor(id)?, Some(checkpoint(i64::MAX)));
         limit(i64::MAX - 1)?;
         turn(&eof)?;
-        assert_eq!(counts()?, (i64::MAX,0,0,0));
+        assert_eq!(counts()?, (i64::MAX,0,0,prior_games));
         assert!(read.upload(id)?.is_none());
         let saved: ProviderCursor = serde_json::from_str(&read.cursor(id)?.unwrap())?;
         assert_eq!(saved.next, 1);
         assert_eq!(saved.recounted_rejected, recount.then_some(i64::MAX as usize));
         turn(&next()?)?;
-        assert_eq!(counts()?, (i64::MAX,0,0,0));
+        assert_eq!(counts()?, (i64::MAX,0,0,prior_games));
         assert_eq!(read.checkpoint("lichess", "learner")?, Some(1000));
         Ok(())
     }

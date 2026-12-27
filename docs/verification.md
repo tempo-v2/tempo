@@ -224,8 +224,11 @@ SQLite's signed integer limit before processing and before accepting another
 rejection. The completed count comes from the addressed job for ordinary
 windows. During a recount it comes from the frozen cursor, since completion
 takes the maximum of the original and recounted totals. Store rechecks the
-same bounded cursor, attachment, offset and counters by job ID in the rejection
-transaction. Changed progress fails without advancing. A terminal ordinal
+same bounded cursor, attachment, offset and counters for the running job in
+each record, rotation and completion transaction. Parser rejections and
+conflicting archived outcomes consume the same rejection allowance. A full
+counter still admits valid new and duplicate games. A stale checkpoint rolls
+back the record, import details and downstream admissions together. A terminal ordinal
 permits completion only without an attachment. A mismatch leaves the payload,
 offset, rejected count and Games archive untouched. Schema 82 migrated
 sidecars lack independent window digests. Only a grandfathered attachment
