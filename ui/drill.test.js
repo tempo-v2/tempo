@@ -99,6 +99,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
     const fen = () => board().getAttribute("data-fen");
     assert.equal(fen(), before);
+    assert.match(document.body.textContent, /Correct the move/);
     await act(async () => {
       pressBoardKey(window, board(), "ArrowRight");
       pressBoardKey(window, board(), "ArrowLeft", { shiftKey: true });
@@ -142,6 +143,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     assert.equal(board().getAttribute("aria-disabled"), "false", "an elapsed glide does not start over after the hold");
     await tick(1);
     assertOpponentArrow(board(), "e7e5");
+    assert.match(document.body.textContent, /Move 2 · Opponent played e7–e5. Your move/);
     assert.equal(calls.length, 2, "playback never resubmits an accepted ply");
   });
 });

@@ -289,6 +289,10 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   function playMove(uci) {
     if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
+  const turnPrompt = motion.boardProps && view?.status === "playing"
+    ? <>Move {motion.boardProps.game.moveNumber()} · {view.last_move &&
+        <>Opponent played {view.last_move.slice(0, 2)}–{view.last_move.slice(2, 4)}. </>}Your move.{opening && " Select a piece and its destination."}</>
+    : "Your move.";
   let board;
   if (view && motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
@@ -326,7 +330,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Correct the move" />
       : <p role="status">{{ preparing: "Finding introduced lines…", complete: "Line complete", empty: "No learned lines match this drill. Learn moves first, then return to practise them.",
         wrong: "Try again.", reset: "Repertoire changed. Starting again.",
-        playing: opening ? "Your move. Select a piece and its destination." : "Your move." }[view?.status] ?? "Starting drill…"}</p>}
+        playing: turnPrompt }[view?.status] ?? "Starting drill…"}</p>}
     <div className="controls">
       {onLearn && view?.status === "empty" && !busy && !stopping && !failure &&
         <button onClick={() => onLearn(color)}>{opening ? "Learn new moves" : "Learn a saved opening"}</button>}
