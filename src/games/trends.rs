@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) const INSTALL: &str = include_str!("trends.sql");
+const HISTORY_PAGE_DAYS: u64 = 1095;
 
 fn family(label: &str) -> &'static str {
     match label {
@@ -385,7 +386,7 @@ pub(crate) fn browse(db: &mut Connection, q: Query) -> Result<Value> {
         "30" => 30,
         "90" => 90,
         "365" => 365,
-        "all" => 3650,
+        "all" => HISTORY_PAGE_DAYS,
         _ => anyhow::bail!("Unknown period"),
     };
     let floor = end
@@ -397,7 +398,7 @@ pub(crate) fn browse(db: &mut Connection, q: Query) -> Result<Value> {
         .map(str::parse::<NaiveDate>)
         .transpose()?
         .unwrap_or_else(|| {
-            if len == 3650 {
+            if len == HISTORY_PAGE_DAYS {
                 earliest
                     .as_deref()
                     .and_then(|s| s.parse().ok())
@@ -516,6 +517,49 @@ mod tests {
             range: None,
         }
     }
+    #[test]
+    fn dense_history_pages_fit_the_optional_json_limit() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("dense.sqlite"))?;
+        let dataset = db::dataset(&db)?;
+        // Populate more than the former page limit. Both the visible and
+        // lookback days carry every motif and maximum-width integer counts.
+        db.execute_batch("
+            WITH RECURSIVE dates(day) AS (
+                SELECT '2026-12-27' UNION ALL SELECT date(day,'-1 day') FROM dates WHERE day>'2016-01-01'
+            )
+            INSERT INTO trend_coverage SELECT day,9223372036854775807,9223372036854775807 FROM dates;
+            WITH families(motif) AS (
+                VALUES ('Mate'),('Fork'),('Pin'),('Skewer'),('Discovered attack'),('Discovered check'),
+                       ('Winning exchange'),('Hanging piece'),('Unclassified')
+            )
+            INSERT INTO trend_daily SELECT day,motif,games,games,games FROM trend_coverage CROSS JOIN families;
+        ")?;
+        for (end, start) in [("2026-12-27", "2023-12-29"), ("2023-12-28", "2020-12-29")] {
+            let page = browse(
+                &mut db,
+                Query {
+                    dataset: dataset.clone(),
+                    start: None,
+                    end: Some(end.to_owned()),
+                    range: Some("all".to_owned()),
+                },
+            )?;
+            assert_eq!(page["start"], start);
+            assert_eq!(page["end"], end);
+            assert_eq!(page["coverage"].as_array().unwrap().len(), 1095 + 179);
+            assert_eq!(page["days"].as_array().unwrap().len(), (1095 + 179) * 9);
+            let bytes = crate::optional_read::encode(
+                page,
+                Instant::now() + Duration::from_secs(10),
+                Default::default(),
+            )?;
+            assert!(bytes.len() <= 2 * 1024 * 1024);
+        }
+        Ok(())
+    }
+
     #[test]
     fn late_mate_replaces_material_and_corrects_both_neighbors() -> Result<()> {
         let files = tempfile::tempdir()?;

@@ -226,7 +226,7 @@ export function TacticalTrends({ dataset, onDatasetChanged, ...replay }) {
     {visible?.error && <p role="alert">{data && "Showing the last update. "}{visible.error} <button onClick={refresh}>Retry</button></p>}
     {data && <>
       {range === "all" && (ends.length > 0 || (data.earliest && data.start > data.earliest)) &&
-        <p>Showing up to 10 years at a time.</p>}
+        <p>Showing up to 1,095 days at a time.</p>}
       {range === "all" && data.earliest && data.start > data.earliest &&
         <button onClick={() => setEnds([...ends, previousDay(data.start)])}>Earlier history</button>}
       {ends.length > 0 && <button onClick={() => setEnds(ends.slice(0, -1))}>Later history</button>}

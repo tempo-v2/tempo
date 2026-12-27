@@ -850,7 +850,7 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
         }
         if (query.range === "all") {
           return Response.json({ dataset: game.dataset, revision, today: date, earliest: "1980-01-01",
-            start: query.end ? "2007-01-04" : "2017-01-01", end: query.end || date, pending: 0,
+            start: query.end ? "2020-12-29" : "2023-12-29", end: query.end || date, pending: 0,
             undated: 0, coverage: [], days: [] });
         }
         return Response.json({ dataset: game.dataset, revision, today: date, earliest: date,
@@ -908,12 +908,13 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
     assert.equal(accuracy(), "40.0%");
     assert.equal(document.querySelector(".trend-game"), null);
     await click("All history");
+    assert.match(document.body.textContent, /Showing up to 1,095 days/);
     await click("Earlier history");
-    assert.equal(requests.at(-1).end, "2016-12-31");
+    assert.deepEqual(requests.at(-1), { dataset: "profile", range: "all", end: "2023-12-28" });
     assert.match(document.body.textContent, /No dated games in this period/);
     assert.equal(accuracy(), "—");
     await click("Later history");
-    assert.equal(requests.at(-1).end, undefined);
+    assert.deepEqual(requests.at(-1), { dataset: "profile", range: "all" });
     await click("90 days");
     hold = true;
     await advance(15000);

@@ -11,7 +11,7 @@ export function decodeTrends(reply, dataset) {
   const within = date => validDay(date) && stamp(date) >= stamp(reply.start) - 179 && date <= reply.end;
   const motifs = new Set();
   if (reply?.dataset !== dataset || !count(reply.revision) || !validDay(reply.start) || !validDay(reply.end) ||
-      reply.start > reply.end || stamp(reply.end) - stamp(reply.start) >= 3650 ||
+      reply.start > reply.end || stamp(reply.end) - stamp(reply.start) >= 1095 ||
       !(reply.earliest === null || validDay(reply.earliest)) || ![reply.undated, reply.pending].every(count) ||
       !Array.isArray(reply.coverage) || !Array.isArray(reply.days) ||
       !reply.coverage.every(row => within(row.day) && count(row.games) && count(row.complete) && row.complete <= row.games) ||

@@ -617,8 +617,10 @@ Rechecks reuse validated scores or run normal bounded
 qualification without training effects. The archive has no serving dependency.
 
 Games → Tactical trends reads GET /api/games/tactical-trends for a dataset
-and range (30, 90, 365, all) with optional start/end dates. Up to 3,650 days
-plus 179 prior days feed weighted rolling windows. Include verified starts
+and range (30, 90, 365, all) with optional start/end dates. All history shows up to
+1,095 days per page plus 179 prior days for rolling windows and comparisons.
+Earlier history ends the day before the current page starts. This keeps all
+nine motif families within the 2 MiB response limit. Include verified starts
 during partial periods. Undated games remain separate. On-demand GET
 /api/games/tactical-opportunities takes dataset, dates, revision and optional
 motif, outcome and cursor. Seek 25 starts plus one lookahead with archived

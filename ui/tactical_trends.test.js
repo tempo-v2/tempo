@@ -64,3 +64,11 @@ test("Incomplete and stale trend results cannot masquerade as zero accuracy", ()
   }
   assert.equal(summarize({ ...reply, days: [] }, 30)[0].period.accuracy, null);
 });
+
+test("All history accepts 1,095 visible days and the preceding 179 days only", () => {
+  const page = { ...reply, start: "2023-12-29", end: "2026-12-27", earliest: "2000-01-01",
+    days: [{ ...reply.days[0], day: "2023-07-03" }] };
+  assert.equal(decodeTrends(page, "profile"), page);
+  assert.throws(() => decodeTrends({ ...page, start: "2023-12-28" }, "profile"), /incomplete/);
+  assert.throws(() => decodeTrends({ ...page, days: [{ ...page.days[0], day: "2023-07-02" }] }, "profile"), /incomplete/);
+});
