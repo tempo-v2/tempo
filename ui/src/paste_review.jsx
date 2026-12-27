@@ -1,7 +1,7 @@
 import { score } from "./opening_analysis.jsx";
 import { Chess } from "chess.js";
-import React, { useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
-import { api, visibleRead } from "./api.js";
+import React, { useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { api, disposableAttempt, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { playerColor, scanPlan, scanTurns, terminalGap } from "./paste_review.js";
@@ -16,22 +16,43 @@ export function PasteReview({ dataset, sounds, close }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef(null);
-  useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    function hide() {
+      if (document.hidden) {
+        request.current?.abort();
+        setBusy(false);
+      }
+    }
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      request.current?.abort();
+    };
+  }, []);
+  function choose(side) {
+    request.current?.abort();
+    setColor(side);
+  }
   async function parse() {
     if (busy || !pgn.trim()) return;
     if (new Blob([pgn]).size > 1048576) return setError("Paste one game up to 1 MiB.");
+    request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
     setBusy(true);
     setError("");
     try {
       const signal = controller.signal;
-      const settings = api("settings", undefined, AbortSignal.any([signal, AbortSignal.timeout(1500)])).catch(() => null);
-      const game = await api("games/preview-pgn", { pgn }, AbortSignal.any([signal, AbortSignal.timeout(12000)]));
-      const side = playerColor(game, await settings);
+      const game = await disposableAttempt("games/preview-pgn", { pgn }, signal, 12000);
       signal.throwIfAborted();
       setSource(game);
-      setColor(side);
+      // The manual picker is available as soon as the PGN is parsed.
+      if (game.white?.trim() || game.black?.trim()) {
+        void disposableAttempt("settings", undefined, signal, 1500).then(settings => {
+          const side = playerColor(game, settings);
+          if (side && !signal.aborted) setColor(side);
+        }).catch(() => {}); // Account matching is optional.
+      }
     } catch (problem) {
       if (!controller.signal.aborted) setError(problem.message);
     } finally {
@@ -40,7 +61,7 @@ export function PasteReview({ dataset, sounds, close }) {
   }
   return <section aria-label="Review a game">
     <div className="page-heading"><h1>Review a game</h1>
-      {source && <button onClick={() => { setSource(null); setColor(null); setPgn(""); }}>New game</button>}
+      {source && <button onClick={() => { setSource(null); choose(null); setPgn(""); }}>New game</button>}
       <button onClick={close}>Back to Games</button></div>
     {!source ? <form onSubmit={event => { event.preventDefault(); void parse(); }}>
       <p>Temporary review. Only lines and cards you save will be kept.</p>
@@ -48,7 +69,7 @@ export function PasteReview({ dataset, sounds, close }) {
       <button disabled={busy || !pgn.trim()}>{busy ? "Reading game…" : "Review game"}</button>
       {error && <p role="alert">{error}</p>}
     </form> : !color ? <><h2>Which side did you play?</h2>
-      {["white", "black"].map(side => <button key={side} onClick={() => setColor(side)}>
+      {["white", "black"].map(side => <button key={side} onClick={() => choose(side)}>
         {side === "white" ? "White" : "Black"} {source[side]}</button>)}</> :
       <Lookup key={color} {...{ dataset, color, sounds }} route={source.route} change={() => setColor(null)} />}
   </section>;
@@ -76,31 +97,71 @@ function Lookup({ dataset, color, route, sounds, change }) {
   </>;
 }
 
+// The browser owns one pasted-game delivery, even across side changes and
+// replacement games. Only settlement releases it. Never queue a second scan.
+let evaluating = false;
+const listeners = new Set();
+function subscribeEvaluation(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+function setEvaluating(value) {
+  evaluating = value;
+  for (const notify of listeners) notify();
+}
+function Resume({ onClick }) {
+  const busy = useSyncExternalStore(subscribeEvaluation, () => evaluating);
+  return <button disabled={busy} onClick={onClick}>Resume</button>;
+}
+
 function useScan(plan, route) {
   const progress = useRef({ checked: 0 });
   const [state, update] = useState(progress.current);
   const [failed, fail] = useState(false);
   const [attempt, retry] = useState(0);
-  useEffect(() => visibleRead(async signal => {
-    const evaluate = async (ply, depth) => {
-      const input = { fen: route.fen, moves: route.moves.slice(0, ply), played: route.moves[ply], depth };
-      for (let i = 0; ; i++) {
-        signal.throwIfAborted();
+  useEffect(() => {
+    // One budget per start or explicit Resume, including visibility changes.
+    if (!plan.turns.length) return;
+    const budgetMs = 120_000;
+    const deadline = Date.now() + budgetMs;
+    const expires = performance.now() + budgetMs;
+    const remaining = () => Math.min(deadline - Date.now(), expires - performance.now());
+    const expiry = new AbortController();
+    // Expiry settles the UI even if fetch ignores cancellation. A visibility
+    // change alone still waits for the previous delivery before resuming.
+    const timer = setTimeout(() => {
+      expiry.abort();
+      fail(true);
+    }, budgetMs);
+    const stop = visibleRead(async signal => {
+      const until = AbortSignal.any([signal, expiry.signal]);
+      const evaluate = async (ply, depth) => {
+        const input = { fen: route.fen, moves: route.moves.slice(0, ply), played: route.moves[ply], depth };
+        if (remaining() <= 0) throw new Error("Scan expired");
+        if (evaluating) throw new Error("Previous evaluation still running");
+        setEvaluating(true);
         try {
-          return await api("games/evaluate", input, AbortSignal.any([signal, AbortSignal.timeout(95000)]), { requireJson: true });
-        } catch (error) {
-          if (error.status !== 503 || i >= 26) throw error;
-          await new Promise(resolve => setTimeout(resolve, Math.min(250 * 2 ** i, 4000)));
+          const result = await api("games/evaluate", input, until, { requireJson: true });
+          if (remaining() <= 0) throw new Error("Scan expired");
+          return result;
+        } finally {
+          setEvaluating(false);
         }
+      };
+      try {
+        await scanTurns(plan, progress.current, evaluate, value => { progress.current = value; update(value); }, until);
+      } catch {
+        if (!signal.aborted) fail(true);
+      } finally {
+        if (!signal.aborted || progress.current.checked === plan.turns.length) clearTimeout(timer);
       }
+    });
+    return () => {
+      clearTimeout(timer);
+      stop();
     };
-    try {
-      await scanTurns(plan, progress.current, evaluate, value => { progress.current = value; update(value); }, signal);
-    } catch {
-      if (!signal.aborted) fail(true);
-    }
-  }), [plan, route, attempt]);
-  return { ...state, failed, resume() { fail(false); retry(attempt + 1); } };
+  }, [plan, route, attempt]);
+  return { ...state, failed, resume() { if (!evaluating) { fail(false); retry(attempt + 1); } } };
 }
 
 function Session({ dataset, color, route, sounds, book }) {
@@ -124,7 +185,7 @@ function Session({ dataset, color, route, sounds, book }) {
       {stop(same ? "First mistake · Endgame" : "First mistake", scan.first)}
       {!same && (plan.ending ? stop("Endgame mistake", scan.ending) : <span>Endgame not reached</span>)}
     </div>
-    <p role="status">{scan.failed ? <>Analysis incomplete. <button onClick={scan.resume}>Resume</button></> :
+    <p role="status">{scan.failed ? <>Analysis incomplete. <Resume onClick={scan.resume} /></> :
       finished ? "Analysis complete" : "Stockfish is checking your moves"} · {scan.checked} of {plan.turns.length} checked</p>
     <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
       start={selection.hit?.ply ?? start} hit={selection.hit} />
