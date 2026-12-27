@@ -110,7 +110,12 @@ export function restoreRecords(saved, route, color, book, plan, history) {
     if (window.localStorage.getItem(key(saved.dataset)) !== saved.raw) return [];
   } catch { return []; }
   return saved.records.map((entry, index) => {
-    if (entry?.confirm === true && Object.keys(entry).length === 1) return { confirm: true };
+    if (entry && (entry.confirm === true || entry.failures !== undefined)) {
+      if (Object.keys(entry).some(name => name !== "confirm" && name !== "failures") ||
+          ("confirm" in entry && entry.confirm !== true) ||
+          ("failures" in entry && (!Number.isSafeInteger(entry.failures) || entry.failures < 1))) return null;
+      return entry;
+    }
     if (entry?.done !== true || Object.keys(entry).some(name => name !== "hit" && name !== "done")) return null;
     if (entry.hit == null) return { done: true };
     try { return { done: true, hit: restoreHit(entry.hit, history[plan.turns[index].ply]) }; }

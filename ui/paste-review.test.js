@@ -543,3 +543,37 @@ test("resume checks the rules, side, book revision, legal alternatives and score
     assert.deepEqual(restore(open()),[null,{confirm:true}]);
   }
 });
+
+test("two slow confirmations cannot starve later moves across reopening and Resume", async t => {
+  let now = Date.now(), healthy = false;
+  t.mock.method(Date, "now", () => now);
+  const calls = [];
+  const moves = ["e2e4","e7e5","g1f3","b8c6","f1b5","a7a6","b5a4","g8f6","e1g1"];
+  const {tap,text} = await submitPreview(t, {}, (path, options) => {
+    assert.equal(path,"/api/games/evaluate");
+    const {moves,depth} = JSON.parse(options.body);
+    const ply = moves.length;
+    calls.push([ply,depth]);
+    if (depth === 20 && ply <= 4 && !healthy) {
+      now += 65000;
+      return new Response(null,{status:504});
+    }
+    const cp = white => ({kind:"centipawns",white});
+    return Response.json({loss:ply === 8 ? 0 : 130, best:"d2d4", mate:null,
+      bestScore:cp(130),playedScore:cp(0),secondScore:cp(0)});
+  }, {fen:new Chess().fen(), moves});
+  await tap("White");
+  assert.match(text(),/Analysis incomplete.*0 of 4 checked/);
+  assert.deepEqual(calls,[[2,12],[2,20],[4,12],[4,20]]);
+  await tap("Back to Games");
+  await tap("Review a game");
+  await tap("Resume review");
+  assert.match(text(),/earlier moves pending.*130 cp/);
+  assert.match(text(),/Analysis incomplete.*2 of 4 checked/);
+  healthy = true;
+  await tap("Resume");
+  assert.match(text(),/Analysis complete.*4 of 4 checked/);
+  assert.match(text(),/First mistake.*Nf3/);
+  assert.deepEqual(calls.filter(([,depth])=>depth === 12).map(([ply])=>ply),[2,4,6,8]);
+  assert.equal(calls.filter(([ply,depth])=>ply === 6 && depth === 20).length,1);
+});
