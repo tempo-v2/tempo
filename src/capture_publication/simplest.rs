@@ -1118,7 +1118,7 @@ pub(crate) fn prepare(
             let saved: Option<String> = db.query_row(
                 "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
             )?;
-            let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+            let variations = recheck::variations(&board, saved.as_deref(), &found.played)?;
             match exchange::played_exchange(&board, exchange, &found.played, &variations, &progress.checked, deadline)? {
                 exchange::QualifiedDemo::Probe(probe) => {
                     let mut progress = progress;
@@ -1138,7 +1138,12 @@ pub(crate) fn prepare(
             review.defer_alternative = true;
             // The primary capture already qualifies. A missing optional
             // variation may only delay the separate played-root check.
-            review.variations = Some(recheck::Variations::played(db, id, work, lines, &found.played)?);
+            let saved = db.query_row(
+                "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1",
+                [id], |row| row.get::<_, Option<String>>(0),
+            ).ok().flatten();
+            let variations = recheck::variations(&board, saved.as_deref(), &found.played).unwrap_or_default();
+            review.variations = Some(recheck::Variations::prepared(work, lines, &variations, Some(&found.played))?);
         }
     }
     let check_exchange = match progress.reviewed {
@@ -1150,13 +1155,19 @@ pub(crate) fn prepare(
         let saved: Option<String> = db.query_row(
             "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
         )?;
-        let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-        if let Some(review) = &mut review {
-            review.variations = saved.map(|raw| recheck::Variations::prepared(work, raw));
-        }
+        let variations = recheck::variations(&board, saved.as_deref(), &found.played)?;
         let played_exchange = near_played && candidates.roots.iter().any(|candidate|
             candidate.gain > 0 && candidate.witness.first() == Some(&found.played));
-        match exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)? {
+        let conclusion = exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)?;
+        if !rechecking && !found.review_saved && (played_exchange || alternate_material)
+            && !matches!(conclusion, exchange::Conclusion::Probe(_))
+            && let Some(review) = &mut review
+        {
+            review.variations = Some(recheck::Variations::prepared(
+                work, lines, &variations, played_exchange.then_some(found.played.as_str()),
+            )?);
+        }
+        match conclusion {
             exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if found.review_saved =>
                 return Ok(empty()),
             exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if chosen.is_none() && !candidates.complete => {
@@ -1167,8 +1178,12 @@ pub(crate) fn prepare(
                 // A different verified fork or line cannot resolve whether
                 // the learner converted an equally good exchange.
                 if let Some(review) = &mut review {
-                    review.unresolved = chosen.is_none() || (played_exchange
-                        && review.opportunity.as_ref().is_some_and(|o| o.outcome == Outcome::Equivalent));
+                    let unproved_play = played_exchange
+                        && review.opportunity.as_ref().is_some_and(|o| o.outcome == Outcome::Equivalent);
+                    review.unresolved = chosen.is_none() || unproved_play;
+                    if !rechecking && unproved_play && !variations.contains_key(&found.played) {
+                        review.defer_alternative = true;
+                    }
                 }
             }
             exchange::Conclusion::Probe(probe) => {

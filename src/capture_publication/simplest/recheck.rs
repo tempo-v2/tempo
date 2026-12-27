@@ -16,6 +16,46 @@ impl Occurrence {
     }
 }
 
+type VariationMap = std::collections::BTreeMap<String, Vec<String>>;
+
+fn valid_variation(board: &Chess, root: &str, variation: &[String]) -> bool {
+    if variation.len() > chess::exchanges::MAX_PLIES + 2
+        || !variation.first().is_some_and(|first| first == root)
+    {
+        return false;
+    }
+    let mut position = board.clone();
+    for movement in variation {
+        let Ok(parsed) = chess::parse_move(&position, movement) else {
+            return false;
+        };
+        if chess::uci(parsed) != *movement {
+            return false;
+        }
+        position.play_unchecked(parsed);
+    }
+    true
+}
+
+/// A saved line for another root cannot establish what was played. Keep
+/// independent witnesses even if one optional line is malformed.
+pub(super) fn variations(board: &Chess, raw: Option<&str>, played: &str) -> Result<VariationMap> {
+    let entries: std::collections::BTreeMap<String, Value> = raw
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    let mut variations = VariationMap::new();
+    for (root, entry) in entries {
+        let Ok(line) = serde_json::from_value::<Vec<String>>(entry) else {
+            continue;
+        };
+        if root != played || valid_variation(board, &root, &line) {
+            variations.insert(root, line);
+        }
+    }
+    Ok(variations)
+}
+
 /// The importer verifies the source archive and position identity. Validate
 /// the exact legal score set or a single worker's accepted prefix. Scores
 /// outside the prefix never authorize a completed result.
@@ -82,15 +122,7 @@ fn reusable(
             legal[..scored].contains(&root),
             "Variation without a scored root"
         );
-        ensure!(
-            variation.len() <= chess::exchanges::MAX_PLIES + 2 && variation.first() == Some(&root)
-        );
-        let mut position = board.clone();
-        for movement in variation {
-            let parsed = chess::parse_move(&position, &movement)?;
-            ensure!(chess::uci(parsed) == movement);
-            position.play_unchecked(parsed);
-        }
+        ensure!(valid_variation(&board, &root, &variation));
     }
     Ok(missing)
 }
@@ -128,9 +160,16 @@ CREATE TABLE IF NOT EXISTS trend_recheck_stage (
     PRIMARY KEY(game,ply)
 ) STRICT, WITHOUT ROWID;";
 
-fn available(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<bool> {
+fn available(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    fen: &str,
+    played: &str,
+) -> Result<bool> {
     if crate::capture_publication::eligibility::material_excluded(tx, game)?
         || game_mates::has_accepted_mate(tx, game, ply)?
+        || game_mates::has_material_mate(tx, game, ply, fen, played)?
     {
         return Ok(false);
     }
@@ -150,7 +189,7 @@ pub(crate) fn stage_recheck(
     live: Option<Frame<'_>>,
     prior: Option<Frame<'_>>,
 ) -> Result<(usize, usize)> {
-    if !available(tx, game, finding.ply)? {
+    if !available(tx, game, finding.ply, &finding.fen, &finding.played)? {
         return Ok((0, 0));
     }
     let mut selected: Option<(Frame<'_>, Vec<String>)> = None;
@@ -233,11 +272,25 @@ pub(crate) fn admit_rechecks(tx: &Transaction<'_>) -> Result<tempo_activity_wire
     if db::Database::version(tx)? < 119 {
         return Ok(admissions);
     }
-    let addresses=tx.prepare("SELECT game,ply,json_array_length(legal)-cursor FROM trend_recheck_stage ORDER BY game,ply LIMIT 8")?
-        .query_map([], |row|Ok((row.get::<_,String>(0)?,row.get::<_,usize>(1)?,row.get::<_,u64>(2)?)))?
+    let addresses = tx
+        .prepare(
+            "SELECT game,ply,json_array_length(legal)-cursor,fen,played
+        FROM trend_recheck_stage ORDER BY game,ply LIMIT 8",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, usize>(1)?,
+                row.get::<_, u64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (game, ply, searches) in addresses {
-        if available(tx, &game, ply)? {
+    for (game, ply, searches, fen, played) in addresses {
+        if available(tx, &game, ply, &fen, &played)?
+            && !games::trends::settled(tx, &game, ply, SHARED_MATERIAL_VERSION)?
+        {
             let changed = tx.execute(
                 "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
                 archive,engine,scores,exchange_variations,cursor,exchange_progress)
@@ -270,6 +323,7 @@ pub(super) struct Variations {
 enum EvidenceSource {
     Saved(String),
     RetryPlayed {
+        variations: String,
         legal: String,
         scores: String,
         cursor: usize,
@@ -277,28 +331,20 @@ enum EvidenceSource {
 }
 
 impl Variations {
-    pub(super) fn prepared(work: &Work, raw: String) -> Self {
-        Self {
-            token: work.token.clone(),
-            kind: work.kind,
-            evidence: EvidenceSource::Saved(raw),
-        }
-    }
-
-    pub(super) fn played(
-        db: &Connection,
-        id: i64,
+    pub(super) fn prepared(
         work: &Work,
         lines: &[Root],
-        played: &str,
+        variations: &VariationMap,
+        required: Option<&str>,
     ) -> Result<Self> {
-        if let Ok(Some(raw)) = db.query_row(
-            "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1",
-            [id],
-            |row| row.get::<_, Option<String>>(0),
-        ) {
-            return Ok(Self::prepared(work, raw));
-        }
+        let raw = serde_json::to_string(variations)?;
+        let Some(played) = required.filter(|played| !variations.contains_key(*played)) else {
+            return Ok(Self {
+                token: work.token.clone(),
+                kind: work.kind,
+                evidence: EvidenceSource::Saved(raw),
+            });
+        };
         let mut retained: Vec<_> = lines.iter().filter(|r| r.first_move != played).collect();
         retained.sort_unstable_by(|a, b| a.first_move.cmp(&b.first_move));
         let mut legal: Vec<_> = retained.iter().map(|r| r.first_move.as_str()).collect();
@@ -307,6 +353,7 @@ impl Variations {
             token: work.token.clone(),
             kind: work.kind,
             evidence: EvidenceSource::RetryPlayed {
+                variations: raw,
                 legal: serde_json::to_string(&legal)?,
                 scores: serde_json::to_string(&retained)?,
                 cursor: retained.len(),
@@ -334,16 +381,17 @@ pub(super) fn defer_alternative(
         match &variations.evidence {
             EvidenceSource::Saved(raw) => Some(raw),
             EvidenceSource::RetryPlayed {
+                variations,
                 legal,
                 scores,
                 cursor,
             } => {
                 let staged = tx.execute(
                     "INSERT OR REPLACE INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,
-                        legal,engine,scores,cursor,exchange_progress)
-                     SELECT game_id,ply,position_id,played,fen,candidates,?3,engine,?4,?5,exchange_progress
+                        legal,engine,scores,cursor,exchange_progress,exchange_variations)
+                     SELECT game_id,ply,position_id,played,fen,candidates,?3,engine,?4,?5,exchange_progress,?6
                      FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0",
-                    params![id, SHARED_MATERIAL_VERSION, legal, scores, cursor],
+                    params![id, SHARED_MATERIAL_VERSION, legal, scores, cursor, variations],
                 )?;
                 ensure!(staged == 1, "Tactical alternative was not staged");
                 return Ok(());

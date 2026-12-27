@@ -422,6 +422,36 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
                 let work: Work = serde_json::from_value(offered["work"].clone())?;
                 let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
                 assert!(matches!(prepared, Prepared::SharedReview { .. }));
+                // A verified primary need not imply that the other root has a
+                // usable witness. Keep the primary and its verified defense.
+                let (_, id, _) = addressed(&tx, &work)?;
+                for bad in [None, Some(json!(["a5d5"])), Some(json!(["d1d5", "a1a7"]))] {
+                    tx.execute_batch("SAVEPOINT partial_exchange")?;
+                    let mut partial = json!({"a5d5":variations["a5d5"]});
+                    if let Some(pv) = bad {
+                        partial[played] = pv;
+                    }
+                    tx.execute(
+                        "UPDATE simple_game_tactic_work SET exchange_variations=?2 WHERE id=?1",
+                        params![id, partial.to_string()],
+                    )?;
+                    let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+                    apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+                    assert_eq!(admit_rechecks(&tx)?.searches, 1);
+                    let next = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+                    assert_eq!(next["root"], played);
+                    assert_eq!(next["exchange_variation"], true);
+                    assert!(
+                        tx.prepare(
+                            "SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND archive=1
+                        AND json_extract(exchange_variations,'$.a5d5[0]')='a5d5'
+                        AND json_type(exchange_variations,'$.d1d5') IS NULL
+                        AND json_array_length(exchange_progress,'$.checked')=1"
+                        )?
+                        .exists([played])?
+                    );
+                    tx.execute_batch("ROLLBACK TO partial_exchange; RELEASE partial_exchange")?;
+                }
                 // Fail the separate receipt after the first defense is proved.
                 tx.execute_batch(
                     "CREATE TEMP TRIGGER deny_recheck BEFORE INSERT
@@ -521,6 +551,29 @@ fn staged_frames_prefer_compatible_evidence_and_recheck_eligibility() -> Result<
     let frame = serde_json::to_string(&scores(&chess::position(FEN)?, &[("a1a5", 400)]))?;
     let finding = example(FEN, "e1e2", &["a1a5"])?;
     let tx = db.transaction()?;
+    // A mate accepted after staging vetoes even an entirely unscored
+    // recheck, both at paced admission and on subsequent attempts to stage.
+    let game = "late-mate";
+    games::test_puzzle_game(&tx, game, Some("2026.09.01"))?;
+    assert_eq!(
+        stage_recheck(&tx, game, &finding, None, None)?,
+        (1, finding.legal.len())
+    );
+    game_mates::accept_material_mate(&tx, game, finding.ply, &finding.fen, &finding.played)?;
+    assert_eq!(admit_rechecks(&tx)?.searches, 0);
+    assert!(!rechecks_pending(&tx)?);
+    assert!(offer(&tx, 0, CollectionAdmission::RecentAndArchive)?["work"].is_null());
+    assert_eq!(stage_recheck(&tx, game, &finding, None, None)?, (0, 0));
+    let game = "late-result";
+    games::test_puzzle_game(&tx, game, Some("2026.09.01"))?;
+    assert_eq!(
+        stage_recheck(&tx, game, &finding, None, None)?,
+        (1, finding.legal.len())
+    );
+    games::trends::record_live(&tx, game, finding.ply, 2, &finding.played, None)?;
+    assert_eq!(admit_rechecks(&tx)?.searches, 0);
+    assert!(!rechecks_pending(&tx)?);
+    assert!(offer(&tx, 0, CollectionAdmission::RecentAndArchive)?["work"].is_null());
     for i in 0..10 {
         let game = format!("g{i}");
         games::test_puzzle_game(&tx, &game, Some("2026.09.01"))?;
@@ -656,6 +709,41 @@ fn unavailable_alternate_variation_retries_only_the_played_exchange() -> Result<
     tx.execute("UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture',exchange_variations=?4 WHERE id=?1",
         params![id, frame.len(), serde_json::to_string(&frame)?, r#"{"f4d5":["f4d5","e6d5"]}"#])?;
     let work = occurrence(&tx, id)?.unwrap().work;
+    // A variation for another root cannot witness the played exchange.
+    // Keep that known line through the one missing restricted search.
+    for variations in [
+        json!({"a1a7":["a1a7"]}),
+        json!({"a1a7":["a1a7"], "f4d5":["a1a7"]}),
+        json!({"a1a7":["a1a7"], "f4d5":["f4d5","a1a7"]}),
+        json!({"a1a7":["a1a7"], "f4d5":[]}),
+    ] {
+        tx.execute_batch("SAVEPOINT absent_witness")?;
+        tx.execute(
+            "UPDATE simple_game_tactic_work SET exchange_variations=?2 WHERE id=?1",
+            params![id, variations.to_string()],
+        )?;
+        let prepared = prepare(
+            &tx,
+            &work,
+            &Evidence::Terminal,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+        assert_eq!(admit_rechecks(&tx)?.searches, 1);
+        let next = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+        assert_eq!(next["root"], played);
+        assert_eq!(next["exchange_variation"], true);
+        assert!(
+            tx.prepare(
+                "SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND archive=1
+            AND json_extract(exchange_variations,'$.a1a7[0]')='a1a7'
+            AND json_type(exchange_variations,'$.f4d5') IS NULL"
+            )?
+            .exists([game])?
+        );
+        tx.execute_batch("ROLLBACK TO absent_witness; RELEASE absent_witness")?;
+    }
     deny_variation_read(&tx);
     let prepared = prepare(
         &tx,
