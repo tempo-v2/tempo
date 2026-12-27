@@ -172,9 +172,13 @@ fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
         };
         games::trends::record(tx, &game, ply, 100, &played, Some(verdict))?;
     }
+    // A verified material review always saves both the best and chosen
+    // scores. A mate-scored played move has no CP value. Scoreless exercise
+    // links lack the comparison pair and cannot establish a miss.
     let mut misses = tx.prepare(
         "SELECT game_id,ply,revision,played,movement,motif,
-         (played_cp IS NOT NULL AND best_cp IS NOT NULL AND best_cp-played_cp>?1)
+         (best_cp IS NOT NULL AND CASE WHEN played_cp IS NULL
+             THEN chosen_cp IS NOT NULL ELSE best_cp-played_cp>?1 END)
         FROM missed_game_tactics WHERE mate=0",
     )?;
     let mut rows = misses.query([crate::tactic_qualification::EQUIVALENT_CP])?;
@@ -433,6 +437,25 @@ mod tests {
         )?;
         let found = archive(&tx, fen, "1. Rxa5")?;
         let miss = archive(&tx, fen, "1. Ke2")?;
+        let mate_scored = archive(&tx, fen, "1. Kf2")?;
+        games::missed_tactics::publish(
+            &tx,
+            games::missed_tactics::Finding {
+                game: &mate_scored,
+                ply: 0,
+                played: "e1f2",
+                motif: "Hanging piece",
+                continuation: &["a1a5".into()],
+            },
+            games::missed_tactics::Verdict::Material {
+                revision: 1,
+                scores: Some(games::missed_tactics::MaterialScores {
+                    played: None,
+                    chosen: 95,
+                    best: 100,
+                }),
+            },
+        )?;
         let superseded = archive(&tx, fen, "1. Rxa5 Kf7")?;
         games::trends::date(
             &tx,
@@ -521,7 +544,14 @@ mod tests {
                     r.get::<_, usize>(2)?
                 ))
             )?,
-            (4, 3, 1)
+            (5, 4, 1)
+        );
+        assert!(
+            tx.prepare(
+                "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='missed'
+            AND revision=1 AND motif='Hanging piece' AND solution='a1a5'"
+            )?
+            .exists([&mate_scored])?
         );
         assert!(tx.prepare(
             "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='found' AND motif='Hanging piece'")?.exists([&found])?);
@@ -553,9 +583,16 @@ mod tests {
         // review even when the played move was within the equivalent margin.
         let margin = archive(&tx, fen, "1. Kd2")?;
         games::trends::date(&tx, &margin, games::archived_source_day(&tx, &margin)?)?;
-        tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,best_cp)
-            VALUES(?1,0,1,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]',NULL,NULL),
-                  (?2,0,1,0,'e1d2','a1a5','Hanging piece','[\"a1a5\"]',70,100)",params![id,margin])?;
+        let incomplete = archive(&tx, fen, "1. Kd1")?;
+        games::trends::date(
+            &tx,
+            &incomplete,
+            games::archived_source_day(&tx, &incomplete)?,
+        )?;
+        tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,best_cp,chosen_cp)
+            VALUES(?1,0,1,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]',NULL,NULL,NULL),
+                  (?2,0,1,0,'e1d2','a1a5','Hanging piece','[\"a1a5\"]',70,100,95),
+                  (?3,0,1,0,'e1d1','a1a5','Hanging piece','[\"a1a5\"]',NULL,100,NULL)",params![id,margin,incomplete])?;
         let (line, color) = games::book_game(&tx, &id)?;
         let mut sidecar = vec![];
         scanner::tactic_program(Detector::Simple, 2)?(
@@ -602,10 +639,12 @@ mod tests {
             )?
             .exists([&id])?
         );
-        assert!(
-            tx.prepare("SELECT 1 FROM trend_game WHERE game=?1 AND failed=1 AND complete=0")?
-                .exists([&margin])?
-        );
+        for game in [&margin, &incomplete] {
+            assert!(
+                tx.prepare("SELECT 1 FROM trend_game WHERE game=?1 AND failed=1 AND complete=0")?
+                    .exists([game])?
+            );
+        }
         assert!(
             tx.prepare(
                 "SELECT 1 FROM trend_recheck_stage WHERE game=?1 AND ply=0 AND engine='archive'
