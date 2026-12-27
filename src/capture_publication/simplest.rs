@@ -1040,9 +1040,9 @@ pub(crate) fn prepare(
     };
     let played = lines.iter().find(|root| root.first_move == found.played)
         .filter(|root| matches!(root.score, Score::Centipawns { .. }));
+    let grouped_played = grouped_captures.as_ref().is_some_and(|answers| answers.contains(&found.played));
     let ordinary_miss = chosen.as_ref().filter(|(_, best, played_cp)|
-        (played.is_none() || best - played_cp > tactic_qualification::EQUIVALENT_CP)
-            && grouped_captures.as_ref().is_none_or(|answers| !answers.contains(&found.played))
+        (played.is_none() || best - played_cp > tactic_qualification::EQUIVALENT_CP) && !grouped_played
     ).map(|(choice, best_cp, played_cp)| Missed {
         motif: choice.motif.label(),
         moves: choice.payoff.movements.clone(),
@@ -1052,11 +1052,27 @@ pub(crate) fn prepare(
     });
     let mut review = if shared || reviewing {
         let mut review = if rechecking { Review::default() } else { review_marks(&board, &candidates, lines, &found.played)? };
-        review.opportunity = chosen.as_ref().map(|(choice, _, _)| Opportunity::classify(
-            family(&choice.motif), &choice.payoff.movements[0], &found.played,
-            grouped_captures.as_ref().is_some_and(|answers| answers.contains(&found.played)),
-            ordinary_miss.is_some(),
-        ));
+        if let Some((choice, _, _)) = &chosen {
+            let root = &choice.payoff.movements[0];
+            let mut motif = family(&choice.motif);
+            // Group membership proves the same gain even outside the near-best
+            // window. Only a proof at the played root can change its family.
+            if grouped_played && root != &found.played && !found.review_saved {
+                motif = Family::HangingPiece;
+                if rechecking {
+                    if let Some((kind, _)) = material::capture_line(
+                        &board, &candidates.lines, &found.played, deadline,
+                    ).map_err(|_| Unavailable)? {
+                        motif = family(&Motif::Line(kind));
+                    }
+                } else {
+                    review.defer_alternative = candidates.lines.iter().any(|l| l.movement == found.played);
+                }
+            }
+            review.opportunity = Some(Opportunity::classify(
+                motif, root, &found.played, grouped_played, ordinary_miss.is_some(),
+            ));
+        }
         review.missed = ordinary_miss;
         Some(review)
     } else {

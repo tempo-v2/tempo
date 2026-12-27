@@ -253,32 +253,39 @@ fn select_material(
         // A capture made safe by the motif is still a one-move win. Attribute
         // it to the motif only when Chess proves that effect at the same root.
         let movement = &choice.payoff.movements[0];
-        let mut attributed = None;
-        for root in candidates
-            .lines
-            .iter()
-            .filter(|root| &root.movement == movement)
-        {
-            if attributed
-                .as_ref()
-                .is_some_and(|(kind, _): &(line_tactics::Kind, _)| {
-                    kind.route_preference() <= root.kind.route_preference()
-                })
-            {
-                continue;
-            }
-            if let Some(proof) =
-                line_tactics::prove(board, root, deadline).map_err(|_| ProofUnavailable)?
-                && proof.payoff.forced_plies == 1
-            {
-                attributed = Some((root.kind, proof));
-            }
-        }
-        if let Some((kind, proof)) = attributed {
+        if let Some((kind, proof)) = capture_line(board, candidates.lines, movement, deadline)? {
             choice.motif = Motif::Line(kind);
             choice.arrows = proof.arrows;
             choice.payoff = proof.payoff;
         }
     }
     Ok(chosen.map(|choice| (choice, best, played_score.order(side).1)))
+}
+
+/// Attribute an already accepted clean capture to a line tactic only when
+/// Chess proves a one-ply payoff at this exact root.
+pub(crate) fn capture_line(
+    board: &Chess,
+    lines: &[line_tactics::Root],
+    movement: &str,
+    deadline: Instant,
+) -> Result<Option<(line_tactics::Kind, line_tactics::Proof)>> {
+    let mut attributed = None;
+    for root in lines.iter().filter(|root| root.movement == movement) {
+        if attributed
+            .as_ref()
+            .is_some_and(|(kind, _): &(line_tactics::Kind, _)| {
+                kind.route_preference() <= root.kind.route_preference()
+            })
+        {
+            continue;
+        }
+        if let Some(proof) =
+            line_tactics::prove(board, root, deadline).map_err(|_| ProofUnavailable)?
+            && proof.payoff.forced_plies == 1
+        {
+            attributed = Some((root.kind, proof));
+        }
+    }
+    Ok(attributed)
 }

@@ -184,9 +184,52 @@ fn current_review_counts_proved_alternatives_without_requiring_a_puzzle() -> Res
         &[],
         Instant::now() + Duration::from_secs(5),
     )?;
-    apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+    apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
     assert_eq!(trend(&tx, "alt")?.1, "found");
     assert_eq!(trend(&tx, "alt")?.2, "d3h3");
+
+    // Either rook wins the same bishop. Only the c-rook uses a proved
+    // one-ply pin, even when the other capture has the better score.
+    let fen = "4k3/4n3/8/2RbR3/8/8/8/K3R3 w - - 0 1";
+    let board = chess::position(fen)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (preferred, played, expected) in
+        [("c5d5", "e5d5", "Hanging piece"), ("e5d5", "c5d5", "Pin")]
+    {
+        let mut finding = example(fen, played, &[])?;
+        let candidates = chess::material_candidates(&board, deadline)?;
+        finding.captures = candidates.captures;
+        finding.forks = candidates.forks;
+        finding.lines = candidates.lines;
+        assert!(finding.lines.iter().any(|line| line.movement == played));
+        let frame = scores(&board, &[(preferred, 650), (played, 600)]);
+        games::test_puzzle_game(&tx, played, Some("2026.09.01"))?;
+        assert_eq!(record(&tx, 2, played, &finding, false)?, 1);
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE simple_game_tactic_work SET scores=?2,cursor=?3,engine='fixture' WHERE id=?1",
+            params![id, serde_json::to_string(&frame)?, frame.len()],
+        )?;
+        let work = occurrence(&tx, id)?.unwrap().work;
+        let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+        assert_eq!(
+            games::missed_tactics::material_verdict_revision(&tx, played, 0)?,
+            2
+        );
+        assert!(occurrence(&tx, id)?.unwrap().review_saved);
+        assert!(trend(&tx, played).is_err());
+        let offered = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+        let check: Work = serde_json::from_value(offered["work"].clone())?;
+        assert_eq!(check.game, played);
+        assert_ne!(check.token, work.token);
+        let prepared = prepare(&tx, &check, &Evidence::Terminal, &[], deadline)?;
+        apply(&tx, &check, &prepared, PublicationPermit::Probe, 0)?;
+        assert_eq!(
+            trend(&tx, played)?,
+            (expected.into(), "found".into(), played.into())
+        );
+    }
     assert!(
         !tx.prepare("SELECT 1 FROM missed_game_tactics")?
             .exists([])?
