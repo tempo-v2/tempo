@@ -362,66 +362,74 @@ impl Variations {
     }
 }
 
-/// Copy only addressed evidence for an unproved played alternative, before
-/// advancing the ordinary review cursor. If direct admission fails, the
-/// paced intake must retain the evidence before the ordinary receipt compacts.
-/// Both paths copy checked defenses before the review marker is written.
-/// The new receipt owns a fresh token and starts its exchange counter at zero.
+/// Retain checked defenses and a complete or partial frame before the ordinary
+/// review marker is written. Missing roots normally use paced admission. A
+/// complete frame can immediately proceed to the separate proof receipt.
+/// Either destination can recover from an unavailable write to the other.
+/// Count only searches admitted now. The paced worker counts staged work.
 pub(super) fn defer_alternative(
     tx: &Transaction<'_>,
     id: i64,
     work: &Work,
     variations: Option<&Variations>,
-) -> Result<()> {
-    let saved = if let Some(variations) = variations {
+) -> Result<u64> {
+    let (saved, legal, scores, cursor) = if let Some(variations) = variations {
         ensure!(
             variations.token == work.token && variations.kind == work.kind,
             StaleWork
         );
         match &variations.evidence {
-            EvidenceSource::Saved(raw) => Some(raw),
+            EvidenceSource::Saved(raw) => (Some(raw), None, None, None),
             EvidenceSource::RetryPlayed {
                 variations,
                 legal,
                 scores,
                 cursor,
-            } => {
-                let staged = tx.execute(
-                    "INSERT OR REPLACE INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,
-                        legal,engine,scores,cursor,exchange_progress,exchange_variations)
-                     SELECT game_id,ply,position_id,played,fen,candidates,?3,engine,?4,?5,exchange_progress,?6
-                     FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0",
-                    params![id, SHARED_MATERIAL_VERSION, legal, scores, cursor, variations],
-                )?;
-                ensure!(staged == 1, "Tactical alternative was not staged");
-                return Ok(());
-            }
+            } => (Some(variations), Some(legal), Some(scores), Some(*cursor)),
         }
     } else {
-        None
+        (None, None, None, None)
     };
-    tx.execute_batch("SAVEPOINT defer_alternative")?;
-    if let Err(error) = tx.execute(
-        "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
-            archive,engine,scores,exchange_variations,cursor,exchange_progress)
-         SELECT game_id,ply,?2,position_id,played,fen,candidates,legal,
-            1,engine,scores,?4,cursor,exchange_progress
-         FROM simple_game_tactic_work WHERE id=?1 AND revision=?3 AND outcome IS NULL AND review_saved=0
-         ON CONFLICT(game_id,ply,revision) DO NOTHING",
-        params![id,RECHECK_SLOT,SHARED_MATERIAL_VERSION,saved],
-    ) {
-        tx.execute_batch("ROLLBACK TO defer_alternative")?;
+    let stage = || -> Result<u64> {
         let staged = tx.execute(
             "INSERT OR REPLACE INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,
                 legal,engine,scores,exchange_variations,cursor,exchange_progress)
              SELECT game_id,ply,position_id,played,fen,candidates,
-                legal,engine,scores,?3,cursor,exchange_progress
+                coalesce(?3,legal),engine,coalesce(?4,scores),?5,coalesce(?6,cursor),exchange_progress
              FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0",
-            params![id, SHARED_MATERIAL_VERSION,saved],
+            params![id, SHARED_MATERIAL_VERSION, legal, scores, saved, cursor],
         )?;
         ensure!(staged == 1, "Tactical alternative was not staged");
-        eprintln!("Staged tactical alternative for retry after admission failed: {error}");
-    }
+        Ok(0)
+    };
+    let admit = || -> Result<u64> {
+        let inserted = tx.execute(
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
+                archive,engine,scores,exchange_variations,cursor,exchange_progress)
+             SELECT game_id,ply,?7,position_id,played,fen,candidates,coalesce(?3,legal),
+                1,engine,coalesce(?4,scores),?5,coalesce(?6,cursor),exchange_progress
+             FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0
+             ON CONFLICT(game_id,ply,revision) DO NOTHING",
+            params![id, SHARED_MATERIAL_VERSION, legal, scores, saved, cursor, RECHECK_SLOT],
+        )?;
+        if inserted == 0 {
+            ensure!(tx.prepare("SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3")?
+                .exists(params![work.game, work.ply, RECHECK_SLOT])?, "Tactical alternative was not admitted");
+        }
+        Ok(u64::from(inserted != 0 && cursor.is_some()))
+    };
+    tx.execute_batch("SAVEPOINT defer_alternative")?;
+    let staged_first = cursor.is_some();
+    let first = if staged_first { stage() } else { admit() };
+    let searches = match first {
+        Ok(searches) => searches,
+        Err(error) => {
+            tx.execute_batch("ROLLBACK TO defer_alternative")?;
+            let retry = if staged_first { admit() } else { stage() };
+            retry
+                .with_context(|| format!("Could not retain tactical alternative after {error:#}"))?
+        }
+    };
     tx.execute_batch("RELEASE defer_alternative")?;
-    Ok(())
+    Ok(searches)
 }

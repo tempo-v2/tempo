@@ -1519,7 +1519,7 @@ pub(crate) fn apply(
             let eligible = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
             if eligible && review.defer_alternative {
-                recheck::defer_alternative(tx, id, work, review.variations.as_ref())?;
+                admissions.searches = recheck::defer_alternative(tx, id, work, review.variations.as_ref())?;
             } else if eligible {
                 record_observation(tx, &found, review)?;
             } else {

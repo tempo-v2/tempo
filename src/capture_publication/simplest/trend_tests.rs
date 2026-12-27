@@ -425,8 +425,19 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
                 // A verified primary need not imply that the other root has a
                 // usable witness. Keep the primary and its verified defense.
                 let (_, id, _) = addressed(&tx, &work)?;
-                for bad in [None, Some(json!(["a5d5"])), Some(json!(["d1d5", "a1a7"]))] {
+                for (deny_stage, bad) in [
+                    (true, None),
+                    (false, None),
+                    (false, Some(json!(["a5d5"]))),
+                    (false, Some(json!(["d1d5", "a1a7"]))),
+                ] {
                     tx.execute_batch("SAVEPOINT partial_exchange")?;
+                    if deny_stage {
+                        tx.execute_batch(
+                            "CREATE TEMP TRIGGER deny_stage BEFORE INSERT
+                            ON trend_recheck_stage BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+                        )?;
+                    }
                     let mut partial = json!({"a5d5":variations["a5d5"]});
                     if let Some(pv) = bad {
                         partial[played] = pv;
@@ -436,9 +447,41 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
                         params![id, partial.to_string()],
                     )?;
                     let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
-                    apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
-                    assert_eq!(admit_rechecks(&tx)?.searches, 1);
+                    deny_variation_read(&tx);
+                    let (status, admissions) =
+                        apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+                    tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                    assert_eq!(status, "kept");
+                    assert!(occurrence(&tx, id)?.unwrap().review_saved);
+                    assert_eq!(
+                        games::missed_tactics::material_verdict_revision(&tx, played, 0)?,
+                        2
+                    );
+                    assert!(trend(&tx, played).is_err());
+                    assert_eq!(admissions.searches, u64::from(deny_stage));
+                    let before = tx.total_changes();
+                    assert_eq!(
+                        apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?
+                            .1
+                            .searches,
+                        0
+                    );
+                    assert_eq!(tx.total_changes(), before);
+                    assert_eq!(rechecks_pending(&tx)?, !deny_stage);
+                    assert_eq!(admit_rechecks(&tx)?.searches, u64::from(!deny_stage));
                     let next = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+                    let check: Work = serde_json::from_value(next["work"].clone())?;
+                    let (saved, _, cursor) = addressed(&tx, &check)?;
+                    assert_ne!(check.token, work.token);
+                    assert_eq!(cursor, finding.legal.len() - 1);
+                    let prefix: Vec<Root> = serde_json::from_str(&saved.scores)?;
+                    assert_eq!(prefix.len(), cursor);
+                    assert!(
+                        prefix
+                            .iter()
+                            .zip(&saved.legal)
+                            .all(|(root, uci)| root.first_move == *uci)
+                    );
                     assert_eq!(next["root"], played);
                     assert_eq!(next["exchange_variation"], true);
                     assert!(
