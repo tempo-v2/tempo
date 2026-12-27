@@ -17,6 +17,7 @@ export function PasteReview({ dataset, sounds, close }) {
   const [writer, setWriter] = useState(null);
   const [color, setColor] = useState(null);
   const [error, setError] = useState("");
+  const [clearing, setClearing] = useState(false);
   const [busy, setBusy] = useState(false);
   const request = useRef(null);
   useEffect(() => {
@@ -89,15 +90,30 @@ export function PasteReview({ dataset, sounds, close }) {
     {!source ? <form onSubmit={event => { event.preventDefault(); void parse(); }}>
       <p>Resume the latest game in this browser for 24 hours after your last check. Starting another review replaces it.</p>
       {saved && <div className="controls">
-        <button type="button" disabled={busy} onClick={() => {
+        <button type="button" disabled={busy || clearing} onClick={() => {
           const current = loadReview(dataset, position, true);
           setSaved(current);
           if (current) { setSource({ route: current.route }); choose(current.color, current.route, current); }
           else setError("This review has expired or is unavailable.");
         }}>Resume review</button>
-        <button type="button" disabled={busy} onClick={async () => {
-          if (await forgetReview(dataset, saved)) setSaved(null);
-          else setError("Could not clear this review from browser storage.");
+        <button type="button" disabled={busy || clearing} onClick={async () => {
+          const active = request.current;
+          setClearing(true);
+          setError("");
+          const cleared = await forgetReview(dataset, saved);
+          setClearing(false);
+          if (active !== request.current) return;
+          if (cleared) setSaved(null);
+          else {
+            const latest = loadReview(dataset, position);
+            if (!latest) {
+              setSaved(null);
+              setError("This review has expired or is unavailable.");
+            } else if (latest.token !== saved.token) {
+              setSaved(latest);
+              setError("The latest review changed. Choose Clear review again to remove the new one.");
+            } else setError("Could not clear this review from browser storage.");
+          }
         }}>Clear review</button>
       </div>}
       <label>Game PGN<textarea rows={8} readOnly={busy} value={pgn} onInput={event => setPgn(event.target.value)} /></label>

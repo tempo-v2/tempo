@@ -11,11 +11,11 @@ const uci = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 // A writer must still own the exact snapshot it opened or last published.
 // Serialize the check and mutation across tabs, including clear and expiry.
 // Without coordination, keep the scan in memory only.
-async function replace(dataset, previous, mutate) {
+async function replace(dataset, matches, mutate) {
   try {
     return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) }, () => {
       const storage = window.localStorage;
-      if (previous && storage.getItem(key(dataset)) !== previous()) return false;
+      if (matches && !matches(storage.getItem(key(dataset)))) return false;
       mutate(storage);
       return true;
     });
@@ -23,7 +23,13 @@ async function replace(dataset, previous, mutate) {
 }
 
 export function forgetReview(dataset, saved) {
-  return replace(dataset, () => saved.raw, storage => storage.removeItem(key(dataset)));
+  // Manual clear addresses a review even as its writer saves more stages.
+  // Automatic cleanup supplies only raw bytes and must match them exactly.
+  return replace(dataset, current => {
+    if (current === saved.raw) return true;
+    return typeof saved.token === "string" && saved.token.length > 0 &&
+      current && current.length <= limit && JSON.parse(current).token === saved.token;
+  }, storage => storage.removeItem(key(dataset)));
 }
 
 export function loadReview(dataset, position, cleanup = false) {
@@ -41,7 +47,7 @@ export function loadReview(dataset, position, cleanup = false) {
         !Array.isArray(records) || records.length > route.moves.length) throw Error();
     const clean = { fen: route.fen, moves: route.moves };
     position(clean);
-    return { route: clean, color, expires, records, boundary: saved.boundary, raw, dataset };
+    return { route: clean, color, expires, records, boundary: saved.boundary, raw, dataset, token: saved.token };
   } catch {
     if (cleanup && raw) void forgetReview(dataset, { raw });
     return null;
@@ -73,7 +79,7 @@ export function saveReview(dataset, route, color, book, records, writer, advance
 function flush(writer) {
   if (writer.pending) return writer.pending;
   const previous = writer.expected;
-  writer.pending = replace(writer.dataset, previous === undefined ? null : () => previous, storage => {
+  writer.pending = replace(writer.dataset, previous === undefined ? null : current => current === previous, storage => {
     const value = JSON.stringify(writer.latest);
     if (value.length > limit) throw Error();
     storage.setItem(key(writer.dataset), value);

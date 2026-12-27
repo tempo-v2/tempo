@@ -421,7 +421,7 @@ test("a late timer on a visible sleeping page recovers without a visibility even
   assert.deepEqual(moves,["g1f3","f1b5","f1b5"]);
 });
 
-for (const action of ["clear","replace","replace during lookup"]) test("an older mounted review cannot undo " + action, async t => {
+for (const action of ["clear","replace","replace during lookup","clear after progress","clear after replacement"]) test("an older mounted review cannot undo " + action, async t => {
   let release, stalled = action === "replace during lookup";
   const {tap, Component, document, window, storage} = await submitPreview(t,{},()=>{
     if (!release) return new Promise(resolve => { release = resolve; });
@@ -437,6 +437,23 @@ for (const action of ["clear","replace","replace during lookup"]) test("an older
   await act(async()=>root.render(createElement(Component,{sounds:{play(){}}})));
   const click = label => act(async()=>[...other.querySelectorAll("button")].find(b=>b.textContent.trim()===label).click());
   await click("Review a game");
+  if (action.startsWith("clear after")) {
+    await act(async()=>release(Response.json({loss:0})));
+    assert.notEqual([...storage.values()][0],old);
+    if (action === "clear after replacement") {
+      await tap("Playing as white · Change side");
+      await tap("Black");
+      const replacement = [...storage.values()][0];
+      assert.equal(JSON.parse(replacement).color,"black");
+      await click("Clear review");
+      assert.equal([...storage.values()][0],replacement);
+      assert.match(other.textContent,/latest review changed/);
+    }
+    await click("Clear review");
+    assert.equal(storage.size,0);
+    assert.doesNotMatch(other.textContent,/Clear review|latest review changed|Could not clear/);
+    return;
+  }
   if (action === "clear") await click("Clear review");
   else {
     await act(async()=>{
@@ -520,7 +537,9 @@ test("review storage serializes simultaneous owners, coalesces writes and fences
   const saved = open();
   assert.doesNotMatch(saved.raw,/secret/);
   assert.deepEqual(restore(saved), [{confirm:true}]);
-  const resumed = reviewWriter("x", saved);
+  assert.ok(await save(old,[{done:true}]));
+  assert.equal(await forgetReview("x",{raw:saved.raw}),false);
+  const resumed = reviewWriter("x", open());
   assert.ok(await save(resumed, [{done:true}]));
   assert.equal(await save(old, []), false);
   assert.deepEqual(restore(saved), []);
