@@ -487,7 +487,7 @@ fn describe(operation: Operation) -> Descriptor {
             "Database",
             "SQLite commit",
             "src/writer.rs",
-            "bounded_transaction",
+            "commit_observed",
         ),
         Operation::DailyModel => (
             "Model Analysis",
