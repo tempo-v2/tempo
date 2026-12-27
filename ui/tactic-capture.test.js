@@ -52,6 +52,7 @@ for (const puzzle of [false, true]) test(puzzle
       pendingTacticCapture: async () => null,
       editableTacticCapture: async () => ({ input: { pgn, name: "Corner mate" }, message: "", verification: null }),
       saveTacticCapture: async command => { saves.push(command); },
+      dispatchTacticCapture: async (command, send) => { assert.deepEqual(command, saves.at(-1)); return send(); },
       resolveTacticCapture: async () => {},
     };
     new Function("require", "module", "exports", bundle.text)(

@@ -27,6 +27,10 @@ pub fn cache_expires(remaining: Duration) -> io::Result<u64> {
     Ok(cache_clock()?.saturating_add(remaining.min(CACHE_CLIENT_TIMEOUT).as_nanos() as u64))
 }
 pub const ENGINE_REQUEST_BYTES: usize = 1024;
+// Up to 1,024 UCI plies plus the initial and final FENs.
+pub const HISTORY_REQUEST_BYTES: usize = 12 * 1024;
+pub const PREVIEW_MILLIS: u16 = 10_000;
+pub const CONFIRM_MILLIS: u16 = 60_000;
 pub const ENGINE_BUSY_FRAME: &[u8] = br#"{"status":"busy"}"#;
 pub const TACTIC_QUALIFICATION_DEPTH: u8 = 10;
 pub const FORK_COMPARISON_DEPTH: u8 = 14;
@@ -276,6 +280,11 @@ pub enum EngineMode {
         moves: [String; 2],
     },
     QuickRoots {
+        remaining_ms: u16,
+    },
+    HistoryRoots {
+        history: PositionHistory,
+        depth: u8,
         remaining_ms: u16,
     },
     SparRoots {

@@ -112,6 +112,8 @@ pub enum Reader {
     GamePuzzleArchive,
     OpeningPatterns,
     Spar,
+    PastePreview,
+    PasteBranches,
     SparReport,
 }
 
@@ -232,7 +234,7 @@ impl Reader {
             | OpeningBrowserAnchor
             | MarkedCards
             | TacticForEdit
-            | OpeningPatterns | Spar => &INTERACTIVE_READS,
+            | OpeningPatterns | PastePreview | Spar => &INTERACTIVE_READS,
             _ => &OPTIONAL_READS,
         }
     }
