@@ -69,7 +69,7 @@ enum Mode {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+pub(crate) struct Request {
     dataset: String,
     repertoire: String,
     color: String,
@@ -337,16 +337,7 @@ fn rank(
 #[derive(Clone)]
 pub(crate) struct Source(pub(super) std::path::PathBuf);
 
-pub(crate) struct Ranking(Command<Request>);
-
-impl<S: Send + Sync> axum::extract::FromRequest<S> for Ranking {
-    type Rejection = ApiError;
-    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, ApiError> {
-        Command::receive(request, state, optional_read::Reader::DrillPosition)
-            .await
-            .map(Self)
-    }
-}
+pub(crate) struct Ranking(pub(crate) Command<Request>);
 
 pub(crate) async fn resolve(
     State(Source(database)): State<Source>,

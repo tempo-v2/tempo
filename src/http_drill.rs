@@ -1,6 +1,27 @@
 //! Bind Drill handlers to HTTP without exposing the application runtime.
-use crate::drill::{self, Service};
+use crate::{
+    drill::{self, Service, ingress::Command, position::Ranking},
+    http_result::ApiError,
+    optional_read,
+};
+use axum::extract::{FromRequest, Request};
 use axum::{Router, extract::DefaultBodyLimit, routing::post};
+
+impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for Command<T> {
+    type Rejection = ApiError;
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        Self::receive(request, state, optional_read::Reader::Drill).await
+    }
+}
+
+impl<S: Send + Sync> FromRequest<S> for Ranking {
+    type Rejection = ApiError;
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        Command::receive(request, state, optional_read::Reader::DrillPosition)
+            .await
+            .map(Self)
+    }
+}
 
 // Filter requests carry a list of IDs. Other commands retain their 1 KiB bound.
 const FILTER_BODY_LIMIT: usize = 64 * 1024;

@@ -10,6 +10,12 @@ case "${1:-develop}" in
     ;;
   typecheck) time cargo check --locked --workspace --tests ;;
   boundary)
+    # Axum requires a rejection renderer for each extractor. Drill supplies
+    # typed requests, and only the HTTP adapter can bind that implementation.
+    if grep -En 'type[[:space:]]+Rejection[[:space:]]*=' src/drill.rs src/drill/*.rs; then
+      printf '%s\n' 'Bind Drill rejection rendering in the HTTP adapter.' >&2
+      exit 1
+    fi
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT

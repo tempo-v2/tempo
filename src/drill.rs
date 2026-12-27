@@ -1,5 +1,5 @@
 //! Disposable, ungraded repertoire repetitions. Sessions live only in this runtime.
-mod ingress;
+pub(crate) mod ingress;
 pub(crate) mod position;
 use ingress::Command;
 
@@ -12,7 +12,6 @@ use axum::{
     Json,
     extract::{FromRef, State},
     response::Response,
-
 };
 use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::Connection;

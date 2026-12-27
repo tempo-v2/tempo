@@ -14,15 +14,8 @@ pub(crate) struct Command<T> {
     pub(super) deadline: Instant,
 }
 
-impl<T: serde::de::DeserializeOwned + Send, S: Send + Sync> FromRequest<S> for Command<T> {
-    type Rejection = ApiError;
-    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
-        Self::receive(request, state, optional_read::Reader::Drill).await
-    }
-}
-
 impl<T: serde::de::DeserializeOwned + Send> Command<T> {
-    pub(super) async fn receive<S: Send + Sync>(
+    pub(crate) async fn receive<S: Send + Sync>(
         request: Request,
         state: &S,
         reader: optional_read::Reader,
