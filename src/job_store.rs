@@ -981,14 +981,44 @@ pub fn yield_turn(
 
 pub(crate) const MAX_PROVIDER_CURSOR: usize = 256 * 1024;
 
-pub(crate) fn provider_cursor(db: &Connection, id: i64) -> Result<Option<String>> {
-    let (oversized, cursor): (bool, Option<String>) = db.query_row(
+#[derive(PartialEq)]
+pub(crate) struct ProviderProgress {
+    pub cursor: Option<String>,
+    pub upload: Option<String>,
+    pub rejected: usize,
+    pub window_offset: u64,
+    pub window_rejected: usize,
+}
+
+pub(crate) fn provider_cursor(db: &Connection, id: i64) -> Result<ProviderProgress> {
+    let (oversized, progress): (bool, ProviderProgress) = db.query_row(
         "SELECT coalesce(octet_length(cursor)>?2,0),
-                CASE WHEN octet_length(cursor)<=?2 THEN cursor END FROM jobs WHERE id=?1",
-        params![id, MAX_PROVIDER_CURSOR], |r| Ok((r.get(0)?, r.get(1)?)),
+                CASE WHEN octet_length(cursor)<=?2 THEN cursor END,
+                game_payload_id,rejected,window_offset,window_rejected FROM jobs WHERE id=?1",
+        params![id, MAX_PROVIDER_CURSOR], |r| Ok((r.get(0)?, ProviderProgress {
+            cursor: r.get(1)?,
+            upload: r.get(2)?,
+            rejected: r.get(3)?,
+            window_offset: r.get(4)?,
+            window_rejected: r.get(5)?,
+        })),
     )?;
     ensure!(!oversized, "Provider inventory exceeds checkpoint byte limit");
-    Ok(cursor)
+    Ok(progress)
+}
+
+/// Fence the exact progress on which Jobs admitted one more rejected record.
+pub(crate) fn reject_provider_record(
+    db: &mut Connection,
+    id: i64,
+    expected: &ProviderProgress,
+    next: u64,
+) -> Result<()> {
+    let tx = db.transaction()?;
+    ensure!(provider_cursor(&tx, id)? == *expected, "provider checkpoint changed");
+    staged_record(&tx, id, next, true)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Rotate after acquiring or finishing a provider window. The file and cursor change together.

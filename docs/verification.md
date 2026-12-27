@@ -212,10 +212,14 @@ the adapter's window digest by primary key. The claimed byte offset must
 match the stored offset and lie within the file, including exact EOF.
 Without an attachment both window counters must be zero before discovery,
 download or completion. Each rejected record consumes at least one byte.
-Jobs checks that the running recount plus the current window's rejections
-fits a SQLite integer before processing and before accepting another rejection.
-A terminal ordinal permits
-completion only without an attachment. A mismatch leaves the payload,
+Jobs checks the completed count plus this window's rejections against
+SQLite's signed integer limit before processing and before accepting another
+rejection. The completed count comes from the addressed job for ordinary
+windows. During a recount it comes from the frozen cursor, since completion
+takes the maximum of the original and recounted totals. Store rechecks the
+same bounded cursor, attachment, offset and counters by job ID in the rejection
+transaction. Changed progress fails without advancing. A terminal ordinal
+permits completion only without an attachment. A mismatch leaves the payload,
 offset, rejected count and Games archive untouched. Schema 82 migrated
 sidecars lack independent window digests. Only a grandfathered attachment
 with the migration's predecessor basis and an archived same-job byte count
