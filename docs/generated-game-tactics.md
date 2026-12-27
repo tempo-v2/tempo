@@ -608,6 +608,8 @@ retains its receipt. The Runner offers eight staged addresses per second
 to the existing qualification worker, checking eligibility again. A proved
 alternative counts under the family actually played. If it needs additional
 proof, a separate receipt allows normal Games review to proceed.
+Retained v1 jobs report only accepted misses and skip extra proofs for equally
+good play. Their work does not certify complete current-detector coverage.
 Rechecks reuse validated scores or run normal bounded
 qualification without training effects. The archive has no serving dependency.
 
