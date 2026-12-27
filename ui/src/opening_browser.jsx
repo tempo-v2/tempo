@@ -559,7 +559,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
           </button>}
           {onPractice && dataset && inBook && options.length > 0 && <button type="button"
             onClick={() => onPractice({ ...address(selected), id: selected.id, example_line: selectedName, dataset, prefix: shown })}>
-            {ply ? "Practise from here" : "Practise a saved line"}
+            {ply ? "Choose a line to practise from here" : "Practise a saved line"}
           </button>}
         </>}
         {!parkedTape && (analysis || selected) && <WorkspacePgnImport key={analyzing ? "analysis" : "browse"} route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis?.savedReply, analysis?.disclosureBasis]}
@@ -637,7 +637,7 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
         </details>
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
         {!current && dataset && !checkingHandoff && <p role="status">Checking moves…</p>}
-        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
+        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise. To practise from here, finish the exercise in Daily study or use Study actions → Leave line if available.</p>}
         {!analysis && <>
           {!selected && <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
