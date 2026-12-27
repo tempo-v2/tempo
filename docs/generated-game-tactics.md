@@ -644,3 +644,22 @@ player names. Stale revisions return 409. Both use individual single physical
 optional read lanes, standard deadline, two million VM steps and 2 MiB output.
 Neither starts work. Refresh every 15 seconds while visible, dispose obsolete
 requests on query change or unmount and replay selected rows at their ply.
+
+A completed independent detector comparison can supply evidence even for
+a game whose unfinished work was permanently retired. For the predecessor
+fork and line detectors, a winning root must match the accepted move,
+position and learner turn. Recheck the payoff with the same Chess proof
+used by shared qualification. A preferred move with no demonstrated gain
+does not count. For legacy captures verify the complete score comparison
+and the clean gain. This finite step runs without an engine. Earlier
+accepted reviews that were archived with scores also qualify after checking
+the exact move, route and score margin. Newer Games verdicts, including
+empty verdicts, take precedence. A short mate always wins at the same ply.
+Legacy evidence alone cannot establish complete current scan coverage.
+
+Remaining independent qualification receipts use the same safety tests
+when the learner played the unique winner. Supplemental proof runs before
+the writer with at most 25 ms and a 100 ms minimum remaining submission
+budget. An unavailable proof supplies no new credit. No teaching decision
+requires this proof. If a separate exchange variation is unavailable,
+keep the other scores and request only that move in the paced worker.

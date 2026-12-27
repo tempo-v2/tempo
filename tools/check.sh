@@ -57,6 +57,7 @@ case "${1:-develop}" in
     check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts
     check_boundary games::trends::tests::late_mate_replaces_material_and_corrects_both_neighbors
     check_boundary db::trend_history::tests::retained_observations_validate_learner_and_replay_without_training
+    check_boundary db::trend_history::tests::retained_verdicts_require_proven_payoff_and_current_authority
     check_boundary capture_publication::simplest::trend_tests::analytics_recheck_reuses_scores_without_training_or_reopening_review
     check_boundary capture_publication::simplest::trend_tests::current_review_counts_proved_alternatives_without_requiring_a_puzzle
     check_boundary writer::tests::optional_caller_disconnect_vetoes_commit_and_releases_writer
