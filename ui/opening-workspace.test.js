@@ -12,7 +12,9 @@ import { installBoardGeometry } from "./board-fixture.js";
 test("Study opens the issued reply, compares a saved d5, and recovers an edit without losing the original draft", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: dir, entryPoints: ["src/edit_opening.jsx"], bundle: true, platform: "node",
+    absWorkingDir: dir, stdin: { resolveDir: dir,
+      contents: 'export * from "./src/edit_opening.jsx"; export { CardAnalysis } from "./src/card_analysis.jsx";' },
+    bundle: true, platform: "node",
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
@@ -79,6 +81,9 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     const input = request?.body && JSON.parse(request.body);
     calls.push({ path: address.pathname, input, query: Object.fromEntries(address.searchParams) });
     switch (address.pathname) {
+      case "/api/study/card-analysis":
+        return Response.json({ dataset, boards: [{ ...left,
+          editor: { ...current, kind: "opening", editable: true, title: left.name } }] });
       case "/api/openings/edit":
         if (input) {
           saved.push(input);
@@ -154,6 +159,44 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       dataset, repertoire: book, color: "black" };
     const handlers = { sounds: { cancel() {}, play() {} }, onCancel() {},
       onAuthor: route => authoringHandoffs.push(route), analysisDraft: source };
+    for (const entry of ["analysis", "analysis then Edit", "ordinary editor"]) {
+      await t.test(entry + " preserves comparison editor permissions", async () => {
+        let target = { dataset, ...current };
+        if (entry !== "ordinary editor") {
+          await act(async () => root.render(createElement(module.exports.CardAnalysis, {
+            opened: { ref: { dataset, kind: "opening", id: 17, revision: 1 } },
+            sounds: handlers.sounds, close() {}, onEditCard(value) { target = value; },
+          })));
+          await settle();
+          if (entry === "analysis then Edit") await click("Edit");
+        }
+        if (entry !== "analysis") {
+          await act(async () => root.render(createElement(StudyOpeningEditor, {
+            target, sounds: handlers.sounds, onCancel() {}, onSaved() {},
+          })));
+          await settle();
+        }
+        await click("Similar positions");
+        await settle();
+        await click("d5 · Distance 6");
+        const deny = holdOpening(similar.card);
+        await click("Edit similar reply");
+        await act(async () => deny(Response.json({
+          code: "card_answer_hidden", error: "Hidden reply", authorization: "token",
+          activity: { kind: "opening", run: 1, revision: 0 },
+        }, { status: 409 })));
+        assert.match(document.body.textContent, /Hidden reply/);
+        assert.equal(Boolean(button("End exercise and open editor")), entry === "ordinary editor");
+        if (entry !== "ordinary editor") {
+          await click("Retry");
+          await settle();
+          assert.ok(button("Save and return to comparison"));
+        }
+        assert.ok(!calls.some(call => call.path === "/api/study/card-action"));
+      });
+      await act(async () => root.render(null));
+      calls.length = 0;
+    }
     await act(async () => root.render(module.exports.renderComparisonEditor({ dataset, ...similar }, handlers)));
     await settle();
     assert.ok(button("Add imported branches to repertoire") && !button("Add imported branches to repertoire").disabled, document.body.textContent);

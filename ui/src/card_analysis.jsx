@@ -269,6 +269,7 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
         onBack={close}
         authored={Boolean(board.repertoire_id)}
         onAuthor={board.repertoire_id ? onAuthor : external}
+        allowEndExercise={false}
         onAuthorComparison={onAuthor}
       />
     </section>
