@@ -1,5 +1,5 @@
 mod encounters;
-pub(crate) use encounters::encounter_scores;
+pub(crate) use encounters::DatedMainlines;
 pub(crate) mod better_captures;
 pub(crate) mod fork_review;
 pub(crate) mod missed_tactics;
