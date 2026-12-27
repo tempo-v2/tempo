@@ -35,6 +35,8 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary capture_publication::simplest::trend_tests::unresolved_played_exchange_is_not_equivalence_to_a_verified_fork
+    check_boundary capture_publication::simplest::trend_tests::staged_recheck_reuses_every_root_except_the_missing_exchange_variation
     check_boundary capture_publication::simplest::trend_tests::every_line_and_fork_family_is_graded_by_the_played_move
     check_boundary capture_publication::simplest::trend_tests::shortest_mate_proof_supersedes_material_even_for_a_played_alternate
     check_boundary capture_publication::simplest::trend_tests::winning_exchange_checks_the_played_alternative_before_credit
