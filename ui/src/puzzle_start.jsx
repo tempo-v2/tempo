@@ -22,9 +22,9 @@ export function selectedPuzzle(moves, index) {
   return game.pgn().replace(/^(\d+)\. \.\.\. /m, "$1... ");
 }
 
-export function StartBoard({ move }) {
-  return <ChessBoard identity="puzzle-start" game={new Chess(move.before)} locked shortcutsBlocked
-    orientation={move.color === "w" ? "white" : "black"} maxBoardSize={280} />;
+export function StartBoard({ start }) {
+  return <ChessBoard identity="puzzle-start" game={new Chess(start.fen)} locked shortcutsBlocked
+    orientation={start.solver} maxBoardSize={280} />;
 }
 
 export function PuzzleStart({ input, moves: parsed, apply, cancel }) {
@@ -37,11 +37,12 @@ export function PuzzleStart({ input, moves: parsed, apply, cancel }) {
       <strong>Where should the puzzle begin?</strong>
       <label>First move to solve<select value="" onChange={e => {
         const index = Number(e.target.value);
-        apply(selectedPuzzle(moves, index), moves[index]);
+        apply(selectedPuzzle(moves, index), moves[index].san);
       }}>
         <option value="" disabled>Choose a move to practise</option>
         {moves.map((move, i) => <option key={i} value={i}>
-          {move.before.split(" ")[5]}{move.color === "w" ? ". " : "… "}{move.san}
+          {move.color === "w" ? "White" : "Black"} plays {move.before.split(" ")[5]}{move.color === "w" ? ". " : "… "}{move.san}
+          {i > 0 ? ` (after ${moves[i - 1].san})` : " (starting position)"}
         </option>)}
       </select></label>
       <p>Choose a move to preview its position and include all remaining moves.</p>

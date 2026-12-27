@@ -1,3 +1,4 @@
+import { validateFen } from "chess.js";
 import { PuzzleStart, StartBoard, gameStarts } from "./puzzle_start.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -115,7 +116,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           AbortSignal.any([controller.signal, deadline]), { requireJson: true });
         if (!Object.hasOwn(importFormats, options?.format) || !Array.isArray(options.starts)
             || options.starts.length < 1 || options.starts.length > 2
-            || options.starts.some(start => !start || typeof start.setup !== "boolean" || !start.fen
+            || options.starts.some(start => !start || typeof start.setup !== "boolean"
+              || typeof start.fen !== "string" || !validateFen(start.fen).ok
               || !["white", "black"].includes(start.solver) || (start.setup && !start.setup_san))
             || new Set(options.starts.map(start => start.setup)).size !== options.starts.length
             || !options.starts.some(start => start.setup === options.inferred_setup)) {
@@ -307,13 +309,12 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
             setFormatChoice("generic_pgn");
             setSetupChoice(false);
           }} /> : original ?
-          <>{!setup && <StartBoard move={original.firstMove} />}
           <button type="button" onClick={() => {
             changeInput(original.input);
             setFormatChoice(original.formatChoice);
             setSetupChoice(original.setupChoice);
             setStartMode("choose");
-          }}>Choose a different move or restore full game</button></> :
+          }}>Choose a different move or restore full game</button> :
           <button type="button" onClick={() => setStartMode("choose")}>Choose a later start (for example, the final mate)</button>)}
         <details ref={optionsPanel} hidden={isId || choosing}>
           <summary>Import options</summary>
@@ -347,11 +348,14 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           <p role="alert">{detection.failure}</p>
           <button type="button" onClick={() => { setDetected(null); setPreviewRetry(value => value + 1); }}>Retry preview</button>
         </div>}
-        {!choosing && solverStart && <p className="puzzle-start-summary" role="status">
-          <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
-          {original && !setup && <span>First move to solve: {original.firstMove.san}</span>}
-          {solverStart.setup_san && <span>The puzzle starts immediately after {solverStart.setup_san}. You will play the rest of the line.</span>}
-        </p>}
+        {!choosing && !pending && !reading && solverStart && <>
+          <StartBoard start={solverStart} />
+          <p className="puzzle-start-summary" role="status">
+            <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
+            {original && !setup && <span>First move to solve: {original.firstMove}</span>}
+            {solverStart.setup_san && <span>The puzzle starts immediately after {solverStart.setup_san}. You will play the rest of the line.</span>}
+          </p>
+        </>}
         {starts.length > 0 && setup === true && !solverStart && <p role="status">No solver move follows the setup.</p>}
       </fieldset>
       {loadError && <p className="error" role="alert">{loadError}{" "}

@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { installBoardGeometry } from "./board-fixture.js";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-test("Capture previews the server's inferred start and saves without a setup choice", async t => {
+const before = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+const after = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+const prepared = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2";
+
+for (const puzzle of [false, true]) test(puzzle
+  ? "Capture previews a prepared puzzle from its supplied FEN"
+  : "Capture switches between inferred and explicit starts without submitting", async t => {
   const { outputFiles: [bundle] } = await build({
     stdin: {
       contents: 'export { TacticCapture } from "./src/tactic_capture.jsx";'
@@ -24,15 +31,19 @@ test("Capture previews the server's inferred start and saves without a setup cho
     write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = installBoardGeometry(window);
+  window.matchMedia = () => ({ matches: true });
   let hidden = false;
   Object.defineProperty(document, "hidden", { get: () => hidden });
   window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
-  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout });
   const root = createRoot(document.querySelector("main"));
-  const pgn = "1. e4 e5 *";
+  const pgn = puzzle ? `[SetUp "1"]\n[FEN "${prepared}"]\n\n2... Qh4# *` : "1. e4 e5 *";
   const saves = [];
   let contexts = 0;
+  let previews = 0;
 
   try {
     const module = { exports: {} };
@@ -54,11 +65,17 @@ test("Capture previews the server's inferred start and saves without a setup cho
           return Response.json({ dataset: "capture-test" });
         case "/api/tactics/import-options":
           assert.deepEqual(JSON.parse(init.body), { pgn, puzzle_url: "", include_starts: true });
+          previews++;
+          if (puzzle && previews === 1) throw new DOMException("Timed out", "TimeoutError");
+          if (puzzle) return Response.json({
+            format: "generic_pgn", inferred_setup: false,
+            starts: [{ setup: false, fen: previews === 2 ? "invalid" : prepared, solver: "black" }],
+          });
           return Response.json({
             format: "generic_pgn", inferred_setup: true,
             starts: [
-              { setup: false, fen: "before-setup", solver: "white" },
-              { setup: true, fen: "after-setup", solver: "black", setup_san: "e4" },
+              { setup: false, fen: before, solver: "white" },
+              { setup: true, fen: after, solver: "black", setup_san: "e4" },
             ],
           });
         case "/api/tactics/capture": {
@@ -87,7 +104,44 @@ test("Capture previews the server's inferred start and saves without a setup cho
     assert.equal(contexts, 2, "resuming the dialog restarts its visible read");
     await act(() => new Promise(resolve => setTimeout(resolve, 250)));
 
-    assert.match(document.querySelector(".puzzle-start-summary").textContent, /Black to move.*e4/);
+    const click = text => act(async () =>
+      [...document.querySelectorAll("button")].find(button => button.textContent.startsWith(text)).click());
+    if (puzzle) {
+      for (const reason of [/timed out/, /could not be previewed/]) {
+        assert.match(document.querySelector('[role="alert"]').textContent, reason);
+        assert.equal(document.querySelector("textarea").value, pgn);
+        assert.equal(document.querySelector(".board-display"), null);
+        assert.equal(document.querySelector("button.primary").disabled, true);
+        await click("Retry preview");
+        await act(() => new Promise(resolve => setTimeout(resolve, 250)));
+      }
+    }
+    function assertPreview(fen, color) {
+      const boards = document.querySelectorAll(".board-display");
+      assert.equal(boards.length, 1);
+      assert.equal(boards[0].dataset.fen, fen);
+      assert.equal(boards[0].dataset.orientation, color);
+      assert.equal(document.querySelector("[data-board-playable]"), null);
+    }
+    assertPreview(puzzle ? prepared : after, "black");
+    assert.match(document.querySelector(".puzzle-start-summary").textContent, puzzle ? /Black to move/ : /Black to move.*e4/);
+    if (!puzzle) {
+      await click("Choose a later start");
+      assert.equal(document.querySelector('option[value="0"]').textContent, "White plays 1. e4 (starting position)");
+      assert.equal(document.querySelector('option[value="1"]').textContent, "Black plays 1… e5 (after e4)");
+      await click("Keep original PGN");
+      const select = document.querySelector('option[value="true"]').parentElement;
+      const change = value => act(async () => {
+        Object.defineProperty(select, "value", { value, configurable: true });
+        select.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await change("false");
+      assertPreview(before, "white");
+      await change("true");
+      assertPreview(after, "black");
+      await change("");
+    }
+    assert.deepEqual(saves, []);
     assert.equal(document.querySelector("details").hasAttribute("open"), false);
     const nameField = document.querySelector('fieldset > label > input:not([type="file"])');
     assert.equal(nameField?.value, "Corner mate", "the restored name is visible without opening import options");
@@ -103,7 +157,8 @@ test("Capture previews the server's inferred start and saves without a setup cho
     }]);
   } finally {
     await act(async () => { root.unmount(); });
-    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+    restoreGeometry();
+    for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
   }
 });
 
