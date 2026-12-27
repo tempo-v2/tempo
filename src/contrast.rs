@@ -41,7 +41,7 @@ struct Board {
     version: String,
     confused: bool,
     #[serde(default)]
-    source: Option<(String,i64)>,
+    source: Option<(String, i64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,7 +60,7 @@ impl Issued {
             position: b.position.clone(),
             version: b.version.clone(),
             confused: b.confused,
-            source: Some((b.repertoire.clone(),b.epoch)),
+            source: Some((b.repertoire.clone(), b.epoch)),
         });
         if rand::random() {
             boards.swap(0, 1);
@@ -165,7 +165,10 @@ impl Attempt {
                 visible["legal"] = json!(chess::legal(&chess::strict_position(&board.fen)?));
             }
             if self.graded() {
-                if self.progress.played[i].is_none() { visible["surrendered"] = json!(true); visible["legal"] = json!([]); }
+                if self.progress.played[i].is_none() {
+                    visible["surrendered"] = json!(true);
+                    visible["legal"] = json!([]);
+                }
                 visible["answer"] = json!(board.answer);
                 visible["correct"] = json!(self.correct(i));
                 visible["corrected"] = json!(self.progress.corrected[i]);
@@ -217,14 +220,14 @@ pub(crate) fn issue(db: &Connection, pair: &Pair) -> Result<Value> {
 }
 
 fn read(db: &Connection, id: i64) -> Result<Attempt> {
-    read_attempt(db,id,false)
+    read_attempt(db, id, false)
 }
-fn read_attempt(db: &Connection,id:i64,history:bool)->Result<Attempt>{
+fn read_attempt(db: &Connection, id: i64, history: bool) -> Result<Attempt> {
     let (revision, issued, progress, practice) = db
         .query_row(
             "SELECT revision,issued,progress,request IS NOT NULL FROM contrast_attempt
          WHERE id=?1 AND (closed=0 OR ?2)",
-            (id,history),
+            (id, history),
             |r| {
                 Ok((
                     r.get(0)?,
@@ -403,14 +406,21 @@ pub(crate) fn command(
         attempt.practice == input.practice && attempt.revision == input.revision,
         Conflict
     );
-    let (view, assessment) = match (input.finish, input.side, input.movement,input.surrender) {
-        (None,None,None,Some(true)) if !attempt.practice && !attempt.graded() => {
-            attempt.progress.surrendered=true;
-            attempt.revision+=1;
-            (attempt.view()?,Some((attempt.issued.key.clone(),attempt.issued.evidence.clone(),false)))
+    let (view, assessment) = match (input.finish, input.side, input.movement, input.surrender) {
+        (None, None, None, Some(true)) if !attempt.practice && !attempt.graded() => {
+            attempt.progress.surrendered = true;
+            attempt.revision += 1;
+            (
+                attempt.view()?,
+                Some((
+                    attempt.issued.key.clone(),
+                    attempt.issued.evidence.clone(),
+                    false,
+                )),
+            )
         }
-        (Some(true), None, None,None) if attempt.complete() => (Value::Null, None),
-        (None, Some(side), Some(movement),None) => {
+        (Some(true), None, None, None) if attempt.complete() => (Value::Null, None),
+        (None, Some(side), Some(movement), None) => {
             let result = attempt.play(side, &movement)?;
             attempt.revision += 1;
             (
@@ -538,21 +548,22 @@ mod tests {
 
     #[test]
     fn surrender_preserves_played_side_and_requires_real_correction() -> Result<()> {
-        let db=database()?;
-        let id=insert(&db,pair(),None)?["id"].as_i64().unwrap();
-        command(&db,play(id,0,0,"g1f3"),no_visibility_read())?;
-        assert!(analysis_boards(&db,id,|_,_,_|unreachable!()).is_err());
-        let give_up=json!({"id":id,"practice":false,"revision":1,"dataset":"test","surrender":true});
-        let (reply,grade)=command(&db,give_up.clone(),no_visibility_read())?;
-        assert_eq!(grade.unwrap().2,false);
-        assert_eq!(reply["contrast"]["boards"][0]["correct"],true);
-        assert_eq!(reply["contrast"]["boards"][1]["surrendered"],true);
-        assert_eq!(reply["contrast"]["phase"],"correction");
-        assert_eq!(command(&db,give_up,Ok(vec![]))?,(reply,None));
-        assert_eq!(analysis_boards(&db,id,|_,_,_|unreachable!())?.len(),2);
-        let (corrected,grade)=command(&db,play(id,2,1,"b1c3"),no_visibility_read())?;
-        assert_eq!(grade,None);
-        assert_eq!(corrected["contrast"]["phase"],"complete");
+        let db = database()?;
+        let id = insert(&db, pair(), None)?["id"].as_i64().unwrap();
+        command(&db, play(id, 0, 0, "g1f3"), no_visibility_read())?;
+        assert!(analysis_boards(&db, id, |_, _, _| unreachable!()).is_err());
+        let give_up =
+            json!({"id":id,"practice":false,"revision":1,"dataset":"test","surrender":true});
+        let (reply, grade) = command(&db, give_up.clone(), no_visibility_read())?;
+        assert_eq!(grade.unwrap().2, false);
+        assert_eq!(reply["contrast"]["boards"][0]["correct"], true);
+        assert_eq!(reply["contrast"]["boards"][1]["surrendered"], true);
+        assert_eq!(reply["contrast"]["phase"], "correction");
+        assert_eq!(command(&db, give_up, Ok(vec![]))?, (reply, None));
+        assert_eq!(analysis_boards(&db, id, |_, _, _| unreachable!())?.len(), 2);
+        let (corrected, grade) = command(&db, play(id, 2, 1, "b1c3"), no_visibility_read())?;
+        assert_eq!(grade, None);
+        assert_eq!(corrected["contrast"]["phase"], "complete");
         Ok(())
     }
 
@@ -764,12 +775,34 @@ mod tests {
     }
 }
 
-pub(crate) fn analysis_boards(db:&Connection,id:i64,card_id:fn(&str,&str,&str)->String)->Result<Vec<crate::study::AnalysisDecision>> {
-    let attempt=read_attempt(db,id,true)?;
-    ensure!(!attempt.practice && attempt.graded(),Conflict);
-    Ok(attempt.issued.boards.into_iter().map(|b| {
-        let target=b.source.as_ref().map(|(book,epoch)|(card_id(book,&b.position,&b.version),crate::card_revision::opening_version(*epoch,&b.version)));
-        crate::study::AnalysisDecision{ route:chess::Route{fen:b.fen,moves:vec![b.answer]},ply:0,
-            color:attempt.issued.color.clone(),target,repertoire:b.source.map(|(id,_)|id)}
-    }).collect())
+pub(crate) fn analysis_boards(
+    db: &Connection,
+    id: i64,
+    card_id: fn(&str, &str, &str) -> String,
+) -> Result<Vec<crate::study::AnalysisDecision>> {
+    let attempt = read_attempt(db, id, true)?;
+    ensure!(!attempt.practice && attempt.graded(), Conflict);
+    Ok(attempt
+        .issued
+        .boards
+        .into_iter()
+        .map(|b| {
+            let target = b.source.as_ref().map(|(book, epoch)| {
+                (
+                    card_id(book, &b.position, &b.version),
+                    crate::card_revision::opening_version(*epoch, &b.version),
+                )
+            });
+            crate::study::AnalysisDecision {
+                route: chess::Route {
+                    fen: b.fen,
+                    moves: vec![b.answer],
+                },
+                ply: 0,
+                color: attempt.issued.color.clone(),
+                target,
+                repertoire: b.source.map(|(id, _)| id),
+            }
+        })
+        .collect())
 }

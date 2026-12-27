@@ -585,3 +585,37 @@ contextual route and keep their own retries. See [operation details](contrast.md
   existing 1 MiB limit. Preview does not publish, grade, or start an engine.
   The capture service still verifies the submitted PGN. Pending captures
   retain their exact journal and receipt recovery.
+
+## Study card analysis
+
+Each Study mode supplies a decision address, disclosure state, completion rule
+and the existing assessment command for surrender. New modes must supply all
+four and exercise the mounted analysis controls. Openings use run and receipt
+revision, tactics use attempt, and comparisons use pair attempt. A tab retains
+one completed address for its dataset in session storage. Completion requires
+any owed correction. An assessed intermediate opening target can complete
+before the end of its run. Selection, Bury, and Leave alone never set history.
+
+Analyze this card confirms surrender before revealing a blind decision. The
+normal assessment journal settles first. Comparison surrender preserves played
+moves, fails the pair once, and requires actual moves on unresolved boards.
+It is unavailable in manual comparison practice. Back to Study resumes owed
+correction. The analysis board never submits Study moves.
+
+GET /api/study/card-analysis takes dataset (at most 128 bytes), kind, positive
+id and opening revision. One visible request per workspace, no polling. Abort on
+hide or exit and reauthorize on return. The optional reader has two workers,
+zero waiting places, a 250 ms deadline, 2 million SQLite steps and a 2 MiB
+response ceiling. Read one issued exercise and its disclosure evidence, active
+blind positions and up to two current editor addresses in one read transaction.
+No writes, selection, grade, PGN parsing, provider or engine calls. Return the
+issued route through the tested move for openings, the accepted solution for
+tactics, or both issued comparison decisions. Retained exercises without arrival
+history begin at the first issued position. A missing version match omits editing.
+Use existing authored-content preview, version validation and command journals.
+Personal puzzles support deletion, shared puzzles support removal from Study.
+
+An overlapping protected route returns only withheld status and dataset.
+Surrender applies to the active prompt only after explicit confirmation.
+Reading fails independently of accepted grading. Retry the read without
+resending the answer. Optional analysis tools run only in the visible workspace.

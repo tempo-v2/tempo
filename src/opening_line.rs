@@ -1643,36 +1643,71 @@ pub(crate) fn first_guesses(
     Ok((end, guesses))
 }
 
-pub(crate) fn analysis_decision(db: &Connection, id: i64, revision: i64) -> Result<study::AnalysisDecision> {
+pub(crate) fn analysis_decision(
+    db: &Connection,
+    id: i64,
+    revision: i64,
+) -> Result<study::AnalysisDecision> {
     // A receipt proves disclosure even after Leave has closed the run.
-    let saved: Option<usize> = db.query_row(
-        "SELECT json_extract(reply,'$.view.opening.index') FROM opening_session_receipt
+    let saved: Option<usize> = db
+        .query_row(
+            "SELECT json_extract(reply,'$.view.opening.index') FROM opening_session_receipt
          WHERE run=?1 AND revision=?2 AND json_extract(reply,'$.view.opening.phase')
-         IN ('accepted','complete','correction')", (id,revision-1), |r| r.get(0)).optional()?;
+         IN ('accepted','complete','correction')",
+            (id, revision - 1),
+            |r| r.get(0),
+        )
+        .optional()?;
     let index = match saved {
         Some(index) => index,
         None => {
-            let run = load(db,false)?.ok_or(Conflict::Attempt)?;
-            ensure!(run.id==id && run.state.revision==revision && run.state.phase==Phase::Prompt
-                && run.state.role==Some(Role::Teach), Conflict::Attempt);
+            let run = load(db, false)?.ok_or(Conflict::Attempt)?;
+            ensure!(
+                run.id == id
+                    && run.state.revision == revision
+                    && run.state.phase == Phase::Prompt
+                    && run.state.role == Some(Role::Teach),
+                Conflict::Attempt
+            );
             run.state.index
         }
     };
-    let encoded: String = db.query_row("SELECT exercise FROM opening_session_run WHERE id=?1 AND octet_length(exercise)<=?2",
-        (id, MAX_EXERCISE_BYTES), |r|r.get(0))?;
+    let encoded: String = db.query_row(
+        "SELECT exercise FROM opening_session_run WHERE id=?1 AND octet_length(exercise)<=?2",
+        (id, MAX_EXERCISE_BYTES),
+        |r| r.get(0),
+    )?;
     let exercise: Exercise = serde_json::from_str(&encoded)?;
     let step = exercise.steps.get(index).ok_or(Conflict::Attempt)?;
     let mut route = exercise.analysis_arrival.unwrap_or_else(|| chess::Route {
-        fen: exercise.steps[0].fen.clone(), moves: vec![]
+        fen: exercise.steps[0].fen.clone(),
+        moves: vec![],
     });
     for prior in &exercise.steps[..index] {
         route.moves.push(prior.movement.clone());
         route.moves.extend(prior.opponent.iter().cloned());
     }
     let ply = route.moves.len();
-    ensure!(chess::fen(&chess::board_at(&route,ply)?) == step.fen, Conflict::Attempt);
+    ensure!(
+        chess::fen(&chess::board_at(&route, ply)?) == step.fen,
+        Conflict::Attempt
+    );
     route.moves.push(step.movement.clone());
-    let target = exercise.content.get(index).and_then(Option::as_ref)
-        .map(|c|(c.card.clone(),crate::card_revision::opening_version(c.epoch,&c.version)));
-    Ok(study::AnalysisDecision{route,ply,color:exercise.color,target,repertoire:Some(exercise.repertoire)})
+    let target = exercise
+        .content
+        .get(index)
+        .and_then(Option::as_ref)
+        .map(|c| {
+            (
+                c.card.clone(),
+                crate::card_revision::opening_version(c.epoch, &c.version),
+            )
+        });
+    Ok(study::AnalysisDecision {
+        route,
+        ply,
+        color: exercise.color,
+        target,
+        repertoire: Some(exercise.repertoire),
+    })
 }

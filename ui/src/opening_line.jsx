@@ -427,6 +427,7 @@ export function OpeningLineBoard({
   const context = <><h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
       {line.role === "teach" && line.phase === "prompt" && !moving && !motion.previewed &&
         <p role="status">Play {play(new Chess(card.fen), shown).san} on the board. Select {shown.slice(0, 2)}, then {shown.slice(2, 4)}.</p>}
+      {analysisControls?.(() => send({kind:"reveal"}), moving || blocked)}
     </>;
   return <>
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
@@ -437,7 +438,6 @@ export function OpeningLineBoard({
         <p role="status">Correct the move: {shownNotation}{missed ? " · Marked for review" : ""}</p>
       </> : line.repertoire_nudge ? <p role="status">That move belongs to another repertoire. You're studying {label || "this repertoire"}. Try again.</p>
         : complete && resultCue.waiting ? <p role="status">{feedback?.correct ? "Line complete" : "Correction complete"}</p> : null)}
-      {analysisControls?.(() => send({kind:"reveal"}), moving || blocked)}
     </ExerciseLayout>
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
       onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}

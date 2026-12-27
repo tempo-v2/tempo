@@ -498,6 +498,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const nextRequests = [];
   const titles = [];
   const analysisReads = [];
+  const corrections = [];
+  let withheld = false;
   let captureFeedbackReads = 0;
   const dataset = "test-dataset";
   const day = "2026-12-03";
@@ -521,7 +523,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
           interruptNext = false;
           throw new TypeError("Connection lost");
         }
-        return Response.json({ ...card, attempt: 22 });
+        return Response.json({ ...card, attempt: analysisReads.length ? 23 : 22 });
       case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
       case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, captured: 1, games: 1, immediate: 2, preparing: false, opening_order: "standard" });
       case "/api/study/card-action": {
@@ -536,8 +538,15 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       }
       case "/api/study/card-analysis":
         analysisReads.push(Object.fromEntries(url.searchParams));
+        if (withheld) return Response.json({dataset,withheld:true});
         return Response.json({dataset,boards:[{color:"white",ply:0,route:{fen:card.fen,moves:["e2e4"]},
           editor:{kind:"tactic",card:"original",version:"issued",editable:true}}]});
+      case "/api/study/answer-correction": {
+        corrections.push(JSON.parse(options.body));
+        const game = new Chess(card.fen);
+        game.move("e4");
+        return Response.json({step:1,fen:game.fen(),guide:null,playback:{before:card.fen,moves:["e2e4"]}});
+      }
       case "/api/study/answer": {
         const command = JSON.parse(options.body);
         commands.push(command);
@@ -545,6 +554,9 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
           rejectNextAnswer = false;
           return Response.json({ code: "stale_attempt" }, { status: 409 });
         }
+        if (command.attempt === 22 && command.played === null) return Response.json({
+          rating:"Again", display_move:"e2e4",answers:["e2e4"],correction:{step:0,fen:card.fen,guide:"e2e4"}
+        });
         const move = command.played || "e2e4";
         return Response.json({ rating: "Again", display_move: move, answers: [move] });
       }
@@ -639,26 +651,6 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     await act(async () => { titles[1].resolve(Response.json("Late title for attempt 21")); });
     assert.doesNotMatch(document.querySelector("main").textContent, /Late title/);
     assert.equal(titles.length, 2, "the next blind tactic makes no title request");
-
-    await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
-      const before=commands.length;
-      window.confirm=()=>false;
-      await act(async()=>click("Analyze this card"));
-      assert.equal(commands.length,before);
-      assert.deepEqual(analysisReads,[]);
-      window.confirm=()=>true;
-      await act(async()=>click("Analyze this card"));
-      assert.equal(commands.length,before+1);
-      assert.equal(commands.at(-1).attempt,22);
-      assert.equal(commands.at(-1).played,null);
-      assert.deepEqual(analysisReads,[{dataset,kind:"tactic",id:"22"}]);
-      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
-      await act(async()=>click("Back to Study"));
-      assert.equal(commands.length,before+1);
-      assert.ok(button("Next card"));
-      await act(async()=>{root.render(null);});
-      await showStudy();
-    });
 
     const confirmations = commands.filter(command => command.attempt === 21 && !command.action);
     const fen = "5k2/p4ppp/8/1Pp1q3/2Pp2n1/1B5P/1P2QP2/4R1K1 b - - 0 1";
@@ -843,6 +835,49 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     const submitted = [...document.querySelectorAll("p.feedback")].find(row => row.textContent.includes("Played in Study"));
     assert.deepEqual([...submitted.querySelectorAll("img")].map(node => node.alt), ["White is winning"]);
     assert.equal(captureFeedbackReads, 1);
+    await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
+      current=()=>({...card,attempt:22});
+      await remount();
+      const before=commands.length;
+      window.confirm=()=>false;
+      await act(async()=>click("Analyze this card"));
+      assert.equal(commands.length,before);
+      assert.deepEqual(analysisReads,[]);
+      window.confirm=()=>true;
+      await act(async()=>click("Analyze this card"));
+      assert.equal(commands.length,before+1);
+      assert.equal(commands.at(-1).attempt,22);
+      assert.equal(commands.at(-1).played,null);
+      assert.deepEqual(analysisReads,[{dataset,kind:"tactic",id:"22"}]);
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      await act(async()=>click("Back to Study"));
+      assert.equal(commands.length,before+1);
+      assert.equal(button("Next card"),undefined);
+      assert.match(studyText(),/Correct the move: e4/);
+      assert.deepEqual(corrections,[]);
+      await act(()=>new Promise(resolve=>setTimeout(resolve,850)));
+      await act(async()=>{
+        playBoardMove(window,document.querySelector(".tempo-board"),"e2e4");
+        await new Promise(resolve=>setTimeout(resolve,30));
+      });
+      assert.deepEqual(corrections,[{dataset,activity:22,step:0,played:"e2e4"}]);
+      await act(()=>new Promise(resolve=>setTimeout(resolve,850)));
+      assert.ok(button("Next card"));
+      await act(async()=>click("Next card"));
+      assert.ok(button("Analyze last card"));
+      await act(async()=>click("Analyze last card"));
+      assert.equal(analysisReads.at(-1).id,"22");
+      assert.equal(commands.length,before+1);
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      await act(async()=>{hidden=true;document.dispatchEvent(new window.Event("visibilitychange"));});
+      assert.equal(document.querySelector('[aria-label="Study card analysis"]'),null);
+      withheld=true;
+      await act(async()=>{hidden=false;document.dispatchEvent(new window.Event("visibilitychange"));});
+      assert.ok(button("Give up and analyze"));
+      assert.equal(document.querySelector('[aria-label="Study card analysis"]'),null);
+      assert.equal(commands.length,before+1);
+    });
+
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
