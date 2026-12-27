@@ -216,7 +216,8 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
   const board = <AnnotationBoard route={{ fen, moves: [movement] }} color={color}
     ply={1} onPly={() => {}} shapes={shown.shapes.map(([orig, dest]) => ({ orig, dest, ply: 1 }))}
     editing={Boolean(draft)} onDrawingChange={draft && !locked && !conflict ? shapes => {
-      if (shapes.length <= 32) setDraft({ ...draft, shapes: shapes.map(({ orig, dest }) => [orig, dest ?? null]) });
+      if (shapes.length > 32) return false;
+      setDraft({ ...draft, shapes: shapes.map(({ orig, dest }) => [orig, dest ?? null]) });
     } : undefined} />;
   const submit = next => save({ step, browse, expected: saved.revision, note: next });
   return <section aria-label="Mistake note">
@@ -230,6 +231,7 @@ export function MistakeNote({ dataset, run, revision, color, browse, active }) {
     {draft ? <fieldset disabled={locked || conflict}>
       <label>Why is {san} wrong?<textarea value={draft.text} onInput={event => setDraft({ ...draft, text: event.target.value })} /></label>
       {board}
+      {draft.shapes.length === 32 && <p role="status">Remove a marking to add another. This note has 32 markings.</p>}
       <button disabled={bytes(draft.text) > 4096} onClick={() => submit(draft)}>Save</button>
       <button onClick={() => setDraft(null)}>Cancel</button>
       {hasNote && <button onClick={() => submit({ text: "", shapes: [] })}>Delete</button>}
