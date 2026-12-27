@@ -40,6 +40,7 @@ case "${1:-develop}" in
     check_boundary contrast_discovery::tests::contrast_regression_graduated_pair_reopens_for_same_day_game
     check_boundary contrast::tests::surrender_preserves_played_side_and_requires_real_correction
     check_boundary study_card_actions::tests::analysis_requires_acceptance_and_preserves_correction
+    check_boundary study_card_actions::tests::analysis_uses_the_accepted_solution_for_single_answers
     check_boundary study_card_actions::tests::analysis_teach_checks_the_address_before_reading_issued_content
     check_boundary study_card_actions::tests::analysis_uses_the_issued_opening_after_leave
     check_boundary contrast::tests::both_orders_grade_once_and_replay_blind_receipts

@@ -1473,6 +1473,49 @@ mod tests {
     }
 
     #[test]
+    fn analysis_uses_the_accepted_solution_for_single_answers() -> Result<()> {
+        for (submitted, expected) in [("d2d4", "d2d4"), ("a2a3", "e2e4")] {
+            let files = tempfile::tempdir()?;
+            let mut db = db::Database::init(&files.path().join("solution.sqlite3"))?;
+            let now = chrono::Utc::now().timestamp();
+            add_tactic(&db, "solver", now - 60)?;
+            db.execute(
+                r#"UPDATE cards SET answers='["e2e4","d2d4"]' WHERE id='solver'"#,
+                [],
+            )?;
+            prepare(&mut db, now)?;
+            let issued = next(&mut db, now)?.unwrap();
+            review::answer(&mut db, study::AnswerIntentV1 {
+                dataset: issued.dataset.clone(),
+                attempt: issued.attempt,
+                action: study::AnswerAction::Play(submitted.into()),
+            })?;
+            let query = || AnalysisQuery {
+                dataset: issued.dataset.clone(),
+                kind: AnalysisKind::Tactic,
+                id: issued.attempt,
+                revision: None,
+            };
+            let board = analysis(&mut db, query())?;
+            assert_eq!(board["boards"][0]["route"]["moves"][0], expected);
+
+            // A retained receipt may include stale feedback alongside the accepted answer.
+            let legacy = serde_json::json!({
+                "rating": if submitted == expected { "Good" } else { "Again" },
+                "answers": ["e2e4", "d2d4"],
+                "display_move": "b2b3",
+            });
+            db.execute(
+                "UPDATE attempts SET result=?1,submission=?2 WHERE id=?3",
+                rusqlite::params![legacy.to_string(), serde_json::to_string(submitted)?, issued.attempt],
+            )?;
+            let retained = analysis(&mut db, query())?;
+            assert_eq!(retained["boards"][0]["route"], board["boards"][0]["route"]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn analysis_teach_checks_the_address_before_reading_issued_content() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let files = tempfile::tempdir()?;

@@ -657,15 +657,13 @@ pub(crate) fn analysis_decision(db: &Connection, attempt: i64) -> Result<Analysi
                 crate::card_revision::tactic_version(Some(&progress.version), ""),
             )
         } else {
-            let answer = serde_json::from_str::<AnswerReceipt>(&result)?.view(
-                &fen,
-                submission.as_deref(),
-                None,
-            )?;
+            let solution = serde_json::from_str::<AnswerReceipt>(&result)?
+                .solution(&fen, submission.as_deref())?
+                .ok_or(Conflict::Attempt)?;
             (
                 chess::Route {
                     fen,
-                    moves: vec![answer.display_move.ok_or(Conflict::Attempt)?],
+                    moves: vec![solution],
                 },
                 0,
                 crate::card_revision::tactic_version(None, issued.as_deref().unwrap_or("")),
