@@ -724,7 +724,8 @@
                 column_name,
             } => {
                 if matches!(table_name, "daily_encounter" | "daily_encounter_head") {
-                    return event.accessor == Some("published_encounters")
+                    return preparing_encounters()
+                        && event.accessor == Some("published_encounters")
                         && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name);
                 }
                 // Queue consumes the Learning-owned readiness projection, not
