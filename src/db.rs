@@ -73,11 +73,19 @@ fn install_contrast(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("contrast_discovery.sql"))?;
     db.execute_batch(include_str!("contrast.sql"))?;
     db.execute_batch(include_str!("contrast_queue.sql"))?;
-    check_contrast(db)
+    // Creation must prove the initial publication before the schema commits.
+    check_contrast_layout(db)?;
+    ensure!(
+        db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
+            .get::<_, i64>(0))?
+            == 1,
+        "Incomplete comparison state"
+    );
+    Ok(())
 }
 
-// Serving requires the storage contract. A missing disposable generation is
-// rebuilt by the comparison preparer, never by startup or a Study read.
+// After installation, serving and stopped migration both require the layout.
+// Only the background comparison preparer rebuilds a missing publication.
 fn check_contrast_layout(db: &Connection) -> Result<()> {
     db.prepare("SELECT singleton,generation,authored,introduced,basis,day FROM main.contrast_head")?;
     db.prepare("SELECT position,answer,repertoire FROM main.contrast_binding")?;
@@ -104,19 +112,6 @@ fn check_contrast_layout(db: &Connection) -> Result<()> {
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
     db.prepare("SELECT id FROM main.contrast_dirty")?;
     db.prepare("SELECT introduced,last_offer,day FROM main.contrast_pace")?;
-    Ok(())
-}
-
-// Fresh installs and stopped migration verification must prove that the
-// migration created its initial head before advancing the schema version.
-fn check_contrast(db: &Connection) -> Result<()> {
-    check_contrast_layout(db)?;
-    ensure!(
-        db.query_row("SELECT count(*) FROM main.contrast_head", [], |r| r
-            .get::<_, i64>(0))?
-            == 1,
-        "Incomplete comparison state"
-    );
     Ok(())
 }
 

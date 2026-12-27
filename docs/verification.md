@@ -199,6 +199,13 @@ confirmation an active review was issued for. Finish that attempt and
 preserve its receipt, then require a newly issued visit for credit. Never
 reconstruct authority from reservation history or rewrite past answers.
 
+On schemas 116 and 117 the Store checks the installed comparison layout
+without requiring its optional publication row. Replay both stopped commands
+with the head missing and verify that pending answers and prior receipts
+survive unchanged. Suppressing the initial head insert during the 114 or
+115 upgrade must roll back the transaction. A damaged comparison layout
+must fail before Capture installation and on subsequent verification.
+
 Provider metadata is limited to 256 KiB per response. The adapter accepts at most
 1,024 archive entries or generated month windows, coalesces repeated discovery
 months and checks the turn deadline through expansion. Game downloads retain

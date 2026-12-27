@@ -15,20 +15,21 @@ const PENDING: &str = r#"{"item":{"version":1,"dataset":"0044226688aaeecc0044226
 
 #[test]
 fn schema_114_pending_answers_survive_contrast_upgrade() -> Result<()> {
-    pending_answers_survive(114)
+    pending_answers_survive(114, false)
 }
 
 #[test]
 fn schema_115_pending_answers_survive_contrast_upgrade() -> Result<()> {
-    pending_answers_survive(115)
+    pending_answers_survive(115, false)
 }
 
 #[test]
 fn schema_116_pending_answers_survive_capture_grants() -> Result<()> {
-    pending_answers_survive(116)
+    pending_answers_survive(116, false)?;
+    pending_answers_survive(116, true)
 }
 
-fn pending_answers_survive(version: i32) -> Result<()> {
+fn pending_answers_survive(version: i32, missing_head: bool) -> Result<()> {
     // Run the current client's actual journal decoder on the predecessor entry.
     let decoded = std::process::Command::new("node")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -79,9 +80,22 @@ fn pending_answers_survive(version: i32) -> Result<()> {
         };
         let before = result(&prior)?;
         assert_eq!(before.is_some(), accepted_lost);
+        if missing_head {
+            assert_eq!(prior.execute("DELETE FROM contrast_head", [])?, 1);
+        }
         drop(prior);
-        Database::migrate_games(&path)?;
+        if missing_head {
+            Database::migrate_empty_or_current(&path)?;
+            // Both managed replay paths must preserve the same receipt and
+            // leave a missing rebuildable projection to its background owner.
+            Database::migrate_empty_or_current(&path)?;
+            Database::migrate_tactic_storage(&path, &files.path().join("unused"))?;
+        } else {
+            Database::migrate_games(&path)?;
+        }
         let mut upgraded = Database::init(&path)?;
+        let heads: i64 = upgraded.query_row("SELECT count(*) FROM contrast_head", [], |r| r.get(0))?;
+        assert_eq!(heads, if missing_head { 0 } else { 1 });
         assert_eq!(Database::version(&upgraded)?, 117);
         assert_eq!(result(&upgraded)?, before);
         let active = serde_json::to_value(study_store::current(&upgraded)?.unwrap())?;
@@ -151,5 +165,36 @@ fn retained_full_line_never_inherits_capture_credit() -> Result<()> {
     assert!(capture_recall::needs_confirmation(&db, &card)?);
     let fresh = review::next_requested(&mut db, next(Some(prior.attempt)))?.unwrap();
     assert!(capture_recall::granted(&db, &card, fresh.attempt)?);
+    Ok(())
+}
+
+#[test]
+fn comparison_install_requires_head_and_replay_requires_layout() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    for version in [114, 115, 116] {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("predecessor.sqlite");
+        drop(Database::create(&path, version)?);
+        let mut db = Database::open(&path)?;
+        if version < 116 {
+            // Suppress only the initial publication row in the real installer.
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Insert { table_name: "contrast_head" } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            }));
+            let error = super::upgrade_study_storage(&mut db).unwrap_err();
+            assert!(error.to_string().contains("Incomplete comparison state"), "{error}");
+            assert!(db.prepare("SELECT comparison FROM study").is_err());
+            assert!(db.prepare("SELECT singleton FROM main.contrast_head").is_err());
+        } else {
+            db.execute_batch("DELETE FROM contrast_head; ALTER TABLE contrast_head DROP COLUMN day")?;
+            drop(db);
+            assert!(Database::migrate_empty_or_current(&path).is_err());
+            assert!(Database::migrate_tactic_storage(&path, &files.path().join("unused")).is_err());
+            db = Database::open(&path)?;
+        }
+        assert_eq!(Database::version(&db)?, version);
+        assert!(db.prepare("SELECT card_id FROM main.capture_grant").is_err());
+    }
     Ok(())
 }

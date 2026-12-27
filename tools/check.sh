@@ -37,6 +37,7 @@ case "${1:-develop}" in
     check_boundary game_puzzles::tests::capture_confirmation_preserves_newer_game_miss
     check_boundary tactic_capture::tests::same_publication_promotion_accepts_without_using_the_earlier_review
     check_boundary db::tactic_storage::contrast_upgrade::retained_full_line_never_inherits_capture_credit
+    check_boundary db::tactic_storage::contrast_upgrade::comparison_install_requires_head_and_replay_requires_layout
     check_boundary db::tactic_storage::contrast_upgrade::schema_116_pending_answers_survive_capture_grants
     check_boundary jobs::tests::empty_provider_window_advances_only_the_saved_cursor
     check_boundary tactic_capture::tests::promotion_preserves_confirmation_across_earlier_answers

@@ -179,16 +179,19 @@ mod tests {
         );
         drop(db);
 
-        // Stopped migration verification still requires its installed singleton.
-        let error = Database::migrate_games(&path).unwrap_err();
-        assert!(error.to_string().contains("Incomplete comparison state"));
+        // Stopped verification has the same projection independence as serving.
+        Database::migrate_tactic_storage(&path, &files.path().join("unused"))?;
+        Database::migrate_empty_or_current(&path)?;
         let db = Database::open(&path)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM contrast_head", [], |r| r.get::<_, i64>(0))?, 0);
         db.execute_batch(
             "INSERT INTO contrast_head(singleton,generation) VALUES(1,0);
                           ALTER TABLE contrast_head DROP COLUMN day",
         )?;
         drop(db);
         assert!(Database::init(&path).is_err());
+        assert!(Database::migrate_empty_or_current(&path).is_err());
+        assert!(Database::migrate_tactic_storage(&path, &files.path().join("unused")).is_err());
         Ok(())
     }
 

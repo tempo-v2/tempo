@@ -133,7 +133,12 @@ ungraded. Manual practice changes no schedules.
 Schema 116 adds comparison storage and a nullable Study cursor during stopped
 migration from 115. Upgrading from 114 first installs the schema 115 opening
 edge index from published and staged catalog paths in the same transaction.
-No comparison attempt or assessment is synthesized by migration.
+Installing comparison storage, including on a fresh database, must create
+the singleton publication head before committing the schema. Once installed,
+the head is rebuildable. Both stopped migration commands and serving startup
+require the comparison layout even when the head is empty. A missing table,
+column, required index or checked trigger still fails verification. Neither
+migration nor replay rebuilds a generation or synthesizes practice evidence.
 
 Review similar positions displays the authored scan first. An independent,
 optional POST `/api/openings/consistency/offers` then retrieves practice

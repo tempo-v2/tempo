@@ -106,7 +106,7 @@ impl Database {
             missed_only::require_layout(&db)?;
             check_layout(&db)?;
             super::check_capture_grant(&db)?;
-            return super::check_contrast(&db);
+            return super::check_contrast_layout(&db);
         }
         ensure!(
             Self::version(&db)? == MISSED_ONLY_SCHEMA,
@@ -135,7 +135,7 @@ impl Database {
         }
         if Self::version(&db)? == SCHEMA {
             super::check_capture_grant(&db)?;
-            return super::check_contrast(&db);
+            return super::check_contrast_layout(&db);
         }
         ensure!(
             Self::version(&db)? == MISSED_ONLY_SCHEMA,
