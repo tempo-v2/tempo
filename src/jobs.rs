@@ -1010,26 +1010,6 @@ fn provider_turn(
 ) -> Result<()> {
     let user = job.username.to_ascii_lowercase();
     let id = job.id;
-    let upload = db.upload(id)?;
-    if let Some(file) = &upload {
-        let input = db.payload(file, deadline)?;
-        match providers::upload_record(input, job.window_offset, &job.username)? {
-            Some((Some(game), offset)) => {
-                let source = provider.source();
-                writer.background_until(deadline, move |db| {
-                    game_pipeline::archive_staged_record(db, &game, source, id, offset)
-                })?;
-                return Ok(());
-            }
-            Some((None, offset)) => {
-                writer.background_until(deadline, move |db| {
-                    job_store::reject_staged_record(db, id, offset)
-                })?;
-                return Ok(());
-            }
-            None => {}
-        }
-    }
     let mut cursor = match db.provider_cursor(id)?.as_deref() {
         Some(json) => serde_json::from_str::<ProviderCursor>(json)?,
         None => {
@@ -1055,6 +1035,29 @@ fn provider_turn(
     ensure!(Instant::now() < deadline, "Provider turn timed out.");
     ensure!(cursor.windows.as_ref().is_none_or(|w| w.len() <= providers::MAX_WINDOWS),
         "Provider inventory exceeds window limit");
+    if let Some(windows) = &cursor.windows {
+        ensure!(cursor.next <= windows.len(), "saved provider checkpoint exceeds the window inventory");
+    }
+    let upload = db.upload(id)?;
+    if let Some(file) = &upload {
+        let input = db.payload(file, deadline)?;
+        match providers::upload_record(input, job.window_offset, &job.username)? {
+            Some((Some(game), offset)) => {
+                let source = provider.source();
+                writer.background_until(deadline, move |db| {
+                    game_pipeline::archive_staged_record(db, &game, source, id, offset)
+                })?;
+                return Ok(());
+            }
+            Some((None, offset)) => {
+                writer.background_until(deadline, move |db| {
+                    job_store::reject_staged_record(db, id, offset)
+                })?;
+                return Ok(());
+            }
+            None => {}
+        }
+    }
     if cursor.windows.is_none() {
         let windows = provider.windows(feed, &user, cursor.from, cursor.through, deadline)?;
         cursor.freeze(provider.inventory_order(), windows);
@@ -1069,10 +1072,6 @@ fn provider_turn(
         .windows
         .as_ref()
         .context("provider inventory is missing")?;
-    ensure!(
-        cursor.next <= windows.len(),
-        "saved provider checkpoint exceeds the window inventory"
-    );
     let Some(window) = windows.get(cursor.next) else {
         let provider = job.provider.clone();
         let checkpoint = (
@@ -2687,6 +2686,11 @@ mod tests {
 
     #[test]
     fn provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot() -> Result<()> {
+        staged_provider_recovery(true)?;
+        staged_provider_recovery(false)
+    }
+
+    fn staged_provider_recovery(rejected: bool) -> Result<()> {
         use crate::game_payload_store;
         use std::{io::Write, net::TcpListener};
         let directory = tempfile::tempdir()?;
@@ -2773,8 +2777,13 @@ mod tests {
             let count = request.read(&mut bytes)?;
             ensure!(bytes[..count].starts_with(b"GET /pgn "));
             let pgn = b"[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
+            let pgn = if rejected {
+                [b"[Variant \"Atomic\"]\n".as_slice(), pgn].concat()
+            } else {
+                pgn.to_vec()
+            };
             write!(request, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", pgn.len())?;
-            request.write_all(pgn)?;
+            request.write_all(&pgn)?;
             Ok(())
         });
         provider_turn(&read, &writer, &feed, &staging, &job, provider, Instant::now() + Duration::from_secs(3))?;
@@ -2785,6 +2794,26 @@ mod tests {
         assert_eq!(recovered.id, job.id);
         let payload = read.upload(job.id)?.unwrap();
         assert_eq!(recovered.window_offset, 0);
+        let invalid = serde_json::json!({
+            "from":0,"through":1000,"next":0,"windows":vec!["x"; 1025]
+        }).to_string();
+        let original = read.cursor(id)?.unwrap();
+        writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
+            db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id, invalid])?;
+            Ok(())
+        })?;
+        let failed = provider_turn(&read, &writer, &feed, &staging, &recovered, provider, Instant::now() + CLAIM_WAIT);
+        let observed = crate::Database::read(&database)?;
+        assert_eq!(observed.query_row(
+            "SELECT window_offset,added,window_rejected,(SELECT count(*) FROM games) FROM jobs WHERE id=?1",
+            [id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?)),
+        )?, (0,0,0,0), "oversized inventory advanced a staged game");
+        assert!(matches!(failed, Err(ref e) if e.to_string().contains("inventory exceeds")));
+        assert_eq!(read.upload(id)?.as_deref(), Some(payload.as_str()));
+        writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
+            db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id, original])?;
+            Ok(())
+        })?;
         provider_turn(&read, &writer, &feed, &staging, &recovered, provider, Instant::now() + CLAIM_WAIT)?;
         let db = crate::Database::read(&database)?;
         let (saved, offset, added): (String, usize, usize) = db.query_row(
@@ -2798,6 +2827,14 @@ mod tests {
         let prior_url = cursor["windows"][0].as_str().unwrap();
         assert_eq!(basis, blake3::hash(prior_url.as_bytes()).to_hex().to_string());
         assert!(offset > 0);
+        if rejected {
+            assert_eq!(added, 0);
+            assert_eq!(db.query_row("SELECT window_rejected FROM jobs WHERE id=?1", [id], |r| r.get::<_,i64>(0))?, 1);
+            for (job, _) in &held_jobs {
+                staging.forget_worker_output(*job);
+            }
+            return Ok(());
+        }
         assert_eq!(added, 1);
         let source: String = db.query_row(
             "SELECT source FROM game_import_details", [], |row| row.get(0),
