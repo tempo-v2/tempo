@@ -207,13 +207,31 @@ export function saveTacticCapture(command, expected) {
   return changeCapture(command.dataset, expected, command, null);
 }
 
+// Start fetch while the readonly transaction still excludes other tabs'
+// writers. Release the transaction without waiting for network delivery.
+export async function dispatchTacticCapture(command, send) {
+  let response;
+  await pending("readonly", store => {
+    const current = store.get(["capture", command.dataset]);
+    current.onsuccess = () => {
+      if (JSON.stringify(current.result) !== JSON.stringify(command)) return;
+      response = send();
+      response.catch(() => {});
+    };
+  });
+  if (!response) throw Object.assign(new Error("Capture changed in another tab. Reopen Capture to check the save."), {
+    code: "capture_superseded",
+  });
+  return response;
+}
+
 export async function resolveTacticCapture(command, draft) {
   const key = ["capture", command.dataset];
   let retained = null;
   await pending("readwrite", store => {
     const prior = store.get(key);
     prior.onsuccess = () => {
-      if (prior.result?.request === command.request) {
+      if (JSON.stringify(prior.result) === JSON.stringify(command)) {
         store.delete(key);
         if (draft) {
           retained = { ...draft, revision: crypto.randomUUID() };

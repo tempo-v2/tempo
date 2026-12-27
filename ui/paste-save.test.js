@@ -1,4 +1,4 @@
-import { saveTacticCapture, saveEditableTacticCapture, resolveTacticCapture } from "./src/puzzle-journal.js";
+import { dispatchTacticCapture, saveTacticCapture, saveEditableTacticCapture, resolveTacticCapture } from "./src/puzzle-journal.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -27,8 +27,8 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   const journal = {
     pendingTacticCapture: async () => null,
     editableTacticCapture: async () => null,
-    saveTacticCapture: async command => { journal.saved = command; },
-    resolveTacticCapture: async command => { assert.deepEqual(command, journal.saved); journal.saved = null; },
+    dispatchTacticCapture, saveTacticCapture,
+    resolveTacticCapture,
   };
   window.matchMedia = () => ({ matches: true });
   window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
@@ -54,9 +54,11 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   game.move("e4");
   const saves = [];
   const calls = [];
+  let retrying = false, receipt = null;
   const book = { id: "book", color: "black", example_line: "Sicilian" };
   t.mock.method(globalThis, "fetch", async (path, init) => {
     calls.push(path);
+    if (path.startsWith("/api/tactics/capture-receipts/")) return Response.json(receipt);
     switch (path) {
       case "/api/openings/repertoires?dataset=test&learner_color=black": return Response.json([book]);
       case "/api/openings":
@@ -68,8 +70,9 @@ test("Review saves only on submit, retries the exact opening, and captures solve
         starts: [{ setup: false, solver: "black", fen: game.fen() }] });
       case "/api/tactics/capture":
         saves.push(JSON.parse(init.body));
-        assert.deepEqual(journal.saved, saves.at(-1));
-        return Response.json({ request: journal.saved.request, id: "one", puzzle: { id: "one" } });
+        if (retrying) throw new Error("Response lost");
+        assert.deepEqual(currentCommand, saves.at(-1));
+        return Response.json({ request: currentCommand.request, id: "one", puzzle: { id: "one" } });
       default: throw new Error("Unexpected request " + path);
     }
   });
@@ -102,7 +105,6 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   await render("card");
   await act(() => new Promise(resolve => setTimeout(resolve, 270)));
   assert.equal(saves.length, 2);
-  assert.equal(journal.saved, undefined);
   assert.equal(document.querySelector(".board-display")?.dataset.fen, game.fen());
   assert.equal(document.querySelector("button.primary").disabled, false);
   // A rejected command in a different tab has just left an editable draft.
@@ -110,7 +112,7 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   let currentCommand;
   let other = { input: { pgn: "1. d4 *" } };
   const db = { close() {}, transaction(_, mode) {
-    assert.equal(mode, "readwrite");
+    assert.ok(["readonly", "readwrite"].includes(mode));
     let outstanding = 0;
     const store = {
       get([kind]) {
@@ -139,8 +141,6 @@ test("Review saves only on submit, retries the exact opening, and captures solve
     return request;
   } };
   t.after(() => { delete globalThis.indexedDB; });
-  const normalSave = journal.saveTacticCapture;
-  journal.saveTacticCapture = saveTacticCapture;
   await submit();
   assert.deepEqual(writes, []);
   assert.match(document.querySelector('[role="alert"]').textContent, /previous puzzle/);
@@ -165,18 +165,35 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   assert.deepEqual(other, latest);
   await saveEditableTacticCapture("test", null, latest);
   assert.equal(other, undefined);
-  journal.saveTacticCapture = normalSave;
   await submit();
   assert.equal(closed, 2);
-  assert.equal(journal.saved, null);
+  assert.equal(currentCommand, undefined);
   assert.equal(saves[2].input.first_move_is_setup, false);
   assert.equal(saves[2].input.pgn, `[SetUp "1"]\n[FEN "${game.fen()}"]\n\n1... c5 2. Nf3 2... d6 *`);
   assert.deepEqual(calls.slice(1), ["/api/openings", "/api/openings", "/api/tactics/capture-context",
     "/api/tactics/import-options", "/api/tactics/capture"]);
+  retrying = true;
+  await render("card", "retry");
+  await act(() => new Promise(resolve => setTimeout(resolve, 270)));
+  await submit();
+  const unresolved = structuredClone(currentCommand);
+  assert.deepEqual(saves[3], unresolved);
+  await submit();
+  assert.deepEqual(saves[4], unresolved);
+  // Another tab settles the rejection and discards its draft.
+  const rejectedDraft = await resolveTacticCapture(unresolved, { input: unresolved.input });
+  await saveEditableTacticCapture("test", null, rejectedDraft);
+  await submit();
+  assert.equal(saves.length, 5, "superseded command must never be dispatched");
+  assert.match(document.querySelector('[role="alert"]').textContent, /another tab/);
+  receipt = { request: unresolved.request, id: "accepted", puzzle: { id: "accepted" } };
+  await submit();
+  assert.equal(closed, 3, "an accepted receipt remains readable after journal settlement");
+  assert.equal(saves.length, 5);
   journal.pendingTacticCapture = async () => ({ request: "previous", input: { pgn: "1. d4 *" } });
   await render("card", "another");
   assert.match(document.querySelector('[role="alert"]').textContent, /previous puzzle/);
   assert.equal(document.querySelector("button.primary").disabled, true);
-  assert.equal(saves.length, 3);
+  assert.equal(saves.length, 5);
   assert.equal(calls.at(-1), "/api/tactics/capture-context");
 });

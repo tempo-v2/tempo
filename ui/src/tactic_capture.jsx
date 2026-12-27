@@ -4,7 +4,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
-  editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
+  dispatchTacticCapture, editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
 } from "./puzzle-journal.js";
 
 const rejectedDraft = new Set([
@@ -234,7 +234,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
           oversized.code = "pgn_payload_too_large";
           throw oversized;
         }
-        result = await commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS).catch(async (failure) => {
+        result = await dispatchTacticCapture(command, () => commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS)).catch(async (failure) => {
           if (failure.code !== "pgn_payload_too_large") throw failure;
           const receipt = await readView(receiptPath);
           if (receipt === null) throw failure;
