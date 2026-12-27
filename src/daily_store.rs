@@ -1758,6 +1758,7 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
     opening_rows(db, day, clock)?.compile(|| false)
 }
 
+#[cfg(test)]
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
     daily_plan::complete_inline(capture_opening_rows(
         db, day, clock, async || false,
@@ -1875,6 +1876,10 @@ async fn capture_opening_input(
     Ok((input, bytes))
 }
 
+fn encounter_bytes(key: &str) -> usize {
+    key.len() + size_of::<(String, f64)>()
+}
+
 impl Openings<AuthoredRows> {
     fn new_capture(clock: &Clock) -> Self {
         Self {
@@ -1934,6 +1939,11 @@ impl Openings<AuthoredRows> {
             let batch = scores.query_map((&day.key, &page), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Charge only after the entire page has returned. An interrupted
+            // resumable query must not charge its retry twice.
+            let retained = batch.iter().map(|(key, _)| encounter_bytes(key)).sum::<usize>();
+            ensure!(retained <= CAPTURE_BYTES - *bytes, Preparing);
+            *bytes += retained;
             self.encounters.extend(batch);
         }
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
@@ -11159,6 +11169,16 @@ mod tests {
                     if event.accessor.is_none() => Authorization::Deny,
                 _ => Authorization::Allow,
             }));
+            let capture = |db: &Connection| -> Result<usize> {
+                let today = day(db, &key)?.unwrap();
+                let clock = clock(db)?;
+                let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
+                    db, &today, &clock, true, async || false,
+                ))?;
+                assert_eq!(input.saved_order.len(), 2);
+                Ok(bytes)
+            };
+            let unscored = capture(&db)?;
             // A partial generation is invisible.
             prepare_test_day(&mut db, now)?;
             assert_ne!(peek(&db, now)?.unwrap().0, expected);
@@ -11166,6 +11186,14 @@ mod tests {
                 "INSERT INTO daily_encounter_head(day,authoring,revision)
                  SELECT ?1,authoring,1 FROM daily_clock", [&key],
             )?;
+            assert_eq!(capture(&db)?, unscored + 2 * encounter_bytes(&expected));
+            let today = day(&db, &key)?.unwrap();
+            let mut rows = Openings::new_capture(&clock(&db)?);
+            let mut bytes = CAPTURE_BYTES - encounter_bytes(&expected) + 1;
+            let rejected = rows.read_member_page(&db, &today, &[&expected], &HashSet::new(),
+                false, false, true, &mut bytes);
+            assert!(rejected.unwrap_err().is::<Preparing>());
+            assert!(rows.encounters.is_empty());
             prepare_test_day(&mut db, now)?;
             drop(db);
             let mut db = Database::init(&file)?;

@@ -372,7 +372,13 @@ pub(super) fn publish(
             .context("Missing opening priority revision")?;
         Some((basis, prefix, revision))
     };
-    let input = opening_rows(&tx, &day, &clock)?;
+    let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
+        &tx, &day, &clock, false, async || Instant::now() >= deadline,
+    ))?;
+    if let Rank::Personal(proposal) = &rank {
+        let retained = proposal.cards.keys().map(|card| encounter_bytes(card)).sum::<usize>();
+        ensure!(retained <= CAPTURE_BYTES - bytes, "Encounter draft exceeds capture budget");
+    }
     tx.commit()?;
     let stopped = || Instant::now() >= deadline || stop.is_some_and(|s| *s.borrow());
     let mut input = input.compile(stopped)?;
