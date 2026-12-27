@@ -41,6 +41,7 @@ case "${1:-develop}" in
     check_boundary db::trend_history::tests::incomplete_live_frame_uses_matching_archive_without_reopening_work
     check_boundary capture_publication::simplest::trend_tests::staged_frames_prefer_compatible_evidence_and_recheck_eligibility
     check_boundary capture_publication::simplest::trend_tests::verified_nonpreferred_roots_count_the_played_family
+    check_boundary jobs::reads::trend_tests::runner_uses_only_games_refresh_signal
     check_boundary games::trends::correction_tests::never_publish_mixed_dates_or_complete_with_new_work
     check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts
     check_boundary games::trends::tests::late_mate_replaces_material_and_corrects_both_neighbors

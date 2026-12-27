@@ -6,6 +6,7 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     db.prepare(
         "SELECT game,ply,revision,played,motif,outcome,solution,first,day FROM main.trend_fact",
     )?;
+    db.prepare("SELECT game,ply,position_id,played,fen,candidates,legal,engine,scores,exchange_variations,cursor FROM main.trend_recheck_stage")?;
     db.prepare("SELECT day,motif,found,missed,equivalent FROM main.trend_daily")?;
     db.prepare("SELECT game,day,complete,failed FROM main.trend_game")?;
     ensure!(

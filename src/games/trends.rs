@@ -38,6 +38,14 @@ pub(crate) fn date(db: &Connection, game: &str, day: Option<NaiveDate>) -> Resul
     Ok(())
 }
 
+pub(crate) fn date_refresh_due(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT redating>0 FROM trend_head WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn redate(tx: &Transaction<'_>) -> Result<()> {
     let Some((game, day)) = tx
         .query_row("SELECT game,day FROM trend_redate LIMIT 1", [], |r| {
@@ -61,6 +69,14 @@ pub(crate) fn redate(tx: &Transaction<'_>) -> Result<()> {
         )?;
         tx.execute("DELETE FROM trend_redate WHERE game=?1", [&game])?;
     }
+    Ok(())
+}
+
+pub(crate) fn incomplete(tx: &Transaction<'_>, game: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE trend_game SET failed=1,complete=0 WHERE game=?1",
+        [game],
+    )?;
     Ok(())
 }
 
@@ -113,10 +129,7 @@ fn optional(tx: &Transaction<'_>, game: &str, write: impl FnOnce() -> Result<()>
     if let Err(e) = write() {
         tx.execute_batch("ROLLBACK TO trend_projection")?;
         eprintln!("Incomplete tactical history for {game}: {e:#}");
-        if let Err(reason) = tx.execute(
-            "UPDATE trend_game SET failed=1,complete=0 WHERE game=?1",
-            [game],
-        ) {
+        if let Err(reason) = incomplete(tx, game) {
             eprintln!("Could not mark incomplete game: {reason}");
         }
     }
