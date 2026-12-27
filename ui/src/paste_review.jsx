@@ -126,6 +126,29 @@ export function PasteReview({ dataset, sounds, close }) {
   </section>;
 }
 
+// The disconnected preview may still own the server slot. All deliveries
+// and backoff share one comparison deadline, including suspended wall time.
+async function compareReview(input, signal) {
+  const deadline = Date.now() + 15000;
+  const expires = performance.now() + 15000;
+  function remaining() {
+    signal.throwIfAborted();
+    const ms = Math.ceil(Math.min(deadline - Date.now(), expires - performance.now()));
+    if (ms <= 0) throw new Error("Comparison timed out");
+    return ms;
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await disposableAttempt("games/preview", input, signal, remaining());
+      remaining();
+      return result;
+    } catch (error) {
+      if (attempt === 3 || !(error instanceof TypeError || error.status === 503)) throw error;
+      await waitForRetry(signal, Math.min(remaining(), 1000 * 2 ** attempt));
+    }
+  }
+}
+
 function Lookup({ dataset, color, route, sounds, change, saved, writer }) {
   const [book, setBook] = useState(null);
   const retry = useRef(null);
@@ -149,7 +172,7 @@ function Lookup({ dataset, color, route, sounds, change, saved, writer }) {
       request = new AbortController();
       const { signal } = request;
       try {
-        const result = await disposableAttempt("games/preview", { dataset, color, ...route }, signal, 15000);
+        const result = await compareReview({ dataset, color, ...route }, signal);
         if (!signal.aborted) {
           settled = result.kind !== "unavailable";
           setBook(result);

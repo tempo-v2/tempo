@@ -670,9 +670,9 @@ test("retained lookup recovers on return and reconnect, fences stale sides and s
     undefined, ({color},signal) => {
       calls.push(color);
       if (calls.length === 2) throw new TypeError("connection lost");
-      if (calls.length === 3 || calls.length === 4) return Response.json({kind:"unavailable"});
-      if (calls.length === 5) return new Promise(resolve => { stale = {resolve,signal}; });
-      if (calls.length === 6) return new Promise(resolve => { held = {resolve,signal}; });
+      if (calls.length === 3 || calls.length === 4 || calls.length === 5) return Response.json({kind:"unavailable"});
+      if (calls.length === 6) return new Promise(resolve => { stale = {resolve,signal}; });
+      if (calls.length === 7) return new Promise(resolve => { held = {resolve,signal}; });
     });
   const fire = name => window.dispatchEvent(new window.Event(name));
   const hide = value => {
@@ -682,19 +682,20 @@ test("retained lookup recovers on return and reconnect, fences stale sides and s
   await tap("White");
   await tap("New game");
   await tap("Resume review");
+  await act(async()=>new Promise(resolve=>setTimeout(resolve,1100)));
   assert.match(text(),/comparison unavailable/);
   await act(async()=>{fire("online");fire("online");});
-  assert.equal(calls.length,3);
-  await act(async()=>{hide(true);fire("online");});
-  assert.equal(calls.length,3);
-  await act(async()=>hide(false));
   assert.equal(calls.length,4);
+  await act(async()=>{hide(true);fire("online");});
+  assert.equal(calls.length,4);
+  await act(async()=>hide(false));
+  assert.equal(calls.length,5);
   await tap("Retry");
   await act(async()=>{fire("pagehide");fire("online");});
   assert.ok(stale.signal.aborted);
-  assert.equal(calls.length,5);
-  await act(async()=>fire("pageshow"));
   assert.equal(calls.length,6);
+  await act(async()=>fire("pageshow"));
+  assert.equal(calls.length,7);
   await tap("Playing as white · Change side");
   assert.ok(held.signal.aborted);
   await tap("Black");
@@ -702,6 +703,64 @@ test("retained lookup recovers on return and reconnect, fences stale sides and s
     for (const delivery of [stale,held]) delivery.resolve(Response.json({kind:"unsupported"}));
     fire("online"); hide(true); hide(false); fire("pageshow");
   });
-  assert.deepEqual(calls,[...Array(6).fill("white"),"black"]);
+  assert.deepEqual(calls,[...Array(7).fill("white"),"black"]);
   assert.match(text(),/Playing as black.*Analysis complete/);
+});
+
+test("retained comparison recovers from busy preview after reconnect without another event", async t => {
+  let calls = 0, held, checks = 0;
+  const {tap, text, window} = await submitPreview(t, {}, () => {
+    checks++;
+    return Response.json({loss:0});
+  }, undefined, (_,signal) => {
+    calls++;
+    if (calls === 2) return new Promise(resolve => { held = {signal,resolve}; });
+    if (calls === 3) return new Response(null,{status:503});
+  });
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  await act(async()=>{
+    window.dispatchEvent(new window.Event("offline"));
+    window.dispatchEvent(new window.Event("online"));
+  });
+  assert.ok(held.signal.aborted);
+  assert.equal(calls,3);
+  await act(async()=>{
+    held.resolve(Response.json({kind:"unsupported"}));
+    await new Promise(resolve=>setTimeout(resolve,1100));
+  });
+  assert.equal(calls,4);
+  assert.match(text(),/Analysis complete/);
+  assert.equal(checks,2);
+});
+
+test("comparison retries exhaust after 1/2/4 seconds and cannot outlive the shared deadline", async t => {
+  let now = Date.now(), calls = 0;
+  t.mock.method(Date,"now",()=>now);
+  const delays = [];
+  const {tap,text} = await submitPreview(t,{},()=>Response.json({loss:0}),undefined,()=>{
+    calls++;
+    if (calls === 5) now += 14800;
+    if (calls <= 5) return new Response(null,{status:503});
+  });
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args)=>{
+    if ([1000,2000,4000,200].includes(ms)) {
+      delays.push(ms);
+      now += ms;
+      return queueMicrotask(fn);
+    }
+    return original(fn,ms,...args);
+  });
+  await tap("White");
+  assert.deepEqual(delays,[1000,2000,4000]);
+  assert.equal(calls,4);
+  assert.match(text(),/comparison unavailable/);
+  await tap("Retry");
+  assert.equal(calls,5);
+  assert.equal(delays.at(-1),200);
+  assert.match(text(),/comparison unavailable/);
+  await tap("Retry");
+  assert.match(text(),/Analysis complete/);
 });
