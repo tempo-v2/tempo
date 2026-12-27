@@ -86,8 +86,15 @@ pub(crate) fn scan(
                 "INSERT OR IGNORE INTO trend_wait SELECT ?1,?2 WHERE NOT EXISTS
                 (SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2 AND revision>=2)",
             )?;
+            let mut reopened = false;
             for ply in plies {
-                insert.execute(params![game, ply])?;
+                reopened |= insert.execute(params![game, ply])? != 0;
+            }
+            if reopened {
+                tx.execute(
+                    "UPDATE trend_game SET complete=0 WHERE game=?1 AND complete=1",
+                    [game],
+                )?;
             }
         }
         if finished {
@@ -134,7 +141,6 @@ pub(crate) enum Motif {
     DiscoveredCheck,
     WinningExchange,
     HangingPiece,
-    Unclassified,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -170,7 +176,6 @@ pub(crate) fn record_live(
             Motif::DiscoveredCheck => "Discovered check",
             Motif::WinningExchange => "Winning exchange",
             Motif::HangingPiece => "Hanging piece",
-            Motif::Unclassified => "Unclassified",
         };
         let outcome = match v.outcome {
             Outcome::Found => "found",
@@ -325,11 +330,13 @@ pub(crate) struct Query {
 }
 fn basis(db: &Connection, dataset: &str) -> Result<i64> {
     ensure!(dataset == crate::db::dataset(db)?, super::DatasetChanged);
-    Ok(db.query_row(
-        "SELECT revision FROM trend_head WHERE singleton=1",
+    let (revision, redating): (i64, i64) = db.query_row(
+        "SELECT revision,redating FROM trend_head WHERE singleton=1",
         [],
-        |r| r.get(0),
-    )?)
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    ensure!(redating == 0, crate::optional_read::Unavailable);
+    Ok(revision)
 }
 pub(crate) fn browse(db: &mut Connection, q: Query) -> Result<Value> {
     let tx = db.transaction()?;
@@ -632,6 +639,71 @@ mod tests {
         );
         poisoned.execute_batch("DROP VIEW temp.trend_daily")?;
         assert_eq!(browse(&mut poisoned, chart(&dataset))?, before);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod correction_tests {
+    use super::*;
+    #[test]
+    fn never_publish_mixed_dates_or_complete_with_new_work() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&files.path().join("redate.db"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let query = || Query {
+            dataset: dataset.clone(),
+            start: Some("2026-09-01".into()),
+            end: Some("2026-09-30".into()),
+            range: None,
+        };
+        let tx = db.transaction()?;
+        crate::games::test_puzzle_game(&tx, "a", Some("2026.09.01"))?;
+        intake_date(&tx, "a", Some("2026-09-01".parse()?))?;
+        scan(&tx, "a", true, true, std::iter::empty())?;
+        scan(&tx, "a", false, true, (0..52).step_by(4))?;
+        for ply in (0..52).step_by(4) {
+            record_live(
+                &tx,
+                "a",
+                ply,
+                2,
+                "d1d5",
+                Some(Verdict {
+                    motif: Motif::Pin,
+                    outcome: Outcome::Found,
+                    solution: "d1d5",
+                }),
+            )?;
+        }
+        tx.commit()?;
+        assert_eq!(browse(&mut db, query())?["pending"], 0);
+        let tx = db.transaction()?;
+        scan(&tx, "a", false, true, [54].into_iter())?;
+        tx.commit()?;
+        assert_eq!(browse(&mut db, query())?["pending"], 1);
+        let tx = db.transaction()?;
+        intake_date(&tx, "a", Some("2026-09-15".parse()?))?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(
+            browse(&mut db, query())
+                .unwrap_err()
+                .is::<crate::optional_read::Unavailable>()
+        );
+        let tx = db.transaction()?;
+        record_live(&tx, "a", 54, 2, "d1d5", None)?;
+        redate(&tx)?;
+        tx.commit()?;
+        let chart = browse(&mut db, query())?;
+        assert_eq!(
+            chart["coverage"],
+            json!([{"day":"2026-09-15","games":1,"complete":1}])
+        );
+        assert_eq!(
+            chart["days"],
+            json!([{"day":"2026-09-15","motif":"Pin","found":13,"missed":0,"equivalent":0}])
+        );
         Ok(())
     }
 }

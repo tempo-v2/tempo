@@ -183,6 +183,13 @@ pub fn worker(
         }
         if Instant::now() >= next_cutoff_repair {
             next_cutoff_repair = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+            if db.trend_rechecks_pending().unwrap_or(false) {
+                match writer.archive_write(Instant::now()+CLAIM_WAIT,crate::capture_publication::simplest::admit_rechecks) {
+                    Ok(admissions) => admissions.emit(),
+                    Err(error) if turn_can_resume(&error) => {},
+                    Err(error) => eprintln!("Could not admit tactical history: {error:#}"),
+                }
+            }
             if db.trend_redate_pending().unwrap_or(false)
                 && let Err(error) = writer.archive_write(Instant::now()+CLAIM_WAIT, crate::games::trends::redate)
                 && !turn_can_resume(&error) {

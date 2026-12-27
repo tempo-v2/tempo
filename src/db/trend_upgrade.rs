@@ -11,10 +11,10 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     ensure!(
         db.query_row(
             "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND name IN
-        ('trend_add','trend_remove','trend_game_added','trend_game_changed')",
+        ('trend_add','trend_remove','trend_game_added','trend_game_changed','trend_date_dirty','trend_date_ready')",
             [],
             |r| r.get::<_, usize>(0)
-        )? == 4,
+        )? == 6,
         "Incomplete tactical projections"
     );
     Ok(())
@@ -32,6 +32,7 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
     ensure!(Database::version(&tx)? == DAILY_ENCOUNTER_SCHEMA);
     check_daily_encounter(&tx)?;
     tx.execute_batch(games::trends::INSTALL)?;
+    tx.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
     {
         let mut games = tx.prepare("SELECT id FROM games")?;
         let mut rows = games.query([])?;

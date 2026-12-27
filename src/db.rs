@@ -1180,7 +1180,10 @@ impl Database {
         if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
         if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
-        if version >= SCHEMA { db.execute_batch(crate::games::trends::INSTALL)?; }
+        if version >= SCHEMA {
+            db.execute_batch(crate::games::trends::INSTALL)?;
+            db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         #[cfg(test)]

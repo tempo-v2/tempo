@@ -591,6 +591,9 @@ turn two plies later. Games updates daily totals atomically. Failed optional
 projection writes roll back to a savepoint and flag incomplete coverage.
 Both scan completions and settled material candidates determine coverage.
 Source day corrections use the paced archive writer in 12-fact pages.
+During a date change only tactical reporting returns view unavailable, so
+a partial transfer cannot mix old and new calendar totals. A newly admitted
+candidate reopens coverage until its authoritative qualification settles.
 Current scan turns retain 40 material or four mate observations and 128
 trigger-inclusive writes. Activity reports recheck searches through the
 existing worker backlog.
@@ -599,9 +602,13 @@ Before stopped migration stage scores with
 `python3 tools/stage_trend_history.py --archive PATH/TO/tactic-predecessor.json --database DATABASE`.
 Keep the original verified archive and remove the derived DATABASE.trend-history
 after verification. The atomic schema 118 upgrade imports verified results,
-reproves archived mates and queues missing settled material evidence from
+reproves archived mates and stages missing settled material evidence from
 September 1, 2026 onward, respecting permanent retirement. Unfinished work
-retains its receipt. Rechecks reuse validated scores or run normal bounded
+retains its receipt. The Runner offers eight staged addresses per second
+to the existing qualification worker, checking eligibility again. A proved
+alternative counts under the family actually played. If it needs additional
+proof, a separate receipt allows normal Games review to proceed.
+Rechecks reuse validated scores or run normal bounded
 qualification without training effects. The archive has no serving dependency.
 
 Games → Tactical trends reads GET /api/games/tactical-trends for a dataset

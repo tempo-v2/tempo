@@ -85,6 +85,9 @@ impl JobReads {
         games::archive_page(&self.0, after, through, limit)
     }
 
+    pub fn trend_rechecks_pending(&self)->Result<bool> {
+        crate::capture_publication::simplest::rechecks_pending(&self.0)
+    }
     pub fn trend_redate_pending(&self)->Result<bool> {
         Ok(self.0.query_row("SELECT EXISTS(SELECT 1 FROM trend_redate)",[],|r|r.get(0))?)
     }

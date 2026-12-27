@@ -38,6 +38,10 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::trend_tests::every_line_and_fork_family_is_graded_by_the_played_move
     check_boundary capture_publication::simplest::trend_tests::shortest_mate_proof_supersedes_material_even_for_a_played_alternate
     check_boundary capture_publication::simplest::trend_tests::winning_exchange_checks_the_played_alternative_before_credit
+    check_boundary db::trend_history::tests::incomplete_live_frame_uses_matching_archive_without_reopening_work
+    check_boundary capture_publication::simplest::trend_tests::staged_frames_prefer_compatible_evidence_and_recheck_eligibility
+    check_boundary capture_publication::simplest::trend_tests::verified_nonpreferred_roots_count_the_played_family
+    check_boundary games::trends::correction_tests::never_publish_mixed_dates_or_complete_with_new_work
     check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts
     check_boundary games::trends::tests::late_mate_replaces_material_and_corrects_both_neighbors
     check_boundary db::trend_history::tests::retained_observations_validate_learner_and_replay_without_training

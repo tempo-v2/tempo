@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS trend_head(
- singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,redating INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-INSERT OR IGNORE INTO trend_head VALUES(1,0);
+INSERT OR IGNORE INTO trend_head VALUES(1,0,0);
 CREATE TABLE IF NOT EXISTS trend_game(
  game TEXT PRIMARY KEY REFERENCES games(id),day TEXT NOT NULL,
  mates INTEGER NOT NULL DEFAULT 0,material INTEGER NOT NULL DEFAULT 0,
@@ -52,4 +52,11 @@ CREATE TRIGGER IF NOT EXISTS trend_remove AFTER DELETE ON trend_fact WHEN OLD.fi
  UPDATE trend_daily SET found=found-(OLD.outcome='found'),missed=missed-(OLD.outcome='missed'),
  equivalent=equivalent-(OLD.outcome='equivalent') WHERE day=OLD.day AND motif=OLD.motif;
  UPDATE trend_head SET revision=revision+1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trend_date_dirty AFTER INSERT ON trend_redate BEGIN
+ UPDATE trend_head SET redating=redating+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trend_date_ready AFTER DELETE ON trend_redate BEGIN
+ UPDATE trend_head SET redating=redating-1,revision=revision+1;
 END;
