@@ -1,6 +1,9 @@
 //! Bind Drill handlers to HTTP without exposing the application runtime.
 use crate::{
-    drill::{self, Service, ingress::Command, position::Ranking},
+    drill::{
+        Service,
+        ingress::{self, Command, Ranking},
+    },
     http_result::ApiError,
     optional_read,
 };
@@ -30,42 +33,42 @@ pub(super) fn routes() -> Router<Service> {
     Router::new()
         .route(
             "/api/drill/position",
-            post(drill::position::resolve).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+            post(ingress::resolve).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
         )
         .route(
             "/api/drill/start",
-            post(drill::start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+            post(ingress::start).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
         )
         .route(
             "/api/drill/filter",
-            post(drill::filter).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
+            post(ingress::filter).layer(DefaultBodyLimit::max(FILTER_BODY_LIMIT)),
         )
         .route(
             "/api/drill/move",
-            post(drill::play).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::play).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/drill/reveal",
-            post(drill::reveal).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::reveal).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/drill/restart",
-            post(drill::restart).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::restart).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/drill/continue",
-            post(drill::continue_page).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::continue_page).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/drill/stop-cursor",
-            post(drill::stop_cursor).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::stop_cursor).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/drill/resume",
-            post(drill::resume).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::resume).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/api/drill/stop",
-            post(drill::stop).layer(DefaultBodyLimit::max(1024)),
+            post(ingress::stop).layer(DefaultBodyLimit::max(1024)),
         )
 }
