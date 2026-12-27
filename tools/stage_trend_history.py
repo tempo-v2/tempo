@@ -66,23 +66,38 @@ def stage(manifest, database):
                     "Archive belongs to a different dataset")
         staged = Path(tmp) / "scores"
         digest = hashlib.sha256()
-        count = 0
+        count = partial = 0
         with readonly(image) as source, staged.open("xb") as out:
             require(source.execute("PRAGMA user_version").fetchone() == (113,)
                     and source.execute("SELECT dataset FROM metadata").fetchone() == (dataset,),
                     "Archive identity mismatch")
-            # Reuse current-detector evidence only. Collection jobs do not own
-            # Games outcomes. No clipped or partially scored frame is imported.
+            # The accepted cursor advances once per scored legal move. Up to
+            # two subsequent review turns can advance it beyond a full frame.
             rows = source.execute("""
-                SELECT game_id,candidates,engine,scores,exchange_variations
+                SELECT game_id,candidates,engine,scores,exchange_variations,legal,
+                       cursor,review_saved,outcome,ply,position_id,fen,played
                 FROM simple_game_tactic_work
                 WHERE revision=2 AND collection_detector_revision IS NULL
-                  AND cutoff_excluded=0 AND engine IS NOT NULL
-                  AND json_array_length(scores)=json_array_length(legal)
-                  AND json_array_length(legal)>0
+                  AND cutoff_excluded=0 AND engine IS NOT NULL AND cursor>0
+                  AND json_valid(scores) AND json_valid(legal) AND json_valid(candidates)
                 ORDER BY id""")
-            for game, finding, engine, scores, variations in rows:
-                line = json.dumps([game, json.loads(finding), engine, scores, variations],
+            for (game, candidates, engine, scores, variations, moves, cursor,
+                 reviewed, outcome, ply, position, fen, played) in rows:
+                finding, legal, roots = map(json.loads, (candidates, moves, scores))
+                if (not isinstance(finding, dict) or not isinstance(legal, list)
+                        or not isinstance(roots, list) or not roots
+                        or (finding.get("ply"), finding.get("position"), finding.get("fen"),
+                            finding.get("played"), finding.get("legal")) != (ply, position, fen, played, legal)
+                        or not isinstance(cursor, int) or cursor > len(legal) + 2
+                        or len(roots) != min(cursor, len(legal))
+                        or any(not isinstance(root, dict) or root.get("first_move") != move
+                               for root, move in zip(roots, legal))):
+                    continue
+                if len(roots) < len(legal):
+                    if reviewed or outcome is not None:
+                        continue
+                    partial += 1
+                line = json.dumps([game, finding, engine, scores, variations],
                                   separators=(",", ":")).encode() + b"\n"
                 count += 1
                 require(count <= FRAME_LIMIT and out.tell() + len(line) <= LIMIT,
@@ -92,7 +107,7 @@ def stage(manifest, database):
             out.write(json.dumps([dataset, count, digest.hexdigest()]).encode())
         os.chmod(staged, 0o600)
         os.link(staged, target)
-        return dict(file=str(target), frames=count, bytes=target.stat().st_size,
+        return dict(file=str(target), frames=count, partial_frames=partial, bytes=target.stat().st_size,
                     payload_sha256=digest.hexdigest())
 
 

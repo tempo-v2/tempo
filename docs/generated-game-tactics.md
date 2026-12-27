@@ -613,8 +613,10 @@ alternative counts under the family actually played. If it needs additional
 proof, a separate receipt allows normal Games review to proceed.
 Retained v1 jobs report only accepted misses and skip extra proofs for equally
 good play. Their work does not certify complete current-detector coverage.
-Rechecks reuse validated scores or run normal bounded
-qualification without training effects. The archive has no serving dependency.
+Staging checks the saved position and legal move order against each accepted
+score cursor. Rechecks can reuse a nonempty partial prefix and request only
+missing evidence. Only complete qualification establishes a verdict.
+Rechecks have no training effects. The archive has no serving dependency.
 
 Games → Tactical trends reads GET /api/games/tactical-trends for a dataset
 and range (30, 90, 365, all) with optional start/end dates. All history shows up to
