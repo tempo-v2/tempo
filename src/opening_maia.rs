@@ -170,7 +170,7 @@ async fn evaluate(
     let exchange = async {
         let mut bytes = Vec::new();
         let send = async move {
-            ensure!(Instant::now() < deadline, "Maia input expired");
+            if Instant::now() >= deadline { return Err(std::io::ErrorKind::TimedOut.into()); }
             input.write_all(&payload).await?;
             input.shutdown().await
         };
