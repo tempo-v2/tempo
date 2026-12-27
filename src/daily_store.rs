@@ -1,5 +1,6 @@
 //! Persisted daily membership. The serving reader only sees prepared work.
 
+pub(crate) mod encounters;
 pub(crate) mod add_new;
 pub(crate) mod focus;
 pub(crate) mod game_openings;
@@ -11009,6 +11010,55 @@ mod tests {
         prepare_test_day(&mut db, now + 86_400)?;
         assert_eq!(peek(&db, now + 86_400)?.unwrap().0, "newly-active");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn encounter_publication_survives_late_maia() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("personal.sqlite3");
+        let mut db = Database::init(&file)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=1,ordering='maia'", [])?;
+        save_test_opening(&db, "white", "d2d4")?;
+        let black = catalog::prepare_opening(&catalog::OpeningInput {
+            name: "Caro-Kann".into(), color: "black".into(), start_at: 1,
+            route: chess::Route { fen: chess::fen(&chess::position("")?),
+                moves: vec!["e2e4".into(), "c7c6".into()] },
+        })?;
+        catalog::apply_opening(&db, &black, None, false)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let yesterday = key.parse::<NaiveDate>()?.pred_opt().unwrap().to_string();
+        let wrong = crate::game_ir::Mainline::validate(&chess::Route {
+            fen: String::new(), moves: vec!["e2e4".into(), "e7e5".into()],
+        })?.encode();
+        db.execute("INSERT INTO games(id,white,black,learner_color,game_ir,played_on,occurrence,outcome)
+            VALUES ('personal','opponent','learner','black',?1,?2,'[null,null,null]','*')",
+            (&wrong, yesterday))?;
+        prepare_test_day(&mut db, now)?;
+        let target: String = db.query_row("SELECT id FROM active_cards WHERE color='black'", [], |r| r.get(0))?;
+        let writer = Writer::start(db, None)?;
+        tokio::task::spawn_blocking(move || {
+            let (_sender, stop) = tokio::sync::watch::channel(false);
+            let end = Instant::now() + Duration::from_secs(10);
+            let work = forecast::claim_today(&file, &writer, daily_forecast::PROFILE, end, None)?.unwrap();
+            assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+            let read = Database::read(&file)?;
+            assert_eq!(peek(&read, now)?.unwrap().0, target);
+            let result = Response {
+                profile: work.request.profile, basis: work.request.basis, succeeded: true,
+                scores: work.request.cards.into_iter().map(|id| {
+                    let probability = if id == target { 0.01 } else { 0.99 };
+                    (id, Score::Estimated { probability })
+                }).collect(),
+            };
+            assert_eq!(forecast::submit(&file, &writer, work.ticket, result, now, None)?,
+                daily_forecast::Delivery::Published);
+            assert_eq!(peek(&read, now)?.unwrap().0, target);
+            assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
+            assert_eq!(read.query_row("SELECT count(*) FROM daily_encounter", [], |r| r.get::<_, i64>(0))?, 1);
+            Ok::<_, anyhow::Error>(())
+        }).await?
     }
 
     #[test]

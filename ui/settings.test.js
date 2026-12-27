@@ -188,6 +188,7 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
       [false, true, 0, Number.MAX_SAFE_INTEGER]);
     await submit("b");
     assert.match(queue("b").querySelector('[role="alert"]').textContent, /changed/);
+    assert.match(queue("b").querySelector('option[value="maia"]').textContent, /Personalized.*recent games/);
     assert.equal(queue("b").querySelector("select").value, "maia");
     assert.equal(current.ordering, "standard");
     assert.match(queue("b").textContent, /Current settings/);

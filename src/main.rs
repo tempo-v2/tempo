@@ -2059,6 +2059,9 @@ async fn serve_on(
             None
         }
     };
+    let encounters = tokio::spawn(daily_store::encounters::run(
+        db.clone(), writer.clone(), shutdown.subscribe(),
+    ));
     let nightly_gaps = tokio::spawn(application::nightly_priority_gaps(
         db.clone(), writer.clone(), shutdown.subscribe(),
     ));
@@ -2235,6 +2238,9 @@ async fn serve_on(
         }
         failed
     }).await?;
+    if let Err(error) = encounters.await {
+        eprintln!("Daily encounter worker exited: {error}");
+    }
     if let Err(error) = nightly_gaps.await {
         eprintln!("Nightly Priority Gaps worker exited: {error}");
     }
