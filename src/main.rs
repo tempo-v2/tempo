@@ -4699,6 +4699,12 @@ mod preview_tests {
 
     #[tokio::test]
     async fn personal_tactic_rename_preserves_learning_and_replays_without_engine() -> Result<()> {
+        // Bind the two addressed capabilities before dispatching the route.
+        let binding = include_str!("application.rs")
+            .split_once("struct ReplacePersonalTactic {").unwrap().1
+            .split_once('}').unwrap().0.split_whitespace().collect::<String>();
+        assert!(binding.contains("preparation:study_storage::TacticEditPreparation,"));
+        assert!(!binding.contains("PathBuf"));
         let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("personal-tactic-rename.sqlite3");

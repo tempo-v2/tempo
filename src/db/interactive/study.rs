@@ -549,21 +549,29 @@ pub(crate) fn card_analysis(
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct TacticEditPreparation(PathBuf);
 
-pub(crate) fn prepare_tactic_edit(
-    database: PathBuf,
-    input: crate::study_card_actions::TacticEdit,
-    deadline: std::time::Instant,
-    stopped: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<Result<(
-    crate::study_card_actions::TacticEditKey,
-    crate::study_card_actions::TacticEditChange<crate::tactic_import::Parsed>,
-), crate::study_card_actions::Receipt>> {
-    let read = crate::db::Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
-    read.progress_handler(1000, Some(move || stopped()));
-    let tx = read.unchecked_transaction()?;
-    input.prepare(&tx, Some(deadline), Some(cancelled))
+impl TacticEditPreparation {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self(database)
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        input: crate::study_card_actions::TacticEdit,
+        deadline: std::time::Instant,
+        stopped: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<Result<(
+        crate::study_card_actions::TacticEditKey,
+        crate::study_card_actions::TacticEditChange<crate::tactic_import::Parsed>,
+    ), crate::study_card_actions::Receipt>> {
+        let read = crate::db::Database::read_with_busy_timeout(&self.0, std::time::Duration::ZERO)?;
+        read.progress_handler(1000, Some(move || stopped()));
+        let tx = read.unchecked_transaction()?;
+        input.prepare(&tx, Some(deadline), Some(cancelled))
+    }
 }
 
 pub(crate) fn answer_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {

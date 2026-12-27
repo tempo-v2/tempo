@@ -912,7 +912,7 @@ pub(super) struct ReplacePersonalTactic {
         ),
         card_actions::Receipt,
     >,
-    database: PathBuf,
+    preparation: study_storage::TacticEditPreparation,
     engine: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
@@ -921,7 +921,7 @@ impl FromRef<App> for ReplacePersonalTactic {
     fn from_ref(app: &App) -> Self {
         Self {
             save: study_storage::replace_tactic(app.writer.clone()),
-            database: app.database.clone(),
+            preparation: study_storage::TacticEditPreparation::new(app.database.clone()),
             engine: app.tactic_verification.clone(),
             shutdown: app.shutdown.subscribe(),
         }
@@ -935,9 +935,9 @@ impl ReplacePersonalTactic {
         started: Instant,
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
-        let database = self.database.clone();
+        let preparation = self.preparation.clone();
         let prepared = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, cancelled| {
-            study_storage::prepare_tactic_edit(database, input, deadline.into_std(), stopped, cancelled)
+            preparation.prepare(input, deadline.into_std(), stopped, cancelled)
         })
         .await?;
         let (key, change) = match prepared {
