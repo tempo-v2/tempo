@@ -1,7 +1,7 @@
 import { score } from "./opening_analysis.jsx";
 import { Chess } from "chess.js";
 import React, { useLayoutEffect, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { api, disposableAttempt, visibleRead } from "./api.js";
+import { api, disposableAttempt } from "./api.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { playerColor, scanPlan, scanRules, scanState, scanTurns, terminalGap } from "./paste_review.js";
@@ -112,21 +112,59 @@ export function PasteReview({ dataset, sounds, close }) {
 
 function Lookup({ dataset, color, route, sounds, change, saved, writer }) {
   const [book, setBook] = useState(null);
-  const [retry, setRetry] = useState(0);
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const result = await disposableAttempt("games/preview", { dataset, color, ...route }, signal, 15000);
-      if (!signal.aborted) setBook(result);
-    } catch {
-      if (!signal.aborted) setBook({ kind: "unavailable" });
+  const retry = useRef(null);
+  useEffect(() => {
+    let request, settled = false, away = false, offline = window.navigator.onLine === false;
+    async function refresh(event) {
+      if (settled) return;
+      if (event?.type === "pagehide") away = true;
+      if (event?.type === "pageshow") away = false;
+      if (event?.type === "pageshow" || (event?.type === "visibilitychange" && !document.hidden))
+        offline = window.navigator.onLine === false;
+      if (event?.type === "offline") offline = true;
+      if (event?.type === "online") offline = false;
+      if (away || document.hidden || offline) {
+        request?.abort();
+        if (offline) setBook({ kind: "unavailable" });
+        return;
+      }
+      if (request) return;
+      setBook(null);
+      request = new AbortController();
+      const { signal } = request;
+      try {
+        const result = await disposableAttempt("games/preview", { dataset, color, ...route }, signal, 15000);
+        if (!signal.aborted) {
+          settled = result.kind !== "unavailable";
+          setBook(result);
+        }
+      } catch {
+        if (!signal.aborted) setBook({ kind: "unavailable" });
+      } finally {
+        request = null;
+        // A fast return can arrive while the previous abort is settling.
+        if (signal.aborted && !settled && !away && !document.hidden && !offline) void refresh();
+      }
     }
-  }), [dataset, color, route, retry]);
+    retry.current = () => { offline = false; void refresh(); };
+    const events = ["online", "offline", "pagehide", "pageshow"];
+    for (const name of events) window.addEventListener(name, refresh);
+    document.addEventListener("visibilitychange", refresh);
+    void refresh();
+    return () => {
+      settled = true;
+      request?.abort();
+      retry.current = null;
+      for (const name of events) window.removeEventListener(name, refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [dataset, color, route]);
   return <>
     <button onClick={change}>Playing as {color} · Change side</button>
     {!book ? <p role="status">Finding the first departure…</p> :
       book.kind === "unsupported" ? <p role="alert">Repertoire review requires a game from the standard starting position.</p> :
       book.kind === "unavailable" ? <p role="alert">Repertoire comparison unavailable. <button
-        onClick={() => { setBook(null); setRetry(retry + 1); }}>Retry</button></p> :
+        onClick={() => retry.current?.()}>Retry</button></p> :
         <Session {...{ dataset, color, route, sounds, book, saved, writer }} />}
   </>;
 }
@@ -254,6 +292,8 @@ function useScan(plan, route, history, dataset, color, book, saved, writer) {
     }
     function refresh(event) {
       if (event?.type === "pageshow" && !event.persisted) return;
+      if (event?.type === "pageshow" || (event?.type === "visibilitychange" && !document.hidden))
+        offline = window.navigator.onLine === false;
       if (event?.type === "offline") offline = true;
       if (event?.type === "online") offline = false;
       if (expired && event?.type !== "online") return;

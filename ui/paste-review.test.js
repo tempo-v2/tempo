@@ -179,7 +179,7 @@ async function submitPreview(t, headers, serve, custom, preview) {
     if (path === "/api/context") return Response.json({dataset:"demo"});
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/games/preview-pgn") return Response.json({route, ...headers});
-    if (path === "/api/games/preview") return preview?.(JSON.parse(options.body)) ?? Response.json({kind:"miss", ply:0, revision:"v1", answers:[]});
+    if (path === "/api/games/preview") return preview?.(JSON.parse(options.body), options.signal) ?? Response.json({kind:"miss", ply:0, revision:"v1", answers:[]});
     return serve(path, options);
   });
   await act(async () => root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
@@ -642,4 +642,47 @@ test("only a successful Stockfish stage renews review expiry across failures and
   await tap("Resume review");
   assert.match(text(),/expired/);
   assert.equal(storage.size,0);
+});
+
+test("retained lookup recovers on return and reconnect, fences stale sides and stops after success", async t => {
+  const calls = [];
+  let stale, held;
+  const {tap, text, document, window} = await submitPreview(t, {}, () => Response.json({loss:0}),
+    undefined, ({color},signal) => {
+      calls.push(color);
+      if (calls.length === 2) throw new TypeError("connection lost");
+      if (calls.length === 3 || calls.length === 4) return Response.json({kind:"unavailable"});
+      if (calls.length === 5) return new Promise(resolve => { stale = {resolve,signal}; });
+      if (calls.length === 6) return new Promise(resolve => { held = {resolve,signal}; });
+    });
+  const fire = name => window.dispatchEvent(new window.Event(name));
+  const hide = value => {
+    Object.defineProperty(document, "hidden", {value, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  assert.match(text(),/comparison unavailable/);
+  await act(async()=>{fire("online");fire("online");});
+  assert.equal(calls.length,3);
+  await act(async()=>{hide(true);fire("online");});
+  assert.equal(calls.length,3);
+  await act(async()=>hide(false));
+  assert.equal(calls.length,4);
+  await tap("Retry");
+  await act(async()=>{fire("pagehide");fire("online");});
+  assert.ok(stale.signal.aborted);
+  assert.equal(calls.length,5);
+  await act(async()=>fire("pageshow"));
+  assert.equal(calls.length,6);
+  await tap("Playing as white · Change side");
+  assert.ok(held.signal.aborted);
+  await tap("Black");
+  await act(async()=>{
+    for (const delivery of [stale,held]) delivery.resolve(Response.json({kind:"unsupported"}));
+    fire("online"); hide(true); hide(false); fire("pageshow");
+  });
+  assert.deepEqual(calls,[...Array(6).fill("white"),"black"]);
+  assert.match(text(),/Playing as black.*Analysis complete/);
 });
