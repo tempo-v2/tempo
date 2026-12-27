@@ -470,8 +470,69 @@ mod tests {
         Ok(())
     }
 
+    fn cold_rejoin_uses_position_edges_without_named_witnesses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rejoin.sqlite");
+        let db = Database::init(&path)?;
+        let base = save(&db, "white", "Knight", "1. Nf3 d5 2. g3", None)?;
+        save(
+            &db,
+            "white",
+            "Retained",
+            "1. Nf3 Nf6 2. d4 d5 3. g3 e6 4. Bg2",
+            Some(&base),
+        )?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES('rejoin',?1,'white','Rejoin')",
+            [&base],
+        )?;
+        opening_variants::insert_line(
+            &db,
+            "rejoin",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6 3. g3")?.main,
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
+        let restricted = || -> Result<Connection> {
+            let reader = Database::read(&path)?;
+            reader.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read {
+                    table_name: "openings",
+                    column_name: "start_at",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            Ok(reader)
+        };
+        // The path visitor needs the inherited witness on this exact rejoin.
+        let original =
+            opening_variants::visit_book_routes(&restricted()?, &|| false, |_, _, _, _| Ok(()))
+                .unwrap_err();
+        assert!(
+            original.to_string().contains("openings.start_at"),
+            "{original:#}"
+        );
+        let reader = restricted()?;
+        let game = input(&db, "white", "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bg2")?;
+        let Lookup::Cold(basis, game) = snapshot(&reader, path.clone(), game, None, &|| false)?
+        else {
+            panic!("expected cold preparation")
+        };
+        let ready = prepare(&reader, basis, &|| false)?;
+        let Lookup::Complete(view) = snapshot(&reader, path, game, Some(ready), &|| false)? else {
+            panic!("expected prepared result")
+        };
+        assert_eq!(view.kind, Kind::Covered);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn linked_choices_and_revision_through_real_read() -> Result<()> {
+        // Serialize cold fixtures that exercise the single prepared-book cache.
+        cold_rejoin_uses_position_edges_without_named_witnesses()?;
         use axum::body::to_bytes;
         use serde_json::{Value, json};
         let dir = tempfile::tempdir()?;
