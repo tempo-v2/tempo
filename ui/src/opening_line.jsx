@@ -332,7 +332,7 @@ function useOpeningLabel(dataset, run, overlay, issuedValue) {
 }
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, cardActions, actionsOpen,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, cardActions, actionsOpen, analysisControls,
 }) {
   const line = card.opening;
   const auto = useRef(null);
@@ -427,6 +427,7 @@ export function OpeningLineBoard({
   const context = <><h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
       {line.role === "teach" && line.phase === "prompt" && !moving && !motion.previewed &&
         <p role="status">Play {play(new Chess(card.fen), shown).san} on the board. Select {shown.slice(0, 2)}, then {shown.slice(2, 4)}.</p>}
+      {analysisControls?.(() => send({kind:"reveal"}), moving || blocked)}
     </>;
   return <>
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>

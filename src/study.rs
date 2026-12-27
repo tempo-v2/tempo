@@ -155,15 +155,45 @@ pub enum AnswerReceipt {
 }
 
 impl AnswerReceipt {
+    /// Preserve a correct alternative. Misses and reveals replay the first accepted answer.
+    pub(crate) fn solution(
+        &self,
+        fen: &str,
+        original: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let (answers, correct, played) = match self {
+            Self::Versioned { v1 } => (
+                &v1.answers,
+                matches!(v1.rating, Rating::Good),
+                v1.action.played().map(str::to_owned),
+            ),
+            Self::Legacy(result) => (
+                &result.answers,
+                result.rating == "Good",
+                original.map(serde_json::from_str::<Option<String>>).transpose()?.flatten(),
+            ),
+        };
+        let submitted = played
+            .filter(|_| correct)
+            .and_then(|played| {
+                chess::position(fen)
+                    .ok()
+                    .and_then(|board| chess::parse_move(&board, &played).ok())
+            })
+            .map(chess::uci)
+            .filter(|played| answers.contains(played));
+        Ok(submitted.or_else(|| answers.first().cloned()))
+    }
+
     pub fn view(
         self,
         fen: &str,
         original: Option<&str>,
         played_in_game: Option<String>,
     ) -> anyhow::Result<AcceptedView> {
-        let (result, played, feedback_title) = match self {
+        let display_move = self.solution(fen, original)?;
+        let (result, feedback_title) = match self {
             Self::Versioned { v1 } => {
-                let played = v1.action.played().map(str::to_owned);
                 let repeat_after = match v1.repeat {
                     RepeatDisposition::Placed(offset) => Some(offset),
                     RepeatDisposition::None | RepeatDisposition::Deferred => None,
@@ -175,21 +205,17 @@ impl AnswerReceipt {
                         answers: v1.answers,
                         played_in_game,
                     },
-                    played,
                     v1.feedback_title,
                 )
             }
-            Self::Legacy(result) => {
-                let played = original
-                    .map(serde_json::from_str::<Option<String>>)
-                    .transpose()?
-                    .flatten();
-                (result, played, None)
-            }
+            Self::Legacy(result) => (result, None),
         };
-        let mut view = accepted_view(result, fen, played.as_deref());
-        view.feedback_title = feedback_title;
-        Ok(view)
+        Ok(AcceptedView {
+            correction: None,
+            result,
+            display_move,
+            feedback_title,
+        })
     }
 
     pub fn verify(
@@ -352,25 +378,6 @@ impl AcceptedView {
     pub(crate) fn missed(&self) -> bool { self.result.rating == "Again" }
 }
 
-pub(crate) fn accepted_view(result: Accepted, fen: &str, played: Option<&str>) -> AcceptedView {
-    let played = played
-        .filter(|_| result.rating == "Good")
-        .and_then(|played| {
-            chess::position(fen)
-                .ok()
-                .and_then(|board| chess::parse_move(&board, played).ok())
-        })
-        .map(chess::uci)
-        .filter(|played| result.answers.contains(played));
-    let display_move = played.or_else(|| result.answers.first().cloned());
-    AcceptedView {
-        correction: None,
-        result,
-        display_move,
-        feedback_title: None,
-    }
-}
-
 pub enum NextState {
     Current,
     Select,
@@ -409,4 +416,13 @@ pub(crate) struct SettledTacticRoot {
     pub best: String,
     pub version: String,
     pub tried: Option<String>,
+}
+
+/// A disclosed decision from an immutable issued exercise. Never used for selection.
+pub(crate) struct AnalysisDecision {
+    pub route: chess::Route,
+    pub ply: usize,
+    pub color: String,
+    pub target: Option<(String, String)>,
+    pub repertoire: Option<String>,
 }

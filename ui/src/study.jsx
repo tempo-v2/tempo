@@ -1,3 +1,4 @@
+import { CardAnalysis, useCardAnalysis } from "./card_analysis.jsx";
 import { ContrastExercise, decodeContrast } from "./contrast.jsx";
 import { MistakeSaveJournal } from "./mistake_note.jsx";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
@@ -374,7 +375,7 @@ function readOpeningFocusLabel() {
   catch { return null; }
 }
 
-export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onLearn, onDrill, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
+export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, onAddOpening, onLearn, onDrill, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
   const desktop = useDesktopBoard();
   const [actionMenuOpen, setActionMenuOpen] = useState(false);
   const actionMenuShown = useRef(false);
@@ -393,7 +394,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useLayoutEffect(() => {
     if (hideOpenNote) setNoteAddress(null);
   }, [hideOpenNote]);
-  const studyCovered = overlayOpen || Boolean(noteAddress && !hideOpenNote);
+
   const pendingEditNotice = useRef(openingEdited);
   const noticeId = useRef(null);
   useLayoutEffect(() => () => {
@@ -405,6 +406,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryBasis = useRef(null);
   const staleBasis = useRef(null);
   const [staleDataset, setStaleDataset] = useState(null);
+  const analysis = useCardAnalysis(card,recoveryDataset,staleDataset);
+  const studyCovered = overlayOpen || Boolean(analysis.opened || noteAddress && !hideOpenNote);
   const recoveryCursors = useRef({});
   const [recoveryError, setRecoveryError] = useState(null);
   const recoveryPass = useRef(false);
@@ -863,13 +866,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     return run(failure => loadNext(payload, failure));
   }
   const resumeQueuedNext = useEffectEvent(({ leave, ...payload }) => {
-    if (!mounted.current || document.hidden || overlayOpen || waiting.current ||
+    if (!mounted.current || document.hidden || studyCovered || waiting.current ||
         leave && (covered.current || actionMenuShown.current)) return;
     setQueuedNext(null);
     void run(leave ? failure => loadOpeningNext(leave, failure) : failure => loadNext(payload, failure));
   });
   useLayoutEffect(() => {
-    if (!queuedNext || overlayOpen || pending) return;
+    if (!queuedNext || studyCovered || pending) return;
     const resume = () => resumeQueuedNext(queuedNext);
     document.addEventListener("visibilitychange", resume);
     resume();
@@ -1436,7 +1439,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     : opening.phase === "changed" ? "Next card available"
     : opening.phase === "correction" ? "Correction available"
     : opening.repertoire_nudge ? "Repertoire reminder available" : undefined);
-  const withNote = exercise => <MistakeSaveJournal dataset={staleDataset ? null : recoveryDataset}
+  const analysisControls = (reveal,locked=false) => analysis.controls(reveal,
+    locked || pending || studyCovered || Boolean(error || queuedNext || correctiveMove.pending));
+  const withNote = exercise => <>
+  {analysis.opened && !overlayOpen && <CardAnalysis opened={analysis.opened} close={analysis.close} sounds={sounds}
+    onEditCard={onEditCard} onAuthor={onAuthor} showLichess={showLichessAnalysis}
+    onRemoved={() => { analysis.close(); void run(resumeStudy); }} />}
+  {/* Core may still measure and draw the previous move after analysis opens. */}
+  <div aria-hidden={analysis.opened ? true : undefined} inert={Boolean(analysis.opened)}
+    style={analysis.opened ? {
+      position: "absolute", inset: 0, width: "100%", overflow: "clip", visibility: "hidden", pointerEvents: "none",
+    } : { display: "contents" }}>
+  <MistakeSaveJournal dataset={staleDataset ? null : recoveryDataset}
     reviewAvailable={loaded && card === null && !queuedNext && !pending && !error && !studyCovered && !actionMenuOpen && !returningToStudy}>
     <FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"
     identity={actionIdentity} covered={studyCovered || !opening && Boolean(staleDataset)} groups={studyActionGroups}
@@ -1446,7 +1460,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   </FloatingActionMenu>{noteAddress && !hideOpenNote &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}
-  </MistakeSaveJournal>;
+  </MistakeSaveJournal></div></>;
   const savedCommandRecovery = <>
     {failedMark && <div role="status">Mark is pending.{" "}
       <button disabled={marking || overlayOpen} onClick={() => markCard(failedMark)}>Retry Mark</button>
@@ -1541,7 +1555,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {heading}
     {continuationError}
     {focusControls}
-    <ContrastExercise key={card.dataset + "/" + card.contrast.id + "/" + epoch} view={card}
+    <ContrastExercise analysisControls={analysisControls} key={card.dataset + "/" + card.contrast.id + "/" + epoch} view={card}
       held={studyCovered || actionMenuOpen || pending || Boolean(staleDataset || error || queuedNext)}
       onView={result => { if (hasCurrentDataset(card.dataset)) showCard({ ...result, activity_mode: "contrast" }); }}
       onRefresh={() => { setEpoch(n => n + 1); void run(resumeStudy); }}
@@ -1551,7 +1565,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       }} />
   </>);
   if (opening) return withNote(<>
-    <OpeningLineBoard key={`${card.dataset}/${opening.run}`} card={card} heading={heading} sounds={sounds}
+    <OpeningLineBoard analysisControls={analysisControls} key={`${card.dataset}/${opening.run}`} card={card} heading={heading} sounds={sounds}
       blocked={openingBlocked} overlay={studyCovered} nextButton={nextButton}
       actionsOpen={actionMenuOpen} playbackDelayMs={playbackDelayMs} cardActions={cardActions}
       send={action => run(() => applyOpeningAction(card, action))} />
@@ -1560,7 +1574,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {actionMenuOpen && annotations && <ActionMenuSlot group="card" keepOpen>{annotations}</ActionMenuSlot>}
   </>);
   const canAnalyze = showLichessAnalysis && !studyCovered && !staleDataset;
-  if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback} allowDemonstration
+  if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard analysisControls={analysisControls} key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback} allowDemonstration
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
@@ -1595,7 +1609,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const lastMove = correctingSingle ? undefined : boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
   const board = card && <ChessBoard game={game} legal={correctingSingle ? [singleCorrection.guide] : card.legal} orientation={card.color} learnerColor={card.color}
-    feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending || correctingSingle && singleCue.waiting}
+    feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={studyCovered || pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending || correctingSingle && singleCue.waiting}
     badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
     lastMove={lastMove} shapes={correctingSingle ? moveShapes(singleCorrection.guide) : singleCorrection ? [] : [...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}
     retainMoveOnLock={Boolean(awaitingResult)}
@@ -1632,6 +1646,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         {onCapture && <button onClick={onCapture}>Capture puzzle</button>}
       </div>
     </div>}
+    {analysisControls(() => answer(null), Boolean(awaitingResult))}
     {card && <>
       {card.result ? <TacticHeading key={JSON.stringify([card.dataset, card.attempt])}
         dataset={card.dataset} attempt={card.attempt} receiptTitle={card.result.feedback_title}
