@@ -443,14 +443,14 @@ mod tests {
             )?,
             (4, 3, 1)
         );
-        assert!(tx.exists(
-            "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='found' AND motif='Hanging piece'",
-            [&found]
-        )?);
-        assert!(tx.exists(
-            "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='missed' AND revision=2",
-            [&miss]
-        )?);
+        assert!(tx.prepare(
+            "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='found' AND motif='Hanging piece'")?.exists([&found])?);
+        assert!(
+            tx.prepare(
+                "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='missed' AND revision=2"
+            )?
+            .exists([&miss])?
+        );
         let sidecar = dir.path().join("before.sqlite3.trend-history");
         std::fs::write(&sidecar, br#"["wrong-dataset",0,"bad-digest"]"#)?;
         assert!(import(&tx, deadline).is_err());
