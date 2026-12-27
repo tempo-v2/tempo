@@ -1809,7 +1809,7 @@
         ] {
             assert!(matches!(
                 prepare_submission(&db, &work, &evidence, &[deep(&scores)?], test_deadline())?,
-                Some(PreparedMaterial::Unproved)
+                Some(PreparedMaterial::Unproved(_))
             ));
         }
         assert!(matches!(
@@ -1891,7 +1891,7 @@
         };
         assert!(matches!(
             prepare_submission(&db, &work, &shallow, &[deep], test_deadline())?,
-            Some(PreparedMaterial::Unproved)
+            Some(PreparedMaterial::Unproved(_))
         ));
         Ok(())
     }
@@ -2031,7 +2031,7 @@
         let evidence = unproved_evidence(&work)?;
         assert!(matches!(
             prepare_submission(&db, &work, &evidence, &[], test_deadline())?,
-            Some(PreparedMaterial::Unproved)
+            Some(PreparedMaterial::Unproved(_))
         ));
         assert!(
             submit(&mut db, &work, &evidence, Instant::now())
@@ -2366,7 +2366,7 @@
             };
             assert!(matches!(
                 prepare_submission(&db, &work, &evidence, &[ambiguous], test_deadline())?,
-                Some(PreparedMaterial::Unproved)
+                Some(PreparedMaterial::Unproved(_))
             ));
             let Evidence::Evaluated { lines, .. } = &mut followup else {
                 unreachable!()
@@ -3407,5 +3407,74 @@
             .is_none()
         );
         assert_eq!(status(&db)?["removed"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_pin_is_independent_of_capture_order_and_lesson() -> Result<()> {
+        use crate::scanner::{CaptureFinding, LineFinding};
+        let fen = "4k3/4n3/8/2RbR3/8/8/8/K3R3 w - - 0 1";
+        let text = format!(
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Date \"2026.09.01\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kb1 1/2-1/2"
+        );
+        let archived = games::archive_game(chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")?;
+        let board = chess::position(fen)?;
+        let played = "a1b1";
+        let capture = CaptureFinding {
+            ply: 0, position: chess::position_id(&board), played: played.into(), fen: fen.into(),
+            captures: chess::missed_captures(&board, chess::parse_move(&board, played)?),
+        };
+        let pin = LineFinding {
+            ply: 0, position: capture.position.clone(), played: played.into(), fen: fen.into(),
+            roots: line_tactics::roots(&board, line_tactics::Family::Pin, test_deadline())?,
+        };
+        assert!(capture.captures.iter().any(|m| m == "c5d5"));
+        assert!(pin.roots.iter().any(|r| r.movement == "c5d5"));
+        for retained in [false, true] {
+            for capture_first in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("pin.sqlite");
+                let mut db = if retained {
+                    Database::predecessor(&path, 118)?
+                } else {
+                    Database::init(&path)?
+                };
+                let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+                    anyhow::bail!("Expected a new game")
+                };
+                let check = |db: &Connection| -> Result<()> {
+                    let fact: (String, String, String) = db.query_row(
+                        "SELECT motif,outcome,solution FROM trend_fact WHERE game=?1 AND ply=0 AND first=1",
+                        [&game], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+                    )?;
+                    assert_eq!(fact, ("Pin".into(), "missed".into(), "c5d5".into()));
+                    assert_eq!(db.query_row("SELECT sum(missed) FROM trend_daily", [], |r| r.get::<_,usize>(0))?, 1);
+                    Ok(())
+                };
+                for is_capture in [capture_first, !capture_first] {
+                    let tx = db.transaction()?;
+                    if is_capture {
+                        games::record_capture(&tx, &game, 1, &capture)?;
+                    } else {
+                        record_line(&tx, "pin", 1, &game, &pin)?;
+                    }
+                    tx.commit()?;
+                    let work = next(&db, 0)?.context("retained comparison")?;
+                    let evidence = fixture_evidence(&work, "c5d5")?;
+                    let result = submit(&mut db, &work, &evidence, test_deadline())?;
+                    if !is_capture {
+                        assert_eq!(result, "kept");
+                    }
+                    if !retained {
+                        check(&db)?;
+                    }
+                }
+                if retained {
+                    drop(db);
+                    Database::migrate_games(&path)?;
+                    check(&Database::open(&path)?)?;
+                }
+            }
+        }
         Ok(())
     }

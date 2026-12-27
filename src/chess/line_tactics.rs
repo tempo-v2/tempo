@@ -99,13 +99,17 @@ fn deadline_check(deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn roots(board: &Chess, family: Family, deadline: Instant) -> Result<Vec<Root>> {
-    deadline_check(deadline)?;
+pub(crate) fn roots_for_move(
+    board: &Chess,
+    movement: Move,
+    families: &[Family],
+    deadline: Instant,
+) -> Result<Vec<Root>> {
+    let mut after = board.clone();
+    after.play_unchecked(movement);
     let mut roots = Vec::new();
-    for movement in board.legal_moves() {
+    for &family in families {
         deadline_check(deadline)?;
-        let mut after = board.clone();
-        after.play_unchecked(movement);
         let mut candidates = geometries(board, &after, movement, family);
         candidates.sort_unstable_by_key(|(kind, _)| *kind);
         candidates.dedup_by_key(|(kind, _)| *kind);
@@ -113,6 +117,15 @@ pub(crate) fn roots(board: &Chess, family: Family, deadline: Instant) -> Result<
             movement: uci(movement),
             kind,
         }));
+    }
+    Ok(roots)
+}
+
+pub(crate) fn roots(board: &Chess, family: Family, deadline: Instant) -> Result<Vec<Root>> {
+    deadline_check(deadline)?;
+    let mut roots = Vec::new();
+    for movement in board.legal_moves() {
+        roots.extend(roots_for_move(board, movement, &[family], deadline)?);
     }
     roots.sort_unstable_by(|a, b| (&a.movement, a.kind).cmp(&(&b.movement, b.kind)));
     Ok(roots)

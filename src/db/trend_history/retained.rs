@@ -7,8 +7,8 @@ use crate::{
     tactic_qualification::{self, Decision, Evidence},
 };
 
-// Read completed comparisons only. Combine the proofs for one move before
-// assigning its family. A later Games verdict, even empty, has precedence.
+// Require all accepted comparisons to name the same move. Chess derives
+// the family from that move. A later Games verdict, even empty, wins.
 const RECEIPTS: &str = "
 WITH receipts(game_id,ply,fen,position_id,played,detector,roots,best,evidence,answers,revised) AS (
  SELECT game_id,ply,fen,position_id,played_move,detector,roots,verified_move,NULL,NULL,0
@@ -58,29 +58,22 @@ struct Receipt {
     revised: bool,
 }
 
-#[derive(Default)]
-struct Proofs {
-    best: Option<String>,
-    forks: Vec<forks::ForkRoot>,
-    lines: Vec<line_tactics::Root>,
-}
-
-impl Proofs {
-    fn add(&mut self, board: &Chess, played: &str, row: &Receipt) -> Result<()> {
+impl Receipt {
+    fn verified_move(&self, board: &Chess, played: &str) -> Result<String> {
         ensure!(
-            row.fen.as_deref() == Some(chess::fen(board).as_str())
-                && row.position == chess::position_id(board)
-                && row.played == played
+            self.fen.as_deref() == Some(chess::fen(board).as_str())
+                && self.position == chess::position_id(board)
+                && self.played == played
         );
-        let best = match row.detector.as_str() {
+        let best = match self.detector.as_str() {
             "capture" => {
-                let captures: Vec<String> = serde_json::from_str(&row.roots)?;
-                let evidence = row.frame(board)?;
+                let captures: Vec<String> = serde_json::from_str(&self.roots)?;
+                let evidence = self.frame(board)?;
                 let (decision, answers) =
                     tactic_qualification::qualify_capture(board, &captures, played, &evidence)?;
-                let best = if row.revised || row.answers.is_some() {
+                let best = if self.revised || self.answers.is_some() {
                     let answers = answers.context("Missing verified capture answers")?;
-                    if let Some(saved) = &row.answers {
+                    if let Some(saved) = &self.answers {
                         ensure!(serde_json::from_str::<Vec<String>>(saved)? == answers);
                     }
                     answers
@@ -97,46 +90,39 @@ impl Proofs {
                 best
             }
             "fork" => {
-                let roots: Vec<forks::ForkRoot> = serde_json::from_str(&row.roots)?;
+                let roots: Vec<forks::ForkRoot> = serde_json::from_str(&self.roots)?;
                 let moves = roots.iter().map(|r| r.movement.clone()).collect::<Vec<_>>();
-                let evidence = row.frame(board)?;
+                let evidence = self.frame(board)?;
                 let Decision::Unique(best) =
                     tactic_qualification::qualify(board, &moves, &evidence)?
                 else {
                     anyhow::bail!("Missing unique fork")
                 };
-                ensure!(Some(best) == row.best.as_deref());
+                ensure!(Some(best) == self.best.as_deref());
                 let root = roots
                     .into_iter()
                     .find(|r| r.movement == best)
                     .context("Missing fork")?;
                 forks::verified_targets(board, &root)?;
-                self.forks.push(root);
                 best.to_owned()
             }
             detector => {
                 // The line worker intentionally compacted its scores after
                 // committing the unique root and typed candidate set.
-                let best = row.best.as_deref().context("Missing line move")?;
-                let roots: Vec<line_tactics::Root> = serde_json::from_str(&row.roots)?;
+                let best = self.best.as_deref().context("Missing line move")?;
+                let roots: Vec<line_tactics::Root> = serde_json::from_str(&self.roots)?;
                 ensure!(
                     roots.iter().any(|r| r.movement == best)
                         && roots.iter().all(|r| Detector::Line(r.kind.family())
                             .tactic()
                             .is_some_and(|t| t.key == detector))
                 );
-                self.lines
-                    .extend(roots.into_iter().filter(|r| r.movement == best));
                 best.to_owned()
             }
         };
-        ensure!(self.best.as_ref().is_none_or(|previous| *previous == best));
-        self.best = Some(best);
-        Ok(())
+        Ok(best)
     }
-}
 
-impl Receipt {
     fn frame(&self, board: &Chess) -> Result<Evidence> {
         let evidence: Evidence =
             serde_json::from_str(self.evidence.as_deref().context("Missing comparison")?)?;
@@ -153,21 +139,17 @@ fn restore(tx: &Transaction<'_>, receipts: &[Receipt], deadline: Instant) -> Res
     let Some((board, played)) = source(tx, game, ply)? else {
         return games::trends::incomplete(tx, game);
     };
-    let mut proofs = Proofs::default();
-    for receipt in receipts {
-        if proofs.add(&board, &played, receipt).is_err() {
-            return defer_material(tx, game, ply);
-        }
-    }
-    let Some(best) = proofs.best else {
-        return Ok(());
+    let Ok(best) = receipts[0].verified_move(&board, &played) else {
+        return defer_material(tx, game, ply);
     };
-    if chess::parse_move(&board, &best).is_err() {
+    if chess::parse_move(&board, &best).is_err()
+        || receipts[1..]
+            .iter()
+            .any(|r| r.verified_move(&board, &played).ok().as_ref() != Some(&best))
+    {
         return defer_material(tx, game, ply);
     }
-    if let Some(motif) =
-        retained_opportunity(&board, &proofs.forks, &proofs.lines, &best, deadline)?
-    {
+    if let Some(motif) = retained_opportunity(&board, &best, deadline)? {
         let outcome = if played == best { "found" } else { "missed" };
         games::trends::record(
             tx,
