@@ -3431,7 +3431,11 @@
         assert!(capture.captures.iter().any(|m| m == "c5d5"));
         assert!(pin.roots.iter().any(|r| r.movement == "c5d5"));
         for retained in [false, true] {
-            for capture_first in [false, true] {
+            for (order, recheck) in [
+                (&[false, true][..], false),
+                (&[true, false][..], false),
+                (&[true][..], true),
+            ] {
                 let dir = tempfile::tempdir()?;
                 let path = dir.path().join("pin.sqlite");
                 let mut db = if retained {
@@ -3451,7 +3455,7 @@
                     assert_eq!(db.query_row("SELECT sum(missed) FROM trend_daily", [], |r| r.get::<_,usize>(0))?, 1);
                     Ok(())
                 };
-                for is_capture in [capture_first, !capture_first] {
+                for &is_capture in order {
                     let tx = db.transaction()?;
                     if is_capture {
                         games::record_capture(&tx, &game, 1, &capture)?;
@@ -3459,10 +3463,27 @@
                         record_line(&tx, "pin", 1, &game, &pin)?;
                     }
                     tx.commit()?;
-                    let work = next(&db, 0)?.context("retained comparison")?;
-                    let evidence = fixture_evidence(&work, "c5d5")?;
+                    let mut work = next(&db, 0)?.context("retained comparison")?;
+                    let mut evidence = fixture_evidence(&work, "c5d5")?;
+                    if recheck {
+                        // The predecessor rejected two close roots. The accepted
+                        // same-piece comparison still needs a causal motif proof.
+                        let Evidence::Evaluated { lines, .. } = &mut evidence else { unreachable!() };
+                        lines.sort_by_key(|line| match line.first_move.as_str() {
+                            "c5d5" => 0, "e5d5" => 1, _ => 2,
+                        });
+                        lines[0].score = Score::Centipawns { white: 500 };
+                        lines[1].score = Score::Centipawns { white: 495 };
+                        db.execute("UPDATE capture_qualification SET outcome='equivalent',evidence=?1",
+                            [serde_json::to_string(&evidence)?])?;
+                        db.execute("INSERT INTO capture_answer_recheck(game_id,ply) VALUES(?1,0)", [&game])?;
+                        db.execute("UPDATE capture_answer_recheck_status SET unresolved=1", [])?;
+                        work = next(&db, 0)?.context("retained answer recheck")?;
+                    }
                     let result = submit(&mut db, &work, &evidence, test_deadline())?;
-                    if !is_capture {
+                    if recheck {
+                        assert_eq!(result, "published");
+                    } else if !is_capture {
                         assert_eq!(result, "kept");
                     }
                     if !retained {

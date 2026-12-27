@@ -46,7 +46,7 @@ fn reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
 }
 
 pub(crate) enum RecheckDecision {
-    Answers(Vec<String>),
+    Answers(Vec<String>, Option<games::trends::Motif>),
     Unchanged,
     LearnerMate,
 }
@@ -106,7 +106,9 @@ pub(super) fn prepare(
     } else {
         match answers {
             Some(answers) if super::safe_answers(&board, &answers, deadline)? => {
-                RecheckDecision::Answers(answers)
+                let opportunity = answers.first()
+                    .and_then(|root| super::optional_opportunity(&board, root, deadline));
+                RecheckDecision::Answers(answers, opportunity)
             }
             _ => RecheckDecision::Unchanged,
         }
@@ -129,7 +131,7 @@ pub(super) fn apply(
             apply_learner_mate(tx, candidate, permit)?,
             Some(serde_json::to_string(evidence)?),
         ),
-        RecheckDecision::Answers(answers) => (
+        RecheckDecision::Answers(answers, _) => (
             match game_mates::material_claim(tx, &work.game, work.ply)? {
                 game_mates::MaterialClaim::AwaitingMateAudit
                 | game_mates::MaterialClaim::AwaitingCapture => {

@@ -1161,6 +1161,9 @@ pub(crate) fn publish(
         let result = answer_recheck::apply(tx, &candidate, evidence, decision, permit)?;
         if material_authority && matches!(result.as_str(), "published" | "revised") {
             crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+            if let answer_recheck::RecheckDecision::Answers(_, Some(motif)) = decision {
+                record_opportunity(tx, &candidate, evidence, *motif)?;
+            }
         }
         return Ok((result, admissions));
     }
