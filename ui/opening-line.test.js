@@ -564,6 +564,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
                   assert.equal(style.getPropertyValue("--visible-top"), "35px");
                   await act(async () => dialog.querySelector(".note-preview > button").click());
                   assert.ok(dialog.querySelector("fieldset.drawing .note-preview .board-shell"));
+                  assert.equal(dialog.querySelector(".note-preview .tempo-board-surface-overlay"), null,
+                    "Core owns annotation input without an editor overlay");
                   await act(async () => click("Write"));
                   assert.equal(dialog.querySelector("fieldset.drawing"), null);
                   assert.equal(dialog.querySelector("textarea").value, "Watch the diagonal");

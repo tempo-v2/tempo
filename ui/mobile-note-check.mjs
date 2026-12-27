@@ -86,6 +86,8 @@ for (const engine of [chromium, webkit]) {
     const surface = await page.locator(".drawing cg-board").boundingBox();
     const point = (file, rank) => [surface.x + surface.width * (file + .5) / 8,
       surface.y + surface.height * (8.5 - rank) / 8];
+    // Ordinary touches must reach Core without a second editor interpreting them.
+    await page.touchscreen.tap(...point(4, 4));
     await page.mouse.click(...point(2, 3), {button: "right"});
     await page.mouse.move(...point(7, 2));
     await page.mouse.down({button: "right"});
