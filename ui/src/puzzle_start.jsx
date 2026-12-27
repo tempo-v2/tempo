@@ -22,24 +22,29 @@ export function selectedPuzzle(moves, index) {
   return game.pgn().replace(/^(\d+)\. \.\.\. /m, "$1... ");
 }
 
-export function PuzzleStart({ input, moves: parsed, setup, apply, cancel }) {
+export function StartBoard({ move }) {
+  return <ChessBoard identity="puzzle-start" game={new Chess(move.before)} locked shortcutsBlocked
+    orientation={move.color === "w" ? "white" : "black"} maxBoardSize={280} />;
+}
+
+export function PuzzleStart({ input, moves: parsed, apply, cancel }) {
   const [moves] = useState(() => {
     try { return parsed ?? gameStarts(input); }
     catch (e) { return { error: e.message }; }
   });
-  const [index, select] = useState(setup && moves.length > 1 ? 1 : 0);
   return <section className="puzzle-import-fields">
     {moves.error ? <p role="alert">Could not read this game. {moves.error}</p> : <>
       <strong>Where should the puzzle begin?</strong>
-      <label>First move to solve<select value={index} onChange={e => select(Number(e.target.value))}>
+      <label>First move to solve<select value="" onChange={e => {
+        const index = Number(e.target.value);
+        apply(selectedPuzzle(moves, index), moves[index]);
+      }}>
+        <option value="" disabled>Choose a move to practise</option>
         {moves.map((move, i) => <option key={i} value={i}>
           {move.before.split(" ")[5]}{move.color === "w" ? ". " : "… "}{move.san}
         </option>)}
       </select></label>
-      <ChessBoard identity="puzzle-start" game={new Chess(moves[index].before)} locked shortcutsBlocked
-        orientation={moves[index].color === "w" ? "white" : "black"} maxBoardSize={280} />
-      <p>The puzzle will include this move and all remaining moves in the game.</p>
-      <button type="button" onClick={() => apply(selectedPuzzle(moves, index), moves[index].san)}>Start with {moves[index].san}</button>
+      <p>Choose a move to preview its position and include all remaining moves.</p>
     </>}
     <button type="button" onClick={cancel}>Keep original PGN and import options</button>
   </section>;

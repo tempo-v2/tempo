@@ -1,4 +1,4 @@
-import { PuzzleStart, gameStarts } from "./puzzle_start.jsx";
+import { PuzzleStart, StartBoard, gameStarts } from "./puzzle_start.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
@@ -301,17 +301,19 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
         <label>Puzzle name (optional)<input type="text" value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
         {hasPgn && !pending && !reading && (choosing ?
-          <PuzzleStart key={input} input={input} moves={gameMoves} setup={setup} cancel={() => setStartMode("keep")} apply={(pgn, firstMove) => {
+          <PuzzleStart key={input} input={input} moves={gameMoves} cancel={() => setStartMode("keep")} apply={(pgn, firstMove) => {
             changeInput(pgn);
             setOriginal({ input, formatChoice, setupChoice, firstMove });
             setFormatChoice("generic_pgn");
             setSetupChoice(false);
           }} /> : original ?
+          <>{!setup && <StartBoard move={original.firstMove} />}
           <button type="button" onClick={() => {
             changeInput(original.input);
             setFormatChoice(original.formatChoice);
             setSetupChoice(original.setupChoice);
-          }}>Restore full game</button> :
+            setStartMode("choose");
+          }}>Choose a different move or restore full game</button></> :
           <button type="button" onClick={() => setStartMode("choose")}>Choose a later start (for example, the final mate)</button>)}
         <details ref={optionsPanel} hidden={isId || choosing}>
           <summary>Import options</summary>
@@ -347,7 +349,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         </div>}
         {!choosing && solverStart && <p className="puzzle-start-summary" role="status">
           <strong>{solverStart.solver === "black" ? "Black to move" : "White to move"}</strong>
-          {original && !setup && <span>First move to solve: {original.firstMove}</span>}
+          {original && !setup && <span>First move to solve: {original.firstMove.san}</span>}
           {solverStart.setup_san && <span>The puzzle starts immediately after {solverStart.setup_san}. You will play the rest of the line.</span>}
         </p>}
         {starts.length > 0 && setup === true && !solverStart && <p role="status">No solver move follows the setup.</p>}
@@ -366,9 +368,9 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         }}>Use proposed start</button>
       </div>}
       <div className="controls">
-        <button className="primary" disabled={choosing || busy || needsPreview || reading || !dataset || !input.trim()}>
+        {!choosing && <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
           {busy ? "Verifying puzzle…" : pending ? "Retry save" : "Save puzzle"}
-        </button>
+        </button>}
         {saved && <><button type="button" disabled={busy} onClick={() => onViewSaved(saved, "captured")}>Practise captured puzzles</button>
           <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button></>}
       </div>

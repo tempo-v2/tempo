@@ -491,26 +491,31 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         <option value="white">White</option><option value="black">Black</option>
       </select></label>
       <p>Rehearse your moves from memory. Maia replies along the saved line until it ends or you deviate. Then play freely.</p>
-      {onOpenings && !draft && !selectedLine && <p>
+      {onOpenings && !draft && <p>
         <button className="primary" disabled={busy || Boolean(pending)} onClick={onOpenings}>Use a saved opening</button>
         {" "}Choose View saved lines, then Play this line vs computer.
       </p>}
-      <label>Saved Spar line <select value={selected} onChange={e=>setSelected(e.target.value)}>
-        <option value="">Choose a line</option>{visibleLines.map(line=><option key={line.id} value={line.id}>{line.name}</option>)}
-      </select></label>
-      {visibleLines.length === 51 && <button onClick={()=>{setLineAfter(visibleLines.at(-1).id);setSelected("");}}>More lines</button>}
-      {lineAfter && <button onClick={()=>{setLineAfter("");setSelected("");}}>First lines</button>}
-      <button disabled={!selectedLine || busy || Boolean(pending)} onClick={()=>send({kind:"start",line:selectedLine.id,color,line_revision:selectedLine.revision})}>Start game</button>
-      <button onClick={()=>{ edit(blank(color)); chooseRouteMoves([]); setPicker(true); }}>Choose repertoire line</button>
-      <button onClick={()=>edit(blank(color))}>Create custom line</button>
-      <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
+      {!draft && visibleLines.length > 0 && <>
+        <label>Saved Spar line <select value={selected} onChange={e=>setSelected(e.target.value)}>
+          <option value="">Choose a line</option>{visibleLines.map(line=><option key={line.id} value={line.id}>{line.name}</option>)}
+        </select></label>
+        {visibleLines.length === 51 && <button onClick={()=>{setLineAfter(visibleLines.at(-1).id);setSelected("");}}>More lines</button>}
+        <button disabled={!selectedLine || busy || Boolean(pending)} onClick={()=>send({kind:"start",line:selectedLine.id,color,line_revision:selectedLine.revision})}>Start game</button>
+        <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
+      </>}
+      {!draft && lineAfter && <button onClick={()=>{setLineAfter("");setSelected("");}}>First lines</button>}
+      {!draft && <details>
+        <summary>Build a different starting line</summary>
+        <button onClick={()=>{ edit(blank(color)); chooseRouteMoves([]); setPicker(true); }}>Choose repertoire line</button>
+        <button onClick={()=>edit(blank(color))}>Create custom line</button>
+      </details>}
       {draft && <div>
-        <p>Give this Spar line a name and select the repertoire it belongs to. Save the line, then choose Start game.</p>
+        <p>{draft.name.trim() && draft.repertoire ? "Save this line, then choose Start game." : "Enter a name and choose a repertoire to enable saving."}</p>
         <label>Name <input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
         <RepertoireChoices key={JSON.stringify([dataset,draft.color])} dataset={dataset} color={draft.color}
           value={draft.repertoire} onChange={repertoire=>{setDraft({...draft,repertoire}); if(picker)chooseRouteMoves([]);}}/>
         {picker ? <>
-          <p>Play both sides on the board or choose moves below it to adjust the sequence before saving.</p>
+          <p>You can adjust the line by playing both sides or using the move buttons below the board.</p>
           <RoutePicker dataset={dataset} draft={draft} moves={routeMoves} onMoves={chooseRouteMoves}
             onBasis={setRouteBasis} refresh={routeRefresh} onManual={()=>{setPicker(false);setText("");setRouteBasis(null);}}/>
           <button disabled={!routeBasis || !draft.name.trim() || !routeMoves.length || busy || Boolean(pending)}
