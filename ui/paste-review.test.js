@@ -56,7 +56,7 @@ test("require confirmation, retain first and endgame independently and fence can
   await assert.rejects(scanTurns(plan,{checked:0},async()=>{controller.abort();return {loss:0};},assert.fail,controller.signal));
 });
 
-test("mounted paste review keeps retry ungraded and discards a late evaluation", async t => {
+async function mountGames(t) {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({matches:true});
@@ -66,6 +66,11 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   const root = createRoot(document.querySelector("main"));
   t.after(async()=>{await act(async()=>root.unmount());});
   const Component = await reviewComponent();
+  return { Component, root, document, window };
+}
+
+test("mounted paste review keeps retry ungraded and discards a late evaluation", async t => {
+  const {Component, root, document, window} = await mountGames(t);
   const calls = [];
   const attempts = [];
   let release, repeated, withheld = false;
@@ -128,7 +133,7 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release(Response.json({loss:130})));
-  assert.deepEqual(calls,["/api/settings","/api/games/preview-pgn","/api/games/preview","/api/games/evaluate",...Array(4).fill("/api/games/preview")]);
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/evaluate",...Array(4).fill("/api/games/preview")]);
   assert.deepEqual(attempts, ["d2d4","e2e4",null,null]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
@@ -159,4 +164,108 @@ test("claimable 50-move draws allow gap replies, automatic draws and mate do not
   }
   assert.ok(terminalGap(new Chess("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), [], 0));
   assert.ok(terminalGap(new Chess("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"), [], 0));
+});
+
+async function submitPreview(t, headers, serve) {
+  const {Component, root, document, window} = await mountGames(t);
+  const route = {fen:new Chess().fen(), moves:["e2e4","e7e5","g1f3","b8c6","f1b5"]};
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (path === "/api/context") return Response.json({dataset:"demo"});
+    if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
+    if (path === "/api/games/preview-pgn") return Response.json({route, ...headers});
+    if (path === "/api/games/preview") return Response.json({kind:"miss", ply:0, revision:"v1", answers:[]});
+    return serve(path, options);
+  });
+  await act(async () => root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
+  const tap = label => act(async () => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label).click());
+  await tap("Review a game");
+  await act(async () => {
+    const field = document.querySelector("textarea");
+    field.value = "1. e4 e5 2. Nf3 Nc6 3. Bb5 *";
+    field.dispatchEvent(new window.Event("input",{bubbles:true}));
+  });
+  await act(async () => document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
+  return {tap, text: () => document.body.textContent};
+}
+
+test("manual side selection stays available and retires a late account match", async t => {
+  let release, lookup;
+  const {tap, text} = await submitPreview(t, {white:"Me", black:"Opponent"}, (path, options) => {
+    if (path === "/api/settings") {
+      lookup = options.signal;
+      return new Promise(resolve => { release = resolve; });
+    }
+    return Response.json({loss:0});
+  });
+  assert.match(text(), /Which side/);
+  await tap("Black Opponent");
+  assert.ok(lookup.aborted);
+  await act(async () => release(Response.json({lichess:"Me"})));
+  assert.match(text(), /Playing as black/);
+});
+
+test("anonymous preview skips settings and one busy evaluation waits for explicit Resume", async t => {
+  const calls = [];
+  const {tap, text} = await submitPreview(t, {}, (path, options) => {
+    if (path === "/api/settings") { calls.push("settings"); return Response.json({}); }
+    calls.push(JSON.parse(options.body).played);
+    return calls.length === 2 ? new Response(null,{status:503}) : Response.json({loss:0});
+  });
+  assert.deepEqual(calls, []);
+  await tap("White");
+  assert.match(text(), /Analysis incomplete.*Resume.*1 of 2 checked/);
+  assert.deepEqual(calls, ["g1f3","f1b5"]);
+  await tap("Resume");
+  assert.deepEqual(calls, ["g1f3","f1b5","f1b5"]);
+  assert.match(text(), /Analysis complete/);
+});
+
+test("one deadline spans quick and deep evaluations and fences late scores", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const calls = [];
+  const {tap, text} = await submitPreview(t, {white:"Me"}, (path, options) => {
+    if (path === "/api/settings") return Response.json({lichess:"Me"});
+    calls.push(JSON.parse(options.body).depth);
+    now += 61000;
+    return Response.json({loss:150,best:"d2d4"});
+  });
+  assert.deepEqual(calls,[12,20]);
+  assert.match(text(), /Analysis incomplete.*0 of 2 checked/);
+  assert.doesNotMatch(text(), /150 cp/);
+  await tap("Resume");
+  assert.deepEqual(calls,[12,20,12,20]);
+});
+
+test("a busy engine never retries on its own and the opening remains playable", async t => {
+  let attempts = 0;
+  const {text} = await submitPreview(t, {white:"Me"}, (path) => {
+    if (path === "/api/settings") return Response.json({lichess:"Me"});
+    assert.equal(path, "/api/games/evaluate");
+    attempts++;
+    return new Response(null, {status:503});
+  });
+  assert.match(text(), /What do you play/);
+  assert.match(text(), /Analysis incomplete.*Resume/);
+  assert.equal(attempts, 1);
+});
+
+test("expiry exposes Resume without waiting for an uncooperative evaluation", async t => {
+  const original = globalThis.setTimeout;
+  let expire, release, request;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms === 120_000) { expire = fn; return; }
+    return original(fn, ms, ...args);
+  });
+  const {text} = await submitPreview(t, {white:"Me"}, (path, options) => {
+    if (path === "/api/settings") return Response.json({lichess:"Me"});
+    request = options.signal;
+    return new Promise(resolve => { release = resolve; });
+  });
+  assert.equal(typeof expire, "function");
+  await act(async () => expire());
+  assert.ok(request.aborted);
+  assert.match(text(), /Analysis incomplete.*Resume/);
+  await act(async () => release(Response.json({loss:0})));
+  assert.match(text(), /0 of 2 checked/);
 });
