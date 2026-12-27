@@ -7991,24 +7991,74 @@
                     if event.accessor.is_none() => Authorization::Deny,
                 _ => Authorization::Allow,
             }));
-            let capture = |db: &Connection| -> Result<usize> {
+            let fallback: String = db.query_row(
+                "SELECT id FROM active_cards WHERE color<>?1", [desired], |r| r.get(0),
+            )?;
+            let capture = |db: &Connection| -> Result<_> {
                 let today = day(db, &key)?.unwrap();
                 let clock = clock(db)?;
                 let (input, bytes) = daily_plan::complete_inline(capture_opening_input(
                     db, &today, &clock, true, 0, async || false,
                 ))?;
                 assert_eq!(input.saved_order.len(), 2);
-                Ok(bytes)
+                Ok((input.encounters, bytes))
             };
-            let unscored = capture(&db)?;
-            // A partial generation is invisible.
-            prepare_test_day(&mut db, now)?;
-            assert_ne!(peek(&db, now)?.unwrap().0, expected);
+            let (scores, unscored) = capture(&db)?;
+            assert!(scores.is_empty());
+            let check_fallback = |db: &mut Connection| -> Result<()> {
+                let (scores, bytes) = capture(db)?;
+                assert!(scores.is_empty());
+                assert_eq!(bytes, unscored);
+                prepare_test_day(db, now)?;
+                assert_eq!(peek(db, now)?.unwrap().0, fallback);
+                Ok(())
+            };
+            check_fallback(&mut db)?; // Staged rows without a head.
+            // Yesterday's complete, current-authoring map conflicts with today's scores.
+            db.execute(
+                "INSERT INTO daily_encounter(day,position,score)
+                 SELECT date(?1,'-1 day'),position_id,3.0+(color<>?2) FROM active_cards", (&key, desired),
+            )?;
             db.execute(
                 "INSERT INTO daily_encounter_head(day,authoring,revision)
-                 SELECT ?1,authoring,1 FROM daily_clock", [&key],
+                 SELECT date(?1,'-1 day'),authoring,1 FROM daily_clock", [&key],
             )?;
-            assert_eq!(capture(&db)?, unscored + 2 * encounter_bytes(&expected));
+            check_fallback(&mut db)?;
+            db.execute("INSERT INTO daily_encounter_head VALUES(?1,-2,-1)", [&key])?;
+            check_fallback(&mut db)?;
+            db.execute(
+                "UPDATE daily_encounter_head SET authoring=(SELECT authoring-1 FROM daily_clock),revision=1
+                 WHERE day=?1", [&key],
+            )?;
+            check_fallback(&mut db)?;
+
+            // Controlled negative probe on this fixture only. Omitting the
+            // authoring join feeds stale evidence to the actual Queue draft.
+            let today = day(&db, &key)?.unwrap();
+            let snapshot = clock(&db)?;
+            let mut invalid = openings(&db, &today, &snapshot)?;
+            assert!(invalid.encounters.is_empty());
+            invalid.encounters = db.prepare(
+                "SELECT c.id,e.score FROM daily_encounter_head h
+                 CROSS JOIN active_cards c
+                 CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
+                 WHERE h.day=?1 AND e.score>0",
+            )?.query_map([&key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let wrong = invalid.draft(snapshot.openings, &invalid.ordered(None), "standard");
+            activate_new(&mut db, &today, &wrong)?;
+            assert_eq!(peek(&db, now)?.unwrap().0, expected);
+            check_fallback(&mut db)?;
+
+            db.execute(
+                "UPDATE daily_encounter_head SET authoring=(SELECT authoring FROM daily_clock) WHERE day=?1",
+                [&key],
+            )?;
+            let (scores, bytes) = capture(&db)?;
+            assert_eq!(scores.len(), 2);
+            assert_eq!(scores[&expected], 2.0);
+            assert_eq!(scores[&fallback], 1.0);
+            assert_eq!(bytes, unscored + encounter_bytes(&expected) + encounter_bytes(&fallback));
             let today = day(&db, &key)?.unwrap();
             let (mut rows, _) = daily_plan::complete_inline(capture_opening_input(
                 &db, &today, &clock(&db)?, true, 0, async || false,
