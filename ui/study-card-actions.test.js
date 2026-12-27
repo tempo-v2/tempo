@@ -500,6 +500,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const analysisReads = [];
   const corrections = [];
   let withheld = false;
+  let analysisBoards;
   let captureFeedbackReads = 0;
   const dataset = "test-dataset";
   const day = "2026-12-03";
@@ -539,6 +540,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/card-analysis":
         analysisReads.push(Object.fromEntries(url.searchParams));
         if (withheld) return Response.json({dataset,withheld:true});
+        if (analysisBoards) return Response.json({dataset,boards:analysisBoards});
         return Response.json({dataset,boards:[{color:"white",ply:0,route:{fen:card.fen,moves:["e2e4"]},
           editor:{kind:"tactic",card:"original",version:"issued",editable:true}}]});
       case "/api/study/answer-correction": {
@@ -878,6 +880,42 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       assert.equal(commands.length,before+1);
     });
 
+    await t.test("analysis mounts for full lines, opening Study and both comparison sides",async()=>{
+      withheld=false;
+      const edits=[];
+      const before=commands.length;
+      const mount=async (exercise,boards,expected)=>{
+        current=()=>exercise;
+        analysisBoards=boards;
+        await remount({onEditCard:target=>edits.push(target)});
+        assert.ok(button("Analyze this card"),studyText());
+        await act(async()=>click("Analyze this card"));
+        assert.deepEqual(analysisReads.at(-1),{dataset,...expected});
+        assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      };
+      await mount(fullLine,[{color:"black",route:puzzle.solution,ply:2}],{kind:"tactic",id:"23"});
+      assert.equal(document.querySelector('[aria-label="Study card analysis"] .tempo-board').dataset.orientation,"black");
+      const setup=new Chess();
+      const positions=[setup.fen()];
+      setup.move("Nf3");setup.move("Nf6");
+      positions.push(setup.fen());
+      const boards=positions.map((fen,i)=>({color:"white",route:{fen,moves:[i?"d2d4":"e2e4"]},ply:0,
+        repertoire_id:"book",editor:{kind:"opening",card:"reply"+i,version:"immutable",editable:true}}));
+      await mount({...card,attempt:31,kind:"opening",activity_mode:"opening_line",
+        legal:new Chess().moves({verbose:true}).map(move=>move.lan),opening:{run:31,revision:0,prompts:1,index:0,
+          phase:"prompt",role:"teach",guide:"e2e4",feedback:null,assessment:null}},[boards[0]],{kind:"opening",id:"31",revision:"0"});
+      await act(async()=>click("Edit"));
+      assert.equal(edits.at(-1).card,"reply0");
+      const contrast={id:32,revision:1,practice:false,color:"white",phase:"correction",passed:false,
+        boards:boards.map(({route})=>({fen:route.fen,legal:route.moves,answer:route.moves[0],
+          surrendered:true,correct:false,corrected:false,confused:false}))};
+      await mount({dataset,attempt:32,activity_mode:"contrast",contrast},boards,{kind:"contrast",id:"32"});
+      await act(async()=>click("Position B"));
+      await act(async()=>click("Delete"));
+      assert.deepEqual(edits.at(-1),{...boards[1].editor,dataset,fromAnalysis:true,kind:"delete_opening"});
+      // This fixture retains a failed Mark across remounts. Only that exact command may retry.
+      for (const command of commands.slice(before)) assert.deepEqual(command,commands[0]);
+    });
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {
