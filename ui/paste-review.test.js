@@ -166,7 +166,7 @@ test("claimable 50-move draws allow gap replies, automatic draws and mate do not
   assert.ok(terminalGap(new Chess("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"), [], 0));
 });
 
-async function submitPreview(t, headers, serve, custom) {
+async function submitPreview(t, headers, serve, custom, preview) {
   const {Component, root, document, window} = await mountGames(t);
   const storage = new Map();
   Object.defineProperty(navigator, "locks", {configurable:true, value:{request:async (name, options, task) => task()}});
@@ -179,7 +179,7 @@ async function submitPreview(t, headers, serve, custom) {
     if (path === "/api/context") return Response.json({dataset:"demo"});
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/games/preview-pgn") return Response.json({route, ...headers});
-    if (path === "/api/games/preview") return Response.json({kind:"miss", ply:0, revision:"v1", answers:[]});
+    if (path === "/api/games/preview") return preview?.(JSON.parse(options.body)) ?? Response.json({kind:"miss", ply:0, revision:"v1", answers:[]});
     return serve(path, options);
   });
   await act(async () => root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
@@ -421,12 +421,12 @@ test("a late timer on a visible sleeping page recovers without a visibility even
   assert.deepEqual(moves,["g1f3","f1b5","f1b5"]);
 });
 
-for (const action of ["clear","replace"]) test("an older mounted review cannot undo " + action, async t => {
-  let release;
+for (const action of ["clear","replace","replace during lookup"]) test("an older mounted review cannot undo " + action, async t => {
+  let release, stalled = action === "replace during lookup";
   const {tap, Component, document, window, storage} = await submitPreview(t,{},()=>{
     if (!release) return new Promise(resolve => { release = resolve; });
     return Response.json({loss:0});
-  });
+  }, undefined, input => input.color === "black" && stalled ? new Promise(() => {}) : null);
   await tap("White");
   const old = [...storage.values()][0];
   assert.ok(old);
@@ -453,6 +453,15 @@ for (const action of ["clear","replace"]) test("an older mounted review cannot u
   await act(async()=>release(Response.json({loss:0})));
   assert.match(document.querySelector("main").textContent,/Analysis complete.*could not be saved/);
   assert.deepEqual([...storage.values()],expected);
+  if (stalled) {
+    assert.match(other.textContent,/Finding the first departure/);
+    stalled = false;
+    await click("Back to Games");
+    await click("Review a game");
+    await click("Resume review");
+    assert.match(other.textContent,/Playing as black.*Analysis complete/);
+    assert.equal(JSON.parse([...storage.values()][0]).records.filter(r=>r.done).length,2);
+  }
 });
 import { loadReview, reviewWriter, restoreRecords, saveReview, forgetReview } from "./src/paste_checkpoint.js";
 import { scanRules } from "./src/paste_review.js";
@@ -487,20 +496,21 @@ function checkpointFixture(t) {
   const save = (writer, records) => saveReview("x", route, "white", book, records, writer);
   const restore = (saved, side = "white", boundary = book) =>
     restoreRecords(saved, saved.route, side, boundary, plan, history);
-  return { values, locks, open, save, restore, book };
+  return { values, locks, open, save, restore, book, route };
 }
 
 test("review storage serializes simultaneous owners, coalesces writes and fences replacement and clear", async t => {
-  const { values, locks, open, save, restore } = checkpointFixture(t);
-  const old = reviewWriter("x");
-  const other = reviewWriter("x");
+  const { values, locks, open, save, restore, route } = checkpointFixture(t);
+  const other = reviewWriter("x",null,route,"white");
+  await other.pending;
   let run;
   const request = locks.request;
   locks.request = (_, {signal}, execute) => new Promise(resolve => {
     assert.ok(signal instanceof AbortSignal);
     run = () => resolve(execute());
   });
-  const first = save(old, []);
+  const old = reviewWriter("x",null,route,"white");
+  const first = old.pending;
   const final = save(old, [{confirm:true}]);
   assert.equal(first, final);
   run();
@@ -519,15 +529,15 @@ test("review storage serializes simultaneous owners, coalesces writes and fences
   assert.equal(await save(resumed, [{done:true},{done:true}]), false);
   assert.equal(values.size, 0);
   delete locks.request;
-  assert.equal(await save(reviewWriter("x"), []), false);
+  assert.equal(await save(reviewWriter("x",null,route,"white"), []), false);
 });
 
 test("resume checks the rules, side, book revision, legal alternatives and score payload", async t => {
-  const { values, open, save, restore, book } = checkpointFixture(t);
+  const { values, open, save, restore, book, route } = checkpointFixture(t);
   const cp = white => ({kind:"centipawns",white});
   const hit = {loss:scanRules.loss,best:"d2d4",mate:null,bestScore:cp(scanRules.loss),playedScore:cp(0),secondScore:cp(0)};
   const records = [{done:true,hit},{confirm:true}];
-  assert.ok(await save(reviewWriter("x"),records));
+  assert.ok(await save(reviewWriter("x",null,route,"white"),records));
   const saved = open();
   assert.deepEqual(restore(saved),records);
   assert.deepEqual(restore(saved,"black"),[]);
@@ -576,4 +586,27 @@ test("two slow confirmations cannot starve later moves across reopening and Resu
   assert.match(text(),/First mistake.*Nf3/);
   assert.deepEqual(calls.filter(([,depth])=>depth === 12).map(([ply])=>ply),[2,4,6,8]);
   assert.equal(calls.filter(([ply,depth])=>ply === 6 && depth === 20).length,1);
+});
+
+test("reselecting the same side keeps verified checks, pasting anew starts fresh", async t => {
+  let calls = 0;
+  const {tap,document,window,text} = await submitPreview(t, {}, () => {
+    calls++;
+    return Response.json({loss:0});
+  });
+  await tap("White");
+  assert.equal(calls,2);
+  await tap("Playing as white · Change side");
+  await tap("White");
+  assert.equal(calls,2);
+  assert.match(text(), /Analysis complete/);
+  await tap("New game");
+  await act(async()=>{
+    const field = document.querySelector("textarea");
+    field.value = "1.e4 e5 2.Nf3 Nc6 3.Bb5 *";
+    field.dispatchEvent(new window.Event("input",{bubbles:true}));
+  });
+  await act(async()=>document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
+  await tap("White");
+  assert.equal(calls,4);
 });

@@ -14,11 +14,13 @@ export function PasteReview({ dataset, sounds, close }) {
   const [saved, setSaved] = useState(() => loadReview(dataset, position));
   const [pgn, setPgn] = useState("");
   const [source, setSource] = useState(null);
+  const [writer, setWriter] = useState(null);
   const [color, setColor] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef(null);
   useEffect(() => {
+    if (!saved) loadReview(dataset, position, true);
     function hide() {
       if (document.hidden) {
         request.current?.abort();
@@ -31,9 +33,27 @@ export function PasteReview({ dataset, sounds, close }) {
       request.current?.abort();
     };
   }, []);
-  function choose(side) {
+  function choose(side, route = source?.route, retained = null) {
     request.current?.abort();
+    if (side) {
+      setSaved(retained);
+      setWriter(reviewWriter(dataset, retained, route, side));
+    }
     setColor(side);
+  }
+  function pick(side) {
+    if (side === source.previousSide) {
+      const latest = loadReview(dataset, position, true);
+      const route = source.route;
+      if (latest?.color === side && latest.route.fen === route.fen &&
+          latest.route.moves.length === route.moves.length &&
+          latest.route.moves.every((move, index) => move === route.moves[index])) {
+        setSource({ ...source, route: latest.route });
+        choose(side, latest.route, latest);
+        return;
+      }
+    }
+    choose(side);
   }
   async function parse() {
     if (busy || !pgn.trim()) return;
@@ -48,12 +68,12 @@ export function PasteReview({ dataset, sounds, close }) {
       const game = await disposableAttempt("games/preview-pgn", { pgn }, signal, 12000);
       signal.throwIfAborted();
       setSaved(null);
-      setSource(game);
+      setSource({ ...game, previousSide: null });
       // The manual picker is available as soon as the PGN is parsed.
       if (game.white?.trim() || game.black?.trim()) {
         void disposableAttempt("settings", undefined, signal, 1500).then(settings => {
           const side = playerColor(game, settings);
-          if (side && !signal.aborted) setColor(side);
+          if (side && !signal.aborted) choose(side, game.route);
         }).catch(() => {}); // Account matching is optional.
       }
     } catch (problem) {
@@ -70,9 +90,9 @@ export function PasteReview({ dataset, sounds, close }) {
       <p>Resume the latest game in this browser for 24 hours after your last check. Starting another review replaces it.</p>
       {saved && <div className="controls">
         <button type="button" disabled={busy} onClick={() => {
-          const current = loadReview(dataset, position);
+          const current = loadReview(dataset, position, true);
           setSaved(current);
-          if (current) { setSource({ route: current.route }); setColor(current.color); }
+          if (current) { setSource({ route: current.route }); choose(current.color, current.route, current); }
           else setError("This review has expired or is unavailable.");
         }}>Resume review</button>
         <button type="button" disabled={busy} onClick={async () => {
@@ -84,14 +104,13 @@ export function PasteReview({ dataset, sounds, close }) {
       <button disabled={busy || !pgn.trim()}>{busy ? "Reading game…" : "Review game"}</button>
       {error && <p role="alert">{error}</p>}
     </form> : !color ? <><h2>Which side did you play?</h2>
-      {["white", "black"].map(side => <button key={side} onClick={() => choose(side)}>
+      {["white", "black"].map(side => <button key={side} onClick={() => pick(side)}>
         {side === "white" ? "White" : "Black"} {source[side]}</button>)}</> :
-      <Lookup key={color} {...{ dataset, color, sounds, saved }} route={source.route} change={() => { setSaved(loadReview(dataset, position)); setColor(null); }} />}
+      <Lookup key={color} {...{ dataset, color, sounds, saved, writer }} route={source.route} change={() => { setSource({ ...source, previousSide: color }); setColor(null); }} />}
   </section>;
 }
 
-function Lookup({ dataset, color, route, sounds, change, saved }) {
-  const [writer] = useState(() => reviewWriter(dataset, saved));
+function Lookup({ dataset, color, route, sounds, change, saved, writer }) {
   const [book, setBook] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {

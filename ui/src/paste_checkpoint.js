@@ -15,7 +15,7 @@ async function replace(dataset, previous, mutate) {
   try {
     return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) }, () => {
       const storage = window.localStorage;
-      if (storage.getItem(key(dataset)) !== previous()) return false;
+      if (previous && storage.getItem(key(dataset)) !== previous()) return false;
       mutate(storage);
       return true;
     });
@@ -26,7 +26,7 @@ export function forgetReview(dataset, saved) {
   return replace(dataset, () => saved.raw, storage => storage.removeItem(key(dataset)));
 }
 
-export function loadReview(dataset, position) {
+export function loadReview(dataset, position, cleanup = false) {
   let raw;
   try {
     raw = window.localStorage.getItem(key(dataset));
@@ -43,7 +43,7 @@ export function loadReview(dataset, position) {
     position(clean);
     return { route: clean, color, expires, records, boundary: saved.boundary, raw, dataset };
   } catch {
-    if (raw) void forgetReview(dataset, { raw });
+    if (cleanup && raw) void forgetReview(dataset, { raw });
     return null;
   }
 }
@@ -52,31 +52,38 @@ function boundary(book) {
   return JSON.stringify([book.kind, book.ply, book.revision, scanRules]);
 }
 
-export function reviewWriter(dataset, saved) {
+export function reviewWriter(dataset, saved, route, color) {
   try {
-    const expected = saved ? saved.raw : window.localStorage.getItem(key(dataset));
-    return { expected, dataset, token: crypto.randomUUID() };
+    const writer = { expected: saved?.raw, dataset, token: crypto.randomUUID() };
+    // Only explicit side selection starts a replacement. Enqueue its claim
+    // before preview, without waiting for storage or sampling the old writer.
+    if (!saved) void saveReview(dataset, route, color, null, [], writer);
+    return writer;
   } catch { return null; }
 }
 
 export function saveReview(dataset, route, color, book, records, writer) {
   if (!writer || writer.dataset !== dataset) return Promise.resolve(false);
-  writer.latest = records;
-  // Coalesce completions while waiting for the lock. If another result arrives
-  // after mutation but before release, acquire once more for the newer batch.
-  if (!writer.pending) {
-    writer.pending = replace(dataset, () => writer.expected, storage => {
-      const value = JSON.stringify({ route: { fen: route.fen, moves: route.moves }, color,
-        boundary: boundary(book), records: writer.latest, expires: Date.now() + lifetime, token: writer.token });
-      if (value.length > limit) throw Error();
-      storage.setItem(key(dataset), value);
-      writer.expected = value;
-      writer.latest = null;
-    }).then(ok => {
-      writer.pending = null;
-      return ok && writer.latest ? saveReview(dataset, route, color, book, writer.latest, writer) : ok;
-    });
-  }
+  writer.latest = { route: { fen: route.fen, moves: route.moves }, color,
+    boundary: book && boundary(book), records, expires: Date.now() + lifetime, token: writer.token };
+  return flush(writer);
+}
+
+function flush(writer) {
+  if (writer.pending) return writer.pending;
+  const previous = writer.expected;
+  writer.pending = replace(writer.dataset, previous === undefined ? null : () => previous, storage => {
+    const value = JSON.stringify(writer.latest);
+    if (value.length > limit) throw Error();
+    storage.setItem(key(writer.dataset), value);
+    writer.expected = value;
+    writer.latest = null;
+  }).then(ok => {
+    writer.pending = null;
+    // Never retry a failed initial claim as an unconditional replacement.
+    if (!ok && previous === undefined) writer.expected = false;
+    return ok && writer.latest ? flush(writer) : ok;
+  });
   return writer.pending;
 }
 
