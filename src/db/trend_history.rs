@@ -1,0 +1,460 @@
+//! Finite, stopped Games history conversion. The schema transaction owns all
+//! writes. No release-time reader, worker or dashboard opens the archive.
+use crate::{
+    capture_publication::{eligibility, simplest},
+    chess, full_line_store, game_mates, game_puzzles, games,
+    scanner::{self, Detector, Observation, SHARED_MATERIAL_VERSION, SimpleFinding},
+};
+use anyhow::{Context, Result, ensure};
+use pgn_reader::shakmaty::{Chess, Position};
+use rusqlite::{Transaction, params};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, io::Read, os::unix::fs::OpenOptionsExt, time::Instant};
+
+fn check(deadline: Instant) -> Result<()> {
+    ensure!(
+        Instant::now() < deadline,
+        "Tactical history conversion timed out"
+    );
+    Ok(())
+}
+
+// Schema 113 kept candidates, legal roots and scores together. Only the
+// scores are reusable, never the predecessor's training/publication decisions.
+struct Frame {
+    finding: SimpleFinding,
+    engine: String,
+    scores: String,
+    variations: Option<String>,
+}
+
+type Frames = BTreeMap<(String, usize), Frame>;
+
+fn staged(tx: &Transaction<'_>, deadline: Instant) -> Result<Frames> {
+    let Some(path) = tx.path().filter(|p| !p.is_empty()) else {
+        return Ok(Frames::new());
+    };
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(format!("{path}.trend-history"))
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Frames::new()),
+        file => file?,
+    };
+    let mut bytes = Vec::new();
+    const MAX_BYTES: u64 = (128 << 20) + 512;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Expected regular staged history file"
+    );
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_BYTES as usize, "Oversize staged history");
+    let at = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let (data, receipt) = bytes.split_at(at);
+    let (dataset, count, digest): (String, usize, String) = serde_json::from_slice(receipt)?;
+    ensure!(
+        count <= 100_000
+            && dataset == super::dataset(tx)?
+            && digest == format!("{:x}", Sha256::digest(data)),
+        "Staged tactical history mismatch"
+    );
+    let mut frames = Frames::new();
+    for line in data.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        check(deadline)?;
+        let (game, finding, engine, scores, variations): (
+            String,
+            SimpleFinding,
+            String,
+            String,
+            Option<String>,
+        ) = serde_json::from_slice(line)?;
+        ensure!(
+            frames.len() < count
+                && frames
+                    .insert(
+                        (game, finding.ply),
+                        Frame {
+                            finding,
+                            engine,
+                            scores,
+                            variations
+                        }
+                    )
+                    .is_none(),
+            "Invalid staged history address"
+        );
+    }
+    ensure!(frames.len() == count, "Incomplete staged tactical history");
+    Ok(frames)
+}
+
+/// Validate game, color, ply and legal played move against the archived
+/// mainline. Corrupt or absent historical references are not evidence.
+fn source(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<Option<(Chess, String)>> {
+    let (line, learner) = match games::book_game(tx, game) {
+        Ok(game) => game,
+        Err(e)
+            if e.downcast_ref::<rusqlite::Error>().is_none()
+                || matches!(
+                    e.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::QueryReturnedNoRows)
+                ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut board = chess::position(line.start())?;
+    for (index, played) in line.moves().enumerate() {
+        let Ok(movement) = chess::parse_move(&board, &played) else {
+            return Ok(None);
+        };
+        if index == ply {
+            return Ok((board.turn() == learner).then_some((board, played)));
+        }
+        board.play_unchecked(movement);
+    }
+    Ok(None)
+}
+
+fn saved(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+    // Reprove exact mates, including the later "covered" chances which have
+    // no lesson. A training demotion says nothing about the played move.
+    let mut mates =
+        tx.prepare("SELECT game_id,ply,position_id,distance FROM game_mate_findings")?;
+    let mut rows = mates.query([])?;
+    while let Some(row) = rows.next()? {
+        check(deadline)?;
+        let game: String = row.get(0)?;
+        let ply = row.get(1)?;
+        let Some((board, played)) = source(tx, &game, ply)? else {
+            continue;
+        };
+        if chess::position_id(&board) != row.get::<_, String>(2)? {
+            continue;
+        }
+        let Some(proof) = chess::mates::prove(&board, deadline)? else {
+            continue;
+        };
+        if proof.distance != row.get::<_, u8>(3)? {
+            continue;
+        }
+        let motif = if proof.distance == 1 {
+            "Mate in 1"
+        } else {
+            "Mate in 2"
+        };
+        let verdict = if proof.accepts(&played) {
+            (motif, "found", played.as_str())
+        } else {
+            (motif, "missed", proof.routes[0][0].as_str())
+        };
+        games::trends::record(tx, &game, ply, 100, &played, Some(verdict))?;
+    }
+    let mut misses = tx.prepare(
+        "SELECT game_id,ply,revision,played,movement,motif
+        FROM missed_game_tactics WHERE mate=0 AND
+        (played_cp IS NULL OR best_cp IS NULL OR best_cp-played_cp>?1)",
+    )?;
+    let mut rows = misses.query([crate::tactic_qualification::EQUIVALENT_CP])?;
+    while let Some(row) = rows.next()? {
+        check(deadline)?;
+        let game: String = row.get(0)?;
+        let ply = row.get(1)?;
+        let revision: i64 = row.get(2)?;
+        let Some((board, played)) = source(tx, &game, ply)? else {
+            continue;
+        };
+        let solution: String = row.get(4)?;
+        if row.get::<_, String>(3)? != played
+            || solution == played
+            || chess::parse_move(&board, &solution).is_err()
+            || game_mates::has_accepted_mate(tx, &game, ply)?
+            || game_mates::has_material_mate(tx, &game, ply, &chess::fen(&board), &played)?
+            || games::missed_tactics::material_verdict_revision(tx, &game, ply)? > revision
+        {
+            continue;
+        }
+        games::trends::record(
+            tx,
+            &game,
+            ply,
+            revision,
+            &played,
+            Some((&row.get::<_, String>(5)?, "missed", &solution)),
+        )?;
+    }
+    // One-time use of the pre-missed-only archive. Require the exact saved
+    // exercise version, canonical start and an accepted branch for a success.
+    let mut archived = tx.prepare(
+        "SELECT game,ply,puzzle,version,verified_motif
+        FROM archived_game_puzzle_membership WHERE found=1 AND mate=0",
+    )?;
+    let mut rows = archived.query([])?;
+    while let Some(row) = rows.next()? {
+        check(deadline)?;
+        let game: String = row.get(0)?;
+        let ply = row.get(1)?;
+        let Some((board, played)) = source(tx, &game, ply)? else {
+            continue;
+        };
+        let Some(exercise) = full_line_store::game_exercise(
+            tx,
+            &row.get::<_, String>(2)?,
+            &row.get::<_, String>(3)?,
+        )?
+        else {
+            continue;
+        };
+        if chess::position_key(&exercise.route().fen) != chess::position_key(&chess::fen(&board))
+            || game_puzzles::missed(&exercise, &played)
+            || game_mates::has_accepted_mate(tx, &game, ply)?
+            || game_mates::has_material_mate(tx, &game, ply, &chess::fen(&board), &played)?
+        {
+            continue;
+        }
+        games::trends::record(
+            tx,
+            &game,
+            ply,
+            1,
+            &played,
+            Some((&row.get::<_, String>(4)?, "found", &played)),
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolve only completed current-detector addresses. Fresh and unfinished
+/// reviews produce their own verdict, and earlier detectors cannot confer
+/// completeness on this one. Ordinary receipts are never edited.
+fn recheck(tx: &Transaction<'_>, mut frames: Frames, deadline: Instant) -> Result<()> {
+    let version = SHARED_MATERIAL_VERSION;
+    let mut statement = tx.prepare(
+        "SELECT DISTINCT game_id FROM simple_game_tactic_work
+       WHERE revision=?1 AND cutoff_excluded=0 AND (review_saved OR outcome IS NOT NULL)
+       AND outcome IS NOT 'retired'",
+    )?;
+    let games = statement
+        .query_map([version], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let scan = scanner::tactic_program(Detector::Simple, version)?;
+    let (mut admitted, mut reused, mut searches) = (0, 0, 0);
+    for game in games {
+        check(deadline)?;
+        if eligibility::material_excluded(tx, &game)?
+            || !eligibility::eligible(games::archived_source_day(tx, &game)?)
+        {
+            continue;
+        }
+        let mut work = tx.prepare(
+            "SELECT ply,position_id,played,fen,engine,scores,exchange_variations
+            FROM simple_game_tactic_work w WHERE game_id=?1 AND revision=?2 AND cutoff_excluded=0
+            AND (review_saved OR outcome IS NOT NULL) AND outcome IS NOT 'retired'
+            AND NOT EXISTS (SELECT 1 FROM trend_fact f WHERE f.game=?1 AND f.ply=w.ply AND f.revision>=?2)")?;
+        let mut rows = work.query(params![game, version])?;
+        let mut needs = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let ply: usize = row.get(0)?;
+            let position: String = row.get(1)?;
+            let played: String = row.get(2)?;
+            let fen: String = row.get(3)?;
+            if game_mates::has_material_mate(tx, &game, ply, &fen, &played)? {
+                games::trends::record(tx, &game, ply, version, &played, None)?;
+                continue;
+            }
+            let live = row
+                .get::<_, Option<String>>(4)?
+                .map(|engine| {
+                    Ok::<_, rusqlite::Error>((
+                        engine,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ))
+                })
+                .transpose()?;
+            needs.insert(ply, (position, played, fen, live));
+        }
+        if needs.is_empty() {
+            continue;
+        }
+        let (line, color) = games::book_game(tx, &game)?;
+        let mut decisions = scanner::decisions(&line, color)?;
+        decisions.retain(|d| needs.contains_key(&d.ply));
+        scan(&decisions, deadline, &mut |observation| {
+            check(deadline)?;
+            let Observation::Simple(finding) = observation else {
+                anyhow::bail!("Unexpected detector observation")
+            };
+            let (position, played, fen, live) = needs
+                .remove(&finding.ply)
+                .context("Unexpected recovery address")?;
+            ensure!(
+                position == finding.position && played == finding.played && fen == finding.fen,
+                "Tactical recovery address mismatch"
+            );
+            let prior = frames.remove(&(game.clone(), finding.ply)).filter(|f| {
+                f.finding.position == position
+                    && f.finding.played == played
+                    && f.finding.fen == fen
+                    && f.finding.legal == finding.legal
+            });
+            let scores = live.or_else(|| prior.map(|f| (f.engine, f.scores, f.variations)));
+            let (added, roots) = simplest::record_recheck(
+                tx,
+                &game,
+                &finding,
+                scores.as_ref().map(|(engine, scores, variations)| {
+                    (engine.as_str(), scores.as_str(), variations.as_deref())
+                }),
+            )?;
+            admitted += added;
+            reused += if roots == 0 { added } else { 0 };
+            searches += roots;
+            Ok(())
+        })?;
+        ensure!(needs.is_empty(), "Missing tactical recovery decision");
+    }
+    eprintln!(
+        "Tactical history: {admitted} positions admitted, {reused} score frames reused, {searches} root searches queued"
+    );
+    Ok(())
+}
+
+pub(super) fn import(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+    check(deadline)?;
+    let frames = staged(tx, deadline)?;
+    saved(tx, deadline)?;
+    recheck(tx, frames, deadline)?;
+    check(deadline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use std::time::Duration;
+
+    fn archive(tx: &Transaction<'_>, fen: &str, moves: &str) -> Result<String> {
+        let text = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Date \"2026.09.01\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{moves} 1/2-1/2"
+        );
+        let game = games::archive_game(chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(id) = games::accept_game(tx, &game)? else {
+            anyhow::bail!("expected a new game")
+        };
+        Ok(id)
+    }
+
+    #[test]
+    fn retained_observations_validate_learner_and_replay_without_training() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("before.sqlite3");
+        let mut db = Database::init(&path)?;
+        let tx = db.transaction()?;
+        tx.pragma_update(None, "user_version", 118)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let game = archive(&tx, "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1", "1. Kc6 Kd8 2. Qf5")?;
+        for (ply, outcome) in [(0, "published"), (2, "covered")] {
+            let (board, _) = source(&tx, &game, ply)?.unwrap();
+            let proof = chess::mates::prove(&board, deadline)?.unwrap();
+            tx.execute(
+                "INSERT INTO game_mate_findings VALUES(?1,?2,?3,?4,?5,NULL)",
+                params![
+                    game,
+                    ply,
+                    chess::position_id(&board),
+                    proof.distance,
+                    outcome
+                ],
+            )?;
+        }
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let found = archive(&tx, fen, "1. Rxa5")?;
+        let miss = archive(&tx, fen, "1. Ke2")?;
+        tx.execute("INSERT INTO lichess_versions(puzzle,version,fen,moves,branches)
+            VALUES('game-puzzle:history','1',?1,'[\"a1a5\"]','[{\"moves\":[\"a1a5\"],\"endings\":[]}]')",[fen])?;
+        for id in [&found, &miss] {
+            tx.execute("INSERT INTO archived_game_puzzle_membership(game,ply,puzzle,version,found,mate,motif,verified_motif)
+                VALUES(?1,0,'game-puzzle:history','1',1,0,'irrelevant','Hanging piece')",[id])?;
+        }
+        tx.execute("INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation)
+            VALUES(?1,0,2,0,'e1e2','a1a5','Hanging piece','[\"a1a5\"]')",[&miss])?;
+        // Explicitly deny reads/writes to training during the conversion.
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let guard = |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name, .. }
+                if !matches!(
+                    table_name,
+                    "metadata"
+                        | "games"
+                        | "game_mate_findings"
+                        | "game_material_mate_facts"
+                        | "game_material_review_verdicts"
+                        | "missed_game_tactics"
+                        | "archived_game_puzzle_membership"
+                        | "lichess_versions"
+                        | "simple_game_tactic_work"
+                        | "sqlite_master"
+                        | "sqlite_schema"
+                        | "trend_game"
+                        | "trend_fact"
+                        | "trend_head"
+                        | "trend_daily"
+                        | "trend_coverage"
+                        | "trend_redate"
+                        | "trend_wait"
+                ) =>
+            {
+                Authorization::Deny
+            }
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+                if !table_name.starts_with("trend_") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        };
+        tx.execute_batch("CREATE TEMP VIEW game_mate_findings AS SELECT id AS game_id,0 AS ply,id AS position_id,1 AS distance FROM cards")?;
+        tx.flush_prepared_statement_cache();
+        tx.authorizer(Some(guard));
+        let error = import(&tx, deadline).expect_err("No training reads allowed");
+        assert!(error.to_string().contains("cards"), "{error:#}");
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        tx.execute_batch("DROP VIEW temp.game_mate_findings")?;
+        tx.flush_prepared_statement_cache();
+        tx.authorizer(Some(guard));
+        import(&tx, deadline)?;
+        let writes = tx.total_changes();
+        import(&tx, deadline)?;
+        assert_eq!(writes, tx.total_changes());
+        assert_eq!(
+            tx.query_row(
+                "SELECT count(*),sum(first),sum(outcome='found') FROM trend_fact",
+                [],
+                |r| Ok((
+                    r.get::<_, usize>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, usize>(2)?
+                ))
+            )?,
+            (4, 3, 1)
+        );
+        assert!(tx.exists(
+            "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='found' AND motif='Hanging piece'",
+            [&found]
+        )?);
+        assert!(tx.exists(
+            "SELECT 1 FROM trend_fact WHERE game=?1 AND outcome='missed' AND revision=2",
+            [&miss]
+        )?);
+        let sidecar = dir.path().join("before.sqlite3.trend-history");
+        std::fs::write(&sidecar, br#"["wrong-dataset",0,"bad-digest"]"#)?;
+        assert!(import(&tx, deadline).is_err());
+        assert_eq!(writes, tx.total_changes());
+        Ok(())
+    }
+}
