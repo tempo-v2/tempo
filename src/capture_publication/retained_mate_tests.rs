@@ -212,6 +212,64 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
 }
 
 #[test]
+fn retained_long_mate_excludes_current_material_trend_in_both_orders() -> Result<()> {
+    for mate_first in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("db");
+        let (db, game, legacy, mate) = open_fixture(&path)?;
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        let board = chess::position(FEN)?;
+        let tx = db.transaction()?;
+        let finding = SimpleFinding {
+            exchange: None,
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: FEN.into(),
+            played: PLAYED.into(),
+            legal: chess::legal(&board),
+            captures: vec![CAPTURE.into()],
+            forks: vec![],
+            lines: vec![],
+        };
+        assert_eq!(record(&tx, 2, &game, &finding, true)?, 1);
+        let id = tx.last_insert_rowid();
+        let scores = tests::scores(&board, &[(CAPTURE, 400), (PLAYED, 0)]);
+        tx.execute(
+            "UPDATE simple_game_tactic_work SET scores=?2,cursor=?3,engine='fixture' WHERE id=?1",
+            params![id, serde_json::to_string(&scores)?, scores.len()],
+        )?;
+        let work = occurrence(&tx, id)?.context("current material")?.work;
+        let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], test_deadline())?;
+        tx.commit()?;
+        let accept_mate = |db: &mut Connection| -> Result<()> {
+            assert_eq!(capture_publication::submit(db, &legacy, &mate, test_deadline())?, "mate_precedence");
+            Ok(())
+        };
+        if mate_first {
+            accept_mate(&mut db)?;
+        }
+        apply_shared(&mut db, &work, &prepared)?;
+        if !mate_first {
+            assert!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
+                AND revision=2 AND first AND outcome='missed'")?.exists([&game])?);
+            accept_mate(&mut db)?;
+        }
+        assert!(review_rows(&mut db)?.is_empty());
+        assert!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
+            AND revision>2 AND revision<100 AND NOT first AND motif='' AND outcome=''")?
+            .exists([&game])?, "mate first: {mate_first}");
+        assert!(!db.prepare("SELECT 1 FROM trend_daily WHERE missed>0")?.exists([])?);
+        let before = db.total_changes();
+        accept_mate(&mut db)?;
+        apply_shared(&mut db, &work, &prepared)?;
+        assert_eq!(db.total_changes(), before);
+    }
+    Ok(())
+}
+
+#[test]
 fn schema_95_migration_preserves_empty_verdict_authority_without_worker_replay() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("db");
@@ -316,6 +374,8 @@ fn exact_mate_survives_material_withdrawal() -> Result<()> {
         ply: 0, fen: fen.into(), played: "f7e7".into(),
         position: chess::position_id(&board), proof, covered: false,
     })?;
+    assert!(tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
+        AND motif='Mate' AND outcome='missed' AND first")?.exists([&game])?);
     assert!(!catalog::active_game_material(&tx, &game, 0)?);
     assert!(!catalog::withdraw_game_material_at(&tx, &game, 0)?);
     let retired: bool = tx.query_row(
@@ -346,6 +406,9 @@ fn accepted_exact_mate_replays_without_practice_reads() -> Result<()> {
     };
     let tx = db.transaction()?;
     assert_eq!(game_mates::publish_shared(&tx, &game, &finding)?, 1);
+    game_mates::accept_material_mate(&tx, &game, 0, fen, &finding.played)?;
+    assert!(tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
+        AND motif='Mate' AND outcome='found' AND first")?.exists([&game])?);
     assert!(!game_puzzles::has_mate_occurrence(&tx, &game, 0)?);
     assert!(tx.query_row("SELECT outcome='played' AND card IS NULL FROM game_mate_findings WHERE game_id=?1 AND ply=0", [&game],
         |row| row.get::<_, bool>(0))?);

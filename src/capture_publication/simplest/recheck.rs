@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS trend_recheck_stage (
     legal TEXT NOT NULL CHECK(length(legal)<=2048),
     engine TEXT, scores TEXT NOT NULL CHECK(length(scores)<32768),
     exchange_variations TEXT CHECK(length(exchange_variations)<=32768),
+    exchange_progress TEXT CHECK(octet_length(exchange_progress)<=131072),
     cursor INTEGER NOT NULL CHECK(cursor BETWEEN 0 AND 258),
     PRIMARY KEY(game,ply)
 ) STRICT, WITHOUT ROWID;";
@@ -239,13 +240,14 @@ pub(crate) fn admit_rechecks(tx: &Transaction<'_>) -> Result<tempo_activity_wire
         if available(tx, &game, ply)? {
             let changed = tx.execute(
                 "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
-                archive,engine,scores,exchange_variations,cursor)
+                archive,engine,scores,exchange_variations,cursor,exchange_progress)
                 SELECT game,ply,?3,position_id,played,fen,candidates,legal,
-                1,engine,scores,exchange_variations,cursor FROM trend_recheck_stage WHERE game=?1 AND ply=?2
+                1,engine,scores,exchange_variations,cursor,exchange_progress FROM trend_recheck_stage WHERE game=?1 AND ply=?2
                 ON CONFLICT(game_id,ply,revision) DO NOTHING",
                 params![game,ply,RECHECK_SLOT],
             )?;
-            admissions.searches += changed as u64 * searches;
+            ensure!(changed == 1, "Tactical recheck was not admitted");
+            admissions.searches += searches;
         }
         tx.execute(
             "DELETE FROM trend_recheck_stage WHERE game=?1 AND ply=?2",
@@ -256,8 +258,10 @@ pub(crate) fn admit_rechecks(tx: &Transaction<'_>) -> Result<tempo_activity_wire
 }
 
 /// Copy only addressed evidence for an unproved played alternative, before
-/// advancing the ordinary review cursor. Failure leaves coverage incomplete.
-/// The review never waits for this worker to score another defense.
+/// advancing the ordinary review cursor. If direct admission fails, the
+/// paced intake must retain the evidence before the ordinary receipt compacts.
+/// Both paths copy checked defenses before the review marker is written.
+/// The new receipt owns a fresh token and starts its exchange counter at zero.
 pub(super) fn defer_alternative(tx: &Transaction<'_>, id: i64) -> Result<()> {
     tx.execute_batch("SAVEPOINT defer_alternative")?;
     if let Err(error) = tx.execute(
@@ -270,7 +274,16 @@ pub(super) fn defer_alternative(tx: &Transaction<'_>, id: i64) -> Result<()> {
         params![id,RECHECK_SLOT,SHARED_MATERIAL_VERSION],
     ) {
         tx.execute_batch("ROLLBACK TO defer_alternative")?;
-        eprintln!("Tactical alternative remains unverified: {error}");
+        let staged = tx.execute(
+            "INSERT OR REPLACE INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,
+                legal,engine,scores,exchange_variations,cursor,exchange_progress)
+             SELECT game_id,ply,position_id,played,fen,candidates,
+                legal,engine,scores,exchange_variations,cursor,exchange_progress
+             FROM simple_game_tactic_work WHERE id=?1 AND revision=?2 AND outcome IS NULL AND review_saved=0",
+            params![id, SHARED_MATERIAL_VERSION],
+        )?;
+        ensure!(staged == 1, "Tactical alternative was not staged");
+        eprintln!("Staged tactical alternative for retry after admission failed: {error}");
     }
     tx.execute_batch("RELEASE defer_alternative")?;
     Ok(())

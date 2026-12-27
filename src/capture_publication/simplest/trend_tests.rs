@@ -384,7 +384,7 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
                 })
                 .collect(),
         });
-        let tx = db.transaction()?;
+        let mut tx = db.transaction()?;
         games::test_puzzle_game(&tx, played, Some("2026.09.01"))?;
         if probes == 2 {
             record(&tx, 2, played, &finding, false)?;
@@ -407,12 +407,49 @@ fn winning_exchange_checks_the_played_alternative_before_credit() -> Result<()> 
                 let work: Work = serde_json::from_value(offered["work"].clone())?;
                 let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
                 assert!(matches!(prepared, Prepared::SharedReview { .. }));
+                // Fail the separate receipt after the first defense is proved.
+                tx.execute_batch(
+                    "CREATE TEMP TRIGGER deny_recheck BEFORE INSERT
+                    ON simple_game_tactic_work WHEN NEW.archive=1
+                    BEGIN SELECT RAISE(ABORT,'unavailable'); END;",
+                )?;
                 apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
                 assert_eq!(
                     games::missed_tactics::material_verdict_revision(&tx, played, 0)?,
                     2
                 );
                 assert!(trend(&tx, played).is_err());
+                assert!(rechecks_pending(&tx)?);
+                assert!(admit_rechecks(&tx).is_err());
+                tx.commit()?;
+                tx = db.transaction()?;
+                // The ordinary review can settle and compact its receipt.
+                let next = offer(&tx, 1, CollectionAdmission::RecentAndArchive)?;
+                let ordinary: Work = serde_json::from_value(next["work"].clone())?;
+                let finish = prepare(&tx, &ordinary, &Evidence::Terminal, &[], deadline)?;
+                apply(&tx, &ordinary, &finish, PublicationPermit::Probe, 1)?;
+                assert!(
+                    tx.prepare(
+                        "SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1
+                    AND revision=2 AND outcome IS NOT NULL AND scores='[]'"
+                    )?
+                    .exists([played])?
+                );
+                tx.execute_batch("DROP TRIGGER deny_recheck")?;
+                assert_eq!(admit_rechecks(&tx)?.searches, 0);
+                assert!(!rechecks_pending(&tx)?);
+                assert!(
+                    tx.prepare(
+                        "SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1
+                    AND archive=1 AND scores=?2 AND cursor=json_array_length(legal)
+                    AND engine='fixture' AND exchange_variations=?3
+                    AND json_array_length(exchange_progress,'$.checked')=1"
+                    )?
+                    .exists(params![played, frame, encoded])?
+                );
+                let before = tx.total_changes();
+                apply(&tx, &work, &prepared, PublicationPermit::Probe, 1)?;
+                assert_eq!(tx.total_changes(), before);
             }
             let offered = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
             let work: Work = serde_json::from_value(offered["work"].clone())?;
