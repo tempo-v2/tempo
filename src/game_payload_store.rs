@@ -156,6 +156,32 @@ pub(crate) enum OutputProposal {
     Partial { id: String, basis: String, size: usize, written: usize },
 }
 
+/// Schema 82 copied frozen sidecars before downloads had a window digest.
+/// Later windows on the same grandfathered lease still require their own basis.
+pub(crate) fn verify_provider_payload(
+    db: &Connection,
+    job: i64,
+    file: &str,
+    basis: &str,
+) -> Result<()> {
+    let matches: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM jobs j JOIN game_payload p ON p.id=j.game_payload_id
+            WHERE j.id=?1 AND p.id=?2 AND p.output_job=j.id
+              AND p.kind='provider' AND p.state=1 AND p.written=p.size
+              AND (p.output_basis=?3 OR (
+                p.grandfathered=1 AND p.output_basis='predecessor' AND EXISTS(
+                    SELECT 1 FROM game_payload_legacy_archive a
+                    WHERE a.job=j.id AND a.bytes=p.size
+                )
+              ))
+        )",
+        params![job, file, basis], |r| r.get(0),
+    )?;
+    ensure!(matches, "staged provider payload does not match the saved window");
+    Ok(())
+}
+
 pub(crate) fn output_basis(db: &Connection, job: i64) -> Result<Option<String>> {
     Ok(db.query_row(
         "SELECT output_basis FROM game_payload WHERE output_job=?1 AND state=0",

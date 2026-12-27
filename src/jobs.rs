@@ -1010,9 +1010,11 @@ fn provider_turn(
 ) -> Result<()> {
     let user = job.username.to_ascii_lowercase();
     let id = job.id;
+    let upload = db.upload(id)?;
     let mut cursor = match db.provider_cursor(id)?.as_deref() {
         Some(json) => serde_json::from_str::<ProviderCursor>(json)?,
         None => {
+            ensure!(upload.is_none(), "staged provider payload has no saved checkpoint");
             let previous = if job.operation == "new" {
                 db.checkpoint(&job.provider, &user)?
             } else {
@@ -1038,8 +1040,10 @@ fn provider_turn(
     if let Some(windows) = &cursor.windows {
         ensure!(cursor.next <= windows.len(), "saved provider checkpoint exceeds the window inventory");
     }
-    let upload = db.upload(id)?;
     if let Some(file) = &upload {
+        let window = cursor.windows.as_ref().and_then(|w| w.get(cursor.next))
+            .context("staged provider payload has no current window")?;
+        db.verify_provider_payload(id, file, &window.basis())?;
         let input = db.payload(file, deadline)?;
         match providers::upload_record(input, job.window_offset, &job.username)? {
             Some((Some(game), offset)) => {
@@ -2628,6 +2632,34 @@ mod tests {
         Ok(())
     }
 
+    fn fixture_get(
+        listener: std::net::TcpListener,
+        deadline: Instant,
+        prefix: &[u8],
+    ) -> Result<std::net::TcpStream> {
+        let mut request = loop {
+            match listener.accept() {
+                Ok((request, _)) => break request,
+                Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(5)),
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let mut bytes = [0; 4096];
+        let mut used = 0;
+        while !bytes[..used].windows(4).any(|w| w == b"\r\n\r\n") {
+            ensure!(used < bytes.len(), "provider request headers too large");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "provider request timed out");
+            request.set_read_timeout(Some(remaining))?;
+            let count = request.read(&mut bytes[used..])?;
+            ensure!(count > 0, "incomplete provider request");
+            used += count;
+        }
+        ensure!(bytes[..used].starts_with(prefix));
+        Ok(request)
+    }
+
     #[test]
     fn empty_provider_window_advances_only_the_saved_cursor() -> Result<()> {
         use std::{io::Write, net::TcpListener};
@@ -2658,18 +2690,7 @@ mod tests {
         let feed = Feed::new(stop)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         let server = std::thread::spawn(move || -> Result<()> {
-            let mut request = loop {
-                match listener.accept() {
-                    Ok((request, _)) => break request,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                        std::thread::sleep(Duration::from_millis(5)),
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            request.set_read_timeout(Some(Duration::from_secs(2)))?;
-            let mut bytes = [0; 4096];
-            let count = request.read(&mut bytes)?;
-            ensure!(bytes[..count].starts_with(b"GET /empty "));
+            let mut request = fixture_get(listener, deadline, b"GET /empty ")?;
             request.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n \r\n")?;
             Ok(())
         });
@@ -2686,8 +2707,42 @@ mod tests {
 
     #[test]
     fn provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot() -> Result<()> {
+        migrated_provider_recovery()?;
         staged_provider_recovery(true)?;
         staged_provider_recovery(false)
+    }
+
+    fn migrated_provider_recovery() -> Result<()> {
+        use crate::Database;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("retained-provider.sqlite3");
+        let uploads = database.with_extension("uploads");
+        std::fs::create_dir(&uploads)?;
+        let name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let pgn = b"[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
+        std::fs::write(uploads.join(name), pgn)?;
+        let old = Database::predecessor(&database, 81)?;
+        old.execute(
+            "INSERT INTO jobs(id,provider,username,operation,status,cursor,upload_file)
+             VALUES (21,'lichess','Learner','all','queued',?1,?2)",
+            [r#"{"from":0,"through":1000,"next":0,"windows":["first"]}"#, name],
+        )?;
+        drop(old);
+        Database::migrate_games(&database)?;
+        let mut db = Database::init(&database)?;
+        let job = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(job.id, 21);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let read = JobReads::open(&database)?;
+        let staging = Staging::start(&database)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let feed = Feed::new(stop)?;
+        provider_turn(&read, &writer, &feed, &staging, &job, Provider::named(&job.provider).unwrap(), Instant::now() + CLAIM_WAIT)?;
+        let db = Database::read(&database)?;
+        assert_eq!(db.query_row("SELECT added FROM jobs WHERE id=21", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
     }
 
     fn staged_provider_recovery(rejected: bool) -> Result<()> {
@@ -2764,18 +2819,7 @@ mod tests {
         }
         let server = std::thread::spawn(move || -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(3);
-            let mut request = loop {
-                match listener.accept() {
-                    Ok((request, _)) => break request,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
-                        std::thread::sleep(Duration::from_millis(5)),
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            request.set_read_timeout(Some(Duration::from_secs(2)))?;
-            let mut bytes = [0; 4096];
-            let count = request.read(&mut bytes)?;
-            ensure!(bytes[..count].starts_with(b"GET /pgn "));
+            let mut request = fixture_get(listener, deadline, b"GET /pgn ")?;
             let pgn = b"[White \"Learner\"]\n[Date \"2026.12.01\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n";
             let pgn = if rejected {
                 [b"[Variant \"Atomic\"]\n".as_slice(), pgn].concat()
@@ -2794,22 +2838,37 @@ mod tests {
         assert_eq!(recovered.id, job.id);
         let payload = read.upload(job.id)?.unwrap();
         assert_eq!(recovered.window_offset, 0);
-        let invalid = serde_json::json!({
-            "from":0,"through":1000,"next":0,"windows":vec!["x"; 1025]
-        }).to_string();
         let original = read.cursor(id)?.unwrap();
-        writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
-            db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id, invalid])?;
-            Ok(())
-        })?;
-        let failed = provider_turn(&read, &writer, &feed, &staging, &recovered, provider, Instant::now() + CLAIM_WAIT);
-        let observed = crate::Database::read(&database)?;
-        assert_eq!(observed.query_row(
-            "SELECT window_offset,added,window_rejected,(SELECT count(*) FROM games) FROM jobs WHERE id=?1",
-            [id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?)),
-        )?, (0,0,0,0), "oversized inventory advanced a staged game");
-        assert!(matches!(failed, Err(ref e) if e.to_string().contains("inventory exceeds")));
-        assert_eq!(read.upload(id)?.as_deref(), Some(payload.as_str()));
+        let mut terminal = cursor.clone();
+        terminal["next"] = serde_json::json!(1);
+        let mut mismatched = cursor.clone();
+        mismatched["windows"][0] = serde_json::json!("different-window");
+        let mut unfrozen = cursor.clone();
+        unfrozen["windows"] = serde_json::Value::Null;
+        let oversized = serde_json::json!({
+            "from":0,"through":1000,"next":0,"windows":vec!["x"; 1025]
+        });
+        for (corruption, reason) in [
+            (oversized, "inventory exceeds"),
+            (terminal, "no current window"),
+            (mismatched, "payload does not match"),
+            (unfrozen, "no current window"),
+        ] {
+            let invalid = corruption.to_string();
+            writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
+                db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id, invalid])?;
+                Ok(())
+            })?;
+            let failed = provider_turn(&read, &writer, &feed, &staging, &recovered, provider, Instant::now() + CLAIM_WAIT);
+            let observed = crate::Database::read(&database)?;
+            assert_eq!(observed.query_row(
+                "SELECT window_offset,added,window_rejected,(SELECT count(*) FROM games) FROM jobs WHERE id=?1",
+                [id], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?, r.get::<_,i64>(2)?, r.get::<_,i64>(3)?)),
+            )?, (0,0,0,0), "{reason} advanced a staged game");
+            assert!(matches!(failed, Err(ref e) if e.to_string().contains(reason)));
+            assert_eq!(read.upload(id)?.as_deref(), Some(payload.as_str()));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&read.cursor(id)?.unwrap())?, corruption);
+        }
         writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
             db.execute("UPDATE jobs SET cursor=?2 WHERE id=?1", rusqlite::params![id, original])?;
             Ok(())

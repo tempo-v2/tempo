@@ -206,6 +206,15 @@ their 32 MiB limit. Jobs admits at most 256 KiB of encoded checkpoint data befor
 writer submission. Store enforces that byte ceiling on save and recovery.
 Existing window order and offsets remain authoritative. Oversized inventories
 fail the turn without advancing, truncating or deleting the saved checkpoint.
+Before opening any staged record, Jobs requires a frozen current window.
+Store checks the attached, complete provider payload against its job and
+the adapter's window digest by primary key. A terminal ordinal permits
+completion only without an attachment. A mismatch leaves the payload,
+offset, rejected count and Games archive untouched. Schema 82 migrated
+sidecars lack independent window digests. Only a grandfathered attachment
+with the migration's predecessor basis and an archived same-job byte count
+uses the retained frozen cursor as its window authority. Later downloads
+on that lease require the ordinary digest.
 
 ### Writer registration
 
