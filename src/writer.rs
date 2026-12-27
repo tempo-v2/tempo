@@ -117,10 +117,12 @@ fn optional_turn<T>(
     deadline: Instant,
     stopping: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
+    caller: Option<watch::Receiver<()>>,
     apply: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
     let expired = move || Instant::now() >= deadline || *stopping.borrow()
-        || cancel.as_ref().is_some_and(|stop| *stop.borrow());
+        || cancel.as_ref().is_some_and(|stop| *stop.borrow())
+        || caller.as_ref().is_some_and(|owner| owner.has_changed().is_err());
     ensure!(!expired(), Unavailable);
     let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     db.busy_timeout(Duration::ZERO)?;
@@ -693,7 +695,7 @@ impl Writer {
         shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let admission = self.submit_optional(OptionalTurn::Projection, deadline, shutdown, apply)?;
+        let admission = self.submit_optional(OptionalTurn::Projection, deadline, shutdown, None, apply)?;
         let runtime = tokio::runtime::Handle::current();
         match shutdown {
             Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
@@ -708,7 +710,7 @@ impl Writer {
         apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let stop = self.stopping();
-        let admission = self.submit_optional(OptionalTurn::Archive, deadline, Some(&stop), move |db| {
+        let admission = self.submit_optional(OptionalTurn::Archive, deadline, Some(&stop), None, move |db| {
             apply_optional(db, apply)
         })?;
         tokio::runtime::Handle::current().block_on(admission.wait_until_shutdown(stop))
@@ -719,10 +721,39 @@ impl Writer {
         deadline: Instant,
         apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.optional_transaction_for_caller(deadline, None, apply).await
+    }
+
+    // Only closure of the caller's lifetime channel cancels a disposable
+    // publication. A claimed turn still resolves on the physical writer.
+    pub(crate) async fn optional_transaction_for_caller<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        caller: Option<watch::Receiver<()>>,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let shutdown = self.stopping();
-        self.submit_optional(OptionalTurn::Projection, deadline, Some(&shutdown), move |db| {
-            apply_optional(db, apply)
-        })?.wait_until_shutdown(shutdown).await
+        let admission = self.submit_optional(
+            OptionalTurn::Projection, deadline, Some(&shutdown), caller.clone(),
+            move |db| apply_optional(db, apply),
+        )?;
+        let Some(mut owner) = caller else {
+            return admission.wait_until_shutdown(shutdown).await;
+        };
+        let claim = admission.claim.clone();
+        let mut reply = std::pin::pin!(admission.wait_until_shutdown(shutdown));
+        tokio::select! {
+            result = &mut reply => result,
+            Err(_) = owner.changed() => {
+                if claim.compare_exchange(
+                    WAITING_FOR_CLAIM, EXPIRED, Ordering::AcqRel, Ordering::Acquire
+                ).is_ok() {
+                    Err(Unavailable.into())
+                } else {
+                    reply.await
+                }
+            }
+        }
     }
 
     fn submit_optional<T: Send + 'static>(
@@ -730,6 +761,7 @@ impl Writer {
         turn: OptionalTurn,
         operation_deadline: Instant,
         shutdown: Option<&watch::Receiver<bool>>,
+        caller: Option<watch::Receiver<()>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
         let (wait, budget) = turn.limits();
@@ -761,7 +793,7 @@ impl Writer {
                 shutdown: shutdown.cloned(),
                 apply: Box::new(move |db, timely, stop| {
                     let result = if let Some(started) = timely {
-                        optional_turn(db, operation_deadline.min(started + budget), stop.clone(), cancel, apply)
+                        optional_turn(db, operation_deadline.min(started + budget), stop.clone(), cancel, caller, apply)
                     } else {
                         Err(Unavailable.into())
                     };
@@ -866,6 +898,27 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn optional_caller_disconnect_vetoes_commit_and_releases_writer() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE changes(id INTEGER PRIMARY KEY)")?;
+        let writer = Writer::start(db, None)?;
+        let (owner, caller) = watch::channel(());
+        let result = writer.optional_transaction_for_caller(
+            Instant::now() + WAIT_LIMIT, Some(caller), move |tx| {
+                tx.execute("INSERT INTO changes VALUES(1)", [])?;
+                drop(owner);
+                Ok(())
+            },
+        ).await;
+        assert!(result.unwrap_err().is::<Unavailable>());
+        writer.study(|db| {
+            assert!(db.is_autocommit());
+            assert_eq!(db.execute("INSERT INTO changes VALUES(1)", [])?, 1);
+            Ok(())
+        }).await
+    }
 
     #[tokio::test]
     async fn optional_commit_rejects_late_changes_and_restores_writer() -> Result<()> {
