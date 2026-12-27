@@ -104,11 +104,13 @@ receipt-driven handoff as a finished line. Rollover and authoring withdrawal
 can end a blind prompt. They leave already accepted miss feedback available
 until its terminal handoff.
 
-The checkpoint becomes eligible after three distinct other Daily Study cards
-have an accepted assessment. Intermediate moves, skipped cards, direct
-Tactics practice, and command replay contribute no completion. The last four
-distinct assessed cards suffice because the missed card is excluded. The
-spacing persists across day changes and cannot shorten on exhaustion.
+Each new miss draws a uniform threshold of 3–15 distinct other Daily Study
+cards and saves it with the checkpoint. Existing checkpoints from before the
+spacing migration retain three. Only accepted assessments count. Intermediate
+moves, skipped cards, direct Tactics practice and command replay contribute
+nothing. The last 16 distinct assessed cards suffice because the missed card
+is excluded. The saved threshold survives day changes and never shortens on
+exhaustion.
 
 Queue prepares the exact missed move as the head of its authored continuation.
 The Study adapter uses the addressed checkpoint to replay its prefix and ask the
@@ -121,9 +123,9 @@ version, issue a retry or prevent unrelated Study.
 Queue suspends the exact authored route while its checkpoint is pending and
 checks that address before issuing the retry. The order worker captures at most 64 checkpoint offers inside its
 existing SQL, byte and operation deadlines. Study does not read the completion
-clock or the prepared retry representation. Completion updates at most four
-recent-card rows and fences the prepared order when a checkpoint reaches its
-third distinct other card. Exact receipt replay adds zero writes. Schema 100
+clock or the prepared retry representation. Completion upserts one recent card and evicts
+at most one older card. Queue fences the prepared order when a checkpoint
+may have reached its saved threshold and rechecks exact spacing at issuance. Exact receipt replay adds zero writes. Schema 100
 also records the missing root ply of the single matching retained schema-99
 run in an addressed sidecar, without changing issued exercise or receipt bytes.
 An unanswered retained prompt receives a checkpoint when its miss is first
