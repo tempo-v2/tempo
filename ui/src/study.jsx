@@ -1445,7 +1445,11 @@ export function Study({ sounds, onAuthor, onAnalyzeBranch, playbackDelayMs, over
   {analysis.opened && !overlayOpen && <CardAnalysis opened={analysis.opened} close={analysis.close} sounds={sounds}
     onEditCard={onEditCard} onAuthor={onAuthor} external={onAnalyzeBranch} showLichess={showLichessAnalysis}
     onRemoved={() => { analysis.close(); void run(resumeStudy); }} />}
-  <div hidden={Boolean(analysis.opened)} inert={Boolean(analysis.opened)} style={{display:analysis.opened ? "none" : "contents"}}>
+  {/* Core may still measure and draw the previous move after analysis opens. */}
+  <div aria-hidden={analysis.opened ? true : undefined} inert={Boolean(analysis.opened)}
+    style={analysis.opened ? {
+      position: "absolute", inset: 0, width: "100%", overflow: "clip", visibility: "hidden", pointerEvents: "none",
+    } : { display: "contents" }}>
   <MistakeSaveJournal dataset={staleDataset ? null : recoveryDataset}
     reviewAvailable={loaded && card === null && !queuedNext && !pending && !error && !studyCovered && !actionMenuOpen && !returningToStudy}>
     <FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"

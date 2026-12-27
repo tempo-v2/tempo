@@ -919,6 +919,25 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       await act(async()=>click("Position B"));
       await act(async()=>click("Delete"));
       assert.deepEqual(edits.at(-1),{...boards[1].editor,dataset,fromAnalysis:true,kind:"delete_opening"});
+      const complete = { ...contrast, phase: "complete", revision: 2,
+        boards: contrast.boards.map(board => ({ ...board, corrected: true })) };
+      current = () => ({ dataset, attempt: 32, activity_mode: "contrast", contrast: complete });
+      await remount();
+      const next = button("Continue");
+      assert.ok(next && !next.disabled);
+      await act(async () => click("Analyze this card"));
+      const layer = next.closest("[inert]");
+      assert.ok(layer);
+      assert.equal(layer.hasAttribute("hidden"), false, "Core needs layout while finishing the comparison arrows");
+      assert.equal(layer.getAttribute("aria-hidden"), "true");
+      assert.equal(layer.style.visibility, "hidden");
+      assert.equal(layer.style.position, "absolute");
+      assert.equal(layer.style.width, "100%");
+      assert.equal(layer.style.overflow, "clip");
+      assert.equal(next.disabled, true);
+      await act(async () => click("Back to Study"));
+      assert.ok(next === button("Continue") && !next.disabled);
+      assert.equal(next.closest("[inert]"), null);
       // This fixture retains a failed Mark across remounts. Only that exact command may retry.
       for (const command of commands.slice(before)) assert.deepEqual(command,commands[0]);
     });
