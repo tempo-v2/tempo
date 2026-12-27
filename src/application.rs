@@ -1850,6 +1850,13 @@ impl TacticForEdit {
     }
 }
 
+store_capability!(StudyCardAnalysis, study_storage::Query<card_actions::AnalysisQuery, serde_json::Value>, study_storage::card_analysis, database);
+impl StudyCardAnalysis {
+    pub(super) async fn read(&self, input: card_actions::AnalysisQuery) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(StudyCardNotes, study_storage::Query<card_actions::FeedbackQuery, Option<card_actions::Detail>>, study_storage::card_notes, database);
 impl StudyCardNotes {
     pub(super) async fn read(&self, input: card_actions::FeedbackQuery) -> ViewResult {

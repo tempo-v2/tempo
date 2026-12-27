@@ -8,7 +8,7 @@ export function readContinuation(dataset) {
 }
 
 export function isContinuationDraft(draft) {
-  return draft?.source === "browser" || draft?.source === "game" || draft?.source === "library";
+  return draft?.source === "browser" || draft?.source === "game" || draft?.source === "study" || draft?.source === "library";
 }
 
 export function decodeContinuation(raw, dataset) {

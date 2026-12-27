@@ -80,8 +80,10 @@ export function deliverCardAction(command) {
     const replacement = command.action.kind === "replace_tactic";
     let receipt;
     try {
-      const { target, name, pgn } = command.action;
-      const input = replacement ? { dataset: command.dataset, request: command.request, target, name, pgn } : command;
+      // Keep local recovery metadata out of the server command.
+      const { dataset, request, action } = command;
+      const { target, name, pgn } = action;
+      const input = replacement ? { dataset, request, target, name, pgn } : { dataset, request, action };
       receipt = await commandAttempt(replacement ? "tactics/replace" : "study/card-action", input);
     } catch (error) {
       if (cardActionRejected(error, command.action.kind)) await acknowledgeCardAction(command).catch(() => {});

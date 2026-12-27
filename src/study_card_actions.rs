@@ -1413,6 +1413,246 @@ mod tests {
     }
 
     #[test]
+    fn analysis_requires_acceptance_and_preserves_correction() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("analysis.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        add_tactic(&db, "solver", now - 60)?;
+        prepare(&mut db, now)?;
+        let issued = next(&mut db, now)?.unwrap();
+        let query = || AnalysisQuery {
+            dataset: issued.dataset.clone(),
+            kind: AnalysisKind::Tactic,
+            id: issued.attempt,
+            revision: None,
+        };
+        assert!(analysis(&mut db, query()).is_err());
+        let give_up = study::AnswerIntentV1 {
+            dataset: issued.dataset.clone(),
+            attempt: issued.attempt,
+            action: study::AnswerAction::Reveal,
+        };
+        review::answer(&mut db, give_up)?;
+        let writes = db.total_changes();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. }
+                if table_name.starts_with("queue_")
+                    || table_name.starts_with("daily_")
+                    || table_name.starts_with("prepared_")
+                    || matches!(table_name, "learning" | "deck" | "study_work") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let result = analysis(&mut db, query())?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(result["boards"][0]["route"]["moves"][0], "e2e4");
+        assert_eq!(result["boards"][0]["editor"]["card"], "solver");
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "active_cards",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let replay = analysis(&mut db, query())?;
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(replay["boards"][0]["route"], result["boards"][0]["route"]);
+        assert!(replay["boards"][0]["editor"].is_null());
+        assert_eq!(db.total_changes(), writes);
+        assert!(crate::tactic_correction::pending(
+            &db,
+            "answer",
+            issued.attempt
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn analysis_uses_the_accepted_solution_for_single_answers() -> Result<()> {
+        for (submitted, expected) in [("d2d4", "d2d4"), ("a2a3", "e2e4")] {
+            let files = tempfile::tempdir()?;
+            let mut db = db::Database::init(&files.path().join("solution.sqlite3"))?;
+            let now = chrono::Utc::now().timestamp();
+            add_tactic(&db, "solver", now - 60)?;
+            db.execute(
+                r#"UPDATE cards SET answers='["e2e4","d2d4"]' WHERE id='solver'"#,
+                [],
+            )?;
+            prepare(&mut db, now)?;
+            let issued = next(&mut db, now)?.unwrap();
+            review::answer(&mut db, study::AnswerIntentV1 {
+                dataset: issued.dataset.clone(),
+                attempt: issued.attempt,
+                action: study::AnswerAction::Play(submitted.into()),
+            })?;
+            let query = || AnalysisQuery {
+                dataset: issued.dataset.clone(),
+                kind: AnalysisKind::Tactic,
+                id: issued.attempt,
+                revision: None,
+            };
+            let board = analysis(&mut db, query())?;
+            assert_eq!(board["boards"][0]["route"]["moves"][0], expected);
+
+            // A retained receipt may include stale feedback alongside the accepted answer.
+            let legacy = serde_json::json!({
+                "rating": if submitted == expected { "Good" } else { "Again" },
+                "answers": ["e2e4", "d2d4"],
+                "display_move": "b2b3",
+            });
+            db.execute(
+                "UPDATE attempts SET result=?1,submission=?2 WHERE id=?3",
+                rusqlite::params![legacy.to_string(), serde_json::to_string(submitted)?, issued.attempt],
+            )?;
+            let retained = analysis(&mut db, query())?;
+            assert_eq!(retained["boards"][0]["route"], board["boards"][0]["route"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn analysis_teach_checks_the_address_before_reading_issued_content() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("analysis-teach.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Teach analysis".into(),
+                color: "white".into(),
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: vec!["e2e4".into()],
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        prepare(&mut db, now)?;
+        let issued = next(&mut db, now)?.unwrap();
+        let view = serde_json::to_value(&issued)?;
+        assert_eq!(view["opening"]["role"], "teach");
+        let run = view["opening"]["run"].as_i64().unwrap();
+        let revision = view["opening"]["revision"].as_i64().unwrap();
+        let query = |id, revision| AnalysisQuery {
+            dataset: issued.dataset.clone(),
+            kind: AnalysisKind::Opening,
+            id,
+            revision: Some(revision),
+        };
+        let writes = db.total_changes();
+        for allow_payload in [true, false] {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "opening_session_run",
+                    column_name,
+                } if !matches!(column_name, "id" | "state" | "day")
+                    && !(allow_payload && column_name == "exercise") =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }));
+            if allow_payload {
+                let replay = analysis(&mut db, query(run, revision))?;
+                assert_eq!(replay["boards"][0]["route"]["moves"][0], "e2e4");
+                assert_eq!(replay["boards"][0]["editor"]["kind"], "opening");
+            } else {
+                for invalid in [query(run + 1, revision), query(run, revision + 1)] {
+                    let error = analysis(&mut db, invalid).unwrap_err();
+                    assert!(
+                        matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Attempt)),
+                        "{error:#}"
+                    );
+                }
+            }
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
+        assert_eq!(db.total_changes(), writes);
+        Ok(())
+    }
+
+    #[test]
+    fn analysis_uses_the_issued_opening_after_leave() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("analysis.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let route = chess::Route {
+            fen: String::new(),
+            moves: ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec(),
+        };
+        let book = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Analysis".into(),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            },
+            None,
+        )?;
+        for (ply, due) in [(0, now + 86400), (2, now - 86400)] {
+            let position = chess::position_id(&chess::board_at(&route, ply)?);
+            db.execute("INSERT INTO learning SELECT id,3,5,?1,?2 FROM cards WHERE repertoire_id=?3 AND position_id=?4",
+                (now-172800,due,&book,position))?;
+        }
+        prepare(&mut db, now)?;
+        let issued = next(&mut db, now)?.unwrap();
+        let dataset = issued.dataset.clone();
+        let mut view = serde_json::to_value(issued)?;
+        let id = view["opening"]["run"].as_i64().unwrap();
+        let query = |revision| AnalysisQuery {
+            dataset: dataset.clone(),
+            kind: AnalysisKind::Opening,
+            id,
+            revision: Some(revision),
+        };
+        assert!(analysis(&mut db, query(0)).is_err());
+        for action in [
+            serde_json::json!({"kind":"play","movement":"e2e4"}),
+            serde_json::json!({"kind":"advance"}),
+            serde_json::json!({"kind":"play","movement":"g1f3"}),
+        ] {
+            view = review::opening_command_at(
+                &mut db,
+                opening_line::Command {
+                    dataset: dataset.clone(),
+                    run: id,
+                    revision: view["opening"]["revision"].as_i64().unwrap(),
+                    action,
+                },
+                now,
+            )?["view"]
+                .clone();
+        }
+        let revision = view["opening"]["revision"].as_i64().unwrap();
+        review::opening_command_at(
+            &mut db,
+            opening_line::Command {
+                dataset: dataset.clone(),
+                run: id,
+                revision,
+                action: serde_json::json!({"kind":"leave"}),
+            },
+            now,
+        )?;
+        let result = analysis(&mut db, query(revision))?;
+        let board = &result["boards"][0];
+        assert_eq!(board["ply"], 2);
+        assert_eq!(board["route"]["moves"], serde_json::json!(route.moves));
+        assert_eq!(board["editor"]["kind"], "opening");
+        Ok(())
+    }
+
+    #[test]
     fn scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure() -> Result<()> {
         let files = tempfile::tempdir()?;
         let path = files.path().join("opening-mark.sqlite3");
@@ -2293,4 +2533,63 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AnalysisKind {
+    Opening,
+    Tactic,
+    Contrast,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AnalysisQuery {
+    dataset: String,
+    kind: AnalysisKind,
+    id: i64,
+    revision: Option<i64>,
+}
+
+pub(crate) fn analysis(db: &mut Connection, q: AnalysisQuery) -> Result<serde_json::Value> {
+    use serde_json::json;
+    ensure!(q.id > 0 && q.dataset.len() <= 128, Rejected::Invalid);
+    let tx = db.transaction()?;
+    db::check_dataset(&tx, &q.dataset)?;
+    let decisions = match q.kind {
+        AnalysisKind::Opening => vec![opening_line::analysis_decision(
+            &tx,
+            q.id,
+            q.revision.filter(|r| *r >= 0).ok_or(Rejected::Invalid)?,
+        )?],
+        AnalysisKind::Tactic => vec![study_store::analysis_decision(&tx, q.id)?],
+        AnalysisKind::Contrast => {
+            crate::contrast::analysis_boards(&tx, q.id, catalog::opening_card_id)?
+        }
+    };
+    let hidden = withheld_opening_positions(&tx)?;
+    let mut boards = vec![];
+    for decision in decisions {
+        if chess::route_crosses_positions(&decision.route, &hidden, &|| Ok(()))? {
+            return Ok(json!({"dataset":q.dataset,"withheld":true}));
+        }
+        let mut editor = None;
+        if let Some((card, version)) = decision.target {
+            // Authoring is optional. An unavailable catalog cannot invalidate issued practice.
+            if let Some(item) = metadata(&tx, &card)
+                .ok()
+                .flatten()
+                .filter(|i| i.target.version == version)
+            {
+                editor = Some(
+                    json!({"kind":item.kind,"editable":item.editable,"title":item.title,"card":card,"version":version}),
+                );
+            }
+        }
+        boards.push(
+            json!({"route":decision.route,"color":decision.color,"ply":decision.ply,
+            "repertoire_id":decision.repertoire,"editor":editor}),
+        );
+    }
+    Ok(json!({"dataset":q.dataset,"boards":boards}))
 }

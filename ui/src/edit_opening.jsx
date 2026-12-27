@@ -60,7 +60,7 @@ function analysisContinuation(line, startAt, moves, variations = []) {
       example_line: line.repertoire_example ?? line.name } };
 }
 
-function analysisGameContinuation(line, startAt, moves, variations) {
+function untargetedContinuation(line, startAt, moves, variations) {
   if (!Number.isSafeInteger(startAt) || startAt < 0 ||
       [moves, ...variations].some(branch => branch.length <= startAt ||
         moves.slice(0, startAt).some((move, index) => branch[index] !== move))) {
@@ -95,7 +95,7 @@ function importedExploration(line, source, ply) {
 
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
   sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance,
-  cancelLabel = "Cancel", allowComparison = true, authorized = true, onAuthor, analysisDraft,
+  cancelLabel = "Cancel", allowComparison = true, allowEndExercise = true, authorized = true, onAuthor, analysisDraft,
   draftRetention, witnessKey, onExternal }) {
   const desktop = useDesktopBoard();
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
@@ -401,7 +401,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
             setImpact(null);
           }
         }}
-        onEditing={setComparingEdit} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor })} />}
+        onEditing={setComparingEdit} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, allowEndExercise, onAuthor })} />}
     </div></div></section>;
 }
 
@@ -416,7 +416,7 @@ export function renderComparisonEditor(target, handlers) {
 }
 
 function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
-  saveLabel, cancelLabel, allowComparison, authorized: parentAuthorized = true, onAuthor, analysisDraft,
+  saveLabel, cancelLabel, allowComparison, allowEndExercise = !target.fromAnalysis, authorized: parentAuthorized = true, onAuthor, analysisDraft,
   draftRetention, onExternal }) {
   const [state, setState] = useState(null);
   const [witness, setWitness] = useState(null);
@@ -467,13 +467,13 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
   const message = !state ? "Loading the saved line…"
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
   return <>
-    {witness && <EditOpening key={witness.key} authorized={authorized} line={witness.line}
+    {witness && <EditOpening key={witness.key} authorized={authorized} allowEndExercise={allowEndExercise} line={witness.line}
       initialPly={witness.line.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
       sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} onAuthor={onAuthor} analysisDraft={analysisDraft}
       draftRetention={draftRetention} witnessKey={witness.key} onExternal={onExternal} />}
     {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
       <p role={state ? "alert" : "status"}>{message}</p>
-      {state?.kind === "failed" && (state.code === "card_answer_hidden" && state.activity && state.authorization
+      {state?.kind === "failed" && (allowEndExercise && state.code === "card_answer_hidden" && state.activity && state.authorization
         ? <button onClick={unlock}>End exercise and open editor</button>
         : <button onClick={() => { setState(null); setLoad(value => value + 1); }}>Retry</button>)}
       <button onClick={onCancel}>{cancelLabel}</button>
@@ -487,7 +487,7 @@ export function StudyOpeningEditor({ target, onPendingSave, ...props }) {
 }
 
 
-export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, onBack, onEdited, authored = false, onAuthor, onAuthorComparison = onAuthor, authorized = true }) {
+export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, onBack, onEdited, authored = false, onAuthor, onAuthorComparison = onAuthor, allowEndExercise = true, authorized = true }) {
   const [moves, setMoves] = useState(line.route.moves);
   const [variations, setVariations] = useState([]);
   const [authorStart, setAuthorStart] = useState(null);
@@ -541,7 +541,7 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
         {pgnImport}
         {onAuthor && moves.length > effectiveStart && <button type="button" disabled={stale || editing} onClick={() => {
           if (document.hidden) return;
-          try { onAuthor(authored ? analysisContinuation(line, effectiveStart, moves, variations) : analysisGameContinuation(line, effectiveStart, moves, variations)); }
+          try { onAuthor(authored ? analysisContinuation(line, effectiveStart, moves, variations) : untargetedContinuation(line, effectiveStart, moves, variations)); }
           catch (problem) { setAuthorError(problem.message); }
         }}>Add analysis line to repertoire</button>}
         {authorError && <p role="alert">{authorError}</p>}
@@ -553,6 +553,6 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
           if (authored && updated.repertoire?.id === line.repertoire_id) setStale(true);
           onEdited?.(updated);
         }}
-        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: onAuthorComparison })} />} />
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, allowEndExercise, onAuthor: onAuthorComparison })} />} />
   </section>;
 }

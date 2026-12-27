@@ -242,7 +242,7 @@ function useTacticDemonstration(view, reading) {
 export function PuzzleBoard({
   tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
   onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
-  allowDemonstration = false,
+  allowDemonstration = false, analysisControls,
 }) {
   const [delivery, setDelivery] = useState(null);
   const inFlight = useRef(null);
@@ -410,6 +410,7 @@ export function PuzzleBoard({
       <p className="feedback">Played in puzzle <MoveGlyphs glyphs={submittedGlyphs} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />
     {demonstration && <p className="feedback">Winning exchange · +{demonstration.gain} material</p>}
+    {analysisControls?.(() => move(null), pending || Boolean(issue) || correctionMove.pending || motion.moving)}
     {cardActions?.(pending || Boolean(issue) || correcting)}
     {payoff && (failed || payoff.payoff) && <div className="feedback">
       {failed && <p>Solution · {payoff.notation}</p>}

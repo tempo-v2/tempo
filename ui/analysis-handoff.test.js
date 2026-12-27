@@ -704,3 +704,51 @@ test("editing an imported PGN continues from the visible board", async t => {
   }
   assert.deepEqual(moves, [...prefix, "g1f3", "b8c6", "d2d4"]);
 });
+
+for (const changed of [false, true]) test(`Study analysis opens a Black draft and ${changed ? "blocks a changed profile" : "keeps the issued profile"}`, async t => {
+  const screen = await mount(t, `
+    export { CardAnalysis } from "./src/card_analysis.jsx";
+    import React from "react";
+    import { Openings as Library } from "./src/library.jsx";
+    import { Notifications } from "./src/notifications.jsx";
+    export const Openings = props => React.createElement(Notifications, null, React.createElement(Library, props));
+  `);
+  const board = new Chess();
+  board.move("e4");
+  const route = { fen: board.fen(), moves: ["c7c5"] };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname } = new URL(path, "https://tempo.test");
+    calls.push(pathname);
+    if (pathname === "/api/study/card-analysis") return reply({
+      dataset: "issued", boards: [{ route, color: "black", ply: 0 }],
+    });
+    if (pathname === "/api/context") return reply({ dataset: changed ? "other" : "issued" });
+    if (pathname === "/api/openings/repertoires") return reply([]);
+    return reply({ status: "unavailable" });
+  });
+  const sounds = { cancel() {}, play() {} };
+  let draft;
+  const author = line => { draft = { ...line, continuationId: "draft" }; };
+  await screen.render("CardAnalysis", {
+    opened: { ref: { dataset: "issued", kind: "tactic", id: 11 } },
+    sounds, close() {}, onAuthor: author,
+  });
+  await screen.click("Add analysis line to repertoire");
+  await screen.render("Openings", { fromGame: draft, sounds });
+  if (changed) assert.match(screen.document.body.textContent, /belongs to another Tempo profile/);
+  assert.match(screen.document.body.textContent, /You’ll practise Black’s moves/);
+  assert.match(screen.document.body.textContent, /New line from Study/);
+  assert.deepEqual(draft, { ...route, start_at: 0, variations: [], dataset: "issued",
+    color: "black", source: "study", continuationId: "draft" });
+  const select = screen.button("Save opening").closest("form").querySelector("select");
+  assert.equal(select.disabled, changed);
+  assert.equal(calls.includes("/api/openings/repertoires"), !changed);
+  assert.ok(screen.button("Save opening").disabled, "no repertoire has been chosen yet");
+  await act(async () => {
+    select.querySelector('option[value="new"]').selected = true;
+    select.dispatchEvent(new screen.window.Event("change", { bubbles: true }));
+  });
+  assert.equal(screen.button("Save opening").disabled, changed);
+  assert.equal(calls.includes("/api/openings"), false);
+});
