@@ -449,15 +449,17 @@ async fn serve_engine(
     timeout_at(
         accepted_at + ENGINE_HANDSHAKE,
         (&mut reader)
-            .take((wire::ENGINE_REQUEST_BYTES + 1) as u64)
+            .take((wire::HISTORY_REQUEST_BYTES + 1) as u64)
             .read_until(b'\n', &mut input),
     )
     .await??;
     ensure!(
-        input.len() <= wire::ENGINE_REQUEST_BYTES && input.last() == Some(&b'\n'),
+        input.len() <= wire::HISTORY_REQUEST_BYTES && input.last() == Some(&b'\n'),
         "Invalid opening analysis frame"
     );
     let request: wire::EngineRequest = serde_json::from_slice(&input)?;
+    ensure!(input.len() <= wire::ENGINE_REQUEST_BYTES ||
+        matches!(request.mode, EngineMode::HistoryRoots { .. }), "Oversized engine request");
     ensure!(service.accepts(&request.mode), "Unsupported engine operation");
     let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
@@ -487,17 +489,24 @@ async fn serve_engine(
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;
             return Ok(());
         }
-        EngineMode::SparRoots { history, root, remaining_ms } => {
+        EngineMode::SparRoots { history, remaining_ms, .. } |
+        EngineMode::HistoryRoots { history, remaining_ms, .. } => {
             use wire::SparRootsReply as Reply;
-            let max = if root.is_some() { 5000 } else { wire::QUICK_MAX_MILLIS };
+            let (coverage, depth, quick, max, plies) = match &request.mode {
+                EngineMode::HistoryRoots { depth: 12, .. } =>
+                    (Coverage::All {}, 12, None, wire::PREVIEW_MILLIS, 1024),
+                EngineMode::HistoryRoots { depth: 20, .. } =>
+                    (Coverage::All {}, 20, None, wire::CONFIRM_MILLIS, 1024),
+                EngineMode::SparRoots { root:Some(movement), .. } =>
+                    (Coverage::Moves { moves: vec![movement.clone()] }, wire::FORK_COMPARISON_DEPTH, None, 5000, 128),
+                EngineMode::SparRoots { root:None, .. } =>
+                    (Coverage::All {}, wire::QUICK_MAX_DEPTH, Some(wire::QUICK_MIN_DEPTH), wire::QUICK_MAX_MILLIS, 128),
+                _ => anyhow::bail!("Invalid history analysis profile"),
+            };
             let deadline = accepted_at + Duration::from_millis(u64::from((*remaining_ms).min(max)));
-            let response = if history.moves.len() > 128 || deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
+            let response = if history.moves.len() > plies || deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
                 Reply::TimedOut {}
             } else if let Ok(_permit) = try_engine_admission(admission) {
-                let (coverage, depth, quick) = match root {
-                    Some(movement) => (Coverage::Moves { moves: vec![movement.clone()] }, wire::FORK_COMPARISON_DEPTH, None),
-                    None => (Coverage::All {}, wire::QUICK_MAX_DEPTH, Some(wire::QUICK_MIN_DEPTH)),
-                };
                 let result = engine.report_roots_until(
                     Request {fen:history.start.clone(),options:Options{coverage,depth}},
                     &history.moves, &request.fen, quick, (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
@@ -1965,6 +1974,47 @@ done
         assert_eq!(background_admission.available_permits(), 1);
         assert_eq!(analysis_admission.available_permits(), 1);
         assert_eq!(verification_admission.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a host-provisioned Stockfish 19 binary"]
+    async fn native_pasted_history_depths() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let path = std::env::var_os("TEMPO_TEST_STOCKFISH").context("set TEMPO_TEST_STOCKFISH")?;
+        let engine = Stockfish::new(path.into());
+        let admission = Semaphore::new(1);
+        for depth in [12, 20] {
+            let (mut client, server) = UnixStream::pair()?;
+            let body = wire::EngineRequest {
+                fen: "7k/8/6K1/8/8/8/8/R7 b - - 1 1".into(),
+                mode: wire::EngineMode::HistoryRoots {
+                    history: wire::PositionHistory {
+                        start: "7k/8/8/6K1/8/8/8/R7 w - - 0 1".into(),
+                        moves: vec!["g5g6".into()],
+                    },
+                    remaining_ms: wire::CONFIRM_MILLIS,
+                    depth,
+                },
+            };
+            let mut frame = serde_json::to_vec(&body)?;
+            frame.push(b'\n');
+            let (served, reply) = tokio::join!(
+                serve_engine(server, &engine, &admission, EngineService::Analysis, Instant::now()),
+                async {
+                    client.write_all(&frame).await?;
+                    wire::read::<wire::SparRootsReply>(&mut client).await
+                }
+            );
+            served?;
+            let wire::SparRootsReply::Evaluated { depth: actual, lines, .. } = reply? else {
+                anyhow::bail!("No complete history frame at depth {depth}");
+            };
+            assert_eq!(actual, depth);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].first_move, "h8g8");
+            assert_eq!(admission.available_permits(), 1);
+        }
         Ok(())
     }
 

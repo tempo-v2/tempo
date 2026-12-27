@@ -1,0 +1,439 @@
+//! Paste review accepts a validated, disposable main line. No archive, grade or
+//! attempt is opened here. Study supplies only its current disclosure boundary.
+use crate::{
+    ApiError, ViewResult, catalog, chess, db, opening_book, opening_edges, opening_variants,
+    optional_read::{self, Reader, Unavailable},
+};
+use anyhow::{Result, ensure};
+use axum::{Json, response::IntoResponse};
+use pgn_reader::shakmaty::Position;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Input {
+    dataset: String,
+    color: String,
+    fen: String,
+    moves: Vec<String>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Covered,
+    Gap,
+    Miss,
+    Unavailable,
+}
+
+#[derive(Serialize, Debug)]
+struct Preview {
+    kind: Kind,
+    ply: usize,
+    answers: Vec<String>,
+    revision: String,
+}
+
+// Linked lines have no opponent-edge index. Prepare their effective published
+// moves once per authoring basis on a separate bounded optional worker. This
+// cache contains no game, attempt or disclosure state. It cannot authorize a
+// response until the indexed reader checks both clocks in its own snapshot.
+#[derive(PartialEq, Eq)]
+struct Basis {
+    path: PathBuf,
+    dataset: String,
+    revision: i64,
+}
+
+#[derive(Default)]
+struct Branches {
+    edges: HashMap<(&'static str, String), BTreeSet<String>>,
+}
+type Ready = Arc<(Basis, Branches)>;
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+
+fn prepare(db: &Connection, basis: Basis, stopped: &dyn Fn() -> bool) -> Result<Ready> {
+    if let Some(saved) = READY.try_lock().map_err(|_| Unavailable)?.as_ref()
+        && saved.0 == basis
+    {
+        return Ok(saved.clone());
+    }
+    let mut linked = Branches::default();
+    let mut remaining = 64_000usize;
+    opening_variants::visit_book_routes(db, stopped, |_, side, route, inherited| {
+        // Shared suffixes already have indexed position support in the base.
+        if inherited.is_some() {
+            return Ok(());
+        }
+        let color = match side {
+            "white" => "white",
+            "black" => "black",
+            _ => return Err(Unavailable.into()),
+        };
+        chess::visit_route(&route, |_, board, mv| {
+            ensure!(!stopped() && remaining > 0, Unavailable);
+            remaining -= 1;
+            linked
+                .edges
+                .entry((color, chess::position_id(board)))
+                .or_default()
+                .insert(chess::uci(mv));
+            Ok(())
+        })
+    })?;
+    ensure!(!stopped(), Unavailable);
+    let ready = Arc::new((basis, linked));
+    *READY.try_lock().map_err(|_| Unavailable)? = Some(ready.clone());
+    Ok(ready)
+}
+
+enum Lookup {
+    Complete(Preview),
+    Cold(Basis, Input),
+}
+
+fn snapshot(
+    db: &Connection,
+    path: PathBuf,
+    input: Input,
+    prepared: Option<Ready>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Lookup> {
+    ensure!(
+        matches!(input.color.as_str(), "white" | "black")
+            && input.fen.len() <= 256
+            && (1..=chess::MAX_PLIES).contains(&input.moves.len()),
+        "Invalid game"
+    );
+    ensure!(db::dataset(db)? == input.dataset, "Tempo library changed");
+    let revision = opening_book::game_revision(db)?;
+    let basis = Basis {
+        path,
+        dataset: input.dataset.clone(),
+        revision,
+    };
+    let cached = match prepared {
+        Some(ready) => {
+            ensure!(ready.0 == basis, Unavailable);
+            Some(ready)
+        }
+        None => READY
+            .try_lock()
+            .map_err(|_| Unavailable)?
+            .as_ref()
+            .filter(|r| r.0 == basis)
+            .cloned(),
+    };
+    let empty = Branches::default();
+    let branches = if let Some(ready) = &cached {
+        &ready.1
+    } else {
+        // Ordinary books need only the indexed lane, even under optional load.
+        let ids = catalog::repertoire_ids_for_color(db, &input.color)?;
+        ensure!(ids.len() <= catalog::REPERTOIRE_PAGE, Unavailable);
+        for id in ids {
+            ensure!(!stopped(), Unavailable);
+            if opening_variants::has_unlisted_coverage_variant(db, &id, &input.color, 0)? {
+                return Ok(Lookup::Cold(basis, input));
+            }
+        }
+        &empty
+    };
+    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    Ok(Lookup::Complete(compare(
+        db, input, revision, branches, &withheld, stopped,
+    )?))
+}
+
+pub(crate) async fn read(path: PathBuf, mut input: Input) -> ViewResult {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut prepared = None;
+    // At most one cold preparation and one fresh lookup. Any revision race
+    // fails closed instead of serving obsolete replies or spinning.
+    loop {
+        let database = path.clone();
+        let lookup = optional_read::project_before(
+            Reader::PastePreview,
+            path.clone(),
+            deadline.min(Reader::PastePreview.deadline()),
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                snapshot(&tx, database, input, prepared, stopped)
+            },
+            |view, _, _| Ok(view),
+        )
+        .await
+        .map_err(ApiError)?;
+        let (basis, game) = match lookup {
+            Lookup::Complete(view) => return Ok(Json(view).into_response()),
+            Lookup::Cold(basis, game) => (basis, game),
+        };
+        input = game;
+        prepared = Some(
+            optional_read::project_before(
+                Reader::PasteBranches,
+                path.clone(),
+                deadline,
+                optional_read::VM_BUDGET,
+                move |db, stopped| {
+                    let tx = db.transaction()?;
+                    ensure!(
+                        db::dataset(&tx)? == basis.dataset
+                            && opening_book::game_revision(&tx)? == basis.revision,
+                        Unavailable
+                    );
+                    prepare(&tx, basis, stopped)
+                },
+                |ready, _, _| Ok(ready),
+            )
+            .await
+            .map_err(ApiError)?,
+        );
+    }
+}
+
+fn compare(
+    db: &Connection,
+    input: Input,
+    revision: i64,
+    linked: &Branches,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Preview> {
+    let color = match input.color.as_str() {
+        "white" => "white",
+        "black" => "black",
+        _ => anyhow::bail!("Choose White or Black."),
+    };
+    ensure!(
+        input.fen.len() <= 256 && !input.moves.is_empty(),
+        "Invalid game"
+    );
+    let route = chess::Route {
+        fen: input.fen,
+        moves: input.moves,
+    };
+    let books = catalog::repertoire_ids_for_color(db, color)?;
+    ensure!(books.len() <= catalog::REPERTOIRE_PAGE, Unavailable);
+    let mut result = Preview {
+        kind: Kind::Covered,
+        ply: route.moves.len(),
+        answers: vec![],
+        revision: revision.to_string(),
+    };
+    // Continue validating the tail after the first departure. No further book
+    // reads or alternative answers are allowed after this stop.
+    chess::visit_route(&route, |ply, board, mv| {
+        ensure!(!stopped(), Unavailable);
+        let played = chess::uci(mv);
+        ensure!(played == route.moves[ply], "Expected canonical moves");
+        if result.kind != Kind::Covered {
+            return Ok(());
+        }
+        let position = chess::position_id(board);
+        if withheld.contains(&position) {
+            result.kind = Kind::Unavailable;
+            result.ply = 0;
+            return Ok(());
+        }
+        let branches = linked.edges.get(&(color, position.clone()));
+        if branches.is_some_and(|moves| moves.contains(&played)) {
+            return Ok(());
+        }
+        let has = |id: &str, movement: Option<&str>| -> Result<bool> {
+            ensure!(!stopped(), Unavailable);
+            Ok(!opening_edges::support(db, id, color, &position, movement, 1)?.is_empty())
+        };
+        for id in &books {
+            if has(id, Some(&played))? {
+                return Ok(());
+            }
+        }
+        result.ply = ply;
+        result.kind = Kind::Gap;
+        if chess::color_name(board.turn()) != color {
+            return Ok(());
+        }
+        let mut answers = branches.cloned().unwrap_or_default();
+        for id in &books {
+            if !has(id, None)? {
+                continue;
+            }
+            if let Some(reply) = catalog::coverage_reply_move(db, id, color, &position)? {
+                ensure!(has(id, Some(&reply))?, Unavailable);
+                chess::parse_move(board, &reply)?;
+                answers.insert(reply);
+            } else {
+                // A terminal marker is a true gap. Setup or held decisions are
+                // covered routes without an available answer for practice.
+                for legal in chess::legal(board) {
+                    if has(id, Some(&legal))? {
+                        result.kind = Kind::Unavailable;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !answers.is_empty() {
+            result.kind = Kind::Miss;
+            result.answers = answers.into_iter().collect();
+        }
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    fn input(db: &Connection, color: &str, pgn: &str) -> Result<Input> {
+        let route = chess::parse_gap_pgn(pgn)?.main;
+        Ok(Input {
+            dataset: db::dataset(db)?,
+            color: color.into(),
+            fen: route.fen,
+            moves: route.moves,
+        })
+    }
+
+    fn save(
+        db: &Connection,
+        color: &str,
+        name: &str,
+        pgn: &str,
+        book: Option<&str>,
+    ) -> Result<String> {
+        catalog::save_opening(
+            db,
+            &catalog::OpeningInput {
+                name: name.into(),
+                color: color.into(),
+                route: chess::parse_gap_pgn(pgn)?.main,
+                start_at: 0,
+            },
+            book,
+        )
+    }
+
+    #[test]
+    fn indexed_first_departure_never_grades_or_hydrates_unrelated_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("preview.sqlite");
+        let db = Database::init(&path)?;
+        let base = save(
+            &db,
+            "white",
+            "Indian",
+            "1. d4 Nf6 2. c4 g6 3. Nc3 Bg7 4. e4",
+            None,
+        )?;
+        save(
+            &db,
+            "white",
+            "Transposition",
+            "1. d4 g6 2. c4 Nf6 3. Nc3",
+            Some(&base),
+        )?;
+        let lookup = |pgn: &str, withheld: &[String], poison: bool| -> Result<Preview> {
+            let game = input(&db, "white", pgn)?;
+            let reader = Database::read(&path)?;
+            reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name:
+                        "repertoire_choices"
+                        | "opening_catalog_head"
+                        | "opening_catalog_line"
+                        | "opening_line_edge"
+                        | "opening_catalog_reply"
+                        | "cards"
+                        | "active_opening_position",
+                    ..
+                }
+                | AuthAction::Function { .. }
+                | AuthAction::Select => Authorization::Allow,
+                _ => Authorization::Deny,
+            }));
+            reader.progress_handler(100_000, Some(|| true));
+            if poison {
+                reader.prepare("SELECT route FROM openings")?;
+            }
+            let view = compare(&reader, game, 1, &Branches::default(), withheld, &|| false)?;
+            assert_eq!(reader.total_changes(), 0);
+            Ok(view)
+        };
+        let transposed = "1. d4 g6 2. c4 Nf6 3. Nc3 Bg7 4. e4";
+        assert!(lookup(transposed, &[], true).is_err());
+        assert_eq!(lookup(transposed, &[], false)?.kind, Kind::Covered);
+        let miss = lookup("1. d4 g6 2. c4 Nf6 3. Nc3 Bg7 4. Nf3 d6", &[], false)?;
+        assert_eq!(
+            (miss.kind, miss.ply, miss.answers),
+            (Kind::Miss, 6, vec!["e2e4".into()])
+        );
+        for (pgn, ply) in [
+            ("1. d4 d5 2. c4", 1),
+            ("1. d4 Nf6 2. c4 g6 3. Nc3 Bg7 4. e4 d6", 7),
+        ] {
+            let gap = lookup(pgn, &[], false)?;
+            assert_eq!((gap.kind, gap.ply), (Kind::Gap, ply));
+        }
+        let hidden = lookup("1. e4", &[chess::position_id(&chess::position("")?)], false)?;
+        assert_eq!(hidden.kind, Kind::Unavailable);
+        assert!(hidden.answers.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn linked_choices_and_revision_through_real_read() -> Result<()> {
+        use axum::body::to_bytes;
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("linked.sqlite");
+        let db = Database::init(&path)?;
+        let base = save(&db, "black", "Sicilian", "1. e4 c5", None)?;
+        let lookup = |pgn: &str| {
+            let path = path.clone();
+            let game = input(&db, "black", pgn);
+            async move {
+                let response = read(path, game?).await.map_err(|error| error.0)?;
+                let bytes = to_bytes(response.into_body(), 16_384).await?;
+                Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
+            }
+        };
+        let held = Reader::PasteBranches.slot().try_acquire()?;
+        let first = lookup("1. e4 e5").await?;
+        drop(held);
+        assert_eq!(first["answers"], json!(["c7c5"]));
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",[&base])?;
+        opening_variants::insert_line(
+            &db,
+            "linked",
+            &opening_variants::Line {
+                route: chess::parse_gap_pgn("1. e4 e5")?.main,
+                start_at: 1,
+                replaces: true,
+            },
+        )?;
+        let next = lookup("1. e4 e5").await?;
+        assert_ne!(first["revision"], next["revision"]);
+        assert_eq!(next["kind"], "covered");
+        let _busy = Reader::PasteBranches.slot().try_acquire()?;
+        let alternatives = lookup("1. e4 c6").await?;
+        assert_eq!(alternatives["answers"], json!(["c7c5", "e7e5"]));
+        let gap = lookup("1. e4 c5 2. Nf3").await?;
+        assert_eq!(gap["kind"], "gap");
+        assert_eq!(gap["ply"], 2);
+        Ok(())
+    }
+}

@@ -737,13 +737,17 @@ fn read_pgn_from(
 
 /// Preview a single mainline. The caller supplies the bounded input reader.
 pub fn preview_pgn(input: impl Read) -> Result<Route> {
+    Ok(preview_game(input)?.main)
+}
+
+pub fn preview_game(input: impl Read) -> Result<Pgn> {
     let mut game = None;
     read_pgn_from(input, false, |record| {
         ensure!(game.is_none(), "too many games in this batch");
         game = Some(record);
         Ok(())
     })?;
-    Ok(game.context("PGN has no games")??.main)
+    game.context("PGN has no games")?
 }
 
 /// Read one record at a committed PGN boundary, excluding reader lookahead from the next offset.

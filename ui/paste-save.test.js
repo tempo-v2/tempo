@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { Chess } from "chess.js";
+import { installBoardGeometry } from "./board-fixture.js";
+
+test("Review saves only on submit, retries the exact opening, and captures solver first", async t => {
+  const { outputFiles: [bundle] } = await build({
+    stdin: {
+      contents: 'export { PasteSave } from "./src/paste_save.jsx"; export { Notifications } from "./src/notifications.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+    },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "journal"], write: false,
+    plugins: [{ name: "journal", setup(builder) {
+      builder.onResolve({ filter: /puzzle-journal\.js$/ }, () => ({ path: "journal", external: true }));
+    } }],
+  });
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restore = installBoardGeometry(window);
+  const local = new Map();
+  const journal = {
+    pendingTacticCapture: async () => null,
+    editableTacticCapture: async () => null,
+    saveTacticCapture: async command => { journal.saved = command; },
+    resolveTacticCapture: async command => { assert.deepEqual(command, journal.saved); journal.saved = null; },
+  };
+  window.matchMedia = () => ({ matches: true });
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => { await act(async () => root.unmount()); restore(); });
+  const values = { document, window, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true,
+    navigator: { locks: { request: async (_, work) => work() } },
+    localStorage: { getItem: key => local.get(key) ?? null, setItem: (key, value) => local.set(key, value),
+      removeItem: key => local.delete(key) },
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout };
+  for (const [key, value] of Object.entries(values)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
+  }
+  const module = { exports: {} };
+  const require = createRequire(import.meta.url);
+  new Function("require", "module", "exports", bundle.text)(
+    name => name === "journal" ? journal : require(name), module, module.exports);
+  const { PasteSave, Notifications } = module.exports;
+  const game = new Chess();
+  game.move("e4");
+  const saves = [];
+  const calls = [];
+  const book = { id: "book", color: "black", example_line: "Sicilian" };
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    calls.push(path);
+    switch (path) {
+      case "/api/openings/repertoires?dataset=test&learner_color=black": return Response.json([book]);
+      case "/api/openings":
+        saves.push(JSON.parse(init.body));
+        if (saves.length === 1) throw new Error("lost response");
+        return Response.json({ id: "line", repertoire: book });
+      case "/api/tactics/capture-context": return Response.json({ dataset: "test" });
+      case "/api/tactics/import-options": return Response.json({ format: "generic_pgn", inferred_setup: false,
+        starts: [{ setup: false, solver: "black", fen: game.fen() }] });
+      case "/api/tactics/capture":
+        saves.push(JSON.parse(init.body));
+        assert.deepEqual(journal.saved, saves.at(-1));
+        return Response.json({ request: journal.saved.request, id: "one", puzzle: { id: "one" } });
+      default: throw new Error("Unexpected request " + path);
+    }
+  });
+  let closed = 0;
+  const render = (mode, key = mode) => act(async () => root.render(createElement(Notifications, null, createElement(PasteSave, {
+    key, mode, fen: new Chess().fen(), dataset: "test", moves: ["e2e4"], color: "black",
+    line: ["c7c5", "g1f3", "d7d6"], onClose: () => { closed++; },
+  }))));
+  const submit = () => act(async () => {
+    document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await render("gap");
+  assert.deepEqual(calls, ["/api/openings/repertoires?dataset=test&learner_color=black"]);
+  assert.equal(local.size, 0);
+  await act(async () => {
+    const select = document.querySelector("select");
+    Object.defineProperty(select, "value", { value: "book", configurable: true });
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await submit();
+  assert.equal(closed, 0);
+  assert.equal(local.size, 1);
+  assert.deepEqual(saves[0].route.moves, ["e2e4", "c7c5", "g1f3", "d7d6"]);
+  assert.equal(saves[0].start_at, 1);
+  assert.deepEqual(saves[0].destination, { kind: "existing", repertoire_id: "book" });
+  await submit();
+  assert.deepEqual(saves[1], saves[0]);
+  assert.equal(local.size, 0);
+  assert.equal(closed, 1);
+  await render("card");
+  await act(() => new Promise(resolve => setTimeout(resolve, 270)));
+  assert.equal(saves.length, 2);
+  assert.equal(journal.saved, undefined);
+  assert.equal(document.querySelector(".board-display")?.dataset.fen, game.fen());
+  assert.equal(document.querySelector("button.primary").disabled, false);
+  await submit();
+  assert.equal(closed, 2);
+  assert.equal(journal.saved, null);
+  assert.equal(saves[2].input.first_move_is_setup, false);
+  assert.equal(saves[2].input.pgn, `[SetUp "1"]\n[FEN "${game.fen()}"]\n\n1... c5 2. Nf3 2... d6 *`);
+  assert.deepEqual(calls.slice(1), ["/api/openings", "/api/openings", "/api/tactics/capture-context",
+    "/api/tactics/import-options", "/api/tactics/capture"]);
+  journal.pendingTacticCapture = async () => ({ request: "previous", input: { pgn: "1. d4 *" } });
+  await render("card", "another");
+  assert.match(document.querySelector('[role="alert"]').textContent, /previous puzzle/);
+  assert.equal(document.querySelector("button.primary").disabled, true);
+  assert.equal(saves.length, 3);
+  assert.equal(calls.at(-1), "/api/tactics/capture-context");
+});

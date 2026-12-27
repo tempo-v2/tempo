@@ -1,0 +1,208 @@
+import { score } from "./opening_analysis.jsx";
+import { Chess } from "chess.js";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { api, visibleRead } from "./api.js";
+import { play, position } from "./board.jsx";
+import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
+import { playerColor, scanPlan, scanTurns } from "./paste_review.js";
+import { PasteSave } from "./paste_save.jsx";
+import { moveCue } from "./sounds.js";
+import { arrowBrush } from "./arrow_presentation.js";
+
+export function PasteReview({ dataset, sounds, close }) {
+  const [pgn, setPgn] = useState("");
+  const [source, setSource] = useState(null);
+  const [color, setColor] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const request = useRef(null);
+  useEffect(() => () => request.current?.abort(), []);
+  async function parse() {
+    if (busy || !pgn.trim()) return;
+    if (new Blob([pgn]).size > 1048576) return setError("Paste one game up to 1 MiB.");
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(true);
+    setError("");
+    try {
+      const signal = controller.signal;
+      const settings = api("settings", undefined, AbortSignal.any([signal, AbortSignal.timeout(1500)])).catch(() => null);
+      const game = await api("openings/pgn", { pgn, review_game: true }, AbortSignal.any([signal, AbortSignal.timeout(12000)]));
+      const side = playerColor(game, await settings);
+      signal.throwIfAborted();
+      setSource(game);
+      setColor(side);
+    } catch (problem) {
+      if (!controller.signal.aborted) setError(problem.message);
+    } finally {
+      if (!controller.signal.aborted) setBusy(false);
+    }
+  }
+  return <section aria-label="Review a game">
+    <div className="page-heading"><h1>Review a game</h1>
+      {source && <button onClick={() => { setSource(null); setColor(null); setPgn(""); }}>New game</button>}
+      <button onClick={close}>Back to Games</button></div>
+    {!source ? <form onSubmit={event => { event.preventDefault(); void parse(); }}>
+      <p>Temporary review. Only lines and cards you save will be kept.</p>
+      <label>Game PGN<textarea rows={8} readOnly={busy} value={pgn} onInput={event => setPgn(event.target.value)} /></label>
+      <button disabled={busy || !pgn.trim()}>{busy ? "Reading game…" : "Review game"}</button>
+      {error && <p role="alert">{error}</p>}
+    </form> : !color ? <><h2>Which side did you play?</h2>
+      {["white", "black"].map(side => <button key={side} onClick={() => setColor(side)}>
+        {side === "white" ? "White" : "Black"} {source[side]}</button>)}</> :
+      <Lookup key={color} {...{ dataset, color, sounds }} route={source.route} change={() => setColor(null)} />}
+  </section>;
+}
+
+function Lookup({ dataset, color, route, sounds, change }) {
+  const [book, setBook] = useState(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => visibleRead(async signal => {
+    try {
+      const result = await api("games/preview", { dataset, color, ...route },
+        AbortSignal.any([signal, AbortSignal.timeout(15000)]), { requireJson: true });
+      if (!signal.aborted) setBook(result);
+    } catch {
+      if (!signal.aborted) setBook({ kind: "unavailable" });
+    }
+  }), [dataset, color, route, retry]);
+  return <>
+    <button onClick={change}>Playing as {color} · Change side</button>
+    {!book ? <p role="status">Finding the first departure…</p> :
+      book.kind === "unavailable" ? <p role="alert">Repertoire comparison unavailable. <button
+        onClick={() => { setBook(null); setRetry(retry + 1); }}>Retry</button></p> :
+        <Session {...{ dataset, color, route, sounds, book }} />}
+  </>;
+}
+
+function useScan(plan, route) {
+  const progress = useRef({ checked: 0 });
+  const [state, update] = useState(progress.current);
+  const [failed, fail] = useState(false);
+  const [attempt, retry] = useState(0);
+  useEffect(() => visibleRead(async signal => {
+    const evaluate = async (ply, depth) => {
+      const input = { fen: route.fen, moves: route.moves.slice(0, ply), played: route.moves[ply], depth };
+      for (let i = 0; ; i++) {
+        signal.throwIfAborted();
+        try {
+          return await api("games/evaluate", input, AbortSignal.any([signal, AbortSignal.timeout(95000)]), { requireJson: true });
+        } catch (error) {
+          if (error.status !== 503 || i >= 26) throw error;
+          await new Promise(resolve => setTimeout(resolve, Math.min(250 * 2 ** i, 4000)));
+        }
+      }
+    };
+    try {
+      await scanTurns(plan, progress.current, evaluate, value => { progress.current = value; update(value); }, signal);
+    } catch {
+      if (!signal.aborted) fail(true);
+    }
+  }), [plan, route, attempt]);
+  return { ...state, failed, resume() { fail(false); retry(attempt + 1); } };
+}
+
+function Session({ dataset, color, route, sounds, book }) {
+  const history = useMemo(() => position(route).history({ verbose: true }), [route]);
+  const plan = useMemo(() => scanPlan(history, color, book), [history, color, book]);
+  const scan = useScan(plan, route);
+  const [selection, select] = useState({ id: 0 });
+  const departure = history[book.ply];
+  const start = book.kind === "covered" ? history.length : book.ply + Number(departure.color !== color[0]);
+  const finished = scan.checked === plan.turns.length;
+  const opening = book.kind === "covered" ? "Stayed in book" :
+    moveLabel(departure) + (book.kind === "miss" ? " · Repertoire miss" : " · Outside repertoire");
+  const same = scan.first && scan.first.ply === scan.ending?.ply;
+  const pick = hit => select(old => ({ id: old.id + 1, hit }));
+  const stop = (name, hit) => hit ? <button onClick={() => pick(hit)} aria-pressed={selection.hit === hit}>
+    {name} · {moveLabel(history[hit.ply])} · {hit.mate ? (hit.mate === "allowed" ? "Allowed mate" : "Missed mate") : hit.loss + " cp"}
+  </button> : <span>{name} · {finished ? "No mistake found" : scan.failed ? "Incomplete" : "Checking…"}</span>;
+  return <>
+    <div className="controls">
+      <button aria-pressed={!selection.hit} onClick={() => pick()}>Opening · {opening}</button>
+      {stop(same ? "First mistake · Endgame" : "First mistake", scan.first)}
+      {!same && (plan.ending ? stop("Endgame mistake", scan.ending) : <span>Endgame not reached</span>)}
+    </div>
+    <p role="status">{scan.failed ? <>Analysis incomplete. <button onClick={scan.resume}>Resume</button></> :
+      finished ? "Analysis complete" : "Stockfish is checking your moves"} · {scan.checked} of {plan.turns.length} checked</p>
+    <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
+      start={selection.hit?.ply ?? start} hit={selection.hit} />
+  </>;
+}
+
+function arrow(move, brush) {
+  return { orig: move.slice(0, 2), dest: move.slice(2, 4), brush };
+}
+
+function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit }) {
+  const miss = !hit && book.kind === "miss";
+  const gap = !hit && book.kind === "gap";
+  const [blind, hide] = useState(miss || Boolean(hit));
+  const [feedback, say] = useState("");
+  const [analysisOpen, analyze] = useState(false);
+  const [save, setSave] = useState(null);
+  const [branch, setBranch] = useState(route.moves);
+  const [ply, seek] = useState(start);
+  const path = useMemo(() => ({ fen: route.fen, moves: branch.slice(0, ply) }), [route, branch, ply]);
+  const game = useMemo(() => position(path), [path]);
+  const timeline = useMemo(() => branch === route.moves ? history :
+    position({ fen: route.fen, moves: branch }).history({ verbose: true }), [branch, route, history]);
+  const active = analysisOpen && !blind && !save;
+  const analysis = useWorkspaceAnalysis({ game, route: path, book: null, dataset, active });
+  const answers = hit ? [hit.best] : book.answers;
+  const played = route.moves[start];
+  const atStart = ply === start && path.moves.every((move, index) => move === route.moves[index]);
+  const prefix = route.moves.slice(0, start);
+  const line = branch !== route.moves && ply > start && prefix.every((move, index) => move === branch[index])
+    ? path.moves.slice(start) : [];
+  const suggested = hit && line[0] !== hit.best ? [hit.best] : line;
+  const startGame = useMemo(() => position(route, start), [route, start]);
+  const terminal = startGame.isGameOver();
+  const san = move => play(new Chess(startGame.fen()), move).san;
+  function reset(practice) {
+    setBranch(route.moves); seek(start); hide(practice); say(""); analyze(false);
+  }
+  function move(uci) {
+    if (blind) {
+      if (!answers.includes(uci)) { say("Try another move. This review is ungraded."); return; }
+      say("Correct. No grade recorded."); hide(false); return;
+    }
+    if (ply >= 1024) return;
+    const copy = position(path);
+    sounds.play(moveCue(play(copy, uci), copy));
+    setBranch([...path.moves, uci]);
+    seek(ply + 1);
+  }
+  const show = !blind && (hit || miss);
+  const shapes = show && atStart && !active
+    ? [arrow(played, arrowBrush.historicalMistake), ...answers.map(answer => arrow(answer, arrowBrush.correction))]
+    : analysis.arrows;
+  const margin = hit?.secondScore && Number.isFinite(hit.bestScore?.white) && Number.isFinite(hit.secondScore.white)
+    ? Math.abs(hit.bestScore.white - hit.secondScore.white) : null;
+  return <AnalysisWorkspace label="Game review" board={<WorkspaceBoard
+    game={game} orientation={color} learnerColor={color} identity={JSON.stringify([start, branch, blind])}
+    history={blind ? history.slice(0, start) : timeline} ply={ply} seek={blind ? () => {} : seek}
+    onMove={move} onRejectedMove={() => sounds.play("illegal")} threatActive={active}
+    analysis={{ ...analysis, arrows: shapes }} />}
+    tools={active && <WorkspaceTools game={game} analysis={analysis} dataset={dataset} book={null}
+      practiceColor={color} onMove={move} playedMove={atStart ? played : undefined} comparison={false} />}>
+    <h2>{blind ? "What do you play here?" : gap ? "Extend your repertoire" :
+      hit ? "Review the mistake" : miss ? "Repertoire response" : "Game replay"}</h2>
+    {feedback && <p role="status">{feedback}</p>}
+    {show && <p>You played <strong>{san(played)}</strong> {hit && score(hit.playedScore)} · {hit ? "Best" : "In book"}{" "}
+      <strong>{answers.map(san).join(" or ")}</strong> {hit && score(hit.bestScore)}</p>}
+    {show && hit && <p>Depth 20 · {margin !== null ? "Next best is " + margin + " cp behind." : "Check alternatives before saving."}
+      {margin !== null && margin < 50 && " Several moves are close. A single-answer card may be too strict."}</p>}
+    {gap && <p>{terminal ? "The position ends the game." : "Play your preferred response on the board. You can extend the line before saving."}</p>}
+    <div className="controls">
+      {blind ? <button onClick={() => { say(""); hide(false); }}>Reveal answer</button> :
+        <>{(miss || hit) && <button onClick={() => reset(true)}>Try again</button>}
+          <button onClick={() => reset(false)}>Return to position</button>
+          {gap && !terminal && <button disabled={!line.length} onClick={() => setSave("gap")}>Add to repertoire</button>}
+          {hit && <button onClick={() => setSave("card")}>Create card</button>}</>}
+      <button onClick={() => { hide(false); say(""); analyze(!analysisOpen); }}>{active ? "Hide analysis" : "Analyze"}</button>
+    </div>
+    {save && <PasteSave mode={save} dataset={dataset} fen={route.fen} moves={prefix} color={color}
+      line={suggested} onClose={() => setSave(null)} />}
+  </AnalysisWorkspace>;
+}

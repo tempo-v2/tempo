@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Chess } from "chess.js";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+async function reviewComponent() {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    entryPoints: ["src/games.jsx"],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    external: ["react", "react-dom"],
+    loader: { ".svg": "dataurl" },
+    write: false,
+  });
+  const module = { exports: {} };
+  const load = new Function("require", "module", "exports", bundle.text);
+  load(createRequire(import.meta.url), module, module.exports);
+  return module.exports.Games;
+}
+import { installBoardGeometry } from "./board-fixture.js";
+import { playerColor, scanPlan, scanTurns } from "./src/paste_review.js";
+
+test("select only unambiguous players and skip the missed book turn", () => {
+  const game = new Chess();
+  game.loadPgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 *");
+  const history = game.history({verbose:true});
+  const players = {white:"Andy",black:"Other"};
+  assert.equal(playerColor(players,{lichess:"andy"}),"white");
+  assert.equal(playerColor(players,{lichess:"andy",chesscom:"other"}),null);
+  for (const [color,kind,ply,expected] of [["black","miss",1,[3,5]],["white","miss",0,[2,4]],
+    ["black","gap",0,[1,3,5]],["white","gap",2,[2,4]],["white","covered",6,[]]]) {
+    assert.deepEqual(scanPlan(history,color,{kind,ply}).turns.map(t=>t.ply),expected);
+  }
+});
+
+test("require confirmation, retain first and endgame independently and fence cancelled results", async () => {
+  const end = "4k3/8/8/8/8/8/8/4K3 w - - 0 1";
+  const before = new Chess().fen();
+  const plan = scanPlan([before,before,before,end,end].map(fen=>({color:"w",before:fen,after:fen})), "white",{kind:"gap",ply:0});
+  const calls = [];
+  let last;
+  const controller = new AbortController();
+  await scanTurns(plan,{checked:0},async (ply,depth)=>{
+    calls.push([ply,depth]);
+    return ply===4 ? {mate:"allowed"} : {loss: [99,depth===12?110:95,100,15][ply]};
+  },state=>{last=state;},controller.signal);
+  assert.deepEqual(calls,[[0,12],[1,12],[1,20],[2,12],[2,20],[3,12],[4,12],[4,20]]);
+  assert.equal(last.first.ply,2);
+  assert.equal(last.ending.ply,4);
+  await assert.rejects(scanTurns(plan,{checked:0},async()=>{controller.abort();return {loss:0};},assert.fail,controller.signal));
+});
+
+test("mounted paste review keeps retry ungraded and discards a late evaluation", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({matches:true});
+  Object.assign(globalThis,{document,window,IS_REACT_ACT_ENVIRONMENT:true});
+  globalThis.requestAnimationFrame = callback => setTimeout(callback,0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  const root = createRoot(document.querySelector("main"));
+  t.after(async()=>{await act(async()=>root.unmount());});
+  const Component = await reviewComponent();
+  const calls = [];
+  let release;
+  t.mock.method(globalThis,"fetch",async(path,options)=>{
+    if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
+    if (path === "/api/context") return Response.json({dataset:"demo"});
+    calls.push(path);
+    if(path==="/api/settings") return Response.json({lichess:"learner"});
+    if(path==="/api/openings/pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
+    if(path==="/api/games/preview") return Response.json({ply:0,kind:"miss",answers:["e2e4"]});
+    if(path==="/api/games/evaluate") {
+      assert.equal(JSON.parse(options.body).played,"c2c4");
+      return new Promise(resolve=>{release=resolve;});
+    }
+    throw new Error(path);
+  });
+  await act(async()=>root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
+  const tap = label => act(async()=>[...document.querySelectorAll("button")].find(b=>b.textContent===label).click());
+  await tap("Review a game");
+  const field=document.querySelector("textarea");
+  await act(async()=>{field.value="1. d4 d5 2. c4 *";field.dispatchEvent(new window.Event("input",{bubbles:true}));});
+  await act(async()=>document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
+  assert.match(document.body.textContent,/What do you play/);
+  assert.doesNotMatch(document.body.textContent,/In book e4/);
+  await tap("Reveal answer");
+  assert.match(document.body.textContent,/In book e4/);
+  await tap("Try again");
+  await tap("New game");
+  await act(async()=>release(Response.json({loss:130})));
+  assert.deepEqual(calls,["/api/settings","/api/openings/pgn","/api/games/preview","/api/games/evaluate"]);
+  assert.doesNotMatch(document.body.textContent,/First mistake/);
+});

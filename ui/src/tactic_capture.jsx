@@ -18,7 +18,7 @@ const importFormats = {
   lichess_pgn: "Lichess PGN",
 };
 
-export function TacticCapture({ onSaved, onViewSaved, onClose }) {
+export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
   const { notify } = useNotifications();
   const dialog = useRef(null);
   const lastNotifiedRequest = useRef(null);
@@ -84,8 +84,11 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       const command = await pendingTacticCapture(dataset);
       const editable = command ? null : await editableTacticCapture(dataset);
       if (signal.aborted) return;
+      if (solverDraft && dataset !== solverDraft.dataset) throw new Error("Return to the original Tempo profile to save this puzzle.");
+      if (solverDraft && (command || editable)) throw new Error("Finish the previous puzzle in Capture before saving another.");
       setDataset(dataset);
-      const draft = command?.input ?? editable?.input;
+      const draft = command?.input ?? editable?.input ?? solverDraft;
+      if (solverDraft) setStartMode("keep");
       if (draft) {
         setPending(command ?? null);
         setInput(draft.pgn ?? draft.id);
@@ -103,7 +106,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
     } catch (failure) {
       if (!signal.aborted) setLoadError(failure.message);
     }
-  }), [loadRetry]);
+  }), [loadRetry, solverDraft]);
 
   useEffect(() => {
     if (settingsLocked || !hasPgn || tooLarge) return;
@@ -139,12 +142,12 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   useEffect(() => () => fileRead.current?.abort(), []);
 
   function changeInput(value) {
-    setStartMode("auto");
+    setStartMode(solverDraft ? "keep" : "auto");
     setOriginal(null);
     fileRead.current?.abort();
     setReading(false);
     setInput(value);
-    setSetupChoice(null);
+    setSetupChoice(solverDraft ? false : null);
     setVerification(null);
     setError("");
     setSaved(null);
@@ -238,7 +241,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         throw new Error("The save response could not be confirmed. Retry the same capture.");
       }
       setSaved(result.puzzle);
-      onSaved(result.puzzle);
+      onSaved?.(result.puzzle);
       if (lastNotifiedRequest.current !== command.request) {
         lastNotifiedRequest.current = command.request;
         notify("Puzzle saved");
@@ -250,6 +253,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         return;
       }
       retainsDraft.current = false;
+      if (solverDraft) { onClose(); return; }
       setPending(null);
       setOriginal(null);
       setStartMode("auto");
@@ -296,7 +300,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
       <button type="button" disabled={busy} onClick={dismiss}>Close</button>
     </div>
     <form onSubmit={save}>
-      <fieldset className="puzzle-import-fields" disabled={settingsLocked}>
+      <fieldset className="puzzle-import-fields" disabled={settingsLocked || Boolean(solverDraft && !dataset)}>
         <label htmlFor="capture-paste">Puzzle PGN or Lichess puzzle ID</label>
         <textarea id="capture-paste" ref={editor} required rows={5} value={input} spellCheck={false}
           onChange={(event) => changeInput(event.target.value)} />
@@ -375,7 +379,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         {!choosing && <button className="primary" disabled={busy || needsPreview || reading || !dataset || !input.trim()}>
           {busy ? "Verifying puzzle…" : pending ? "Retry save" : "Save puzzle"}
         </button>}
-        {saved && <><button type="button" disabled={busy} onClick={() => onViewSaved(saved, "captured")}>Practise captured puzzles</button>
+        {saved && onViewSaved && <><button type="button" disabled={busy} onClick={() => onViewSaved(saved, "captured")}>Practise captured puzzles</button>
           <button type="button" disabled={busy} onClick={() => onViewSaved(saved)}>View in Puzzle library</button></>}
       </div>
     </form>

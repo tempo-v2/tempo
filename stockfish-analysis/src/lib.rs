@@ -282,7 +282,13 @@ impl Stockfish {
         &self, request: Request, moves: &[String], expected_fen: &str,
         quick_min_depth: Option<u8>, deadline: Instant, cancel: impl Future<Output = ()>,
     ) -> Result<Analysis, Error> {
-        let (board, mut search) = Search::validate_history(request, moves)?;
+        // Exact all-root confirmation uses the same depth as Move analysis.
+        let (board, mut search) = if quick_min_depth.is_none() && request.options.depth == 20
+            && matches!(request.options.coverage, Coverage::All {}) {
+            Search::validate_history_with_limit(request, moves, 20)?
+        } else {
+            Search::validate_history(request, moves)?
+        };
         if Fen::from_position(&board, EnPassantMode::Legal).to_string() != expected_fen {
             return Err(Error::InvalidRequest { reason: "game history reaches a different position" });
         }
