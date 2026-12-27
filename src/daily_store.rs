@@ -1703,6 +1703,7 @@ struct Openings<T = Authored> {
     pinned: HashSet<String>,
     limit: usize,
     saved_order: HashMap<String, usize>,
+    encounters: HashMap<String, f64>,
 }
 
 impl Openings<AuthoredRows> {
@@ -1719,6 +1720,7 @@ impl Openings<AuthoredRows> {
             pinned: self.pinned,
             limit: self.limit,
             saved_order: self.saved_order,
+            encounters: self.encounters,
         })
     }
 
@@ -1743,6 +1745,7 @@ impl Openings<AuthoredRows> {
             pinned: self.pinned,
             limit: self.limit,
             saved_order: self.saved_order,
+            encounters: self.encounters,
         })
     }
 
@@ -1884,6 +1887,7 @@ impl Openings<AuthoredRows> {
             pinned: HashSet::new(),
             limit: 0,
             saved_order: HashMap::new(),
+            encounters: HashMap::new(),
         }
     }
 
@@ -1907,13 +1911,29 @@ impl Openings<AuthoredRows> {
             WHERE p.kind='opening' AND p.active=1
               AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)")?;
         let page = serde_json::to_string(members)?;
-        let rows = stmt.query_map((&day.key, page), |row| {
+        let rows = stmt.query_map((&day.key, &page), |row| {
             Ok((
                 row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
                 row.get::<_, bool>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?,
                 row.get::<_, bool>(6)?, row.get::<_, bool>(7)?,
             ))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // A staged generation without a matching head contributes no evidence.
+        // Keep the same read snapshot and bounded card page as eligibility.
+        if !scoped && day.mode == "maia" {
+            let mut scores = db.prepare_cached(
+                "SELECT c.id,e.score FROM daily_encounter_head h
+                 CROSS JOIN daily_clock d ON d.authoring=h.authoring
+                 CROSS JOIN json_each(?2) member
+                 CROSS JOIN cards c ON c.id=member.value
+                 CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
+                 WHERE h.day=?1 AND e.score>0",
+            )?;
+            let batch = scores.query_map((&day.key, &page), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            self.encounters.extend(batch);
+        }
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
             if scoped || manual_rebuild {
                 *bytes += 3 * (card.len() + size_of::<(String, i64)>());
@@ -2228,7 +2248,10 @@ impl Openings {
                 card: proof.card.clone(),
                 prerequisites: Prerequisites::Routes(vec![proof.parents.clone()]),
             }));
-            for card in ordered {
+            // Apply the same personal order to fresh Maia delivery, saved ranks,
+            // rebuild and Add New, without reordering the explicit priority prefix.
+            let personal = daily_plan::encounter_order(ordered, &self.encounters, &expired).await?;
+            for card in personal.iter() {
                 if expired().await {
                     return None;
                 }
@@ -3663,6 +3686,8 @@ mod tests {
             };
         }
         match (lane, writer, table) {
+            (Lane::Openings | Lane::AddNew, false, "daily_encounter_head") => &["day", "authoring"],
+            (Lane::Openings | Lane::AddNew, false, "daily_encounter") => &["day", "position", "score"],
             (Lane::AddNew, true, "study_add_new") => &["day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
             (Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
@@ -10983,6 +11008,65 @@ mod tests {
         assert!(peek(&db, now + 120)?.is_none());
         prepare_test_day(&mut db, now + 86_400)?;
         assert_eq!(peek(&db, now + 86_400)?.unwrap().0, "newly-active");
+        Ok(())
+    }
+
+    #[test]
+    fn encounter_order_reaches_study_without_interactive_score_reads() -> Result<()> {
+        for prefer_black in [true, false] {
+            let root = tempfile::tempdir()?;
+            let file = root.path().join("encounters.sqlite3");
+            let mut db = Database::init(&file)?;
+            db.execute("UPDATE new_opening_settings SET opening_limit=1,ordering='maia'", [])?;
+            save_test_opening(&db, "white", "d2d4")?;
+            let black = catalog::prepare_opening(&catalog::OpeningInput {
+                name: "Caro-Kann".into(),
+                color: "black".into(),
+                start_at: 1,
+                route: chess::Route {
+                    fen: chess::fen(&chess::position("")?),
+                    moves: vec!["e2e4".into(), "c7c6".into()],
+                },
+            })?;
+            catalog::apply_opening(&db, &black, None, false)?;
+            while !queue_store::seed_batch(&mut db)? {}
+            let now = Utc::now().timestamp();
+            let key = day_at(now)?;
+            open_day(&mut db, &key, now)?;
+            let desired = if prefer_black { "black" } else { "white" };
+            let expected: String = db.query_row(
+                "SELECT id FROM active_cards WHERE color=?1", [desired], |r| r.get(0),
+            )?;
+            // The published base order deliberately prefers the other colour.
+            db.execute(
+                "INSERT INTO daily_opening_order(day,card_id,ordinal)
+                 SELECT ?1,id,color=?2 FROM active_cards", (&key, desired),
+            )?;
+            db.execute("UPDATE daily_clock SET last_order_day=?1", [&key])?;
+            db.execute("UPDATE daily_day SET order_profile=?1", [daily_forecast::PROFILE])?;
+            db.execute(
+                "INSERT INTO daily_encounter(day,position,score)
+                 SELECT ?1,position_id,1.0+(color=?2) FROM active_cards", (&key, desired),
+            )?;
+            // A partial generation is invisible.
+            prepare_test_day(&mut db, now)?;
+            assert_ne!(peek(&db, now)?.unwrap().0, expected);
+            db.execute(
+                "INSERT INTO daily_encounter_head(day,authoring,revision)
+                 SELECT ?1,authoring,1 FROM daily_clock", [&key],
+            )?;
+            prepare_test_day(&mut db, now)?;
+            drop(db);
+            let mut db = Database::init(&file)?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read { table_name: "daily_encounter" | "daily_encounter_head" | "games", .. } =>
+                    Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            open_study(&mut db)?.context("No opening introduction")?;
+            assert_eq!(crate::study_store::unanswered_card(&db)?, Some(expected));
+        }
         Ok(())
     }
 
