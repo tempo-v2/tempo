@@ -1094,7 +1094,8 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
     margin: auto;
   }
   .note-preview .card-annotation-board { width: 100%; }
-  .note-preview .controls { display: none; }
+  .note-preview .controls, .move-note fieldset:not(.drawing) .annotation-touch-help { display: none; }
+  .move-note .drawing .annotation-touch-help { margin: 0 0 .25rem; font-size: .875rem; line-height: 1.25; }
   .note-preview > button { position: absolute; inset: 0; background: transparent; border: none; }
   .note-actions { display: flex; gap: .3rem; grid-row: 3; flex-wrap: wrap; }
   .note-actions button { flex: auto; min-height: 44px; padding: .25rem; }
@@ -1127,10 +1128,14 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
   .move-note fieldset.drawing { grid-template-rows: 1fr auto auto; }
   .move-note .drawing label { display: none; }
   .move-note .drawing .note-preview { width: min(100cqw, max(6rem, 100cqh - 4rem)); }
+  @media (any-pointer: coarse) {
+    .move-note .drawing .note-preview:has(.annotation-touch-help) {
+      aspect-ratio: auto;
+      width: min(100cqw, max(8rem, 100cqh - 9rem));
+    }
+  }
   .move-note .drawing .note-actions { grid-column: 1; grid-row: 2; }
 }
-.note-drawing { display: none; }
-.move-note .drawing .note-drawing { display: block; position: absolute; inset: 0; pointer-events: auto; touch-action: none; }
 .move-note .note-preview > button:is(:hover, :active) { background: transparent; }
 
 @media (max-width: 760px), (pointer: coarse) and (max-height: 500px) {

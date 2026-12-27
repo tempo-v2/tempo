@@ -563,7 +563,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
                   viewport.dispatchEvent(new window.Event("scroll"));
                   assert.equal(style.getPropertyValue("--visible-top"), "35px");
                   await act(async () => dialog.querySelector(".note-preview > button").click());
-                  assert.ok(dialog.querySelector("fieldset.drawing .note-drawing"));
+                  assert.ok(dialog.querySelector("fieldset.drawing .note-preview .board-shell"));
                   await act(async () => click("Write"));
                   assert.equal(dialog.querySelector("fieldset.drawing"), null);
                   assert.equal(dialog.querySelector("textarea").value, "Watch the diagonal");

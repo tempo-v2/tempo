@@ -168,7 +168,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 
 export function ChessBoard({ game, legal = [], orientation, learnerColor, identity, onMove, onRejectedMove, lastMove, shapes,
   drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, threatNumbers,
-  feedbackOverlay, annotationOverlay, boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
+  feedbackOverlay, boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const [flippedBoard, setFlippedBoard] = useState(null);
@@ -254,8 +254,7 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
     data-board-playable={onMove && !locked && !choices ? "" : undefined}>
     <Board key={boardKey} ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs}
       ariaDescribedBy={internalScope} positionIdentity={key} positionRevision={0} fen={fen}
-      surfaceOverlay={annotationOverlay || badges?.glyphs.length || threatNumbers?.length ? <>
-        {annotationOverlay?.(displayOrientation)}
+      surfaceOverlay={badges?.glyphs.length || threatNumbers?.length ? <>
         {badges?.glyphs.length > 0 && <BoardGlyphs {...badges} orientation={displayOrientation} />}
         {threatNumbers?.length > 0 && <ThreatNumbers numbers={threatNumbers} orientation={displayOrientation} />}
       </> : undefined}
