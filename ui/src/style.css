@@ -1099,7 +1099,17 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
   .note-actions { display: flex; gap: .3rem; grid-row: 3; flex-wrap: wrap; }
   .note-actions button { flex: auto; min-height: 44px; padding: .25rem; }
   .note-actions button:first-child:not(:disabled) { background: var(--primary); color: white; }
-  @container (height < 16rem) {
+  @container (width < 31rem) and (8rem <= height < 16rem) {
+    .move-note fieldset:not(.drawing) {
+      grid-template-columns: auto minmax(0, 1fr);
+      grid-template-rows: minmax(3rem, 1fr) auto auto;
+    }
+    .move-note .note-preview { width: min(32cqw, 100cqh - 3.5rem); }
+    .move-note label { grid-area: 1 / 2; }
+    .move-note .note-actions { grid-area: 2 / 1 / 3 / -1; }
+    .move-note [role="alert"] { grid-column: 1 / -1; }
+  }
+  @container (height < 8rem) {
     .move-note fieldset:not(.drawing) .note-preview { display: none; }
   }
   @container (min-width: 31rem) and (min-height: 7rem) {

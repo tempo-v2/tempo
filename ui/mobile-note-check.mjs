@@ -50,7 +50,7 @@ for (const engine of [chromium, webkit]) {
     const draft = "Long note\n".repeat(100);
     await page.locator("textarea").fill(draft);
     for (const [width, height, visible, top, preview] of [
-      [393, 852, 450, 75, true], [320, 568, 215, 35, false],
+      [393, 852, 450, 75, true], [320, 568, 215, 35, true], [320, 568, 150, 35, false],
       [844, 390, 160, 40, true], [393, 852, 790, 0, true],
     ]) {
       await page.setViewportSize({width, height});
@@ -65,6 +65,11 @@ for (const engine of [chromium, webkit]) {
         }));
       console.log(engine.name(), width, visible, boxes);
       assert.equal(boxes.length, 5);
+      if (width === 320 && preview) {
+        const [text, board, save] = boxes;
+        assert.ok(board[3] >= 80 && board[1] + board[3] <= text[1]);
+        assert.ok(save[1] <= board[1] && save[2] >= board[2] + board[4]);
+      }
       for (const [label, x, y, w, h] of boxes) {
         if (label === "board-shell" && !preview) { assert.equal(w, 0); continue; }
         assert.ok(x >= 0 && y >= top && x + w <= width && y + h <= top + visible && h >= 40, label);
