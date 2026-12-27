@@ -48,6 +48,7 @@ case "${1:-develop}" in
     check_boundary db::trend_upgrade::tests::retained_and_fresh_scans_share_coverage_authority
     check_boundary games::trends::recovery_tests::missing_initial_projection_is_fenced_until_repaired
     check_boundary games::trends::correction_tests::never_publish_mixed_dates_or_complete_with_new_work
+    check_boundary games::trends::tests::dense_history_pages_fit_the_optional_json_limit
     check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts
     check_boundary games::trends::tests::late_mate_replaces_material_and_corrects_both_neighbors
     check_boundary db::trend_history::tests::retained_observations_validate_learner_and_replay_without_training
@@ -799,7 +800,7 @@ case "${1:-develop}" in
     check_boundary paste_engine::tests::long_legal_history_reaches_the_exact_turn
     check_boundary opening_engine::tests::move_analysis_preempts_paste_scan_after_physical_cleanup
     time npm --prefix ui test -- paste-review.test.js paste-save.test.js
-    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes
