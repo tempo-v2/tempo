@@ -250,9 +250,7 @@
 
     #[test]
     fn replay_hints_are_written_only_by_the_games_owner() {
-        let (qualification, _) = include_str!("../capture_publication.rs")
-            .split_once("#[cfg(test)]\nmod tests")
-            .expect("qualification source ends before the tests");
+        let qualification = include_str!("../capture_publication.rs");
         assert!(qualification.contains("games::missed_tactics::project_retained_fork_review("));
         assert!(
             !qualification.contains("game_better_captures") && !qualification.contains("game_fork_review"),
@@ -3256,6 +3254,7 @@
         assert!(crate::queue_store::seed_batch(&mut db)?);
         study_store::issue(&db, Some((&id, "tactic")))?;
         let view = study_store::current(&db)?.unwrap();
+        assert!(crate::full_line_store::published_version(&db, &id)?.is_none());
         let work = next(&db, 0)?.unwrap();
         assert_eq!(work.fen, FEN);
         let evidence = fixture_evidence(&work, B)?;
@@ -3265,6 +3264,10 @@
             "narrowed"
         );
         assert_eq!(catalog::tactics(&db, "")?[0].route.moves, [B]);
+        // The issued answers still grade this attempt, but it cannot
+        // schedule the new full-line publication.
+        let replacement = crate::full_line_store::published_version(&db, &id)?
+            .context("narrowing must publish a full-line replacement")?;
         let answer = || AnswerIntentV1 {
             attempt: view.attempt,
             dataset: view.dataset.clone(),
@@ -3274,10 +3277,12 @@
         assert_eq!(accepted["rating"], "Good");
         drop(db);
         let mut db = Database::init(&path)?;
+        let writes = db.total_changes();
         assert_eq!(
             serde_json::to_value(review::answer(&mut db, answer())?)?,
             accepted
         );
+        assert_eq!(db.total_changes(), writes);
         assert_eq!(
             submit(&mut db, &work, &evidence, test_deadline())?,
             "narrowed"
@@ -3293,8 +3298,9 @@
                 [&id],
                 |r| r.get::<_, u32>(0)
             )?,
-            1
+            0
         );
+        assert_eq!(crate::full_line_store::published_version(&db, &id)?, Some(replacement));
         Ok(())
     }
 

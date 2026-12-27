@@ -4379,14 +4379,18 @@
                 add_new::Reply::Pending
             ));
         }
-        let worker_path = path.clone();
-        let worker = writer.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            assert!(turn(&worker_path, &worker, now, Lane::TacticAddNew, &mut None)?);
-            assert!(turn(&worker_path, &worker, now, Lane::TacticAddNew, &mut None)?);
-            Ok(())
-        })
-        .await??;
+        // The first request fits one page. The second needs two turns
+        // with the same scheduler cursor to exhaust the 93-card pool.
+        let (_running, stop) = tokio::sync::watch::channel(false);
+        let quantum = Quantum::default();
+        for _ in 0..3 {
+            quantum.start(Lane::TacticAddNew);
+            assert!(turn_controlled(
+                &path, Preparation::Required(&writer, &stop), now, Lane::TacticAddNew,
+                &RefCell::new(None), &RefCell::new(None), &quantum,
+                &std::cell::Cell::new(Duration::ZERO),
+            ).await?);
+        }
 
         for (id, quantity, expected) in [(1, 5, 5), (2, 80, 68)] {
             let input = commands(id, quantity)?;
