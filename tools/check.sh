@@ -486,6 +486,7 @@ case "${1:-develop}" in
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary coverage::priority::tests::retained_gap_accepts_another_variant_after_scoped_exclusion
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
+    check_boundary application::nightly_readiness_and_shutdown_survive_a_saturated_shared_pool
     check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py
