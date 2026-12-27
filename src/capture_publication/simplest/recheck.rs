@@ -17,7 +17,8 @@ impl Occurrence {
 }
 
 /// The importer verifies the source archive and position identity. Validate
-/// the exact legal score set here, before the worker can depend on the frame.
+/// the exact legal score set or a single worker's accepted prefix. Scores
+/// outside the prefix never authorize a completed result.
 fn reusable(
     finding: &SimpleFinding,
     engine: &str,
@@ -27,6 +28,28 @@ fn reusable(
     ensure!(scores.len() < 32768 && variations.is_none_or(|v| v.len() <= 32768));
     let board = super::super::checked_position(&finding.fen, &finding.position, &finding.played)?;
     let mut lines: Vec<Root> = serde_json::from_str(scores)?;
+    let mut legal = chess::legal(&board);
+    legal.sort_unstable();
+    let mut expected = finding.legal.clone();
+    expected.sort_unstable();
+    ensure!(expected == legal, "Changed legal root set");
+    let scored = lines.len();
+    ensure!(
+        scored <= legal.len() && !engine.trim().is_empty(),
+        "Invalid recovered score frame"
+    );
+    if scored < legal.len() {
+        // The worker appends each restricted search before moving its cursor.
+        // Check this order before sorting scores for qualification validation.
+        ensure!(
+            finding.legal == legal
+                && lines
+                    .iter()
+                    .zip(&legal)
+                    .all(|(line, root)| &line.first_move == root),
+            "Invalid recovered root prefix"
+        );
+    }
     let side = if board.turn() == Color::White {
         Side::White
     } else {
@@ -38,13 +61,13 @@ fn reusable(
         engine: engine.into(),
         lines,
     };
-    tactic_qualification::validated_roots(&board, &chess::legal(&board), DEPTH, &frame)?;
+    tactic_qualification::validated_roots(&board, &legal[..scored], DEPTH, &frame)?;
 
     let variations: std::collections::BTreeMap<String, Vec<String>> = variations
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
-    let mut missing = Vec::new();
+    let mut missing = legal[scored..].to_vec();
     if let Some(exchange) = &finding.exchange {
         for candidate in &exchange.roots {
             let first = candidate.witness.first().context("Missing exchange root")?;
@@ -55,6 +78,10 @@ fn reusable(
         }
     }
     for (root, variation) in variations {
+        ensure!(
+            legal[..scored].contains(&root),
+            "Variation without a scored root"
+        );
         ensure!(
             variation.len() <= chess::exchanges::MAX_PLIES + 2 && variation.first() == Some(&root)
         );
@@ -126,8 +153,8 @@ pub(crate) fn stage_recheck(
     let retained;
     let (engine, scores, variations, cursor) = match selected {
         Some(((engine, scores, variations), missing)) if !missing.is_empty() => {
-            // A restricted score without its exchange variation needs a new
-            // search for that root only. Partition the new receipt's order
+            // Unsearched roots and restricted scores without exchange
+            // variations are the only gaps. Partition the new receipt's order
             // before issuance, preserving order within each partition.
             legal.sort_by_key(|root| missing.contains(root));
             let cursor = legal.len() - missing.len();

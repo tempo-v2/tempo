@@ -730,3 +730,91 @@ fn staged_recheck_reuses_every_root_except_the_missing_exchange_variation() -> R
     assert_eq!(offer_next()?["evidence"]["status"], "terminal");
     Ok(())
 }
+
+#[test]
+fn partial_score_prefix_resumes_only_unverified_roots_before_qualification() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("prefix.sqlite3"))?;
+    let mut finding = example(FEN, "e1e2", &["a1a5"])?;
+    finding.legal.sort_unstable();
+    let mut lines = scores(&chess::position(FEN)?, &[("a1a5", 400)]);
+    lines.sort_by(|a, b| a.first_move.cmp(&b.first_move));
+    let cursor = lines.len() - 2;
+    assert!(lines[..cursor].iter().any(|r| r.first_move == "a1a5"));
+    let partial = serde_json::to_string(&lines[..cursor])?;
+    let full = serde_json::to_string(&lines)?;
+    let tx = db.transaction()?;
+    let game = "partial";
+    games::test_puzzle_game(&tx, game, Some("2026.09.01"))?;
+    assert_eq!(
+        stage_recheck(&tx, game, &finding, None, Some(("archive", &partial, None)))?,
+        (1, 2)
+    );
+    assert_eq!(admit_rechecks(&tx)?.searches, 2);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for (offset, line) in lines[cursor..].iter().enumerate() {
+        let next = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+        assert_eq!(next["root"], line.first_move);
+        let work: Work = serde_json::from_value(next["work"].clone())?;
+        let (stored, _, at) = addressed(&tx, &work)?;
+        assert_eq!(at, cursor + offset);
+        assert_eq!(stored.scores, serde_json::to_string(&lines[..at])?);
+        assert!(prepare(&tx, &work, &Evidence::Terminal, &[], deadline).is_err());
+        let evidence = |engine: &str| Evidence::Evaluated {
+            depth: DEPTH,
+            engine: engine.to_owned(),
+            lines: vec![line.clone()],
+        };
+        assert!(matches!(
+            prepare(&tx, &work, &evidence("other"), &[], deadline)?,
+            Prepared::Restart
+        ));
+        let prepared = prepare(&tx, &work, &evidence("archive"), &[], deadline)?;
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+        assert!(
+            !tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1")?
+                .exists([game])?
+        );
+    }
+    let next = offer(&tx, 0, CollectionAdmission::RecentAndArchive)?;
+    let work: Work = serde_json::from_value(next["work"].clone())?;
+    assert_eq!(addressed(&tx, &work)?.0.scores, full);
+    let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+    apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+    assert_eq!(
+        trend(&tx, game)?,
+        ("Hanging piece".into(), "missed".into(), "a1a5".into())
+    );
+    games::test_puzzle_game(&tx, "complete", Some("2026.09.01"))?;
+    assert_eq!(
+        stage_recheck(
+            &tx,
+            "complete",
+            &finding,
+            Some(("live", &partial, None)),
+            Some(("archive", &full, None))
+        )?,
+        (1, 0)
+    );
+    assert!(
+        tx.prepare("SELECT 1 FROM trend_recheck_stage WHERE game='complete' AND engine='archive'")?
+            .exists([])?
+    );
+    for (id, engine, invalid) in [
+        (
+            "duplicate",
+            "live",
+            vec![lines[0].clone(), lines[0].clone()],
+        ),
+        ("gap", "live", vec![lines[0].clone(), lines[2].clone()]),
+        ("unknown", "", lines[..cursor].to_vec()),
+    ] {
+        games::test_puzzle_game(&tx, id, Some("2026.09.01"))?;
+        let encoded = serde_json::to_string(&invalid)?;
+        assert_eq!(
+            stage_recheck(&tx, id, &finding, Some((engine, &encoded, None)), None)?,
+            (1, lines.len())
+        );
+    }
+    Ok(())
+}
