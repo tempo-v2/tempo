@@ -23,6 +23,8 @@ each named Rust case to execute and pass:
   Delay the actual Priority Gaps head update and require rollback on expiry
   or shutdown. A stale basis must leave the previous generation available.
   Verify interrupted nightly claims can recover after physical completion.
+  Hold the shared blocking pool busy and require both Coverage preparations
+  to release their permits and drain while the pool remains saturated.
 - Daily preparation reads Queue readiness and priority facts without calling the
   selector. The day worker expires at most 18 due tactic holds per writer turn.
   Including trigger effects, each turn changes at most 128 rows. The test measures

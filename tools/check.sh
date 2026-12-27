@@ -35,6 +35,7 @@ case "${1:-develop}" in
       exit 1
     fi
     check_boundary writer::tests::optional_caller_disconnect_vetoes_commit_and_releases_writer
+    check_boundary coverage::scan::tests::coverage_drains_with_a_saturated_shared_pool
     check_boundary coverage::scan::tests::report_publication_respects_lock_caller_and_study
     check_boundary coverage::priority::deadline_tests::nightly_writer_interruption_retries_before_day_end
     check_boundary coverage::priority::deadline_tests::nightly_terminal_failure_finishes_the_day
