@@ -1927,7 +1927,7 @@ impl Openings<AuthoredRows> {
                 "SELECT c.id,e.score FROM daily_encounter_head h
                  CROSS JOIN daily_clock d ON d.authoring=h.authoring
                  CROSS JOIN json_each(?2) member
-                 CROSS JOIN cards c ON c.id=member.value
+                 CROSS JOIN active_cards c ON c.id=member.value
                  CROSS JOIN daily_encounter e ON (e.day,e.position)=(h.day,c.position_id)
                  WHERE h.day=?1 AND e.score>0",
             )?;
@@ -3759,7 +3759,7 @@ mod tests {
             // Catalog views. Even tactic staging prepares the same statement.
             (Lane::AddNew, false, "cards") | (Lane::AddNew | Lane::TacticAddNew, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
             (Lane::AddNew, false, "catalog_visible_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
-            (Lane::AddNew, false, "active_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
             (Lane::AddNew, false, "opening_catalog_head") | (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
             (Lane::AddNew, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
@@ -3851,7 +3851,7 @@ mod tests {
             (Lane::Due, true, "study_order_entry") => &["generation"],
             (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "rebuild_stage", "required_stage", "revision", "singleton", "size"],
             (Lane::Due, true, "study_order_witness_progress") => &["generation", "singleton"],
-            (Lane::Openings, false, "active_cards") => &["id"],
+            (Lane::Openings | Lane::AddNew, false, "active_cards") => &["id", "position_id"],
             (Lane::Openings, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Openings, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::Openings, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
@@ -11043,6 +11043,11 @@ mod tests {
         db.execute("INSERT INTO games(id,white,black,learner_color,game_ir,played_on,occurrence,outcome)
             VALUES ('personal','opponent','learner','black',?1,?2,'[null,null,null]','*')",
             (&wrong, yesterday))?;
+        // Correct the date after staging on the first capture only. A stale
+        // proposal must never publish its old score.
+        db.execute_batch("CREATE TRIGGER correct_during_encounter AFTER INSERT ON daily_encounter
+            WHEN NEW.score > 0.9 BEGIN
+            UPDATE games SET played_on=date(played_on,'-14 days') WHERE id='personal'; END;")?;
         prepare_test_day(&mut db, now)?;
         let target: String = db.query_row("SELECT id FROM active_cards WHERE color='black'", [], |r| r.get(0))?;
         let writer = Writer::start(db, None)?;
@@ -11070,7 +11075,7 @@ mod tests {
             }
             assert_eq!(peek(&read, now)?.unwrap().0, target);
             assert!(encounters::refresh(&file, &writer, &stop, &key, end)?);
-            assert_eq!(read.query_row("SELECT count(*) FROM daily_encounter", [], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(read.query_row("SELECT count(*) FROM daily_encounter WHERE score BETWEEN 0.47 AND 0.48", [], |r| r.get::<_, i64>(0))?, 1);
             Ok::<_, anyhow::Error>(())
         }).await?
     }
@@ -11112,6 +11117,12 @@ mod tests {
                 "INSERT INTO daily_encounter(day,position,score)
                  SELECT ?1,position_id,1.0+(color=?2) FROM active_cards", (&key, desired),
             )?;
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read { table_name: "cards", column_name: "position_id", .. }
+                    if event.accessor.is_none() => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
             // A partial generation is invisible.
             prepare_test_day(&mut db, now)?;
             assert_ne!(peek(&db, now)?.unwrap().0, expected);

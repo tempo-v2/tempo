@@ -749,7 +749,7 @@ mod tests {
 /// Only active opening identities are needed for optional encounter capture.
 pub(crate) fn encounter_keys(
     db: &Connection,
-    budget: usize,
+    budget: &mut usize,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Vec<(String, String)>> {
     let mut keys = Vec::new();
@@ -759,8 +759,9 @@ pub(crate) fn encounter_keys(
     while let Some(row) = rows.next()? {
         let (card, position): (String, String) = (row.get(0)?, row.get(1)?);
         bytes += card.len() + 2 * position.len() + 3 * size_of::<String>();
-        anyhow::ensure!(bytes <= budget && !stopped(), "Encounter keys exceeded capture budget");
+        anyhow::ensure!(bytes <= *budget && !stopped(), "Encounter keys exceeded capture budget");
         keys.push((card, position));
     }
+    *budget -= bytes;
     Ok(keys)
 }

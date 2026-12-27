@@ -54,6 +54,28 @@ pub(super) struct Proposal {
     pub(super) cards: HashMap<String, f64>,
 }
 
+// The optional writer has one pending slot shared with Maia. Re-offer only
+// an unclaimed callback, retaining the physical capture and original deadline.
+fn write<T: Send + 'static>(
+    writer: &Writer,
+    deadline: Instant,
+    stop: &watch::Receiver<bool>,
+    apply: impl FnOnce(&mut Connection) -> Result<T> + Send + Clone + 'static,
+) -> Result<T> {
+    loop {
+        match writer.forecast(deadline, Some(stop), apply.clone()) {
+            Err(e)
+                if e.is::<crate::writer::Unavailable>()
+                    && Instant::now() < deadline
+                    && !*stop.borrow() =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) fn refresh(
     path: &Path,
     writer: &Writer,
@@ -61,7 +83,6 @@ pub(super) fn refresh(
     key: &str,
     deadline: Instant,
 ) -> Result<bool> {
-    let stopped = || Instant::now() >= deadline || *stop.borrow();
     let db = capture_before(path, deadline, Some(stop))?;
     limit_capture(&db, deadline, Some(stop));
     // Reserve before archive access. Interrupted captures cannot be mistaken
@@ -78,7 +99,7 @@ pub(super) fn refresh(
         return Ok(eligibility.is_some());
     }
     let today = key.to_owned();
-    writer.forecast(deadline, Some(stop), move |db| {
+    write(writer, deadline, stop, move |db| {
         ensure!(
             day_at(Utc::now().timestamp())? == today
                 && db.execute(
@@ -91,11 +112,35 @@ pub(super) fn refresh(
         );
         Ok(())
     })?;
+    drop(db);
+    let mut budget = games::MainlineBudget::default();
+    // Only this live claim can coalesce a racing import. Both attempts share
+    // the original deadline and archive budget, including skipped records.
+    for _ in 0..2 {
+        if capture(path, writer, stop, key, deadline, &mut budget)? {
+            return Ok(true);
+        }
+    }
+    anyhow::bail!("Encounter evidence changed twice")
+}
+
+fn capture(
+    path: &Path,
+    writer: &Writer,
+    stop: &watch::Receiver<bool>,
+    key: &str,
+    deadline: Instant,
+    budget: &mut games::MainlineBudget,
+) -> Result<bool> {
+    let stopped = || Instant::now() >= deadline || *stop.borrow();
+    let db = capture_before(path, deadline, Some(stop))?;
+    limit_capture(&db, deadline, Some(stop));
     let tx = db.unchecked_transaction()?;
     let basis = Basis::pending(&tx, key)?.context("Encounter claim lost")?;
-    let keys = crate::opening_catalog::encounter_keys(&tx, CAPTURE_BYTES, &stopped)?;
+    let keys = crate::opening_catalog::encounter_keys(&tx, &mut budget.remaining, &stopped)?;
     let positions = keys.iter().map(|(_, pos)| pos.clone()).collect();
-    let scores = encounter_policy::encounter_scores(&tx, key.parse()?, &positions, &stopped)?;
+    let scores =
+        encounter_policy::encounter_scores(&tx, key.parse()?, &positions, budget, &stopped)?;
     tx.commit()?;
     drop(db);
     let cards = keys
@@ -106,7 +151,7 @@ pub(super) fn refresh(
     // before reusing this day's keys. Never clear a published current day.
     loop {
         let today = key.to_owned();
-        let removed = writer.forecast(deadline, Some(stop), move |db| {
+        let removed = write(writer, deadline, stop, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ensure!(
                 day_at(Utc::now().timestamp())? == today && Basis::pending(&tx, &today)?.is_some(),
@@ -133,7 +178,7 @@ pub(super) fn refresh(
     for chunk in rows.chunks(BATCH) {
         let batch = chunk.to_vec();
         let today = key.to_owned();
-        writer.forecast(deadline, Some(stop), move |db| {
+        write(writer, deadline, stop, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             let mut insert = tx.prepare_cached(
                 "INSERT INTO daily_encounter(day,position,score) VALUES(?1,?2,?3)",
@@ -152,16 +197,18 @@ pub(super) fn refresh(
         // that scope still holds. Leaving focus rebuilds ordinary slots.
         if focus::scope(&capture_before(path, deadline, Some(stop))?, key)?.is_some() {
             let basis = proposal.basis.clone();
-            if writer.forecast(deadline, Some(stop), move |db| {
+            if let Some(published) = write(writer, deadline, stop, move |db| {
                 let tx = db.transaction_with_behavior(Immediate)?;
                 if focus::scope(&tx, &basis.day)?.is_none() {
-                    return Ok(false);
+                    return Ok(None);
                 }
-                ensure!(basis.activate(&tx)?, "Stale encounter evidence");
+                if !basis.activate(&tx)? {
+                    return Ok(Some(false));
+                }
                 tx.commit()?;
-                Ok(true)
+                Ok(Some(true))
             })? {
-                return Ok(true);
+                return Ok(published);
             }
         }
 
@@ -172,10 +219,14 @@ pub(super) fn refresh(
             deadline,
             Some(stop),
             forecast::Rank::Personal(&proposal),
-        )? {
-            Delivery::Busy => std::thread::sleep(Duration::from_millis(150)),
-            Delivery::Stale => anyhow::bail!("Encounter basis changed"),
-            Delivery::Published => return Ok(true),
+        ) {
+            Err(error) if error.is::<crate::writer::Unavailable>() => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            Err(error) => return Err(error),
+            Ok(Delivery::Busy) => std::thread::sleep(Duration::from_millis(150)),
+            Ok(Delivery::Stale) => return Ok(false),
+            Ok(Delivery::Published) => return Ok(true),
             _ => anyhow::bail!("Unexpected encounter delivery"),
         }
     }

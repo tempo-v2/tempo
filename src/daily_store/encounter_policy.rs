@@ -15,6 +15,7 @@ pub(crate) fn encounter_scores(
     db: &Connection,
     day: NaiveDate,
     positions: &HashSet<String>,
+    budget: &mut crate::games::MainlineBudget,
     stopped: &dyn Fn() -> bool,
 ) -> Result<BTreeMap<String, f64>> {
     if positions.is_empty() {
@@ -26,7 +27,7 @@ pub(crate) fn encounter_scores(
     let mut cursor = DatedMainlines::new(db, first, day)?;
     let start = chess::fen(&chess::position("")?);
     let mut counts = BTreeMap::<(&str, u64), u32>::new();
-    while let Some(page) = cursor.next_page(db, stopped)? {
+    while let Some(page) = cursor.next_page(db, budget, stopped)? {
         for (date, learner, line) in page {
             let age = (day - date).num_days();
             if line.start() != start {
@@ -122,12 +123,15 @@ mod tests {
         add(&db, "2026-11-30", "black", "e2e4 c7c6")?;
         let day = "2026-12-28".parse()?;
         let writes = db.total_changes();
-        let scores = encounter_scores(&db, day, &keys, &|| false)?;
+        let scores = encounter_scores(&db, day, &keys, &mut Default::default(), &|| false)?;
+        let mut limited = crate::games::MainlineBudget::default();
+        limited.remaining = 1;
+        assert!(encounter_scores(&db, day, &keys, &mut limited, &|| false).is_err());
         assert_eq!(scores[&start], 1.5);
         assert_eq!(scores[&after_e4], 0.75);
         assert_eq!(scores[&transposition], 1.0);
         assert_eq!(db.total_changes(), writes);
-        assert!(encounter_scores(&db, day, &keys, &|| true).is_err());
+        assert!(encounter_scores(&db, day, &keys, &mut Default::default(), &|| true).is_err());
         Ok(())
     }
 
@@ -155,7 +159,13 @@ mod tests {
             castle.clone(),
             lost,
         ]);
-        let scores = encounter_scores(&db, "2026-12-28".parse()?, &keys, &|| false)?;
+        let scores = encounter_scores(
+            &db,
+            "2026-12-28".parse()?,
+            &keys,
+            &mut Default::default(),
+            &|| false,
+        )?;
         assert_eq!(
             scores,
             BTreeMap::from([(at_thirty, 0.5), (rights, 0.5), (castle, 0.5)])
@@ -176,10 +186,10 @@ mod tests {
             add(&db, &(day - Days::new(age)).to_string(), "white", "d2d4")?;
         }
         db.execute_batch("UPDATE games SET game_ir=X'FF' WHERE ordinal IN (35,36)")?;
-        let scores = encounter_scores(&db, day, &keys, &|| false)?;
+        let scores = encounter_scores(&db, day, &keys, &mut Default::default(), &|| false)?;
         assert_eq!(scores[&start], 16.5 + (-450.0_f64 / 14.).exp2());
         db.execute_batch("UPDATE games SET game_ir=X'FF' WHERE ordinal=33")?;
-        assert!(encounter_scores(&db, day, &keys, &|| false).is_err());
+        assert!(encounter_scores(&db, day, &keys, &mut Default::default(), &|| false).is_err());
         Ok(())
     }
 }

@@ -9,14 +9,24 @@ use pgn_reader::shakmaty::Color;
 use rusqlite::Connection;
 
 const MAX_GAMES: usize = 32_768;
-const MAX_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct DatedMainlines {
     window: CoverageWindow,
     first: NaiveDate,
     end: NaiveDate,
+}
+
+pub(crate) struct MainlineBudget {
     games: usize,
-    bytes: usize,
+    pub(crate) remaining: usize,
+}
+impl Default for MainlineBudget {
+    fn default() -> Self {
+        Self {
+            games: 0,
+            remaining: 32 * 1024 * 1024,
+        }
+    }
 }
 type DatedGame = (NaiveDate, Color, Mainline);
 
@@ -33,18 +43,13 @@ impl DatedMainlines {
             ordinal: 0,
             latest: pattern_high_water(db)?,
         };
-        Ok(Self {
-            window,
-            first,
-            end,
-            games: 0,
-            bytes: 0,
-        })
+        Ok(Self { window, first, end })
     }
 
     pub(crate) fn next_page(
         &mut self,
         db: &Connection,
+        budget: &mut MainlineBudget,
         stopped: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<DatedGame>>> {
         ensure!(!stopped(), "mainline capture stopped");
@@ -57,13 +62,16 @@ impl DatedMainlines {
         )?;
         let mut output = Vec::with_capacity(page.len());
         for game in page {
-            self.games += 1;
-            ensure!(self.games <= MAX_GAMES, "mainline game budget exceeded");
+            budget.games += 1;
+            ensure!(budget.games <= MAX_GAMES, "mainline game budget exceeded");
             ensure!(!stopped(), "mainline capture stopped");
             self.window.advance(&game);
-            self.bytes +=
-                game.id.len() + game.color.len() + game.source_day.len() + size_of::<i64>();
-            ensure!(self.bytes <= MAX_BYTES, "mainline capture too large");
+            budget.remaining = budget
+                .remaining
+                .checked_sub(
+                    game.id.len() + game.color.len() + game.source_day.len() + size_of::<i64>(),
+                )
+                .context("mainline capture too large")?;
             let Some(date) = pattern_day(db, &game.id)? else {
                 continue;
             };
@@ -76,8 +84,10 @@ impl DatedMainlines {
                 .query_row((game.ordinal, Mainline::MAX_ENCODED_BYTES), |row| {
                     row.get(0)
                 })?;
-            self.bytes += ir.len();
-            ensure!(self.bytes <= MAX_BYTES, "mainline capture too large");
+            budget.remaining = budget
+                .remaining
+                .checked_sub(ir.len())
+                .context("mainline capture too large")?;
             output.push((date, learner, Mainline::decode(&ir)?));
         }
         Ok(Some(output))
