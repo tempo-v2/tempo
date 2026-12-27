@@ -2692,6 +2692,13 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     await openLibrary();
     await click("Create a line");
+    await changeAddField("Practice color", "black");
+    await changeAddField("Repertoire", "saved/white");
+    assert.match(document.body.textContent, /This repertoire is for White/);
+    await changeAddField("Repertoire", "new");
+    const practice = [...document.querySelectorAll("form label")].find(label => label.textContent.startsWith("Practice color"));
+    assert.equal(practice.querySelector("select").value, "black", "a new repertoire remembers the chosen side");
+    await changeAddField("Practice color", "white");
     await playA3();
     saveOpeningReply = undefined;
     dataset = "B";

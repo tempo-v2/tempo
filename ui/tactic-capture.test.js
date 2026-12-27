@@ -111,6 +111,7 @@ for (const puzzle of [false, true]) test(puzzle
         assert.match(document.querySelector('[role="alert"]').textContent, reason);
         assert.equal(document.querySelector("textarea").value, pgn);
         assert.equal(document.querySelector(".board-display"), null);
+        assert.doesNotMatch(document.body.textContent, /Choose a later start|First move to solve/);
         assert.equal(document.querySelector("button.primary").disabled, true);
         await click("Retry preview");
         await act(() => new Promise(resolve => setTimeout(resolve, 250)));

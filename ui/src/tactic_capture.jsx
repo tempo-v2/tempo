@@ -59,11 +59,11 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
   const setup = setupChoice ?? detection?.options?.inferred_setup;
   const solverStart = starts.find((start) => start.setup === setup);
   const gameMoves = React.useMemo(() => {
-    if (!detection || !hasPgn || tooLarge || pending || original || format !== "generic_pgn") return null;
+    if (detectedFormat !== "generic_pgn" || !solverStart || !hasPgn || tooLarge || pending || original || format !== "generic_pgn") return null;
     try { return gameStarts(input); } catch { return null; }
-  }, [detection, hasPgn, tooLarge, pending, original, input, format]);
-  const choosing = startMode === "choose" || (startMode === "auto" && !reading &&
-    format === "generic_pgn" && gameMoves?.length > 2 && !retainsDraft.current);
+  }, [detectedFormat, solverStart, hasPgn, tooLarge, pending, original, input, format]);
+  const choosing = Boolean(gameMoves && !reading && (startMode === "choose" ||
+    (startMode === "auto" && gameMoves.length > 2 && !retainsDraft.current)));
   const needsPreview = hasPgn && !pending && !solverStart;
   const settingsLocked = busy || Boolean(pending);
 
@@ -303,7 +303,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
         <label>Upload puzzle PGN<input type="file" accept=".pgn,text/plain" onChange={upload} /></label>
         <label>Puzzle name (optional)<input type="text" value={name} maxLength={160} onChange={(event) => setName(event.target.value)} /></label>
         {hasPgn && !pending && !reading && (choosing ?
-          <PuzzleStart key={input} input={input} moves={gameMoves} cancel={() => setStartMode("keep")} apply={(pgn, firstMove) => {
+          <PuzzleStart moves={gameMoves} cancel={() => setStartMode("keep")} apply={(pgn, firstMove) => {
             changeInput(pgn);
             setOriginal({ input, formatChoice, setupChoice, firstMove });
             setFormatChoice("generic_pgn");
@@ -315,7 +315,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
             setSetupChoice(original.setupChoice);
             setStartMode("choose");
           }}>Choose a different move or restore full game</button> :
-          <button type="button" onClick={() => setStartMode("choose")}>Choose a later start (for example, the final mate)</button>)}
+          gameMoves && <button type="button" onClick={() => setStartMode("choose")}>Choose a later start (for example, the final mate)</button>)}
         <details ref={optionsPanel} hidden={isId || choosing}>
           <summary>Import options</summary>
           <div className="puzzle-import-fields">

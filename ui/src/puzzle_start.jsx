@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React from "react";
 import { Chess } from "chess.js";
 import { ChessBoard } from "./board.jsx";
 
@@ -27,26 +27,21 @@ export function StartBoard({ start }) {
     orientation={start.solver} maxBoardSize={280} />;
 }
 
-export function PuzzleStart({ input, moves: parsed, apply, cancel }) {
-  const [moves] = useState(() => {
-    try { return parsed ?? gameStarts(input); }
-    catch (e) { return { error: e.message }; }
-  });
+export function PuzzleStart({ moves, apply, cancel }) {
   return <section className="puzzle-import-fields">
-    {moves.error ? <p role="alert">Could not read this game. {moves.error}</p> : <>
-      <strong>Where should the puzzle begin?</strong>
-      <label>First move to solve<select value="" onChange={e => {
-        const index = Number(e.target.value);
-        apply(selectedPuzzle(moves, index), moves[index].san);
-      }}>
-        <option value="" disabled>Choose a move to practise</option>
-        {moves.map((move, i) => <option key={i} value={i}>
-          {move.color === "w" ? "White" : "Black"} plays {move.before.split(" ")[5]}{move.color === "w" ? ". " : "… "}{move.san}
-          {i > 0 ? ` (after ${moves[i - 1].san})` : " (starting position)"}
-        </option>)}
-      </select></label>
-      <p>Choose a move to preview its position and include all remaining moves.</p>
-    </>}
+    <strong>Where should the puzzle begin?</strong>
+    <label>First move to solve<select value="" onChange={e => {
+      const index = Number(e.target.value);
+      apply(selectedPuzzle(moves, index), moves[index].san);
+    }}>
+      <option value="" disabled>Choose a move to practise</option>
+      {moves.map((move, i) => <option key={i} value={i}>
+        {move.color === "w" ? "White" : "Black"} plays {move.before.split(" ")[5]}{move.color === "w" ? ". " : "… "}{move.san}
+        {i > 0 ? ` (after ${moves[i - 1].san})` : " (starting position)"}
+      </option>)}
+    </select></label>
+    <p>Choose a move to preview its position and include all remaining moves.</p>
+
     <button type="button" onClick={cancel}>Keep original PGN and import options</button>
   </section>;
 }

@@ -315,7 +315,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     ? [saveDestination, ...repertoires] : repertoires;
   const [name, setName] = useState(() => fromGame?.source === "browser"
     ? fromGame.name || null : fromGame?.name ?? "");
-  const [color, setColor] = useState(fromGame?.color ?? learnSide ?? "white");
+  const [newColor, setColor] = useState(fromGame?.color ?? learnSide ?? "white");
+  const color = saveDestination?.color ?? newColor;
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
   const [draftError, setDraftError] = useState("");
@@ -1382,7 +1383,6 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
               setReplacementPreview(null);
               setDraftError("");
               setDestination(next === "new" ? "new" : entry ?? null);
-              if (entry) setColor(entry.color);
             }}>
               <option value="" disabled>Choose a repertoire</option>
               {choices.map((entry) => <option key={choiceKey(entry)} value={choiceKey(entry)}>{entry.example_line} ({entry.color})</option>)}
@@ -1399,6 +1399,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
             <label>Practice color<select disabled={Boolean(saveDestination) || holdDraft || busy} value={color} onChange={(e) => setColor(e.target.value)}>
               <option value="white">White</option><option value="black">Black</option>
             </select></label>
+            {saveDestination ? <p>This repertoire is for {color === "black" ? "Black" : "White"}. Choose New repertoire to change sides.</p>
+              : <p>You’ll practise {color === "black" ? "Black’s" : "White’s"} moves. Include both players’ moves in the line.</p>}
             {canShowDestination && saveDestination && !reviewReply && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
             {draft.moves.length <= draft.start_at && <p>{showGameDraft
               ? "Play your reply on the board or ask Stockfish for suggestions."
