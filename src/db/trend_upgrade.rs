@@ -12,10 +12,10 @@ pub(super) fn check(db: &Connection) -> Result<()> {
     ensure!(
         db.query_row(
             "SELECT count(*) FROM main.sqlite_schema WHERE type='trigger' AND name IN
-        ('trend_add','trend_remove','trend_game_added','trend_game_changed','trend_date_dirty','trend_date_ready')",
+        ('trend_add','trend_remove','trend_game_added','trend_game_changed','trend_date_dirty','trend_date_ready','trend_repair_dirty','trend_repair_ready')",
             [],
             |r| r.get::<_, usize>(0)
-        )? == 6,
+        )? == 8,
         "Incomplete tactical projections"
     );
     Ok(())

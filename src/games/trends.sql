@@ -60,3 +60,11 @@ END;
 CREATE TRIGGER IF NOT EXISTS trend_date_ready AFTER DELETE ON trend_redate BEGIN
  UPDATE trend_head SET redating=redating-1,revision=revision+1;
 END;
+-- Independent of the projection row, including its first failed insert.
+CREATE TABLE IF NOT EXISTS trend_repair(game TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS trend_repair_dirty AFTER INSERT ON trend_repair BEGIN
+ UPDATE trend_head SET redating=redating+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trend_repair_ready AFTER DELETE ON trend_repair BEGIN
+ UPDATE trend_head SET redating=redating-1,revision=revision+1;
+END;

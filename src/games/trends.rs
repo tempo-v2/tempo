@@ -47,6 +47,19 @@ pub(crate) fn date_refresh_due(db: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn redate(tx: &Transaction<'_>) -> Result<()> {
+    if let Some(game) = tx
+        .query_row("SELECT game FROM trend_repair LIMIT 1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        // Recovery always uses Games' current chronology. A changed day
+        // transfers the freshness fence to trend_redate in this transaction.
+        date(tx, &game, super::archived_source_day(tx, &game)?)?;
+        incomplete(tx, &game)?;
+        tx.execute("DELETE FROM trend_repair WHERE game=?1", [game])?;
+        return Ok(());
+    }
     let Some((game, day)) = tx
         .query_row("SELECT game,day FROM trend_redate LIMIT 1", [], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -129,9 +142,11 @@ fn optional(tx: &Transaction<'_>, game: &str, write: impl FnOnce() -> Result<()>
     if let Err(e) = write() {
         tx.execute_batch("ROLLBACK TO trend_projection")?;
         eprintln!("Incomplete tactical history for {game}: {e:#}");
-        if let Err(reason) = incomplete(tx, game) {
-            eprintln!("Could not mark incomplete game: {reason}");
-        }
+        // Persist the invalidation even if trend_game itself is unavailable.
+        tx.execute(
+            "INSERT OR IGNORE INTO trend_repair(game) VALUES(?1)",
+            [game],
+        )?;
     }
     tx.execute_batch("RELEASE trend_projection")?;
     Ok(())
@@ -716,6 +731,56 @@ mod correction_tests {
         assert_eq!(
             chart["days"],
             json!([{"day":"2026-09-15","motif":"Pin","found":13,"missed":0,"equivalent":0}])
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn missing_initial_projection_is_fenced_until_repaired() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&files.path().join("fence.db"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let query = || Query {
+            dataset: dataset.clone(),
+            start: Some("2026-09-01".into()),
+            end: Some("2026-09-30".into()),
+            range: None,
+        };
+        let tx = db.transaction()?;
+        let day = Some("2026-09-01".parse()?);
+        super::super::test_puzzle_game(&tx, "first", Some("2026.09.01"))?;
+        intake_date(&tx, "first", day)?;
+        scan(&tx, "first", true, true, std::iter::empty())?;
+        scan(&tx, "first", false, true, std::iter::empty())?;
+        tx.execute_batch("CREATE TEMP TRIGGER fail_first BEFORE INSERT ON trend_game BEGIN SELECT RAISE(ABORT,'unavailable'); END;")?;
+        super::super::test_puzzle_game(&tx, "second", Some("2026.09.01"))?;
+        intake_date(&tx, "second", day)?;
+        tx.commit()?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM games", [], |r| r.get::<_, usize>(0))?,
+            2
+        );
+        assert!(date_refresh_due(&db)?);
+        assert!(
+            browse(&mut db, query())
+                .unwrap_err()
+                .is::<crate::optional_read::Unavailable>()
+        );
+        let tx = db.transaction()?;
+        assert!(redate(&tx).is_err());
+        tx.rollback()?;
+        db.execute_batch("DROP TRIGGER fail_first")?;
+        let tx = db.transaction()?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(!date_refresh_due(&db)?);
+        assert_eq!(
+            browse(&mut db, query())?["coverage"],
+            json!([{"day":"2026-09-01","games":2,"complete":1}])
         );
         Ok(())
     }

@@ -588,7 +588,10 @@ without scored chances.
 
 Insertion or replacement updates the addressed start and the next learner
 turn two plies later. Games updates daily totals atomically. Failed optional
-projection writes roll back to a savepoint and flag incomplete coverage.
+projection writes roll back to a savepoint and leave a durable recovery
+marker independent of the failed record. Reads return view unavailable until
+the paced writer restores membership using the current game date and marks
+the affected game incomplete.
 Both scan completions and settled material candidates determine coverage.
 Source day corrections use the paced archive writer in 12-fact pages.
 During a date change only tactical reporting returns view unavailable, so
