@@ -8,7 +8,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { assertOpponentArrow, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
+import { assertOpponentArrow, annotateMistake, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const dataset = "italian";
 const run = 7;
@@ -537,6 +537,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
             if (miss === "wrong") {
               await until(() => button("Add note for h3"), "accepted Play exposes the note editor");
               await act(async () => click("Add note for h3"));
+              let markings;
+              if (desktop) await act(async () => { markings = annotateMistake(window); });
               const edit = value => act(async () => {
                 const field = document.querySelector('[aria-label="Mistake note"] textarea');
                 field.value = value;
@@ -566,6 +568,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
                   assert.ok(dialog.querySelector("fieldset.drawing .note-preview .board-shell"));
                   assert.equal(dialog.querySelector(".note-preview .tempo-board-surface-overlay"), null,
                     "Core owns annotation input without an editor overlay");
+                  await act(async () => { markings = annotateMistake(window); });
                   await act(async () => click("Write"));
                   assert.equal(dialog.querySelector("fieldset.drawing"), null);
                   assert.equal(dialog.querySelector("textarea").value, "Watch the diagonal");
@@ -588,6 +591,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.equal(noteJournal.size, 0, "a rejected oversized request releases the journal");
               assert.equal(button("Retry mistake note save"), undefined);
               await act(async () => click("Save"));
+              assert.deepEqual(noteSaves[0].note.shapes, markings);
               assert.notEqual(noteSaves[0].request, noteSaves[1].request);
               await until(() => button("Retry mistake note save"), "the note delivery is uncertain");
               assert.equal(document.querySelector("dialog.move-note"), null, "pending delivery leaves Retry accessible");
