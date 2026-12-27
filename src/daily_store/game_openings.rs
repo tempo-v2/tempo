@@ -19,7 +19,7 @@ use std::{cell::RefCell, collections::BTreeMap, time::{Duration, Instant}};
 const PAGE: usize = 12;
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
 const TURN_BUDGET: Duration = Duration::from_millis(500);
-const WRITE_BUDGET: Duration = Duration::from_millis(25);
+const WRITE_BUDGET: Duration = crate::writer::OPTIONAL_APPLY_BUDGET;
 const CAPTURE_BUDGET: Duration = TURN_BUDGET.saturating_sub(WRITE_BUDGET.saturating_mul(2));
 const CAPTURE_BYTES: usize = 1024 * 1024;
 
@@ -198,17 +198,15 @@ pub(super) async fn turn(
         .map(|after| ScanContinuation {
             basis: prepared.basis.clone(), after, waiting_work: prepared.waiting_work,
         });
-    let publish = move |db: &mut Connection| {
+    let publish = move |tx: &rusqlite::Transaction<'_>| {
         if super::day_at(chrono::Utc::now().timestamp())? != day {
             return Ok(false);
         }
-        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + WRITE_BUDGET), |tx| {
-            prepared.publish(tx, &day)
-        })
+        prepared.publish(tx, &day)
     };
     #[cfg(test)]
-    let publish = super::tests::guard_scheduler_write(publish);
-    match writer.optional_until(deadline, publish).await {
+    let publish = super::tests::guard_scheduler_transaction(publish);
+    match writer.optional_transaction(deadline, publish).await {
         Ok(offered) => {
             quantum.game_scan.replace(None);
             Ok(if offered {

@@ -4,7 +4,8 @@ use super::{Forecast, Projection, Scan, revision};
 use crate::{ApiError, ApiResult, Database, catalog, chess, db};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, http::StatusCode};
-use rusqlite::{Connection, TransactionBehavior};
+#[cfg(test)]
+use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -107,7 +108,13 @@ fn check_dataset(scan: &Scan, actual: &str) -> Result<()> {
 // Read one coherent identity. Only a cache miss needs the addressed cards.
 fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     life.check()?;
-    let mut db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    let setup = db::ReadSetup {
+        deadline: life.deadline.min(Instant::now() + Duration::from_secs(2)),
+        cancelled: Default::default(),
+        steps: Default::default(),
+    };
+    let setup_life = life.clone();
+    let mut db = Database::read_until(path, Duration::ZERO, &setup, move || setup_life.check().is_err())?;
     let guard = life.clone();
     db.progress_handler(1000, Some(move || guard.check().is_err()));
     let tx = db.transaction()?;
@@ -347,6 +354,7 @@ fn run(
     mut scan: Scan,
     life: Lifetime,
 ) -> Result<String> {
+    life.check()?;
     ensure!(
         scan.through > 0 && scan.through <= 100 && scan.route.moves.len() <= 200,
         "Choose a horizon from 1 to 100 and a starting line of at most 200 plies."
@@ -355,15 +363,9 @@ fn run(
     chess::board_at(&scan.route, scan.route.moves.len())?;
     let snapshot = snapshot(database, &scan, &life);
     life.check()?;
-    let Snapshot {
-        id,
-        revision: expected,
-        variant_basis,
-        input,
-    } = snapshot?;
-    let Some(input) = input else { return Ok(id) };
+    let mut snapshot = snapshot?;
+    let Some(input) = snapshot.input.take() else { return Ok(snapshot.id) };
     let command = model_command()?;
-    let runtime = tokio::runtime::Handle::current();
     // The service reactor can stop after the client disconnects during shutdown.
     // Keep a process driver alive until this physical worker reaps its child.
     let child_runtime = tokio::runtime::Builder::new_current_thread()
@@ -391,25 +393,37 @@ fn run(
         #[cfg(test)]
         fixture,
     ))?;
+    child_runtime.block_on(publish(writer, scan, snapshot, life, &bytes))
+}
+
+async fn publish(
+    writer: &crate::writer::Writer,
+    scan: Scan,
+    snapshot: Snapshot,
+    life: Lifetime,
+    bytes: &[u8],
+) -> Result<String> {
     life.check()?;
-    let forecast: Forecast = serde_json::from_slice(&bytes)?;
+    let Snapshot { id, revision: expected, variant_basis, .. } = snapshot;
+    let forecast: Forecast = serde_json::from_slice(bytes)?;
     ensure!(forecast.model.is_current(), "Unexpected forecast model");
     let projection = Projection::prepare(&forecast)?;
     let report = serde_json::to_string(&forecast)?;
     let reach = serde_json::to_string(&forecast.reach)?;
     let card_count = forecast.reach.len();
     life.check()?;
-    let reply = writer.submit(false, move |c: &mut Connection| {
-        life.check()?;
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_dataset(&scan, &db::dataset(&tx)?)?;
+    let request = serde_json::to_string(&scan)?;
+    let guard = life.clone();
+    let result = writer.optional_transaction_for_caller(life.deadline, Some(life.caller.clone()), move |tx| {
+        guard.check()?;
+        check_dataset(&scan, &db::dataset(tx)?)?;
         ensure!(
-            revision(&tx, &scan.repertoire)? == expected,
+            revision(tx, &scan.repertoire)? == expected,
             crate::catalog::Stale
         );
         if let (Some(variant), Some(expected)) = (&scan.variant, &variant_basis) {
             ensure!(
-                crate::opening_variants::basis(&tx, &scan.repertoire, &scan.color, variant)?
+                crate::opening_variants::basis(tx, &scan.repertoire, &scan.color, variant)?
                     == *expected,
                 crate::catalog::Stale
             );
@@ -421,12 +435,12 @@ fn run(
                 &id,
                 &scan.repertoire,
                 expected,
-                serde_json::to_string(&scan)?,
+                request,
                 report,
             ),
         )? != 0
         {
-            projection.insert(&tx, &id)?;
+            projection.insert(tx, &id)?;
             if let (Some(variant), Some(basis)) = (&scan.variant, &variant_basis) {
                 tx.execute(
                     "INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
@@ -443,11 +457,14 @@ fn run(
             tx.total_changes() - before <= 128,
             "Coverage publication exceeds row budget"
         );
-        life.check()?;
-        tx.commit()?;
+        guard.check()?;
         Ok(id)
-    })?;
-    runtime.block_on(reply.wait())
+    }).await;
+    if let Err(error) = &result {
+        life.check()?;
+        ensure!(!error.is::<crate::writer::Unavailable>(), ScanFailure::Busy);
+    }
+    result
 }
 
 pub async fn start(
@@ -476,14 +493,13 @@ pub(super) async fn prepare(
         shutdown,
     };
     let deadline = life.deadline;
-    let worker = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let worker = super::spawn_phase("coverage-scan", permit.into(), move || {
         run(&database, &writer, scan, life)
-    });
+    }).map_err(ApiError)?;
     let result = tokio::time::timeout_at(deadline.into(), worker)
         .await
         .map_err(|_| ApiError(ScanFailure::Timeout.into()))?
-        .map_err(|e| ApiError(e.into()))?;
+        .map_err(ApiError)?;
     drop(owner);
     result.map_err(ApiError)
 }
@@ -491,6 +507,141 @@ pub(super) async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_drains_with_a_saturated_shared_pool() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pool.sqlite");
+        let db = Database::init(&path)?;
+        let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
+        let wrong = format!("{}-other", db::dataset(&db)?);
+        let scan = Scan {
+            repertoire: "test".into(), color: "white".into(), variant: None,
+            dataset: Some(wrong.clone()), through: 2,
+            route: chess::Route { fen: chess::fen(&chess::position("")?), moves: vec![] },
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let (writer, thread) = crate::writer::Writer::start_joinable(db, None, shutdown.clone())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all().max_blocking_threads(1).build()?;
+        let result = runtime.block_on(async {
+            let (release, hold) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            });
+            ready.await?;
+            // Both real consumers must reach the dataset fence without a
+            // model invocation, then release their slots before pool relief.
+            let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+                let scan_error = prepare(path.clone(), writer.clone(), shutdown, scan)
+                    .await.unwrap_err();
+                assert!(scan_error.0.is::<db::DatasetMismatch>());
+                let nightly = super::super::priority::run_nightly_until(
+                    path, writer.clone(), wrong, day, Instant::now() + Duration::from_secs(2),
+                ).await;
+                assert!(nightly.unwrap_err().is::<db::DatasetMismatch>());
+                super::super::drain().await;
+                assert!(!occupied.is_finished());
+            }).await;
+            release.send(())?;
+            occupied.await?;
+            outcome?;
+            Ok::<_, anyhow::Error>(())
+        });
+        writer.close();
+        thread.join().unwrap()?;
+        result
+    }
+
+    #[tokio::test]
+    async fn report_publication_respects_lock_caller_and_study() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("publication.sqlite");
+        let db = Database::init(&path)?;
+        db.busy_timeout(Duration::from_secs(4))?;
+        let plan = catalog::prepare_opening(&catalog::OpeningInput {
+            name: "Queen's pawn".into(), color: "white".into(), start_at: 0,
+            route: chess::parse_gap_pgn("1. d4")?.main,
+        })?;
+        let scan = Scan {
+            repertoire: catalog::apply_opening(&db, &plan, None, true)?,
+            color: "white".into(), variant: None, dataset: Some(db::dataset(&db)?), through: 2,
+            route: chess::Route { fen: chess::fen(&chess::position("")?), moves: vec![] },
+        };
+        let bytes = serde_json::to_vec(&json!({
+            "model":CURRENT_MODEL, "gaps":[], "reach":{}, "paths":[],
+            "ended":1., "conflict":0., "unresolved":0.
+        }))?;
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime { deadline: Instant::now() + Duration::from_secs(10), caller, shutdown };
+        let (disconnect, disconnected) = watch::channel(());
+        let mut disconnect = Some(disconnect);
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let mut entered = Some(entered);
+        let (release, hold) = std::sync::mpsc::channel();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Transaction { operation } = ctx.action {
+                match operation {
+                    TransactionOperation::Begin => {
+                        if let Some(signal) = entered.take() {
+                            let _ = signal.send(());
+                            let _ = hold.recv_timeout(Duration::from_secs(2));
+                        }
+                    }
+                    TransactionOperation::Rollback => {}
+                    // COMMIT is prepared after the application-level guard.
+                    _ => drop(disconnect.take()),
+                }
+            }
+            Authorization::Allow
+        }));
+        let (writer, thread) = crate::writer::Writer::start_joinable(db, None, life.shutdown.clone())?;
+        let captured = snapshot(&path, &scan, &life)?;
+        let lock = Connection::open(&path)?;
+        lock.execute_batch("BEGIN IMMEDIATE")?;
+        let blocked = publish(&writer, scan.clone(), captured, life.clone(), &bytes);
+        tokio::pin!(blocked);
+        tokio::select! {
+            result = &mut blocked => anyhow::bail!("Publication skipped BEGIN: {result:?}"),
+            signal = tokio::time::timeout(Duration::from_secs(2), waiting) => signal??,
+        }
+        let study = writer.study(|db| Ok(db.query_row("SELECT count(*) FROM coverage_report", [], |r| r.get::<_, i64>(0))?));
+        tokio::pin!(study);
+        tokio::select! {
+            biased;
+            _ = &mut study => anyhow::bail!("Study ran before writer release"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(writer.queued_study(), 1);
+        release.send(())?;
+        let (busy, count) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(&mut blocked, &mut study)
+        }).await?;
+        assert!(matches!(busy.unwrap_err().downcast_ref::<ScanFailure>(), Some(ScanFailure::Busy)));
+        assert_eq!(count?, 0);
+        lock.execute_batch("ROLLBACK")?;
+
+        let cancelled = Lifetime { caller: disconnected, ..life.clone() };
+        let captured = snapshot(&path, &scan, &cancelled)?;
+        let error = publish(&writer, scan.clone(), captured, cancelled, &bytes).await.unwrap_err();
+        assert!(matches!(error.downcast_ref::<ScanFailure>(), Some(ScanFailure::Cancelled)));
+        let retry = snapshot(&path, &scan, &life)?;
+        assert!(retry.input.is_some());
+        let id = publish(&writer, scan.clone(), retry, life.clone(), &bytes).await?;
+        let cached = snapshot(&path, &scan, &life)?;
+        assert_eq!(cached.id, id);
+        assert!(cached.input.is_none());
+        assert_eq!(lock.query_row(
+            "SELECT count(*) FROM coverage_report JOIN coverage_view ON coverage_view.report_id=coverage_report.id JOIN coverage_rank_input USING(report_id)",
+            [], |r| r.get::<_, i64>(0))?, 1);
+        writer.close();
+        thread.join().unwrap()?;
+        Ok(())
+    }
 
     #[test]
     fn forecast_uses_effective_replies_and_rejects_predecessor_cache() -> Result<()> {

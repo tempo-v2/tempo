@@ -17,7 +17,7 @@ const REPLY_ADDRESSES: usize = 4096;
 const BYTES: usize = 1024 * 1024;
 const WITNESS_BYTES: usize = 65536;
 const TURN: Duration = Duration::from_millis(500);
-const WRITE: Duration = Duration::from_millis(25);
+const WRITE: Duration = crate::writer::OPTIONAL_APPLY_BUDGET;
 const CAPTURE: Duration = TURN.saturating_sub(WRITE.saturating_mul(2));
 const RETRY_SECONDS: i64 = 60;
 const DEFERRED: &str = "null";
@@ -395,12 +395,10 @@ pub(in crate::daily_store) async fn turn(
         return Ok(false);
     }
     let deferred_goal = page.routes.iter().any(|(_, replies)| replies.as_deref() == Some(DEFERRED));
-    let publish = move |db: &mut Connection| {
-        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + WRITE), |tx| page.publish(tx))
-    };
+    let publish = move |tx: &rusqlite::Transaction<'_>| page.publish(tx);
     #[cfg(test)]
-    let publish = super::super::tests::guard_scheduler_write(publish);
-    let published = writer.optional_until(deadline, publish).await;
+    let publish = super::super::tests::guard_scheduler_transaction(publish);
+    let published = writer.optional_transaction(deadline, publish).await;
     if matches!(&published, Ok(true)) {
         cursor.set(next);
     } else if deferred_goal && !*stop.borrow() {
