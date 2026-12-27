@@ -55,6 +55,18 @@ case "${1:-develop}" in
     check_boundary db::trend_history::tests::retained_observations_validate_learner_and_replay_without_training
     check_boundary capture_publication::simplest::trend_tests::analytics_recheck_reuses_scores_without_training_or_reopening_review
     check_boundary capture_publication::simplest::trend_tests::current_review_counts_proved_alternatives_without_requiring_a_puzzle
+    check_boundary writer::tests::optional_caller_disconnect_vetoes_commit_and_releases_writer
+    check_boundary coverage::scan::tests::coverage_drains_with_a_saturated_shared_pool
+    check_boundary coverage::scan::tests::report_publication_respects_lock_caller_and_study
+    check_boundary coverage::priority::deadline_tests::nightly_reader_interruption_retries_before_day_end
+    check_boundary coverage::priority::deadline_tests::nightly_writer_interruption_retries_before_day_end
+    check_boundary coverage::priority::deadline_tests::nightly_terminal_failure_finishes_the_day
+    check_boundary writer::tests::optional_commit_rejects_late_changes_and_restores_writer
+    check_boundary writer::tests::optional_sql_interrupt_releases_the_claim_for_study
+    check_boundary writer::tests::optional_archive_honors_shorter_budget_and_shutdown
+    check_boundary coverage::priority::deadline_tests::publication_rejects_expired_cancelled_and_stale_work
+    check_boundary coverage::priority::deadline_tests::nightly_expiry_preserves_recoverable_claim_and_drains_worker
+    check_boundary db::interactive::optional_isolation::study_progresses_under_optional_pressure
     check_boundary daily_store::encounter_policy::tests::counts_learner_turn_once_per_game_across_repetitions_and_move_orders
     check_boundary daily_store::encounter_policy::tests::stops_after_ply_thirty_and_keeps_legal_position_rights
     check_boundary daily_store::encounter_policy::tests::seek_pages_keep_completed_days_and_skip_unrelated_invalid_payloads
@@ -496,6 +508,7 @@ case "${1:-develop}" in
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary coverage::priority::tests::retained_gap_accepts_another_variant_after_scoped_exclusion
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
+    check_boundary application::nightly_readiness_and_shutdown_survive_a_saturated_shared_pool
     check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py

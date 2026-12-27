@@ -306,6 +306,25 @@
         }
     }
 
+    pub(super) fn guard_scheduler_transaction<T>(
+        apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static {
+        let guard = SCHEDULER_SQL_GUARD.with(|current| current.borrow().is_some())
+            .then(|| WORKER_READ_GUARD.with(|current| current.borrow().clone()))
+            .flatten();
+        move |db| {
+            if let Some((lane, guard)) = &guard {
+                install_worker_guard(db, *lane, guard.clone(), true);
+                let result = apply(db);
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                db.flush_prepared_statement_cache();
+                result
+            } else {
+                apply(db)
+            }
+        }
+    }
+
     pub(super) fn has_worker_read_guard() -> bool {
         WORKER_READ_GUARD.with(|current| current.borrow().is_some())
     }
@@ -7771,11 +7790,11 @@
             });
             assert!(late.is_err());
             assert_eq!(lock.query_row("SELECT count(*) FROM daily_encounter_head", [], |r| r.get::<_,i64>(0))?, 0);
-            writer.forecast(Instant::now()+Duration::from_secs(1), None, |db| {
+            tokio::runtime::Handle::current().block_on(writer.foreground(|db| {
                 assert_eq!(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_,u64>(0))?, 2000);
                 db.execute("INSERT INTO daily_encounter_head VALUES('ready',2,2)", [])?;
                 Ok(())
-            })
+            }))
         }).await?
     }
 

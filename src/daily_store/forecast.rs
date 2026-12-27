@@ -3,35 +3,15 @@ use super::*;
 use crate::daily_forecast::{Claim, Delivery};
 use tokio::sync::watch;
 
-// A claimed optional callback must finish physically before a retry. The
-// writer serializes these operations. Restore its ordinary busy policy before
-// returning it to any other caller, including after a failed BEGIN.
+// Stale publication must roll back provisional writes. The writer guards
+// the entire callback, while each operation retains its own commit decision.
 pub(super) fn write<T: Send + 'static>(
     writer: &Writer,
     deadline: Instant,
     stop: Option<&watch::Receiver<bool>>,
     apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let shutdown = stop.cloned();
-    writer.forecast(deadline, stop, move |db| {
-        let wait: u64 = db.pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
-        db.busy_timeout(Duration::ZERO)?;
-        let expired = move || Instant::now() >= deadline
-            || shutdown.as_ref().is_some_and(|s| *s.borrow());
-        db.progress_handler(100, Some(expired.clone()));
-        db.commit_hook(Some(expired.clone()));
-        let result = if expired() { Err(crate::writer::Unavailable.into()) } else { apply(db) };
-        db.commit_hook(None::<fn() -> bool>);
-        db.progress_handler(0, None::<fn() -> bool>);
-        db.busy_timeout(Duration::from_millis(wait))?;
-        if result.as_ref().err().and_then(|e| e.downcast_ref::<rusqlite::Error>())
-            .and_then(rusqlite::Error::sqlite_error_code)
-            .is_some_and(|code| matches!(code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
-        {
-            return Err(crate::writer::Unavailable.into());
-        }
-        result
-    })
+    writer.forecast(deadline, stop, apply)
 }
 
 struct Ticket {

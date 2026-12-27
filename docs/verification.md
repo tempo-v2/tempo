@@ -16,6 +16,16 @@ requires `an_intermediate_target_is_assessed_and_advances_after_correction`
 to execute and pass, so an empty run fails verification. It then requires
 each named Rust case to execute and pass:
 
+- Optional writes must yield to queued Study. Exercise Current, Next and
+  Answer with competing optional work, including interrupted SQL, an exact
+  Answer replay and a lost Next delivery. Check the shared 25 ms transaction
+  limit, 10 ms archive limit, zero lock wait and ordinary policy restoration.
+  Delay the actual Priority Gaps head update and require rollback on expiry
+  or shutdown. A stale basis must leave the previous generation available.
+  Verify interrupted nightly reads and writes allow a same-day retry after physical completion.
+  Hold the shared blocking pool busy and require both Coverage preparations
+  to release their permits and drain while the pool remains saturated.
+  Exercise the real scheduler from its readiness check through shutdown.
 - Daily preparation reads Queue readiness and priority facts without calling the
   selector. The day worker expires at most 18 due tactic holds per writer turn.
   Including trigger effects, each turn changes at most 128 rows. The test measures
