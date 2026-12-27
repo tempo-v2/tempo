@@ -184,6 +184,12 @@ patterns regression keeps its 5,000-step query ceiling. A cold reader with an
 oversized schema must fail before invoking its consumer. Delivery timeout
 retains physical admission until the worker exits.
 
+Personal tactic edits retain the earlier of the verification deadline and the
+two-second setup cap. The required tactic edit setup test expires that deadline
+or signals cancellation at the first SQLite VM step. Both must interrupt SQLite
+before identity validation. The same invalid request without interruption must
+reach identity validation and reject there, before PGN parsing.
+
 ### Provider inventory recovery
 
 The provider adapter supplies the registered account keys, archive provenance

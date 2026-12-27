@@ -567,7 +567,17 @@ impl TacticEditPreparation {
         crate::study_card_actions::TacticEditKey,
         crate::study_card_actions::TacticEditChange<crate::tactic_import::Parsed>,
     ), crate::study_card_actions::Receipt>> {
-        let read = crate::db::Database::read_with_busy_timeout(&self.0, std::time::Duration::ZERO)?;
+        use std::time::{Duration, Instant};
+        let setup = crate::db::ReadSetup {
+            deadline: deadline.min(Instant::now() + Duration::from_secs(2)),
+            cancelled: Default::default(),
+            steps: Default::default(),
+        };
+        // The delivery owner folds cancellation, shutdown and expiry into stopped.
+        let setup_stopped = stopped.clone();
+        let read = crate::db::Database::read_until(&self.0, Duration::ZERO, &setup, move || {
+            setup_stopped()
+        })?;
         read.progress_handler(1000, Some(move || stopped()));
         let tx = read.unchecked_transaction()?;
         input.prepare(&tx, Some(deadline), Some(cancelled))
@@ -593,4 +603,86 @@ pub(crate) fn practice_correction(writer: Writer) -> Command<crate::tactic_corre
         writer,
         apply: |db, input| review::correct_tactic(db, input, "puzzle", false),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tactic_edit_interrupts_setup_before_identity_or_parsing() -> anyhow::Result<()> {
+    use crate::{
+        db,
+        study_card_actions::{CardKey, Rejected, TacticEdit},
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("edit.sqlite3");
+    let _db = db::Database::init(&path)?;
+    let preparation = TacticEditPreparation::new(path);
+    // Invalid identity is a sentinel for crossing the setup boundary. Parsing
+    // cannot produce an interruption or mask a missed setup cancellation.
+    let input = || TacticEdit {
+        dataset: String::new(),
+        request: String::new(),
+        target: CardKey {
+            card: String::new(),
+            version: String::new(),
+        },
+        name: String::new(),
+        pgn: String::new(),
+    };
+    let cancelled = AtomicBool::new(false);
+    let control = preparation
+        .prepare(
+            input(),
+            Instant::now() + Duration::from_secs(2),
+            Arc::new(|| false),
+            &cancelled,
+        )
+        .err()
+        .expect("invalid identity");
+    assert!(matches!(
+        control.downcast_ref::<Rejected>(),
+        Some(Rejected::Invalid)
+    ));
+
+    for expire in [false, true] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let deadline = Instant::now()
+            + if expire {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(2)
+            };
+        db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
+            if expire {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            } else {
+                signal.store(true, Ordering::Relaxed);
+            }
+        })));
+        let error = preparation
+            .prepare(
+                input(),
+                deadline,
+                Arc::new(move || stop.load(Ordering::Relaxed)),
+                &cancelled,
+            )
+            .err()
+            .expect("interrupted setup");
+        assert!(db::FIRST_SETUP_STEP.take().is_none());
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::OperationInterrupted),
+            "expire={expire}: {error:#}"
+        );
+    }
+    Ok(())
 }

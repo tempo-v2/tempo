@@ -582,6 +582,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure
     check_boundary study_card_actions::tests::personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid
     check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine
+    check_boundary db::interactive::study::tactic_edit_interrupts_setup_before_identity_or_parsing
     check_boundary study_card_actions::tests::prepared_tactic_edit_rechecks_newly_blind_study_before_writing
     check_boundary study_card_actions::tests::removing_a_game_tactic_requires_consent_for_the_new_blind_attempt
     check_boundary study_card_actions::tests::removing_an_unissued_game_review_withdraws_its_prepared_offer
