@@ -610,3 +610,36 @@ test("reselecting the same side keeps verified checks, pasting anew starts fresh
   await tap("White");
   assert.equal(calls,4);
 });
+
+test("only a successful Stockfish stage renews review expiry across failures and completed reopens", async t => {
+  let now = Date.now(), attempts = 0;
+  t.mock.method(Date, "now", () => now);
+  const day = 86400000;
+  const {tap, storage, text} = await submitPreview(t, {}, (path, options) => {
+    attempts++;
+    now += 100;
+    if (attempts === 1) return Response.json({loss:130});
+    if (attempts <= 5) return new Response(null, {status:504});
+    return Response.json({loss:0});
+  });
+  const expiry = () => JSON.parse([...storage.values()][0]).expires;
+  const started = now;
+  await tap("White");
+  assert.match(text(), /Analysis incomplete/);
+  assert.equal(expiry(),started + 100 + day);
+  now += 10000;
+  await tap("Resume");
+  assert.match(text(), /Analysis complete/);
+  const expires = now + day;
+  assert.equal(expiry(),expires);
+  await tap("New game");
+  now = expires - 1;
+  await tap("Resume review");
+  assert.match(text(), /Analysis complete/);
+  assert.equal(expiry(),expires);
+  await tap("New game");
+  now = expires;
+  await tap("Resume review");
+  assert.match(text(),/expired/);
+  assert.equal(storage.size,0);
+});

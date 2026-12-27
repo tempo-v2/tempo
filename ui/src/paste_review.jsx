@@ -186,9 +186,13 @@ function useScan(plan, route, history, dataset, color, book, saved, writer) {
     }
     const stop = () => controller?.abort();
     const publish = value => {
+      // Ownership claims and failed attempts preserve the last successful stage's expiry.
+      const previous = progress.current;
+      const advanced = value.checked > previous.checked ||
+        value.records.some((entry, index) => entry?.confirm && !previous.records[index]?.confirm);
       progress.current = value;
       update(value);
-      void saveReview(dataset, route, color, book, value.records, writer).then(ok => setTemporary(!ok));
+      void saveReview(dataset, route, color, book, value.records, writer, advanced).then(ok => setTemporary(!ok));
     };
     publish(progress.current);
     if (progress.current.checked === plan.turns.length) return;

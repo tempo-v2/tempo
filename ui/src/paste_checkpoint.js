@@ -54,7 +54,7 @@ function boundary(book) {
 
 export function reviewWriter(dataset, saved, route, color) {
   try {
-    const writer = { expected: saved?.raw, dataset, token: crypto.randomUUID() };
+    const writer = { expected: saved?.raw, expires: saved?.expires ?? Date.now() + lifetime, dataset, token: crypto.randomUUID() };
     // Only explicit side selection starts a replacement. Enqueue its claim
     // before preview, without waiting for storage or sampling the old writer.
     if (!saved) void saveReview(dataset, route, color, null, [], writer);
@@ -62,10 +62,11 @@ export function reviewWriter(dataset, saved, route, color) {
   } catch { return null; }
 }
 
-export function saveReview(dataset, route, color, book, records, writer) {
+export function saveReview(dataset, route, color, book, records, writer, advanced = false) {
   if (!writer || writer.dataset !== dataset) return Promise.resolve(false);
+  if (advanced) writer.expires = Date.now() + lifetime;
   writer.latest = { route: { fen: route.fen, moves: route.moves }, color,
-    boundary: book && boundary(book), records, expires: Date.now() + lifetime, token: writer.token };
+    boundary: book && boundary(book), records, expires: writer.expires, token: writer.token };
   return flush(writer);
 }
 
