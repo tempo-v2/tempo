@@ -1130,8 +1130,14 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   function studyRepertoire(book) {
     onStudyOpening({ dataset, repertoire: book.id, color: book.color, name: book.example_line });
   }
-  function studyLine(line) {
-    onStudyOpening({ dataset, repertoire: line.repertoire_id, color: line.color, line: line.id, name: line.name });
+  function practiceStart(line) {
+    const prefix = scopedRepertoire?.prefix;
+    if (!prefix || line.route.fen !== initial.fen || !prefix.every((move, i) => line.route.moves[i] === move)) return null;
+    const index = prefix.length + (prefix.length % 2 === (line.color === "white" ? 0 : 1) ? 0 : 1);
+    return index < line.route.moves.length ? index : null;
+  }
+  function studyLine(line, practiceAt) {
+    onStudyOpening({ dataset, repertoire: line.repertoire_id, color: line.color, line: line.id, name: line.name, route: line.route, practiceAt });
   }
   const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
     {catalogChanged && <p role="status">The Tempo profile changed. Reopen Openings to use the active repertoire library.</p>}
@@ -1164,6 +1170,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
       <h3 tabIndex={-1} ref={savedHeading}>Saved lines</h3>
+      {scopedRepertoire?.prefix && <p>Choose a saved line to practise from the selected position. Only lines with the same opening moves offer this action.</p>}
       <TempoDataTable key={choiceKey(selectedBook)} label="Saved repertoire lines" rows={list.rows}
         rowKey={line => line.id} maxRows={20} sortable columnOrder={["name", "moves", "actions"]}
         columns={{
@@ -1176,6 +1183,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
             }}>{line.name}</button> },
           moves: { label: "Moves", render: line => <LinePreview route={line.route} /> },
           actions: { label: "Actions", render: line => <div className="repertoire-actions">
+            {onStudyOpening && practiceStart(line) != null && <button type="button" className="primary"
+              onClick={() => studyLine(line, practiceStart(line))}>Practise from here</button>}
             {onStudyOpening && <button type="button" disabled={!canUseLibrary}
               aria-label={"Study line " + line.name} className="study-link" onClick={() => studyLine(line)}>Study line</button>}
             {onSparLine && line.route.fen === initial.fen && line.route.moves.length > 0 && line.route.moves.length <= 64 &&

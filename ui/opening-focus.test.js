@@ -27,6 +27,9 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    ...["Italian", "Renamed", undefined].map(name => ({
+      label: "local rehearsal from move two with title " + String(name), practice: true, names: [name],
+    })),
     { label: "retained Black focus drills its exact line despite a general White session", retained: true },
     ...["Italian", "Renamed", undefined].flatMap(name => ["review", "learn"].map(position => ({
       label: "position " + position + " resolves across pages with title " + String(name), position, name,
@@ -107,7 +110,7 @@ test("mounted Opening study settles the original start before starting a differe
       for (const [key, value] of Object.entries(globals)) {
         Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
       }
-      const restoreGeometry = scenario.playback ? installBoardGeometry(window) : null;
+      const restoreGeometry = scenario.playback || scenario.practice ? installBoardGeometry(window) : null;
       if (scenario.playback) {
         t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
         t.mock.method(performance, "now", () => Date.now());
@@ -623,6 +626,30 @@ test("mounted Opening study settles the original start before starting a differe
           return;
         }
         await chooseLine(scenario.names[0]);
+        if (scenario.practice) {
+          const initialNext = nexts.slice();
+          await click("Practise from a chosen move");
+          const select = [...document.querySelectorAll("select")].find(el => el.textContent.includes("2.Nf3"));
+          await act(async () => {
+            select.querySelector('option[value="2"]').selected = true;
+            select.dispatchEvent(new window.Event("change", { bubbles: true }));
+          });
+          await click("Start practice");
+          assert.match(document.body.textContent, /After 1…e5/);
+          const play = move => act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), move));
+          await play("d2d4");
+          await until(() => document.body.textContent.includes("Try again"), "different move stays on this position");
+          await play("g1f3");
+          await until(() => document.body.textContent.includes("Completed 2.Nf3"), "accepted the selected move");
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          delete document.hidden;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(Boolean(button("Practise again")), false);
+          assert.equal(Boolean(button("Practise from a chosen move")), false);
+          assert.deepEqual([scopeEffects, additions, drills, ranked, nexts, unexpected], [[], [], [], [], initialNext, []]);
+          return;
+        }
         if (scenario.playback) {
           const foreground = () => act(async () => window.dispatchEvent(new window.Event("focus")));
           await foreground();
