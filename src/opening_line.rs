@@ -104,6 +104,8 @@ struct Exercise {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     initial_opponent_move: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis_arrival: Option<chess::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint: Option<(usize, i64)>,
     steps: Vec<session::Step>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -302,6 +304,7 @@ fn hydrate(
             source,
             source_epoch: None,
             first_ply,
+            analysis_arrival: template.arrival.clone(),
             initial_opponent_move: template.arrival.as_ref().and_then(|route| route.moves.last().cloned()),
             checkpoint: None,
             steps,
@@ -443,6 +446,9 @@ pub(crate) fn start_pass(
         exercise.checkpoint = Some((target_index, assessment));
     }
     let mut encoded = serde_json::to_string(&exercise)?;
+    if encoded.len() > MAX_EXERCISE_BYTES && exercise.analysis_arrival.take().is_some() {
+        encoded = serde_json::to_string(&exercise)?;
+    }
     if encoded.len() > MAX_EXERCISE_BYTES && !exercise.repertoire_retries.is_empty() {
         exercise.repertoire_retries.clear();
         encoded = serde_json::to_string(&exercise)?;
@@ -1635,4 +1641,77 @@ pub(crate) fn first_guesses(
         });
     }
     Ok((end, guesses))
+}
+
+pub(crate) fn analysis_decision(
+    db: &Connection,
+    id: i64,
+    revision: i64,
+) -> Result<study::AnalysisDecision> {
+    // A receipt proves disclosure even after Leave has closed the run.
+    let saved: Option<usize> = db
+        .query_row(
+            "SELECT json_extract(reply,'$.view.opening.index') FROM opening_session_receipt
+         WHERE run=?1 AND revision=?2 AND json_extract(reply,'$.view.opening.phase')
+         IN ('accepted','complete','correction')",
+            (id, revision - 1),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let index = match saved {
+        Some(index) => index,
+        // Teach discloses the current move before any receipt exists. Match the
+        // exact prompt before reading its bounded exercise, including on resume.
+        None => db
+            .query_row(
+                "SELECT json_extract(r.state,'$.index')
+                 FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+                 WHERE c.singleton=1 AND r.id=?1
+                   AND json_extract(r.state,'$.revision')=?2
+                   AND json_extract(r.state,'$.phase')='prompt'
+                   AND json_extract(r.state,'$.role')='teach'",
+                (id, revision),
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Conflict::Attempt)?,
+    };
+    let encoded: String = db.query_row(
+        "SELECT exercise FROM opening_session_run WHERE id=?1 AND octet_length(exercise)<=?2",
+        (id, MAX_EXERCISE_BYTES),
+        |r| r.get(0),
+    )?;
+    let exercise: Exercise = serde_json::from_str(&encoded)?;
+    let step = exercise.steps.get(index).ok_or(Conflict::Attempt)?;
+    let mut route = exercise.analysis_arrival.unwrap_or_else(|| chess::Route {
+        fen: exercise.steps[0].fen.clone(),
+        moves: vec![],
+    });
+    for prior in &exercise.steps[..index] {
+        route.moves.push(prior.movement.clone());
+        route.moves.extend(prior.opponent.iter().cloned());
+    }
+    let ply = route.moves.len();
+    ensure!(
+        chess::fen(&chess::board_at(&route, ply)?) == step.fen,
+        Conflict::Attempt
+    );
+    route.moves.push(step.movement.clone());
+    let target = exercise
+        .content
+        .get(index)
+        .and_then(Option::as_ref)
+        .map(|c| {
+            (
+                c.card.clone(),
+                crate::card_revision::opening_version(c.epoch, &c.version),
+            )
+        });
+    Ok(study::AnalysisDecision {
+        route,
+        ply,
+        color: exercise.color,
+        target,
+        repertoire: Some(exercise.repertoire),
+    })
 }

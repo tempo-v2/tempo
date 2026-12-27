@@ -439,7 +439,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let hidden = false;
   Object.defineProperty(document, "hidden", { get: () => hidden });
   const journal = new Map();
-  const scope = ({ action }) => action.kind === "mark" ? "mark" : "study";
+  const scope = ({ action }) => action.kind === "remove_tactic" ? "manage" : action.kind === "mark" ? "mark" : "study";
   const fakeGlobals = {
     window, document,
     HTMLElement: window.HTMLElement,
@@ -497,6 +497,11 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   const buries = [];
   const nextRequests = [];
   const titles = [];
+  const removals = [];
+  const analysisReads = [];
+  const corrections = [];
+  let withheld = false;
+  let analysisBoards;
   let captureFeedbackReads = 0;
   const dataset = "test-dataset";
   const day = "2026-12-03";
@@ -520,11 +525,16 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
           interruptNext = false;
           throw new TypeError("Connection lost");
         }
-        return Response.json({ ...card, attempt: 22 });
+        return Response.json({ ...card, attempt: analysisReads.length ? 23 : 22 });
       case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
       case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, captured: 1, games: 1, immediate: 2, preparing: false, opening_order: "standard" });
       case "/api/study/card-action": {
         const command = JSON.parse(options.body);
+        if (command.action.kind === "remove_tactic") {
+          removals.push(command);
+          if (removals.length === 1) throw new TypeError("Removal receipt lost");
+          return Response.json({ kind: "removed" });
+        }
         if (command.action.kind === "bury") {
           buries.push(command);
           if (rejectStaleBury) return Response.json({ code: "stale_attempt" }, { status: 409 });
@@ -533,6 +543,18 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         commands.push(command);
         return Response.json({ error: "Writer temporarily busy" }, { status: 503 });
       }
+      case "/api/study/card-analysis":
+        analysisReads.push(Object.fromEntries(url.searchParams));
+        if (withheld) return Response.json({dataset,withheld:true});
+        if (analysisBoards) return Response.json({dataset,boards:analysisBoards});
+        return Response.json({dataset,boards:[{color:"white",ply:0,route:{fen:card.fen,moves:["e2e4"]},
+          editor:{kind:"tactic",card:"original",version:"issued",editable:true}}]});
+      case "/api/study/answer-correction": {
+        corrections.push(JSON.parse(options.body));
+        const game = new Chess(card.fen);
+        game.move("e4");
+        return Response.json({step:1,fen:game.fen(),guide:null,playback:{before:card.fen,moves:["e2e4"]}});
+      }
       case "/api/study/answer": {
         const command = JSON.parse(options.body);
         commands.push(command);
@@ -540,6 +562,9 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
           rejectNextAnswer = false;
           return Response.json({ code: "stale_attempt" }, { status: 409 });
         }
+        if (command.attempt === 22 && command.played === null) return Response.json({
+          rating:"Again", display_move:"e2e4",answers:["e2e4"],correction:{step:0,fen:card.fen,guide:"e2e4"}
+        });
         const move = command.played || "e2e4";
         return Response.json({ rating: "Again", display_move: move, answers: [move] });
       }
@@ -818,6 +843,135 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     const submitted = [...document.querySelectorAll("p.feedback")].find(row => row.textContent.includes("Played in Study"));
     assert.deepEqual([...submitted.querySelectorAll("img")].map(node => node.alt), ["White is winning"]);
     assert.equal(captureFeedbackReads, 1);
+    await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
+      current=()=>({...card,attempt:22});
+      await remount();
+      const before=commands.length;
+      window.confirm=()=>false;
+      await act(async()=>click("Analyze this card"));
+      assert.equal(commands.length,before);
+      assert.deepEqual(analysisReads,[]);
+      window.confirm=()=>true;
+      await act(async()=>click("Analyze this card"));
+      assert.equal(commands.length,before+1);
+      assert.equal(commands.at(-1).attempt,22);
+      assert.equal(commands.at(-1).played,null);
+      assert.deepEqual(analysisReads,[{dataset,kind:"tactic",id:"22"}]);
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      await act(async()=>click("Back to Study"));
+      assert.equal(commands.length,before+1);
+      assert.equal(button("Next card"),undefined);
+      assert.match(studyText(),/Correct the move: e4/);
+      assert.deepEqual(corrections,[]);
+      await act(()=>new Promise(resolve=>setTimeout(resolve,850)));
+      await act(async()=>{
+        playBoardMove(window,document.querySelector(".tempo-board"),"e2e4");
+        await new Promise(resolve=>setTimeout(resolve,30));
+      });
+      assert.deepEqual(corrections,[{dataset,activity:22,step:0,played:"e2e4"}]);
+      await act(()=>new Promise(resolve=>setTimeout(resolve,850)));
+      assert.ok(button("Next card"));
+      await act(async()=>click("Next card"));
+      assert.ok(button("Analyze last card"));
+      await act(async()=>click("Analyze last card"));
+      assert.equal(analysisReads.at(-1).id,"22");
+      assert.equal(commands.length,before+1);
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      await act(async()=>{hidden=true;document.dispatchEvent(new window.Event("visibilitychange"));});
+      assert.equal(document.querySelector('[aria-label="Study card analysis"]'),null);
+      withheld=true;
+      await act(async()=>{hidden=false;document.dispatchEvent(new window.Event("visibilitychange"));});
+      assert.ok(button("Give up and analyze"));
+      assert.equal(document.querySelector('[aria-label="Study card analysis"]'),null);
+      assert.equal(commands.length,before+1);
+    });
+
+    await t.test("analysis mounts for full lines, opening Study and both comparison sides",async()=>{
+      withheld=false;
+      const edits=[];
+      const before=commands.length;
+      const mount=async (exercise,boards,expected)=>{
+        current=()=>exercise;
+        analysisBoards=boards;
+        await remount({onEditCard:target=>edits.push(target)});
+        assert.ok(button("Analyze this card"),studyText());
+        await act(async()=>click("Analyze this card"));
+        assert.deepEqual(analysisReads.at(-1),{dataset,...expected});
+        assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      };
+      await mount(fullLine,[{color:"black",route:puzzle.solution,ply:2}],{kind:"tactic",id:"23"});
+      assert.equal(document.querySelector('[aria-label="Study card analysis"] .tempo-board').dataset.orientation,"black");
+      const setup=new Chess();
+      const positions=[setup.fen()];
+      setup.move("Nf3");setup.move("Nf6");
+      positions.push(setup.fen());
+      const boards=positions.map((fen,i)=>({color:"white",route:{fen,moves:[i?"d2d4":"e2e4"]},ply:0,
+        repertoire_id:"book",editor:{kind:"opening",card:"reply"+i,version:"immutable",editable:true}}));
+      await mount({...card,attempt:31,kind:"opening",activity_mode:"opening_line",
+        legal:new Chess().moves({verbose:true}).map(move=>move.lan),opening:{run:31,revision:0,prompts:1,index:0,
+          phase:"prompt",role:"teach",guide:"e2e4",feedback:null,assessment:null}},[boards[0]],{kind:"opening",id:"31",revision:"0"});
+      await act(async()=>click("Edit"));
+      assert.equal(edits.at(-1).card,"reply0");
+      const contrast={id:32,revision:1,practice:false,color:"white",phase:"correction",passed:false,
+        boards:boards.map(({route})=>({fen:route.fen,legal:route.moves,answer:route.moves[0],
+          surrendered:true,correct:false,corrected:false,confused:false}))};
+      await mount({dataset,attempt:32,activity_mode:"contrast",contrast},boards,{kind:"contrast",id:"32"});
+      await act(async()=>click("Position B"));
+      await act(async()=>click("Delete"));
+      assert.deepEqual(edits.at(-1),{...boards[1].editor,dataset,fromAnalysis:true,kind:"delete_opening"});
+      const complete = { ...contrast, phase: "complete", revision: 2,
+        boards: contrast.boards.map(board => ({ ...board, corrected: true })) };
+      current = () => ({ dataset, attempt: 32, activity_mode: "contrast", contrast: complete });
+      await remount();
+      const next = button("Continue");
+      assert.ok(next && !next.disabled);
+      await act(async () => click("Analyze this card"));
+      const layer = next.closest("[inert]");
+      assert.ok(layer);
+      assert.equal(layer.hasAttribute("hidden"), false, "Core needs layout while finishing the comparison arrows");
+      assert.equal(layer.getAttribute("aria-hidden"), "true");
+      assert.equal(layer.style.visibility, "hidden");
+      assert.equal(layer.style.position, "absolute");
+      assert.equal(layer.style.width, "100%");
+      assert.equal(layer.style.overflow, "clip");
+      assert.equal(next.disabled, true);
+      await act(async () => click("Back to Study"));
+      assert.ok(next === button("Continue") && !next.disabled);
+      assert.equal(next.closest("[inert]"), null);
+      // This fixture retains a failed Mark across remounts. Only that exact command may retry.
+      for (const command of commands.slice(before)) assert.deepEqual(command,commands[0]);
+    });
+
+    await t.test("analysis recovers only its own removal after retirement and a lost receipt", async () => {
+      current = () => fullLine;
+      const board = { color: "black", route: puzzle.solution, ply: 2 };
+      const target = { card: "personal", version: "issued" };
+      analysisBoards = [{ ...board, editor: { kind: "tactic", ...target, editable: true } }];
+      window.confirm = () => true;
+      await remount();
+      await act(async () => click("Analyze this card"));
+      await act(async () => click("Delete"));
+      assert.equal(removals.length, 1);
+      assert.deepEqual(removals[0], { dataset, request: journal.get("manage").request,
+        action: { kind: "remove_tactic", target } });
+      await act(async () => click("Back to Study"));
+      analysisBoards = [board];
+      current = () => ({ ...fullLine, attempt: 21 });
+      await remount();
+      await act(async () => click("Analyze this card"));
+      assert.ok(document.querySelector('[aria-label="Study card analysis"] .board-shell'));
+      assert.equal(removals.length, 1);
+      current = () => fullLine;
+      await remount();
+      await act(async () => click("Analyze this card"));
+      const recovery = document.querySelector('[aria-label="Card analysis"]');
+      const retry = [...(recovery?.querySelectorAll("button") ?? [])].find(node => node.textContent === "Retry");
+      assert.ok(retry, "the saved removal must remain recoverable without editor metadata");
+      await act(async () => retry.click());
+      assert.deepEqual(removals, [removals[0], removals[0]]);
+      assert.equal(journal.has("manage"), false);
+      assert.ok(button("Analyze this card"));
+    });
   } finally {
     await act(async () => { root.unmount(); });
     for (const [key, value] of Object.entries(previous)) {

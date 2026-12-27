@@ -538,3 +538,13 @@ pub(crate) fn import_mistake_notes(writer: Writer) -> Command<crate::repertoire_
 pub(crate) fn preview_mistake_notes(database: PathBuf) -> Query<crate::repertoire_notes::Preview, Value> {
     Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::repertoire_notes::preview }
 }
+
+pub(crate) fn card_analysis(
+    database: PathBuf,
+) -> Query<crate::study_card_actions::AnalysisQuery, serde_json::Value> {
+    Query {
+        database,
+        slot: optional_read::Reader::StudyCardNotes,
+        read: crate::study_card_actions::analysis,
+    }
+}

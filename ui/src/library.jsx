@@ -263,7 +263,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     uncoveredReply: fromGame.uncoveredReply,
   } : null);
   const gameDraft = continuation?.source === "game";
-  const libraryDraft = continuation?.source === "library";
+  const studyDraft = continuation?.source === "study";
+  const libraryDraft = continuation?.source === "library" || studyDraft;
   const uncoveredReply = continuation?.uncoveredReply;
   const continuationDataset = continuation?.dataset;
   const continuationId = continuation?.id;
@@ -360,7 +361,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const sourceRequest = useRef(null);
   const draftHeading = useRef(null);
   useEffect(() => {
-    if (gameDraft) draftHeading.current?.focus();
+    if (gameDraft || studyDraft) draftHeading.current?.focus();
   }, []);
   const [lastSave, setLastSave] = useState(null);
   const [savedRevision, setSavedRevision] = useState(0);
@@ -1339,7 +1340,9 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
             disabled={busy || dataset !== browserDataset} onClick={retryBrowserReplacement}>Resume reply replacement</button>}
           {editStatusError && <span>{editStatusError}</span>}
         </p>}
-        {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>{uncoveredReply ? `New line after ${uncoveredReply}` : "New line from game"}</h2>}
+        {drafting && (gameDraft || studyDraft) && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>
+          {studyDraft ? "New line from Study" : uncoveredReply ? `New line after ${uncoveredReply}` : "New line from game"}
+        </h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
           {drafting && <div inert={draftComparing || undefined}>{draftControls}</div>}
@@ -1451,7 +1454,7 @@ const tacticBacklogs = [
 ];
 
 export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
-  playbackDelayMs, onBacklogStudy, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
+  playbackDelayMs, onBacklogStudy, onAuthor, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
   const [page, setPage] = useState(gamePuzzleJump ? "games" : "packs");
   const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
@@ -1491,7 +1494,7 @@ export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, li
       {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
         startAt={gamePuzzleJump} onJumpSettled={settled => onGamePuzzleJump?.(current => current === settled ? null : current)} />}
     </>}
-    {backlog && <Study onCapture={onCapture} key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
+    {backlog && <Study onCapture={onCapture} key={backlog.source} onAuthor={onAuthor} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
       onOpenGame={openGame} onEditCard={onEditCard} />}
   </section>;

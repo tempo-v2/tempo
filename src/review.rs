@@ -852,6 +852,9 @@ mod tests {
             ["d8h4", "g2g3", "h4d4"]
         );
         let before = db.total_changes();
+        let analysis=crate::study_store::analysis_decision(&db,review.attempt)?;
+        assert_eq!(analysis.ply,2);
+        assert_eq!(analysis.route,final_move.view.solution.clone().unwrap());
         let replay = move_full_line(&mut db, move_at(2, "h4d4"), FullLineSurface::Study)?;
         assert_eq!(
             serde_json::to_value(replay)?,

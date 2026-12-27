@@ -137,15 +137,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
   window.HTMLElement.prototype.showModal = function () { this.open = true; this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.open = false; this.removeAttribute("open"); };
   const noteJournal = new Map();
+  const history = new Map();
+  const storage = key => key === "tempo.study.lastAnalysis" ? history : noteJournal;
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
     openingJournal: null, sessionStorage: {
-      getItem: key => noteJournal.get(key) ?? null,
-      setItem: (key, value) => noteJournal.set(key, value),
-      removeItem: key => noteJournal.delete(key),
+      getItem: key => storage(key).get(key) ?? null,
+      setItem: (key, value) => storage(key).set(key, value),
+      removeItem: key => storage(key).delete(key),
     },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));

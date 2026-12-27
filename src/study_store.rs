@@ -633,3 +633,48 @@ pub(crate) fn glyph_move(
         played,
     }))
 }
+
+pub(crate) fn analysis_decision(db: &Connection, attempt: i64) -> Result<AnalysisDecision> {
+    let (card,fen,color,result,submission,issued): (String,String,String,String,Option<String>,Option<String>)=db.query_row(
+        "SELECT a.card_id,c.fen,c.color,a.result,a.submission,a.issued_answers FROM attempts a JOIN cards c ON c.id=a.card_id
+        WHERE a.id=?1 AND a.assessment_kind='review' AND c.kind='tactic' AND a.result IS NOT NULL",
+        [attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?.ok_or(Conflict::Attempt)?;
+    let (route, ply, version) =
+        if let Some(progress) = crate::full_line_store::review_progress(db, attempt)? {
+            ensure!(progress.finished, Conflict::Attempt);
+            let puzzle: FullLineView = serde_json::from_str(&result)?;
+            ensure!(puzzle.play == progress.play, Conflict::Attempt);
+            let outcome = puzzle.result.ok_or(Conflict::Attempt)?;
+            let step = usize::try_from(puzzle.step)?;
+            let ply = if matches!(outcome.rating, Rating::Again) {
+                step
+            } else {
+                step.checked_sub(1).ok_or(Conflict::Attempt)? / 2 * 2
+            };
+            (
+                puzzle.solution.ok_or(Conflict::Attempt)?,
+                ply,
+                crate::card_revision::tactic_version(Some(&progress.version), ""),
+            )
+        } else {
+            let solution = serde_json::from_str::<AnswerReceipt>(&result)?
+                .solution(&fen, submission.as_deref())?
+                .ok_or(Conflict::Attempt)?;
+            (
+                chess::Route {
+                    fen,
+                    moves: vec![solution],
+                },
+                0,
+                crate::card_revision::tactic_version(None, issued.as_deref().unwrap_or("")),
+            )
+        };
+    ensure!(ply < route.moves.len(), Conflict::Attempt);
+    Ok(AnalysisDecision {
+        route,
+        ply,
+        color,
+        target: Some((card, version)),
+        repertoire: None,
+    })
+}
