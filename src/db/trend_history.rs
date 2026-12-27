@@ -1,5 +1,7 @@
 //! Finite, stopped Games history conversion. The schema transaction owns all
 //! writes. No release-time reader, worker or dashboard opens the archive.
+mod retained;
+
 use crate::{
     capture_publication::{eligibility, simplest},
     chess, full_line_store, game_mates, game_puzzles, games,
@@ -416,6 +418,7 @@ pub(super) fn import(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
     check(deadline)?;
     let frames = staged(tx, deadline)?;
     saved(tx, deadline)?;
+    retained::import(tx, deadline)?;
     recheck(tx, frames, deadline)?;
     check(deadline)
 }
@@ -545,6 +548,44 @@ mod tests {
                 table_name: "game_puzzle_collection",
                 column_name: "verified_motif" | "mate",
             } => Authorization::Allow,
+            AuthAction::Read {
+                table_name: "fork_findings" | "line_tactic_findings",
+                column_name:
+                    "game_id" | "ply" | "detector" | "detector_version" | "position_id" | "played_move"
+                    | "fen" | "roots" | "outcome" | "verified_move" | "learner_mate",
+            }
+            | AuthAction::Read {
+                table_name: "fork_findings",
+                column_name: "evidence",
+            }
+            | AuthAction::Read {
+                table_name: "fork_payoff_recheck",
+                column_name: "game_id" | "ply" | "learner_mate",
+            }
+            | AuthAction::Read {
+                table_name: "capture_answer_recheck",
+                column_name: "game_id" | "ply" | "outcome",
+            }
+            | AuthAction::Read {
+                table_name: "capture_qualification",
+                column_name:
+                    "game_id" | "ply" | "detector_version" | "policy_version" | "outcome" | "evidence"
+                    | "accepted_answers",
+            }
+            | AuthAction::Read {
+                table_name: "archived_capture_positions" | "missed_captures",
+                column_name: "game_id" | "ply" | "detector_version" | "fen",
+            }
+            | AuthAction::Read {
+                table_name: "missed_captures",
+                column_name: "position_id" | "played_move" | "captures",
+            }
+            | AuthAction::Read {
+                table_name: "archived_review_only_game_tactics",
+                column_name:
+                    "game_id" | "ply" | "revision" | "mate" | "played" | "movement" | "motif"
+                    | "continuation" | "played_cp" | "chosen_cp" | "best_cp",
+            } => Authorization::Allow,
             AuthAction::Read { table_name, .. }
                 if !matches!(
                     table_name,
@@ -588,6 +629,11 @@ mod tests {
         );
         assert!(
             tx.prepare("SELECT material_gain FROM game_review_exercise")
+                .is_err()
+        );
+        assert!(tx.prepare("SELECT card FROM fork_payoff_recheck").is_err());
+        assert!(
+            tx.prepare("SELECT last_error FROM line_tactic_findings")
                 .is_err()
         );
         let error = import(&tx, deadline).expect_err("No training reads allowed");
@@ -655,6 +701,131 @@ mod tests {
         std::fs::write(&sidecar, br#"["wrong-dataset",0,"bad-digest"]"#)?;
         assert!(import(&tx, deadline).is_err());
         assert_eq!(writes, tx.total_changes());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_verdicts_require_proven_payoff_and_current_authority() -> Result<()> {
+        use crate::tactic_qualification::{DEPTH, Evidence, Root, Score};
+        fn scores(board: &Chess, best: &str) -> Result<String> {
+            let mut moves = chess::legal(board);
+            moves.sort_by_key(|m| m != best);
+            Ok(serde_json::to_string(&Evidence::Evaluated {
+                engine: "fixture".into(),
+                depth: DEPTH,
+                lines: moves
+                    .into_iter()
+                    .map(|first_move| Root {
+                        score: Score::Centipawns {
+                            white: if first_move == best { 31 } else { 0 },
+                        },
+                        first_move,
+                    })
+                    .collect(),
+            })?)
+        }
+        let dir = tempfile::tempdir()?;
+        let mut db = Database::init(&dir.path().join("retained.db"))?;
+        let tx = db.transaction()?;
+        tx.pragma_update(None, "user_version", 118)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let fork = "8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1";
+        let id = archive(&tx, fork, "1. Nd4+")?;
+        let board = chess::position(fork)?;
+        tx.execute("INSERT INTO fork_findings(game_id,ply,detector_version,position_id,played_move,fen,roots,outcome,evidence,verified_move)
+            VALUES(?1,0,1,?2,'b5d4',?3,?4,'played_best',?5,'b5d4')",
+            params![id,chess::position_id(&board),fork,serde_json::to_string(&chess::forks::roots(&board,deadline)?)?,scores(&board,"b5d4")?])?;
+        games::publish_fork_review(&tx, &id, 0, chess::forks::ForkPiece::Knight, "b5d4")?;
+        tx.execute(
+            "INSERT INTO retired_material_game(game_id) VALUES(?1)",
+            [&id],
+        )?;
+
+        let skewer = "4q3/8/8/4k3/8/8/8/R6K w - - 0 1";
+        let line = archive(&tx, skewer, "1. Re1+")?;
+        let newer = archive(&tx, skewer, "1. Re1+ Kd6")?;
+        let veto = archive(&tx, skewer, "1. Re1+ Kf6")?;
+        let geometry = "k7/8/8/3r4/8/8/N5B1/R6K w - - 0 1";
+        let no_payoff = archive(&tx, geometry, "1. Nb4+")?;
+        for (game, fen, best, detector, family) in [
+            (
+                &line,
+                skewer,
+                "a1e1",
+                "skewer",
+                chess::line_tactics::Family::Skewer,
+            ),
+            (
+                &newer,
+                skewer,
+                "a1e1",
+                "skewer",
+                chess::line_tactics::Family::Skewer,
+            ),
+            (
+                &veto,
+                skewer,
+                "a1e1",
+                "skewer",
+                chess::line_tactics::Family::Skewer,
+            ),
+            (
+                &no_payoff,
+                geometry,
+                "a2b4",
+                "discovery",
+                chess::line_tactics::Family::Discovery,
+            ),
+        ] {
+            let board = chess::position(fen)?;
+            let roots = chess::line_tactics::roots(&board, family, deadline)?;
+            assert!(roots.iter().any(|r| r.movement == best));
+            tx.execute("INSERT INTO line_tactic_findings(game_id,ply,detector,detector_version,position_id,played_move,fen,roots,outcome,verified_move)
+                VALUES(?1,0,?2,1,?3,?4,?5,?6,'played_best',?4)",
+                params![game,detector,chess::position_id(&board),best,fen,serde_json::to_string(&roots)?])?;
+        }
+        games::missed_tactics::accept_material_verdict(&tx, &newer, 0, 1)?;
+        game_mates::accept_material_mate(&tx, &veto, 0, skewer, "a1e1")?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let capture = archive(&tx, fen, "1. Ke2")?;
+        let board = chess::position(fen)?;
+        tx.execute("INSERT INTO missed_captures(game_id,ply,position_id,played_move,captures,fen,detector_version)
+            VALUES(?1,0,?2,'e1e2','[\"a1a5\"]',?3,1)",params![capture,chess::position_id(&board),fen])?;
+        tx.execute(
+            "UPDATE capture_qualification SET outcome='kept', evidence=?2 WHERE game_id=?1",
+            params![capture, scores(&board, "a1a5")?],
+        )?;
+        let archived = archive(&tx, fen, "1. Kd2")?;
+        games::missed_tactics::accept_material_verdict(&tx, &archived, 0, 1)?;
+        tx.execute("INSERT INTO archived_review_only_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,chosen_cp,best_cp)
+            VALUES(?1,0,1,0,'e1d2','a1a5','Hanging piece','[\"a1a5\"]',69,95,100)",[&archived])?;
+        import(&tx, deadline)?;
+        let before = tx.total_changes();
+        import(&tx, deadline)?;
+        assert_eq!(before, tx.total_changes());
+        for (game, motif, outcome, revision) in [
+            (&id, "Fork", "found", 0),
+            (&line, "Skewer", "found", 0),
+            (&capture, "Hanging piece", "missed", 0),
+            (&archived, "Hanging piece", "missed", 1),
+        ] {
+            assert!(tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND motif=?2 AND outcome=?3 AND revision=?4")?
+                .exists(params![game,motif,outcome,revision])?, "{motif} {outcome} {revision}");
+        }
+        for game in [&newer, &veto, &no_payoff] {
+            assert!(
+                !tx.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND first=1")?
+                    .exists([game])?
+            );
+        }
+        assert!(
+            !tx.prepare("SELECT 1 FROM trend_recheck_stage")?
+                .exists([])?
+        );
+        assert!(
+            !tx.prepare("SELECT 1 FROM game_puzzle_collection")?
+                .exists([])?
+        );
         Ok(())
     }
 
