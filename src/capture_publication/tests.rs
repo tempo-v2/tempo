@@ -3014,13 +3014,17 @@
 
         // Both are unique engine choices for Forks. In the first position
         // a legal defense draws the exchange, so only the second qualifies.
-        for (fen, wins_material) in [
-            ("8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", false),
-            ("8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", true),
+        let winning = "8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1";
+        for (fen, wins_material, catalog_revision, late, retained) in [
+            ("8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", false, 0, false, false),
+            (winning, true, 0, false, false),
+            (winning, true, 1, false, false),
+            (winning, true, 1, true, false),
+            (winning, true, 1, false, true),
         ] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("db");
-            let mut db = Database::init(&path)?;
+            let mut db = if retained { Database::predecessor(&path, 118)? } else { Database::init(&path)? };
             let movement = "b5d4";
             let pgn = format!(
                 "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Nd4+ 1/2-1/2"
@@ -3043,19 +3047,42 @@
             let work = next(&db, 0)?.expect("ready fork qualification");
             assert_eq!(work.kind, FindingKind::Fork);
             let evidence = fixture_evidence(&work, movement)?;
-            db.execute_batch(
+            let expected = if catalog_revision == 0 { "played_best" } else { "kept" };
+            let early = if late {
+                prepare_submission(&db, &work, &evidence, &[], test_deadline())?
+            } else { None };
+            if catalog_revision != 0 {
+                let tx = db.transaction()?;
+                catalog::accept_material_verdict(&tx, &work.game, work.ply, catalog_revision)?;
+                tx.commit()?;
+            }
+            assert_eq!(games::missed_tactics::material_verdict_revision(&db, &work.game, work.ply)?, 0);
+            db.execute_batch(if catalog_revision == 0 {
                 "CREATE TEMP TRIGGER deny_fork_fact BEFORE INSERT ON game_fork_review
-             BEGIN SELECT RAISE(ABORT, 'failed review intake'); END;",
-            )?;
+                 BEGIN SELECT RAISE(ABORT, 'failed review intake'); END;"
+            } else {
+                "CREATE TEMP TRIGGER deny_fork_fact BEFORE UPDATE ON fork_findings
+                 BEGIN SELECT RAISE(ABORT, 'failed settlement'); END;"
+            })?;
             assert!(submit(&mut db, &work, &evidence, test_deadline()).is_err());
             assert_eq!(next(&db, 0)?.unwrap().token, work.token);
             assert_eq!(db.query_row("SELECT count(*) FROM game_fork_review", [], |row| row.get::<_, u64>(0))?, 0);
             assert_eq!(db.query_row("SELECT verified_move FROM fork_findings", [], |row| row.get::<_, Option<String>>(0))?, None);
+            if !retained {
+                assert!(!db.prepare("SELECT 1 FROM trend_fact")?.exists([])?);
+            }
             db.execute_batch("DROP TRIGGER deny_fork_fact;")?;
-            assert_eq!(
-                submit(&mut db, &work, &evidence, test_deadline())?,
-                "played_best"
-            );
+            let result = if late {
+                submit_prepared(&mut db, &work, &evidence, early, test_deadline())?
+            } else {
+                submit(&mut db, &work, &evidence, test_deadline())?
+            };
+            assert_eq!(result, expected);
+            if retained {
+                drop(db);
+                Database::migrate_games(&path)?;
+                db = Database::open(&path)?;
+            }
             assert_eq!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=0
                 AND first AND motif='Fork' AND outcome='found' AND played=?2 AND solution=?2")?
                 .exists(params![game.game.id, movement])?, wins_material);
@@ -3066,10 +3093,11 @@
             let before = db.total_changes();
             assert_eq!(
                 submit(&mut db, &work, &evidence, test_deadline())?,
-                "played_best"
+                expected
             );
             assert_eq!(db.total_changes(), before);
             assert_eq!(status(&db)?["forks"]["published"], 0);
+            assert!(catalog::tactics(&db, "")?.is_empty());
             let filter = serde_json::from_value(json!({"dataset": db::dataset(&db)?}))?;
             let page = serde_json::to_value(fork_review::browse(&mut db, filter)?)?;
             assert_eq!(page["moves"], 1);
@@ -3431,10 +3459,11 @@
         assert!(capture.captures.iter().any(|m| m == "c5d5"));
         assert!(pin.roots.iter().any(|r| r.movement == "c5d5"));
         for retained in [false, true] {
-            for (order, recheck) in [
-                (&[false, true][..], false),
-                (&[true, false][..], false),
-                (&[true][..], true),
+            for (order, recheck, kept) in [
+                (&[false, true][..], false, false),
+                (&[true, false][..], false, false),
+                (&[true][..], true, false),
+                (&[true][..], true, true),
             ] {
                 let dir = tempfile::tempdir()?;
                 let path = dir.path().join("pin.sqlite");
@@ -3474,14 +3503,18 @@
                         });
                         lines[0].score = Score::Centipawns { white: 500 };
                         lines[1].score = Score::Centipawns { white: 495 };
-                        db.execute("UPDATE capture_qualification SET outcome='equivalent',evidence=?1",
-                            [serde_json::to_string(&evidence)?])?;
+                        let predecessor = if kept { "kept" } else { "equivalent" };
+                        db.execute("UPDATE capture_qualification SET outcome=?2,evidence=?1",
+                            params![serde_json::to_string(&evidence)?, predecessor])?;
                         db.execute("INSERT INTO capture_answer_recheck(game_id,ply) VALUES(?1,0)", [&game])?;
                         db.execute("UPDATE capture_answer_recheck_status SET unresolved=1", [])?;
                         work = next(&db, 0)?.context("retained answer recheck")?;
                     }
                     let result = submit(&mut db, &work, &evidence, test_deadline())?;
-                    if recheck {
+                    if kept {
+                        assert_eq!(result, "kept");
+                        assert!(catalog::tactics(&db, "")?.is_empty());
+                    } else if recheck {
                         assert_eq!(result, "published");
                     } else if !is_capture {
                         assert_eq!(result, "kept");

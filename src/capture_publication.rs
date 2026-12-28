@@ -697,14 +697,12 @@ pub(crate) fn prepare_submission(
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
-    let shared_publication = catalog::material_verdict_revision(db, &work.game, work.ply)? > 0;
     if candidate.capture_answer_recheck {
         ensure!(
             followups.is_empty(),
             InvalidEvidence(anyhow::anyhow!("Unexpected capture follow-up"))
         );
-        let decision = answer_recheck::prepare(db, &candidate, evidence, deadline)?;
-        return Ok((!shared_publication || prepared_learner_mate(Some(&decision))).then_some(decision));
+        return answer_recheck::prepare(db, &candidate, evidence, deadline).map(Some);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
@@ -725,9 +723,8 @@ pub(crate) fn prepare_submission(
     {
         return Ok(Some(PreparedMaterial::MateTakesPrecedence));
     }
-    if shared_publication
-        || (db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
-            && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?)
+    if db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
+        && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?
     {
         return Ok(None);
     }
@@ -757,7 +754,8 @@ pub(crate) fn prepare_submission(
     let opportunity = || {
         if candidate.recheck { None } else { optional_opportunity(&board, best, deadline) }
     };
-    if best == candidate.played {
+    // A newer lesson suppresses only lesson preparation, never the root proof.
+    if best == candidate.played || catalog::material_verdict_revision(db, &work.game, work.ply)? > 0 {
         return Ok(opportunity().map(PreparedMaterial::VerifiedRoot));
     }
     if allows_short_mate(&board, best, deadline)?
@@ -1114,16 +1112,17 @@ fn prepared_learner_mate(prepared: Option<&PreparedMaterial>) -> bool {
     )
 }
 
-fn record_opportunity(
-    tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence, motif: games::trends::Motif,
-) -> Result<()> {
-    use games::trends::{Outcome, Verdict};
-    // Qualification validated the complete frame in mover-relative order.
-    let Evidence::Evaluated { lines, .. } = evidence else { return Err(StaleWork.into()) };
-    let solution = &lines.first().ok_or(StaleWork)?.first_move;
-    let outcome = if *solution == candidate.played { Outcome::Found } else { Outcome::Missed };
-    games::trends::record_live(tx, &candidate.work.game, candidate.work.ply, 0, &candidate.played,
-        Some(Verdict { motif, outcome, solution }))
+fn prepared_opportunity(prepared: Option<&PreparedMaterial>) -> Option<games::trends::Motif> {
+    match prepared? {
+        PreparedMaterial::VerifiedRoot(motif) => Some(*motif),
+        PreparedMaterial::Lesson { opportunity, .. }
+        | PreparedMaterial::Unproved(opportunity)
+        | PreparedMaterial::CaptureAnswers(_, opportunity)
+        | PreparedMaterial::CaptureAnswerRecheck(
+            answer_recheck::RecheckDecision::Answers(_, opportunity),
+        ) => *opportunity,
+        _ => None,
+    }
 }
 
 pub(crate) fn publish(
@@ -1145,15 +1144,29 @@ pub(crate) fn publish(
         game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
     }
-    if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
-        settle_replaced_material(tx, &candidate, evidence)?;
-        return Ok(("kept".to_owned(), admissions));
-    }
     if material_authority && learner_mate {
         games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
     }
     let accepted_mate = material_authority
         && game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+    // Games accepts the proved comparison regardless of Catalog's lesson state.
+    // Keep this in the same transaction as settlement, including its kept paths.
+    let before = tx.total_changes();
+    if let Some(motif) = prepared_opportunity(prepared)
+        && !accepted_mate && !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
+    {
+        use games::trends::{Outcome, Verdict};
+        let Evidence::Evaluated { lines, .. } = evidence else { return Err(StaleWork.into()) };
+        let solution = lines.first().ok_or(StaleWork)?.first_move.as_str();
+        let outcome = if solution == candidate.played { Outcome::Found } else { Outcome::Missed };
+        games::trends::record_live(tx, &work.game, work.ply, 0, &candidate.played,
+            Some(Verdict { motif, outcome, solution }))?;
+    }
+    let replaced = !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0;
+    if replaced && (work.kind == FindingKind::Capture || candidate.recheck) {
+        settle_replaced_material(tx, &candidate, evidence)?;
+        return Ok(("kept".to_owned(), admissions));
+    }
     if candidate.capture_answer_recheck {
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
@@ -1161,16 +1174,12 @@ pub(crate) fn publish(
         let result = answer_recheck::apply(tx, &candidate, evidence, decision, permit)?;
         if material_authority && matches!(result.as_str(), "published" | "revised") {
             crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
-            if let answer_recheck::RecheckDecision::Answers(_, Some(motif)) = decision {
-                record_opportunity(tx, &candidate, evidence, *motif)?;
-            }
         }
         return Ok((result, admissions));
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
         .map_err(InvalidEvidence)?;
-    let before = tx.total_changes();
     let verified_move = match decision {
         Decision::Unique(best) => Some(best),
         _ => None,
@@ -1238,7 +1247,8 @@ pub(crate) fn publish(
             !held && !mate_precedence && capture_answers.is_some(),
         )?;
     }
-    let (outcome, removed) = if held {
+    // Fork and line receipts still retain their unique move for Games.
+    let (outcome, removed) = if held || replaced {
         ("kept", false)
     } else if mate_precedence {
         if catalog::active_game_material(tx, &work.game, work.ply)? {
@@ -1291,20 +1301,6 @@ pub(crate) fn publish(
             crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         }
     }
-    if !learner_mate && !accepted_mate && claim != game_mates::MaterialClaim::Held
-        && db::Database::version(tx)? >= 119
-    {
-        let motif = match prepared {
-            Some(PreparedMaterial::VerifiedRoot(motif)) => Some(*motif),
-            Some(PreparedMaterial::Lesson { opportunity, .. }
-                | PreparedMaterial::Unproved(opportunity)
-                | PreparedMaterial::CaptureAnswers(_, opportunity)) => *opportunity,
-            _ => None,
-        };
-        if let Some(motif) = motif {
-            record_opportunity(tx, &candidate, evidence, motif)?;
-        }
-    }
     let encoded = serde_json::to_string(evidence)?;
     if work.kind == FindingKind::Capture {
         tx.execute(
@@ -1355,9 +1351,6 @@ pub(crate) fn publish(
 
 fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence) -> Result<()> {
     let work = &candidate.work;
-    if let FindingKind::Line(id) = work.kind {
-        return line_qualification::settle(tx, id, "kept", None, false);
-    }
     if candidate.capture_answer_recheck || candidate.recheck {
         let pending = if candidate.capture_answer_recheck {
             "capture_answer_recheck"
@@ -1369,10 +1362,9 @@ fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidenc
             params![work.game, work.ply],
         )?;
     } else {
-        let finding = table(work.kind);
         tx.execute(
-            &format!("UPDATE {finding} SET outcome='kept',last_error=NULL,evidence=?3
-                      WHERE game_id=?1 AND ply=?2 AND outcome IS NULL"),
+            "UPDATE capture_qualification SET outcome='kept',last_error=NULL,evidence=?3
+             WHERE game_id=?1 AND ply=?2 AND outcome IS NULL",
             params![work.game, work.ply, serde_json::to_string(evidence)?],
         )?;
     }
@@ -1571,7 +1563,7 @@ pub(crate) fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) 
         } else { error })
 }
 
-fn safe_answers(board: &Chess, answers: &[String], deadline: Instant) -> Result<bool> {
+pub(crate) fn safe_answers(board: &Chess, answers: &[String], deadline: Instant) -> Result<bool> {
     for answer in answers {
         if allows_short_mate(board, answer, deadline)? {
             return Ok(false);

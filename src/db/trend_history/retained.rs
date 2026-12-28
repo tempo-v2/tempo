@@ -2,7 +2,7 @@
 //! The verified move records a root comparison, not a tactical payoff.
 use super::*;
 use crate::{
-    capture_publication::retained_opportunity,
+    capture_publication::{retained_opportunity, safe_answers},
     chess::{forks, line_tactics},
     tactic_qualification::{self, Decision, Evidence},
 };
@@ -10,31 +10,32 @@ use crate::{
 // Require all accepted comparisons to name the same move. Chess derives
 // the family from that move. A later Games verdict, even empty, wins.
 const RECEIPTS: &str = "
-WITH receipts(game_id,ply,fen,position_id,played,detector,roots,best,evidence,answers,revised) AS (
- SELECT game_id,ply,fen,position_id,played_move,detector,roots,verified_move,NULL,NULL,0
+WITH receipts(game_id,ply,fen,position_id,played,detector,roots,best,evidence,answers,revised,group_only) AS (
+ SELECT game_id,ply,fen,position_id,played_move,detector,roots,verified_move,NULL,NULL,0,0
  FROM line_tactic_findings NOT INDEXED
  WHERE detector_version=1 AND detector IN ('discovery','pin','skewer')
    AND learner_mate=0 AND verified_move IS NOT NULL
    AND ((outcome='played_best' AND verified_move=played_move)
-        OR (outcome IN ('kept','published') AND verified_move<>played_move))
+        OR outcome='kept' OR (outcome='published' AND verified_move<>played_move))
  UNION ALL
  SELECT f.game_id,f.ply,f.fen,f.position_id,f.played_move,'fork',f.roots,f.verified_move,
-        CASE WHEN octet_length(f.evidence)<=65536 THEN f.evidence END,NULL,0
+        CASE WHEN octet_length(f.evidence)<=65536 THEN f.evidence END,NULL,0,0
  FROM fork_findings f LEFT JOIN fork_payoff_recheck r USING(game_id,ply)
  WHERE f.detector_version=1 AND f.learner_mate=0 AND coalesce(r.learner_mate,0)=0
    AND f.verified_move IS NOT NULL
    AND ((f.outcome='played_best' AND f.verified_move=f.played_move)
-        OR (f.outcome IN ('kept','published') AND f.verified_move<>f.played_move))
+        OR f.outcome='kept' OR (f.outcome='published' AND f.verified_move<>f.played_move))
  UNION ALL
  SELECT q.game_id,q.ply,coalesce(m.fen,a.fen),m.position_id,m.played_move,'capture',m.captures,NULL,
         CASE WHEN octet_length(q.evidence)<=65536 THEN q.evidence END,q.accepted_answers,
-        coalesce(r.outcome IN ('revised','published'),0)
+        coalesce(r.outcome IN ('revised','published'),0),q.outcome='equivalent'
  FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
  LEFT JOIN archived_capture_positions a USING(game_id,ply,detector_version)
  LEFT JOIN capture_answer_recheck r USING(game_id,ply)
  WHERE q.detector_version=1 AND q.policy_version=1 AND q.outcome IS NOT NULL
    AND r.outcome IS NOT 'mate_precedence'
-   AND (q.outcome IN ('kept','published','narrowed') OR r.outcome IN ('revised','published'))
+   AND (q.outcome IN ('kept','published','narrowed') OR r.outcome IN ('revised','published')
+        OR (q.outcome='equivalent' AND r.outcome='kept'))
 )
 SELECT * FROM receipts r
  WHERE NOT EXISTS(SELECT 1 FROM trend_fact WHERE game=r.game_id AND ply=r.ply)
@@ -56,10 +57,16 @@ struct Receipt {
     evidence: Option<String>,
     answers: Option<String>,
     revised: bool,
+    group_only: bool,
 }
 
 impl Receipt {
-    fn verified_move(&self, board: &Chess, played: &str) -> Result<String> {
+    fn verified_move(
+        &self,
+        board: &Chess,
+        played: &str,
+        deadline: Instant,
+    ) -> Result<Option<String>> {
         ensure!(
             self.fen.as_deref() == Some(chess::fen(board).as_str())
                 && self.position == chess::position_id(board)
@@ -71,8 +78,17 @@ impl Receipt {
                 let evidence = self.frame(board)?;
                 let (decision, answers) =
                     tactic_qualification::qualify_capture(board, &captures, played, &evidence)?;
-                let best = if self.revised || self.answers.is_some() {
+                // A recheck can keep an absent or superseded lesson. Only the
+                // validated frame can distinguish a newly proved group from
+                // the original rejection in that case.
+                if self.group_only && !self.revised && answers.is_none() {
+                    return Ok(None);
+                }
+                let best = if self.revised || self.answers.is_some() || answers.is_some() {
                     let answers = answers.context("Missing verified capture answers")?;
+                    if !safe_answers(board, &answers, deadline)? {
+                        return Ok(None);
+                    }
                     if let Some(saved) = &self.answers {
                         ensure!(serde_json::from_str::<Vec<String>>(saved)? == answers);
                     }
@@ -120,7 +136,7 @@ impl Receipt {
                 best.to_owned()
             }
         };
-        Ok(best)
+        Ok(Some(best))
     }
 
     fn frame(&self, board: &Chess) -> Result<Evidence> {
@@ -139,14 +155,16 @@ fn restore(tx: &Transaction<'_>, receipts: &[Receipt], deadline: Instant) -> Res
     let Some((board, played)) = source(tx, game, ply)? else {
         return games::trends::incomplete(tx, game);
     };
-    let Ok(best) = receipts[0].verified_move(&board, &played) else {
-        return defer_material(tx, game, ply);
-    };
-    if chess::parse_move(&board, &best).is_err()
-        || receipts[1..]
-            .iter()
-            .any(|r| r.verified_move(&board, &played).ok().as_ref() != Some(&best))
-    {
+    let mut best = None;
+    for receipt in receipts {
+        match receipt.verified_move(&board, &played, deadline) {
+            Ok(None) => continue,
+            Ok(Some(m)) if best.as_ref().is_none_or(|other| other == &m) => best = Some(m),
+            _ => return defer_material(tx, game, ply),
+        }
+    }
+    let Some(best) = best else { return Ok(()) };
+    if chess::parse_move(&board, &best).is_err() {
         return defer_material(tx, game, ply);
     }
     if let Some(motif) = retained_opportunity(&board, &best, deadline)? {
@@ -180,6 +198,7 @@ pub(super) fn import(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
             evidence: r.get(8)?,
             answers: r.get(9)?,
             revised: r.get(10)?,
+            group_only: r.get(11)?,
         })
     })? {
         check(deadline)?;
