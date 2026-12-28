@@ -38,6 +38,7 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
                 dataset: Some(dataset.clone()),
             },
             None,
+            None,
         )
     };
     let first = next.execute(issue(None)).await?.context("first card")?;

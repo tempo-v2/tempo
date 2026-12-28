@@ -1,7 +1,7 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
 pub(crate) use super::{Command, Query, StudyCommand};
-use crate::study::{AcceptedView, AnswerIntentV1, Next, Review};
+use crate::study::{AcceptedView, AnswerIntentV1, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
 use serde_json::Value;
@@ -14,12 +14,10 @@ pub(crate) fn contrast(writer: Writer) -> StudyCommand<(Value, bool), Value> {
     }
 }
 
-pub(crate) fn next(
-    writer: Writer,
-) -> StudyCommand<(Next, Option<crate::queue_store::TacticSource>), Option<Review>> {
+pub(crate) fn next(writer: Writer) -> StudyCommand<review::Selection, Option<Review>> {
     StudyCommand {
         writer,
-        apply: review::next_requested,
+        apply: review::select_next,
     }
 }
 
@@ -274,7 +272,7 @@ mod name_deadline_witness {
         daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
         let issued = review::next(
             &mut db,
-            Next {
+            crate::study::Next {
                 after: None,
                 dataset: None,
             },
@@ -355,7 +353,7 @@ mod name_deadline_witness {
         daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
         review::next(
             &mut db,
-            Next {
+            crate::study::Next {
                 after: None,
                 dataset: Some(dataset),
             },

@@ -2007,10 +2007,7 @@ impl std::fmt::Display for StudyPreparationUnavailable {
 impl std::error::Error for StudyPreparationUnavailable {}
 
 pub(super) struct NextReview {
-    command: study_storage::StudyCommand<
-        (study::Next, Option<crate::queue_store::TacticSource>),
-        Option<study::Review>,
-    >,
+    command: study_storage::StudyCommand<crate::review::Selection, Option<study::Review>>,
     preparation: Option<tokio::sync::watch::Receiver<()>>,
 }
 
@@ -2026,10 +2023,9 @@ impl FromRef<App> for NextReview {
 impl NextReview {
     pub(super) async fn next_review(
         &self,
-        input: study::Next,
-        source: Option<crate::queue_store::TacticSource>,
+        selection: crate::review::Selection,
     ) -> ApiResult {
-        let review = self.command.execute((input, source)).await.map_err(|error| {
+        let review = self.command.execute(selection).await.map_err(|error| {
             if error.is::<crate::review::Preparing>()
                 && !preparation_availability(&self.preparation).is_ready()
             {

@@ -539,6 +539,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<daily_store::focus::SelectionChanged>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"focus_changed","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if self.0.is::<db::DatasetMismatch>() {
             return (
                 StatusCode::CONFLICT,
@@ -1475,12 +1482,19 @@ async fn contrast_practice(
 ) -> ApiResult {
     api.apply(input, true).await
 }
+#[derive(Deserialize)]
+struct NextBody {
+    #[serde(flatten)]
+    input: study::Next,
+    handoff: Option<daily_store::focus::Handoff>,
+}
+
 async fn next_review(
     State(api): State<application::NextReview>,
     Query(scope): Query<NextScope>,
-    Json(input): Json<study::Next>,
+    Json(body): Json<NextBody>,
 ) -> ApiResult {
-    api.next_review(input, scope.source).await
+    api.next_review((body.input, scope.source, body.handoff)).await
 }
 async fn answer(
     State(api): State<application::Answer>,
@@ -3754,6 +3768,90 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test]
+    async fn opening_focus_continuation_fences_peer_selection() -> Result<()> {
+        check_focus_continuation(true).await?;
+        check_focus_continuation(false).await
+    }
+
+    async fn check_focus_continuation(issue_focused: bool) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let path = root.path().join("handoff.sqlite3");
+        let mut db = Database::init(&path)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=1", [])?;
+        let dataset = db::dataset(&db)?;
+        let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Opening".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 *")?.main, start_at: 0,
+        }, None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(path, writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let origin = format!("http://127.0.0.1:{port}");
+            let post = |path: &str, body: Value| client.post(format!("{origin}/api/study/{path}"))
+                .header("Origin", &origin).json(&body).send();
+            let next = |request: &str, destination: &str, day: &str, dataset: &str| post("next", json!({
+                "after":null, "dataset":dataset,
+                "handoff":{"destination":destination,"request":request,"day":day}
+            }));
+            let changes = || writer.foreground(|db| Ok(db.total_changes()));
+            let original = "f1000000000000000000000000000020";
+            let peer = "f1000000000000000000000000000021";
+            for (request, expected) in [(original, 0), (peer, 3)] {
+                let receipt = post("opening-focus", json!({
+                    "action":"start", "dataset":dataset, "request":request, "expected":expected,
+                    "day":day, "repertoire":repertoire, "color":"white"
+                })).await?.error_for_status()?.json::<Value>().await?;
+                assert_eq!(receipt["active"], true);
+                for active in [true, false] {
+                    if !active {
+                        post("opening-focus", json!({
+                            "action":"stop","dataset":dataset,"request":request
+                        })).await?.error_for_status()?;
+                    }
+                    writer.foreground(move |db| daily_store::prepare_test_day(db, now)).await?;
+                    let before = changes().await?;
+                    let destination = if active { "repertoire" } else { "daily" };
+                    let wrong = if active { "daily" } else { "repertoire" };
+                    for (id, target, observed) in [(request, wrong, day.as_str()),
+                        (request, destination, "2000-01-01"), (original, "daily", &day),
+                        (original, "repertoire", &day)] {
+                        if id == request && target == destination && observed == day { continue; }
+                        let response = next(id, target, observed, &dataset).await?;
+                        assert_eq!(response.status(), StatusCode::CONFLICT, "{id} {target}");
+                        assert_eq!(response.json::<Value>().await?["code"], "focus_changed");
+                    }
+                    let stale = next(request, destination, &day, "previous").await?;
+                    assert_eq!(stale.json::<Value>().await?["code"], "stale_dataset");
+                    assert_eq!(changes().await?, before);
+                    if request == peer && active == issue_focused {
+                        let issued = next(request, destination, &day, &dataset).await?
+                            .error_for_status()?.json::<Value>().await?;
+                        assert!(!issued.is_null());
+                        let after = changes().await?;
+                        let resumed = next(request, destination, &day, &dataset).await?
+                            .error_for_status()?.json::<Value>().await?;
+                        assert_eq!(resumed["attempt"], issued["attempt"]);
+                        assert_eq!(changes().await?, after);
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        server.abort();
+        writer.close();
+        result
     }
 
     #[tokio::test]

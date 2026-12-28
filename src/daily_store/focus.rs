@@ -31,6 +31,46 @@ pub(crate) enum Command {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Destination {
+    Repertoire,
+    Daily,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Handoff {
+    request: String,
+    day: String,
+    destination: Destination,
+}
+
+#[derive(Debug)]
+pub(crate) struct SelectionChanged;
+
+impl std::fmt::Display for SelectionChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The selection changed. Check again.")
+    }
+}
+impl std::error::Error for SelectionChanged {}
+
+impl Handoff {
+    // Stop leaves the request in place. Compare the latest row even for
+    // Daily so a newer Start followed by Stop cannot authorize an old Next.
+    pub(crate) fn check(&self, tx: &rusqlite::Transaction<'_>, now: i64) -> Result<()> {
+        let repertoire = matches!(self.destination, Destination::Repertoire);
+        let matches = tx.query_row(
+            "SELECT request=?1 AND day=?2 AND active=?3 AND (NOT ?3 OR line IS NULL)
+             FROM opening_study_focus ORDER BY rowid DESC LIMIT 1",
+            (&self.request, &self.day, repertoire),
+            |row| row.get::<_, bool>(0),
+        ).optional()?;
+        ensure!(matches == Some(true) && self.day == day_at(now)?, SelectionChanged);
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Delivery {
     request: String,
