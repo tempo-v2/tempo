@@ -141,6 +141,11 @@ async function deliver(dataset, entry, signal) {
     const keepalive = Boolean(entry.pending) && new Blob([JSON.stringify(body)]).size <= 60 * 1024;
     result = await api("games/review/" + action, body, delivery, { requireJson: true, keepalive });
   } catch (error) {
+    // A different library or predecessor server cannot settle this journal.
+    if (error.status === 412 ||
+        (error.status === 404 && error.code !== "review_absent") ||
+        (error.status === 410 && error.code !== "review_expired") ||
+        (error.status === 409 && error.code !== "review_conflict")) throw error;
     // Completion or another controller may win before a pause or resume.
     // Initial delivery and replay both resolve the exact addressed job.
     if ((action === "pause" || action === "resume") && (error.status === 409 || error.status === 410)) {

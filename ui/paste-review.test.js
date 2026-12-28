@@ -389,7 +389,7 @@ test("an expired unaccepted replacement restores the previous review handle", as
   const {tap,storage,text} = await submitPreview(t,{},(path,options)=>{
     const body = JSON.parse(options.body);
     if (!first) first = { ...body, records:[{done:true},{done:true}],state:"complete" };
-    if (body.review !== first.review) return new Response(null,{status:410});
+    if (body.review !== first.review) return Response.json({code:"review_expired"},{status:410});
     return Response.json(first);
   });
   await tap("White");
@@ -443,7 +443,7 @@ for (const recovery of ["online","reopen","clear"]) for (const action of ["pause
       if (operation === action) {
         controls.push(body);
         if (controls.length === 1) throw new TypeError("409 lost");
-        return new Response(null,{status:409});
+        return Response.json({code:"review_conflict"},{status:409});
       }
       if (operation === "status") return Response.json({...job,state:"complete",records:[{done:true},{done:true}]});
       if (operation === "clear") return Response.json({state:"cleared",command:body.command});
@@ -516,7 +516,7 @@ test("reopening revalidates the repertoire and replaces stale results, expired h
   const starts = [];
   const {tap,text,storage} = await submitPreview(t,{},jobServer((action,body)=>{
     if (action === "start") starts.push(body);
-    if (expired) return new Response(null,{status:404});
+    if (expired) return Response.json({code:"review_absent"},{status:404});
   }),undefined,()=>Response.json({revision,kind:"miss",ply:0,answers:[]}));
   await tap("White");
   await tap("New game");
@@ -758,3 +758,31 @@ for (const repeated of [false,true]) test("retained lookup wakes once without a 
   assert.match(text(),/Analysis complete/);
   assert.equal(checks,3);
 });
+
+for (const rejection of [() => new Response(null,{status:404}),
+  () => Response.json({code:"review_dataset_changed"},{status:412})]) {
+  test("unowned responses cannot erase the browser handle or pending control " + rejection().status, async t => {
+    let unavailable = false;
+    const controls = [];
+    const {tap,text,window,storage} = await submitPreview(t,{},jobServer((action,body,result)=>{
+      if (action === "start") Object.assign(result,{state:"running",records:[]});
+      if (action === "pause") controls.push(body);
+      if (unavailable) return rejection();
+    }));
+    await tap("White");
+    const [key,raw] = [...storage][0];
+    unavailable = true;
+    await act(async()=>window.dispatchEvent(new window.Event("online")));
+    assert.equal(storage.get(key),raw);
+    unavailable = false;
+    await act(async()=>window.dispatchEvent(new window.Event("online")));
+    unavailable = true;
+    await tap("Pause");
+    assert.deepEqual(JSON.parse(storage.get(key)).pending.body,controls[0]);
+    unavailable = false;
+    await act(async()=>window.dispatchEvent(new window.Event("online")));
+    assert.equal(controls.length,2);
+    assert.deepEqual(controls[0],controls[1]);
+    assert.match(text(),/Analysis paused/);
+  });
+}

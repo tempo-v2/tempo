@@ -252,13 +252,23 @@ impl Row {
 fn get(db: &Connection, a: &Address) -> Result<Option<Row>> {
     Ok(db.query_row("SELECT review,command,digest,generation,state,expires,payload FROM paste_reviews WHERE browser=? AND dataset=? AND expires>?",params![a.browser,a.dataset,now()],|r|Ok(Row{review:r.get(0)?,command:r.get(1)?,digest:r.get(2)?,generation:r.get(3)?,state:r.get(4)?,expires:r.get(5)?,payload:r.get(6)?})).optional()?)
 }
-async fn lookup(path: PathBuf, a: Address) -> Result<Option<Row>> {
+fn rejection(status: Code) -> Response {
+    let code = match status {
+        Code::NOT_FOUND => "review_absent",
+        Code::PRECONDITION_FAILED => "review_dataset_changed",
+        Code::GONE => "review_expired",
+        Code::CONFLICT => "review_conflict",
+        _ => return status.into_response(),
+    };
+    (status, Json(json!({"code":code}))).into_response()
+}
+async fn lookup(path: PathBuf, a: Address) -> Result<Decision> {
     optional_read::read_value(Reader::PasteReview, path, move |db, _| {
         let tx = db.transaction()?;
         if db::dataset(&tx)? != a.dataset {
-            return Ok(None);
+            return Ok(Err(Code::PRECONDITION_FAILED));
         }
-        get(&tx, &a)
+        Ok(get(&tx, &a)?.ok_or(Code::NOT_FOUND))
     })
     .await
 }
@@ -267,9 +277,9 @@ pub(crate) async fn status(path: PathBuf, a: Address) -> ViewResult {
         return Ok(Code::UNPROCESSABLE_ENTITY.into_response());
     }
     match lookup(path, a.clone()).await.map_err(ApiError)? {
-        Some(row) if row.review == a.review => row.response().map_err(ApiError),
-        Some(_) => Ok(Code::CONFLICT.into_response()),
-        None => Ok(Code::NOT_FOUND.into_response()),
+        Ok(row) if row.review == a.review => row.response().map_err(ApiError),
+        Ok(_) => Ok(rejection(Code::CONFLICT)),
+        Err(code) => Ok(rejection(code)),
     }
 }
 type Decision = Result<Row, Code>;
@@ -283,7 +293,7 @@ fn decide(
     let a = &input.address;
     let at = now();
     if db::dataset(db)? != a.dataset {
-        return Ok(Err(Code::CONFLICT));
+        return Ok(Err(Code::PRECONDITION_FAILED));
     }
     let current = get(db, a)?;
     if let Some(row) = current.as_ref()
@@ -402,13 +412,17 @@ pub(crate) async fn command(
         blake3::hash(&serde_json::to_vec(&(&action, &input)).map_err(|e| ApiError(e.into()))?)
             .to_hex()
             .to_string();
-    if let Some(row) = lookup(path.clone(), input.address.clone())
+    let prior = lookup(path.clone(), input.address.clone())
         .await
-        .map_err(ApiError)?
+        .map_err(ApiError)?;
+    if matches!(prior, Err(Code::PRECONDITION_FAILED)) {
+        return Ok(rejection(Code::PRECONDITION_FAILED));
+    }
+    if let Ok(row) = prior
         && row.command == input.command
     {
         if row.digest != digest {
-            return Ok(Code::CONFLICT.into_response());
+            return Ok(rejection(Code::CONFLICT));
         }
         return row.response().map_err(ApiError);
     }
@@ -416,7 +430,7 @@ pub(crate) async fn command(
     if !(at - DAY..=at + 300000).contains(&input.issued)
         || input.migrated_expires.is_some_and(|expires| expires <= at)
     {
-        return Ok(Code::GONE.into_response());
+        return Ok(rejection(Code::GONE));
     }
     let prepared = if action == "start" {
         let Ok(job) = Job::prepare(&mut input) else {
@@ -438,7 +452,7 @@ pub(crate) async fn command(
                 revision,
             })
         {
-            return Ok(Code::CONFLICT.into_response());
+            return Ok(rejection(Code::CONFLICT));
         }
         Some(job)
     } else {
@@ -455,7 +469,7 @@ pub(crate) async fn command(
         .map_err(ApiError)?;
     match result {
         Ok(row) => row.response().map_err(ApiError),
-        Err(code) => Ok(code.into_response()),
+        Err(code) => Ok(rejection(code)),
     }
 }
 

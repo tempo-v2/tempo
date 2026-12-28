@@ -305,7 +305,9 @@ replaces only its named predecessor and rechecks the route and book basis.
 Pause and resume name the previous command. Clear addresses the review
 through any progress. Replay returns the current receipt without new effects.
 A superseded command conflicts. The read-only status operation requires the
-three address fields. Two command deliveries (512 KiB, five seconds) and four
+three address fields. Only an addressed absence retires the browser handle.
+A foreign dataset or unrecognized response preserves unresolved commands.
+Two command deliveries (512 KiB, five seconds) and four
 status deliveries (2 KiB, one second body plus 750 ms read) can run. No ingress
 queue. Each response contains at most one bounded review. Hidden pages stop
 polling. A journal retains uncertain commands until reconciliation.

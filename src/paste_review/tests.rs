@@ -105,6 +105,26 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
     let observer = Database::read(&path)?;
     let version = || observer.query_row("pragma data_version", [], |r| r.get::<_, i64>(0));
     let baseline = version()?;
+    let mut foreign = address.clone();
+    foreign.dataset = "foreign".into();
+    let mismatch = status(path.clone(), foreign.clone())
+        .await
+        .map_err(|e| e.0)?;
+    assert_eq!(mismatch.status(), Code::PRECONDITION_FAILED);
+    for action in ["start", "pause", "resume", "clear"] {
+        let mut control: Input = serde_json::from_value(body.clone())?;
+        control.address = foreign.clone();
+        let reply = command(
+            path.clone(),
+            writer.clone(),
+            action.into(),
+            control,
+            Instant::now(),
+        )
+        .await
+        .map_err(|e| e.0)?;
+        assert_eq!(reply.status(), Code::PRECONDITION_FAILED);
+    }
     assert_eq!(
         invoke(serde_json::from_value(body)?)
             .await
