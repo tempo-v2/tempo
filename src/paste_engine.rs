@@ -1,15 +1,10 @@
 //! Disposable analysis of a single decision. No game, Study or catalog access.
-use crate::http_result::ViewResult;
 use crate::{chess, opening_engine, tactic_worker_protocol as wire};
-use axum::{Json, http::StatusCode, response::IntoResponse};
 use pgn_reader::shakmaty::{Chess, Color, Position};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Input {
+struct Input {
     fen: String,
     moves: Vec<String>,
     played: String,
@@ -17,7 +12,7 @@ pub(crate) struct Input {
 }
 
 impl Input {
-    pub(crate) fn budget(&self) -> Option<Duration> {
+    fn budget(&self) -> Option<Duration> {
         let millis = match self.depth {
             12 => wire::PREVIEW_MILLIS,
             20 => wire::CONFIRM_MILLIS,
@@ -44,63 +39,72 @@ fn position(input: &Input) -> Option<Chess> {
         .then_some(board)
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageError {
+    Busy,
+    Unavailable,
+    Failed,
+    Invalid,
 }
 
-pub(crate) async fn run(
-    endpoint: Option<opening_engine::Endpoint>,
-    input: Input,
-    deadline: Instant,
-) -> ViewResult {
-    run_with_clock(endpoint, input, deadline, Instant::now).await
+/// A stage owns its admission, validation, IPC and comparison deadline.
+/// The review runner owns all retries, ordering and persisted progress.
+pub(crate) async fn evaluate_stage(
+    endpoint: Option<&opening_engine::ReviewEndpoint>,
+    fen: String,
+    moves: Vec<String>,
+    played: String,
+    depth: u8,
+) -> Result<Value, StageError> {
+    let start = Instant::now();
+    let input = Input {
+        fen,
+        moves,
+        played,
+        depth,
+    };
+    let deadline = start + input.budget().ok_or(StageError::Invalid)?;
+    evaluate_before(endpoint, input, deadline, Instant::now).await
 }
 
-async fn run_with_clock(
-    endpoint: Option<opening_engine::Endpoint>,
+async fn evaluate_before(
+    endpoint: Option<&opening_engine::ReviewEndpoint>,
     input: Input,
     deadline: Instant,
     mut now: impl FnMut() -> Instant,
-) -> ViewResult {
-    #[cfg(test)]
-    DISPATCHES.set(DISPATCHES.get() + 1);
+) -> Result<Value, StageError> {
     if now() >= deadline {
-        return Ok(StatusCode::GATEWAY_TIMEOUT.into_response());
+        return Err(StageError::Failed);
     }
-    let response = match position(&input) {
+    let result = match position(&input) {
         Some(board) => evaluate(endpoint, input, board, deadline).await,
-        None => StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+        None => Err(StageError::Invalid),
     };
-    Ok(if now() >= deadline {
-        StatusCode::GATEWAY_TIMEOUT.into_response()
+    if now() >= deadline {
+        Err(StageError::Failed)
     } else {
-        response
-    })
+        result
+    }
 }
 
 async fn evaluate(
-    endpoint: Option<opening_engine::Endpoint>,
+    endpoint: Option<&opening_engine::ReviewEndpoint>,
     input: Input,
     board: Chess,
     deadline: Instant,
-) -> axum::response::Response {
+) -> Result<Value, StageError> {
     let history = wire::PositionHistory {
         start: input.fen,
         moves: input.moves,
     };
-    let result = opening_engine::history_roots(
-        endpoint.as_ref(),
-        chess::fen(&board),
-        history,
-        input.depth,
-        deadline,
-    )
-    .await;
+    let result =
+        opening_engine::history_roots(endpoint, chess::fen(&board), history, input.depth, deadline)
+            .await;
     use wire::SparRootsReply as Reply;
     match result {
-        Reply::Busy {} => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Reply::TimedOut {} => StatusCode::GATEWAY_TIMEOUT.into_response(),
+        Reply::Busy {} => Err(StageError::Busy),
+        Reply::Unavailable {} => Err(StageError::Unavailable),
+        Reply::Invalid {} => Err(StageError::Invalid),
         Reply::Evaluated {
             engine,
             depth,
@@ -113,12 +117,9 @@ async fn evaluate(
                     score: line.score,
                 })
                 .collect();
-            match compare(&board, &input.played, roots) {
-                Some(value) => Json(value).into_response(),
-                None => StatusCode::BAD_GATEWAY.into_response(),
-            }
+            compare(&board, &input.played, roots).ok_or(StageError::Failed)
         }
-        _ => StatusCode::BAD_GATEWAY.into_response(),
+        _ => Err(StageError::Failed),
     }
 }
 
@@ -240,14 +241,12 @@ mod tests {
             played: input.played.clone(),
             depth: input.depth,
         };
-        let timely = run(None, invalid, deadline).await.map_err(|e| e.0).unwrap();
-        assert_eq!(timely.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let timely = evaluate_before(None, invalid, deadline, Instant::now).await;
+        assert_eq!(timely, Err(StageError::Invalid));
         // The same illegal last ply crosses its deadline during validation.
         let mut clock = [start, deadline].into_iter();
-        let late = run_with_clock(None, input, deadline, || clock.next().unwrap_or(deadline))
-            .await
-            .map_err(|e| e.0)
-            .unwrap();
-        assert_eq!(late.status(), StatusCode::GATEWAY_TIMEOUT);
+        let late =
+            evaluate_before(None, input, deadline, || clock.next().unwrap_or(deadline)).await;
+        assert_eq!(late, Err(StageError::Failed));
     }
 }

@@ -1,6 +1,6 @@
 //! Receive disposable pasted-game reads through separate application capabilities.
+use crate::application;
 use crate::http_result::ViewResult;
-use crate::{application, paste_engine::Input};
 use axum::{
     Json,
     extract::{FromRequest, Request, State},
@@ -13,7 +13,8 @@ use tokio::{
 };
 
 static PREVIEW: Semaphore = Semaphore::const_new(1);
-static EVALUATION: Semaphore = Semaphore::const_new(1);
+static COMMAND: Semaphore = Semaphore::const_new(2);
+static STATUS: Semaphore = Semaphore::const_new(4);
 
 async fn receive<T: serde::de::DeserializeOwned>(
     request: Request,
@@ -44,20 +45,29 @@ pub(crate) async fn preview(
     }
 }
 
-pub(crate) async fn evaluate(
-    State(app): State<application::PasteEvaluation>,
+pub(crate) async fn command(
+    State(app): State<application::ReviewCommand>,
+    axum::extract::Path(action): axum::extract::Path<String>,
     request: Request,
 ) -> ViewResult {
     let start = Instant::now();
-    let Ok(_slot) = EVALUATION.try_acquire() else {
+    let Ok(_slot) = COMMAND.try_acquire() else {
         return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
-    let input = match receive::<Input>(request, start).await {
-        Ok(input) => input,
-        Err(response) => return Ok(response),
+    match receive(request, start).await {
+        Ok(input) => app.call(action, input, start.into_std()).await,
+        Err(response) => Ok(response),
+    }
+}
+pub(crate) async fn status(
+    State(app): State<application::ReviewStatus>,
+    request: Request,
+) -> ViewResult {
+    let Ok(_slot) = STATUS.try_acquire() else {
+        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     };
-    let Some(budget) = input.budget() else {
-        return Ok(StatusCode::UNPROCESSABLE_ENTITY.into_response());
-    };
-    app.call(input, start + budget).await
+    match receive(request, Instant::now()).await {
+        Ok(input) => app.call(input).await,
+        Err(response) => Ok(response),
+    }
 }

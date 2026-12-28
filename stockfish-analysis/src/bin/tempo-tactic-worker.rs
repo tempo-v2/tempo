@@ -421,14 +421,16 @@ fn bind_engine(database: &Path, path: &Path) -> Result<UnixListener> {
 #[derive(Clone, Copy)]
 enum EngineService {
     Analysis,
+    Review,
     Verification,
 }
 
 impl EngineService {
     fn accepts(self, mode: &wire::EngineMode) -> bool {
-        use wire::EngineMode::{QuickRootPair, QuickRoots};
+        use wire::EngineMode::{HistoryRoots, QuickRootPair, QuickRoots};
         match self {
-            Self::Analysis => !matches!(mode, QuickRootPair { .. }),
+            Self::Analysis => !matches!(mode, QuickRootPair { .. } | HistoryRoots { .. }),
+            Self::Review => matches!(mode, HistoryRoots { .. }),
             Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
         }
     }
@@ -959,6 +961,14 @@ fn start_watch_engines(
     database: &Path,
     engine: &Stockfish,
 ) {
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::review_path(database),
+        engine.separate_lane(),
+        EngineService::Review,
+    ) {
+        eprintln!("Game review unavailable: {error:#}");
+    }
     if let Err(error) = start_engine_listener(
         database,
         &wire::engine_path(database),
@@ -1779,25 +1789,130 @@ done
         ));
     }
 
+    struct WatchScratch(PathBuf);
+    impl Drop for WatchScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    async fn wait_for_search(started: &Path) -> Result<()> {
+        timeout(Duration::from_secs(2), async {
+            while !started.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }).await.context("held search never entered the subprocess")
+    }
+
+    fn watch_fixture(name: &str) -> Result<(WatchScratch,PathBuf)> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let scratch = std::env::temp_dir().join(format!("tempo-{name}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let scratch = WatchScratch(scratch);
+        let executable = scratch.0.join("stockfish");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf 'id name Stockfish watch fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        'position fen rnbqkbnr/'*) stall=1 ;;
+        go*)
+            if [ "$stall" = 1 ]; then
+                : > "${0%/*}/search-started"
+                exec /bin/sleep 30
+            fi
+            set -- $line
+            depths="$3"
+            if [ "$3" = 20 ]; then depths="8 10 12 14 16 18 20"; fi
+            for depth in $depths; do
+                printf 'info depth %s multipv 1 score cp 20 pv d8g5\n' "$depth"
+                printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$depth"
+                printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$depth"
+            done
+            printf 'bestmove d8g5\n'
+            ;;
+    esac
+done
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        Ok((scratch,executable))
+    }
+
+    async fn send_engine(path: &Path, request: &wire::EngineRequest) -> Result<UnixStream> {
+        use tokio::io::AsyncWriteExt;
+        let mut client = UnixStream::connect(path).await?;
+        let mut frame = serde_json::to_vec(request)?;
+        frame.push(b'\n');
+        client.write_all(&frame).await?;
+        Ok(client)
+    }
+
+    fn watch_database(scratch: &WatchScratch) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let database = scratch.0.join("db");
+        fs::write(&database, [])?;
+        fs::DirBuilder::new().mode(0o700).create(database.with_extension("tq"))?;
+        Ok(database)
+    }
+
+    #[tokio::test]
+    async fn review_slot_is_independent_of_live_analysis() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        use wire::{EngineMode, EngineRequest};
+        let (scratch, executable) = watch_fixture("review")?;
+        let database = watch_database(&scratch)?;
+        let engine = Stockfish::new(executable);
+        start_watch_engines(&database, &engine);
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let review = EngineRequest {
+            fen: start.into(),
+            mode: EngineMode::HistoryRoots {
+                history: wire::PositionHistory { start: start.into(), moves: vec![] },
+                remaining_ms: wire::PREVIEW_MILLIS, depth: 12,
+            },
+        };
+        let live = EngineRequest {
+            fen: "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1".into(),
+            mode: EngineMode::MoveAnalysisRoots,
+        };
+        assert!(!EngineService::Review.accepts(&live.mode));
+        assert!(!EngineService::Analysis.accepts(&review.mode));
+        assert!(!EngineService::Verification.accepts(&review.mode));
+        let path = wire::review_path(&database);
+        let mut held = send_engine(&path, &review).await?;
+        wait_for_search(&scratch.0.join("search-started")).await?;
+        let mut other = send_engine(&path, &review).await?;
+        let busy = timeout(Duration::from_secs(1), wire::read::<Value>(&mut other)).await??;
+        assert_eq!(busy["status"], "busy");
+        let client = send_engine(&wire::engine_path(&database), &live).await?;
+        let mut reader = BufReader::new(client);
+        let mut bytes = String::new();
+        timeout(Duration::from_secs(2), reader.read_to_string(&mut bytes)).await??;
+        let result: Value = serde_json::from_str(bytes.lines().last().context("no result")?)?;
+        assert_eq!(result["depth"], 20, "review blocked live analysis: {result}");
+        assert!(matches!(held.try_read(&mut [0;1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        held.shutdown().await?;
+        let _ = timeout(Duration::from_secs(2), wire::read::<Value>(&mut held)).await??;
+        let mut resumed = send_engine(&path, &EngineRequest {
+            fen: live.fen.clone(),
+            mode: EngineMode::HistoryRoots {
+                history: wire::PositionHistory {start:live.fen, moves:vec![]},
+                remaining_ms: wire::PREVIEW_MILLIS, depth: 12,
+            },
+        }).await?;
+        let result = timeout(Duration::from_secs(2), wire::read::<Value>(&mut resumed)).await??;
+        assert_eq!(result["depth"], 12, "cleanup leaked review slot: {result}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn watch_slots_keep_analysis_and_verification_independent() -> Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use tokio::io::AsyncWriteExt;
         use wire::{EngineMode, EngineRequest};
 
-        struct Scratch(PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-        async fn wait_for_search(started: &Path) -> Result<()> {
-            timeout(Duration::from_secs(2), async {
-                while !started.exists() {
-                    sleep(Duration::from_millis(5)).await;
-                }
-            }).await.context("held search never entered the subprocess")
-        }
         async fn exchange(
             engine: &Stockfish,
             admission: &Semaphore,
@@ -1834,40 +1949,7 @@ done
             Ok(reply?)
         }
 
-        let scratch = std::env::temp_dir().join(format!("tempo-watch-slots-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
-        let scratch = Scratch(scratch);
-        let executable = scratch.0.join("stockfish");
-        fs::write(
-            &executable,
-            r#"#!/bin/sh
-printf 'id name Stockfish watch fixture\nuciok\n'
-while IFS= read -r line; do
-    case "$line" in
-        isready) printf 'readyok\n' ;;
-        'position fen rnbqkbnr/'*) stall=1 ;;
-        go*)
-            if [ "$stall" = 1 ]; then
-                : > "${0%/*}/search-started"
-                exec /bin/sleep 30
-            fi
-            set -- $line
-            depths="$3"
-            if [ "$3" = 20 ]; then depths="8 10 12 14 16 18 20"; fi
-            for depth in $depths; do
-                printf 'info depth %s multipv 1 score cp 20 pv d8g5\n' "$depth"
-                printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$depth"
-                printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$depth"
-            done
-            printf 'bestmove d8g5\n'
-            ;;
-    esac
-done
-"#,
-        )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-
-        // Use the same constructors as publication and the two watch listeners.
+        let (scratch, executable) = watch_fixture("watch-slots")?;
         let (background, background_admission) = engine_slot(executable.clone());
         let (analysis, analysis_admission) = engine_slot(executable.clone());
         let (verification, verification_admission) = engine_slot(executable);
@@ -1979,6 +2061,38 @@ done
 
     #[tokio::test]
     #[ignore = "needs a host-provisioned Stockfish 19 binary"]
+    async fn native_review_and_live_analysis_overlap() -> Result<()> {
+        use wire::{EngineMode, EngineRequest};
+        let engine = Stockfish::new(std::env::var_os("TEMPO_TEST_STOCKFISH")
+            .context("set TEMPO_TEST_STOCKFISH")?.into());
+        let (scratch, _) = watch_fixture("native")?;
+        let database = watch_database(&scratch)?;
+        start_watch_engines(&database, &engine);
+        let start = "1r4k1/5pp1/7p/8/8/7P/5PP1/1R4K1 w - - 1 2";
+        let mut review = send_engine(&wire::review_path(&database), &EngineRequest {
+            fen: start.into(),
+            mode: EngineMode::HistoryRoots {
+                history: wire::PositionHistory { start:start.into(), moves:vec![] },
+                remaining_ms: wire::CONFIRM_MILLIS, depth: 20,
+            },
+        }).await?;
+        let live = send_engine(&wire::engine_path(&database), &EngineRequest {
+            fen: "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1".into(),
+            mode: EngineMode::MoveAnalysisRoots,
+        }).await?;
+        let mut client = BufReader::new(live);
+        let mut bytes = String::new();
+        timeout(Duration::from_secs(wire::MOVE_ANALYSIS_SECONDS), client.read_to_string(&mut bytes)).await??;
+        let result: Value = serde_json::from_str(bytes.lines().last().context("no live result")?)?;
+        assert_eq!(result["depth"], 20, "live analysis: {result}");
+        assert!(matches!(review.try_read(&mut [0;1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let result = timeout(Duration::from_secs(60), wire::read::<Value>(&mut review)).await??;
+        assert_eq!(result["depth"], 20, "review: {result}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a host-provisioned Stockfish 19 binary"]
     async fn native_pasted_history_depths() -> Result<()> {
         use tokio::io::AsyncWriteExt;
         let path = std::env::var_os("TEMPO_TEST_STOCKFISH").context("set TEMPO_TEST_STOCKFISH")?;
@@ -2000,7 +2114,7 @@ done
             let mut frame = serde_json::to_vec(&body)?;
             frame.push(b'\n');
             let (served, reply) = tokio::join!(
-                serve_engine(server, &engine, &admission, EngineService::Analysis, Instant::now()),
+                serve_engine(server, &engine, &admission, EngineService::Review, Instant::now()),
                 async {
                     client.write_all(&frame).await?;
                     wire::read::<wire::SparRootsReply>(&mut client).await

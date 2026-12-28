@@ -236,6 +236,10 @@ pub fn engine_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("engine")
 }
 
+pub fn review_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("review")
+}
+
 pub fn verification_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("verify")
 }

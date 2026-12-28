@@ -1,6 +1,7 @@
-export async function api(path, data, signal, { requireJson = data === undefined } = {}) {
+export async function api(path, data, signal, { requireJson = data === undefined, keepalive = false } = {}) {
   const response = await fetch("/api/" + path, data === undefined ? { signal } : {
     method: "POST",
+    ...(keepalive && { keepalive: true }),
     signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),

@@ -48,6 +48,7 @@ mod maintenance_pacing;
 mod opening_book;
 mod paste_book;
 mod paste_engine;
+mod paste_review;
 mod opening_browser;
 mod opening_edges;
 mod opening_disclosure;
@@ -1979,6 +1980,7 @@ async fn serve_on(
                 (None, None)
             }
         };
+    let review_worker = tokio::spawn(paste_review::run(db.clone(), writer.clone(), shutdown.subscribe()));
     let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
         .with_explorer(explorer)
         .with_opening_patterns(patterns_wake)
@@ -2050,6 +2052,7 @@ async fn serve_on(
             initiate_shutdown();
         }
     );
+    if let Err(error) = review_worker.await { eprintln!("Review worker stopped: {error}"); }
     let tactic_stopped = match tactic_handoff {
         Some(handoff) => handoff.join().await,
         None => Ok(()),
@@ -2582,7 +2585,8 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/games", get(archives))
         .route("/api/games/preview-pgn", post(preview_game).layer(DefaultBodyLimit::max(GAME_PREVIEW_LIMIT)))
         .route("/api/games/preview", post(http_paste::preview).layer(DefaultBodyLimit::max(16384)))
-        .route("/api/games/evaluate", post(http_paste::evaluate).layer(DefaultBodyLimit::max(16384)))
+        .route("/api/games/review/status", post(http_paste::status).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/games/review/{action}", post(http_paste::command).layer(DefaultBodyLimit::max(524288)))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/tactical-trends", get(tactical_trends))
         .route("/api/games/tactical-opportunities", get(tactical_opportunities))
@@ -2903,15 +2907,23 @@ mod preview_tests {
         let mut input = game["route"].clone();
         input["dataset"] = json!(dataset);
         input["color"] = json!("black");
-        let dispatches = || (paste_book::DISPATCHES.get(), paste_engine::DISPATCHES.get());
+        let dispatches = || (paste_book::DISPATCHES.get(), paste_review::DISPATCHES.get());
         let baseline = dispatches();
         let (status, book) = post_json(routes.clone(), "/api/games/preview", input.clone()).await?;
         assert_eq!(status, StatusCode::OK, "{book}");
         assert_eq!(book["kind"], "gap");
         assert_eq!(book["ply"], 0);
-        let evaluation = json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12});
-        let (status, _) = post_json(routes.clone(), "/api/games/evaluate", evaluation.clone()).await?;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        // A valid start body with an expired command must dispatch once, resolve
+        // the absent receipt, and stop before the optional comparison or any write.
+        let evaluation = json!({
+            "dataset":dataset, "browser":"64de8936-b8b6-42a3-9694-ef2aad29d6b1",
+            "review":"24a06c10-f157-43c7-b59d-e8ba95c20f86",
+            "command":"46473e4f-c177-4db7-aae9-e93cd2953660", "issued":1,
+            "color":"black", "fen":game["route"]["fen"], "moves":game["route"]["moves"],
+            "boundary":{"kind":"gap","ply":0,"revision":book["revision"]},"records":[]
+        });
+        let (status, _) = post_json(routes.clone(), "/api/games/review/start", evaluation.clone()).await?;
+        assert_eq!(status, StatusCode::GONE);
         let timely = dispatches();
         assert_eq!(timely, (baseline.0 + 1, baseline.1 + 1));
 
@@ -2938,12 +2950,12 @@ mod preview_tests {
             let [preview, evaluate] = bodies;
             let (a,b) = tokio::try_join!(
                 delayed(routes.clone(), "/api/games/preview", preview),
-                delayed(routes.clone(), "/api/games/evaluate", evaluate),
+                delayed(routes.clone(), "/api/games/review/start", evaluate),
             )?;
             observed.extend([a,b]);
         }
         assert_eq!((observed, dispatches()), (vec![StatusCode::REQUEST_TIMEOUT; 4], timely));
-        for path in ["/api/games/preview", "/api/games/evaluate"] {
+        for path in ["/api/games/preview", "/api/games/review/start"] {
             let (status, _) = post_json(routes.clone(), path, json!({})).await?;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         }

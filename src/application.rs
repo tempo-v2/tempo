@@ -269,7 +269,8 @@ macro_rules! store_capability {
 
 owned_operation!(SparReviewStart { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> }, crate::spar::review::start, (input: crate::spar::review::Start) -> ApiResult);
 owned_operation!(PastePreview { database: PathBuf }, crate::paste_book::read, (input: crate::paste_book::Input, received_at: std::time::Instant) -> ViewResult);
-owned_operation!(PasteEvaluation { opening_engine: Option<opening_engine::Endpoint> }, crate::paste_engine::run, (input: crate::paste_engine::Input, deadline: tokio::time::Instant) -> ViewResult);
+owned_operation!(ReviewCommand { database: PathBuf, writer: writer::Writer }, crate::paste_review::command, (action: String, input: crate::paste_review::Input, start: Instant) -> ViewResult);
+owned_operation!(ReviewStatus { database: PathBuf }, crate::paste_review::status, (input: crate::paste_review::Address) -> ViewResult);
 owned_operation!(SparReviewStatus { database: PathBuf }, crate::spar::review::status, (input: crate::spar::review::Address) -> ViewResult);
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
 owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_report, (input: crate::spar::ReportRequest) -> ApiResult);
