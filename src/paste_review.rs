@@ -255,6 +255,7 @@ fn get(db: &Connection, a: &Address) -> Result<Option<Row>> {
 fn rejection(status: Code) -> Response {
     let code = match status {
         Code::NOT_FOUND => "review_absent",
+        Code::UNPROCESSABLE_ENTITY => "review_invalid",
         Code::PRECONDITION_FAILED => "review_dataset_changed",
         Code::GONE => "review_expired",
         Code::CONFLICT => "review_conflict",
@@ -434,7 +435,7 @@ pub(crate) async fn command(
     }
     let prepared = if action == "start" {
         let Ok(job) = Job::prepare(&mut input) else {
-            return Ok(Code::UNPROCESSABLE_ENTITY.into_response());
+            return Ok(rejection(Code::UNPROCESSABLE_ENTITY));
         };
         let (kind, ply, revision) = paste_book::departure(
             path,

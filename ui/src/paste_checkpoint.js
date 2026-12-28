@@ -142,10 +142,8 @@ async function deliver(dataset, entry, signal) {
     result = await api("games/review/" + action, body, delivery, { requireJson: true, keepalive });
   } catch (error) {
     // A different library or predecessor server cannot settle this journal.
-    if (error.status === 412 ||
-        (error.status === 404 && error.code !== "review_absent") ||
-        (error.status === 410 && error.code !== "review_expired") ||
-        (error.status === 409 && error.code !== "review_conflict")) throw error;
+    const owned = { 404: "review_absent", 409: "review_conflict", 410: "review_expired", 422: "review_invalid" };
+    if (!Object.hasOwn(owned, error.status) || error.code !== owned[error.status]) throw error;
     // Completion or another controller may win before a pause or resume.
     // Initial delivery and replay both resolve the exact addressed job.
     if ((action === "pause" || action === "resume") && (error.status === 409 || error.status === 410)) {
@@ -159,7 +157,7 @@ async function deliver(dataset, entry, signal) {
       if (action === "clear" && error.status === 404) return { state: "cleared" };
       throw Object.assign(new Error("This review has expired or is unavailable."), { terminal: true });
     }
-    if ([400, 409, 413, 422].includes(error.status)) {
+    if (error.status === 409 || error.status === 422) {
       if (entry.pending) write(dataset, entry.pending.prior);
       if (error.status === 409) throw stale();
       throw Object.assign(new Error("This game could not be analyzed."), { terminal: true });

@@ -759,7 +759,7 @@ for (const repeated of [false,true]) test("retained lookup wakes once without a 
   assert.equal(checks,3);
 });
 
-for (const rejection of [() => new Response(null,{status:404}),
+for (const rejection of [...[400,404,409,410,413,422].map(status => () => new Response(null,{status})),
   () => Response.json({code:"review_dataset_changed"},{status:412})]) {
   test("unowned responses cannot erase the browser handle or pending control " + rejection().status, async t => {
     let unavailable = false;
