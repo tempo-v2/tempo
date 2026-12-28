@@ -58,6 +58,8 @@ pub(crate) struct Status {
 pub(crate) struct Availability {
     request: String,
     unseen: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    waiting_for_retry: bool,
 }
 
 fn revision(db: &Connection) -> Result<i64> {
@@ -187,7 +189,14 @@ pub(crate) fn unseen(db: &Connection, now: i64) -> Result<Option<Availability>> 
             |row| row.get(0),
         )?
     };
+    // Only the line status panel needs this fact. Route discovery and
+    // exercise delivery remain independent of this optional read.
+    let waiting_for_retry = match scope.line.as_deref() {
+        Some(line) => crate::opening_retry::waiting_for_line(db, line)?,
+        None => false,
+    };
     Ok(Some(Availability {
+        waiting_for_retry,
         request: current.request,
         unseen,
     }))

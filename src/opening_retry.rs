@@ -65,6 +65,18 @@ pub(crate) fn for_route(db: &Connection, line: &str, version: &str) -> Result<Op
     ).optional().map_err(Into::into)
 }
 
+/// Reuse the same published pause and spacing predicate as Queue preparation.
+/// No assessment identity or selection history leaves Queue.
+pub(crate) fn waiting_for_line(db: &Connection, line: &str) -> Result<bool> {
+    let version: Option<String> = db.query_row(
+        "SELECT version FROM current_opening_route_pause WHERE line=?1",
+        [line], |row| row.get(0),
+    ).optional()?;
+    let Some(version) = version else { return Ok(false) };
+    let Some(miss) = for_route(db, line, &version)? else { return Ok(false) };
+    Ok(!ready(&miss, &recent(db)?))
+}
+
 pub(crate) fn completion_basis(db: &Connection) -> Result<i64> {
     Ok(db.query_row(
         "SELECT value FROM study_completion_clock WHERE singleton=1",

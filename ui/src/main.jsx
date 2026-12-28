@@ -8,7 +8,8 @@ import "./style.css";
 import { Study } from "./study.jsx";
 import { Spar } from "./spar.jsx";
 import { Drill } from "./drill.jsx";
-import { commandAttempt, readView, readViewWithRetry } from "./api.js";
+import { settleOpeningStart } from "./opening_focus.js";
+import { readView, readViewWithRetry } from "./api.js";
 import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
@@ -56,28 +57,6 @@ function savedContinuation(dataset) {
 
 const sameOpeningScope = (left, right) => left.dataset === right.dataset && left.repertoire === right.repertoire &&
   left.color === right.color && (left.line ?? null) === (right.line ?? null);
-
-function clearOpeningStart(journal) {
-  sessionStorage.removeItem(journal);
-  sessionStorage.removeItem(journal + ":position");
-}
-
-async function settleOpeningStart(journal, saved, intent) {
-  let receipt;
-  try {
-    receipt = await commandAttempt("study/opening-focus", intent, 3000);
-  } catch (error) {
-    // A dataset change cannot resolve what happened in the original dataset.
-    if (error.code === "stale_dataset" || ![400, 409, 422].includes(error.status)) throw error;
-    if (sessionStorage.getItem(journal) === saved) clearOpeningStart(journal);
-    return { rejection: error };
-  }
-  if (receipt?.request !== intent.request || typeof receipt.active !== "boolean") {
-    throw new Error("Could not confirm focused study.");
-  }
-  if (sessionStorage.getItem(journal) === saved) clearOpeningStart(journal);
-  return { receipt };
-}
 
 const tabs = { Study: "Daily study", Drill: "Drill", Spar: "Play vs computer", Openings: "Openings", Tactics: "Tactics", Games: "Games", Activity: "System activity", Settings: "Settings" };
 const openingTabs = {

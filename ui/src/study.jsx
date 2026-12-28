@@ -1,3 +1,4 @@
+import { settleOpeningStart } from "./opening_focus.js";
 import { usePracticeLook } from "./practice_look.js";
 import { CardAnalysis, useCardAnalysis } from "./card_analysis.jsx";
 import { ContrastExercise, decodeContrast } from "./contrast.jsx";
@@ -22,7 +23,7 @@ import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } fr
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { commandAttempt, readView, retryView, selectionAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, readViewWithRetry, retryView, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
@@ -456,7 +457,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     return visibleRead(async signal => {
       try {
         const address = new URLSearchParams({ dataset: recoveryDataset });
-        const { focus: value } = await retryView(() => readView("study/opening-focus?" + address, signal), signal);
+        const { focus: value, revision } = await retryView(() => readView("study/opening-focus?" + address, signal), signal);
         if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
         if (!value || value.dataset !== recoveryDataset) {
           focusContextBasis.current = null;
@@ -473,7 +474,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
           return;
         }
         focusContextBasis.current = context.dataset;
-        rememberFocus(value);
+        rememberFocus({ ...value, revision });
         setFocusStatusFailed(false);
       } catch (error) {
         if (signal.aborted || !hasCurrentDataset(recoveryDataset)) return;
@@ -517,8 +518,10 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const savedLabelMatchesFocus = focus?.request && focus.request === savedFocusLabel?.request &&
     focus.dataset === savedFocusLabel.dataset && typeof savedFocusLabel.name === "string";
   const focusName = selectedFocusName ?? (savedLabelMatchesFocus ? savedFocusLabel.name : null);
-  const scopeUnseen = focusAvailability?.request === focus?.request && focusAvailability?.dataset === focus?.dataset
-    ? focusAvailability?.unseen : null;
+  const scopeStatus = focusAvailability?.request === focus?.request && focusAvailability?.dataset === focus?.dataset
+    ? focusAvailability : null;
+  const scopeUnseen = scopeStatus?.unseen;
+  const waitingForRetry = focus?.scope?.line && scopeStatus?.waiting_for_retry === true;
   function matchesStudyDataset(dataset) {
     return Boolean(dataset) && mounted.current && hasCurrentDataset(dataset) &&
       (!shownCard.current || shownCard.current.dataset === dataset);
@@ -530,16 +533,71 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   function canChangeFocus() {
     return matchesFocus() && !covered.current;
   }
-  async function stopOpeningFocus() {
+  async function continueRepertoire() {
+    if (!canChangeFocus() || stoppingFocus || waiting.current || shownCard.current) return;
+    setStoppingFocus(true);
+    setFocusError(null);
+    try {
+      const { dataset, day, revision, scope: { repertoire, color } } = focus;
+      const journal = "tempo.opening-focus:" + dataset;
+      const saved = sessionStorage.getItem(journal);
+      const intent = saved ? JSON.parse(saved) : { action: "start", dataset, day, expected: revision,
+        request: crypto.randomUUID().replaceAll("-", ""), repertoire, color, line: null };
+      if (!Number.isSafeInteger(revision) || intent.action !== "start" || intent.dataset !== dataset ||
+          intent.day !== day || intent.expected !== revision || intent.repertoire !== repertoire ||
+          intent.color !== color || intent.line !== null) {
+        throw new Error("Resolve the previous selection in Learn a saved opening first.");
+      }
+      const envelope = saved ?? JSON.stringify(intent);
+      if (!saved) sessionStorage.setItem(journal, envelope);
+      const deliver = () => settleOpeningStart(journal, envelope, intent);
+      const { receipt, rejection } = await deliver().catch(problem => {
+        if (problem.code === "stale_dataset" || sessionStorage.getItem(journal) !== envelope) throw problem;
+        return deliver();
+      });
+      if (rejection) throw rejection;
+      if (!receipt.active) throw new Error("The selection changed. Check again.");
+      if (matchesStudyDataset(dataset) && !shownCard.current &&
+          (matchesFocus() || focusRequestFor(dataset) === intent.request)) {
+        rememberFocus(null);
+        focusBasis.current = { dataset, request: intent.request };
+        invalidateCounts.current?.();
+        setQueuedNext({ after: null, dataset });
+      }
+    } catch (problem) {
+      if (matchesFocus()) setFocusError(problem.message);
+    } finally {
+      setFocusStatusAttempt(attempt => attempt + 1);
+      setStoppingFocus(false);
+    }
+  }
+  async function stopOpeningFocus(daily = false) {
     if (!canChangeFocus() || stoppingFocus) return;
     setStoppingFocus(true);
     setFocusError(null);
     try {
-      const receipt = await commandAttempt("study/opening-focus", { action: "stop", request: focus.request, dataset: focus.dataset }, 3000);
-      if (receipt?.request !== focus.request || receipt.active !== false) {
+      const { dataset, request } = focus;
+      const deliver = () => commandAttempt("study/opening-focus", { action: "stop", request, dataset }, 3000);
+      const receipt = await deliver().catch(problem => {
+        if (!daily || problem.code === "stale_dataset" || problem.status < 500) throw problem;
+        return deliver();
+      });
+      if (receipt?.request !== request || receipt.active !== false) {
         throw new Error("Could not confirm the end of focused study.");
       }
-      if (matchesFocus()) {
+      if (daily) {
+        // Stop acknowledges only the addressed request. Another tab may
+        // already own a newer selection, which must not be advanced here.
+        const status = await readViewWithRetry("study/opening-focus?" + new URLSearchParams({ dataset }));
+        if (!matchesStudyDataset(dataset) || shownCard.current) return;
+        if (status?.focus !== null || status.day !== focus.day) {
+          setFocusStatusAttempt(attempt => attempt + 1);
+          throw new Error("The selection changed. Check again.");
+        }
+        rememberFocus(null);
+        invalidateCounts.current?.();
+        setQueuedNext({ after: null, dataset });
+      } else if (matchesFocus()) {
         rememberFocus(null);
         invalidateCounts.current?.();
         onOpeningFocusStop?.();
@@ -1535,7 +1593,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
         <StudyAddNew key={focus.dataset} day={focus.day} dataset={focus.dataset} ready canSubmit={canChangeFocus} refreshCounts={invalidateCounts}
           focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false}
           onAdded={count => { if (count > 0 && !shownCard.current) void next(); }} />
-        <ActionMenuButton group="session" onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</ActionMenuButton>
+        <ActionMenuButton group="session" onClick={() => stopOpeningFocus()} disabled={stoppingFocus}>End focused study</ActionMenuButton>
       </div>
     </section>}
   </>;
@@ -1628,18 +1686,26 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     {!boardPlaceholder && continuationError}
     {!boardPlaceholder && loaded && !card && readStatus}
     {!waitingForCard && loaded && !card && !error && <div className="study-action">
-      <p role="status">{focus && scopeUnseen === false
-        ? "You’ve learned the available moves in this selection." : emptyResult?.dataset === recoveryDataset
-          ? tacticBacklog ? "No puzzles in this group are ready for review or learning right now."
-            : focus ? scopeUnseen === false ? "You’ve learned the available moves in this selection." : "No new moves from this selection are ready now."
-            : "No study cards are ready now."
-          : "Check whether study cards are ready."}</p>
+      <p role="status">{waitingForRetry
+        ? "This line is waiting for a retry. Complete other cards before trying the missed move again."
+        : focus && scopeUnseen === false ? "You’ve learned the available moves in this selection."
+        : emptyResult?.dataset !== recoveryDataset ? "Check whether study cards are ready."
+        : tacticBacklog ? "No puzzles in this group are ready for review or learning right now."
+        : !focus ? "No study cards are ready now."
+        : !scopeStatus ? "Availability for this selection is unknown. Check again."
+        : "No new moves from this selection are ready now."}</p>
       <div className="controls">
+        {focus?.scope?.line && <>
+          <button className="primary" disabled={pending || stoppingFocus}
+            onClick={continueRepertoire}>Continue with this repertoire</button>
+          <button disabled={pending || stoppingFocus}
+            onClick={() => stopOpeningFocus(true)}>Continue with Daily Study</button>
+        </>}
         <button onClick={() => {
           if (focus) setFocusAvailabilityAttempt(attempt => attempt + 1);
           void next();
-        }} disabled={pending || Boolean(staleDataset)}>Check again</button>
-        {onDrill && focus?.scope && scopeUnseen === false && <button className="primary" onClick={() => onDrill({
+        }} disabled={pending || stoppingFocus || Boolean(staleDataset)}>Check again</button>
+        {onDrill && focus?.scope && !waitingForRetry && scopeUnseen === false && <button className="primary" onClick={() => onDrill({
           dataset: focus.dataset, repertoire: focus.scope.repertoire, color: focus.scope.color,
           line: focus.scope.line, name: focusName ?? (focus.scope.line ? "Saved line" : "Entire repertoire"),
         })}>Drill learned moves</button>}
