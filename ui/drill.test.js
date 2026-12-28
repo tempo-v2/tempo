@@ -389,3 +389,45 @@ test("empty Drill returns the selected side or exact saved line to learning with
     });
   }
 });
+
+test("Drill recovers a lost restart and retains that draw after a move and remount", async () => {
+  const storage = new Map([["tempo-v2-practice-seed", "0".repeat(32)]]);
+  const store = { getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
+  const fen = new Chess().fen();
+  let revision = 0;
+  const options = {
+    props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line" }, playbackDelayMs: 0 },
+    boardGlobals: {
+      localStorage: store, sessionStorage: store,
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
+    reply: async path => {
+      if (path === "/api/drill/restart") {
+        revision++;
+        throw new Error("lost");
+      }
+      assert.equal(path, "/api/drill/start");
+      return Response.json({ session_id: "fixed", incarnation: "issued", color: "white", status: "playing",
+        revision, fen, legal_moves: ["e2e4"], playback: revision < 2 ? { before: fen, moves: [], reset: true } : null });
+    },
+  };
+  const look = document => {
+    const { palette, set } = document.querySelector(".board-shell").dataset;
+    assert.ok(palette && set);
+    return [palette, set];
+  };
+  let first, restarted;
+  await withDrill(options, async ({ document, button, click }) => {
+    first = look(document);
+    await click(button("Restart line"));
+  });
+  await withDrill(options, async ({ document }) => {
+    restarted = look(document);
+    assert.notDeepEqual(restarted, first, "fixed seed gives distinct draws for these revisions");
+  });
+  revision = 2;
+  await withDrill(options, async ({ document }) => assert.deepEqual(look(document), restarted));
+});

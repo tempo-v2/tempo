@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 
 const preference = "tempo-v2-shuffle-practice";
 const changed = "tempo-shuffle-changed";
@@ -34,29 +35,49 @@ export function drawLook(random = Math.random) {
     set: sets[Math.floor(random() * sets.length)] };
 }
 
-// A bounded per-tab cache keeps interrupted exercises stable across remounts.
-// The identity only addresses a draw. It never seeds the random choices.
-const cacheKey = "tempo-v2-practice-looks";
-let recent;
-function readRecent() {
-  if (recent) return recent;
+// One browser seed, no attempt history. A storage event reconciles tabs
+// that initialized concurrently. Blocked storage degrades to this page.
+const seedKey = "tempo-v2-practice-seed";
+let pageSeed;
+function browserSeed() {
   try {
-    const rows = JSON.parse(window.sessionStorage.getItem(cacheKey));
-    if (Array.isArray(rows)) return rows.slice(-128).filter(row =>
-      typeof row?.id === "string" && palettes.includes(row.palette) && sets.includes(row.set));
+    const saved = window.localStorage.getItem(seedKey);
+    if (saved && /^[a-f0-9]{32}$/.test(saved)) return saved;
   } catch {}
-  return [];
+  pageSeed ??= Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+  try { window.localStorage.setItem(seedKey, pageSeed); } catch {}
+  return pageSeed;
 }
 
-export function usePracticeLook(identity, round = 0) {
+function assignedLook(seed, id) {
+  let block = 0, bytes = [], index = 0;
+  function pick(options) {
+    const limit = 256 - 256 % options.length;
+    for (;;) {
+      if (index === bytes.length) {
+        bytes = sha256(new TextEncoder().encode(JSON.stringify([seed, id, block++])));
+        index = 0;
+      }
+      const byte = bytes[index++];
+      if (byte < limit) return options[byte % options.length];
+    }
+  }
+  return { palette: pick(palettes), set: pick(sets) };
+}
+
+export function usePracticeLook(identity) {
   const shuffle = useShuffle();
   const id = shuffle && identity ? JSON.stringify(identity) : null;
-  const look = useMemo(() => id && (readRecent().find(row => row.id === id && (!round || round === row.round)) ??
-    { id, round, ...drawLook() }), [id, round]);
+  const active = Boolean(id);
+  const [seed, setSeed] = useState(null);
   useLayoutEffect(() => {
-    if (!look) return;
-    recent = [...readRecent().filter(row => row.id !== id).slice(-127), look];
-    try { window.sessionStorage.setItem(cacheKey, JSON.stringify(recent)); } catch {}
-  }, [id, look]);
-  return look;
+    if (!active) return;
+    const refresh = event => {
+      if (event.key === seedKey || event.key === null) setSeed(browserSeed());
+    };
+    window.addEventListener("storage", refresh);
+    setSeed(browserSeed());
+    return () => window.removeEventListener("storage", refresh);
+  }, [active]);
+  return useMemo(() => seed && id && assignedLook(seed, id), [seed, id]);
 }

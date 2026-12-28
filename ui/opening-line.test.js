@@ -138,7 +138,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
   window.HTMLElement.prototype.close = function () { this.open = false; this.removeAttribute("open"); };
   const noteJournal = new Map();
   const history = new Map();
-  const storage = key => ["tempo.study.lastAnalysis", "tempo-v2-practice-looks"].includes(key) ? history : noteJournal;
+  const storage = key => key === "tempo.study.lastAnalysis" ? history : noteJournal;
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,

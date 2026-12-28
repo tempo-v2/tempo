@@ -11,7 +11,7 @@ import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 test("mounted Study and manual comparisons lock guesses, recover and correct on each board", async t => {
   const { outputFiles: [bundle] } = await build({
-    stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx"; export { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; export { decodeContrast } from "./src/contrast.jsx";',
+    stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx"; export { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; export { ContrastExercise, decodeContrast } from "./src/contrast.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
     loader: { ".svg": "dataurl" }, write: false,
@@ -55,6 +55,35 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", reply]) game.move(move);
     return { fen: game.fen(), legal: game.moves({ verbose: true }).map(m => m.lan) };
   });
+
+  // A new tab loads a fresh module and an empty session journal.
+  const persistent = new Map();
+  globalThis.localStorage = { getItem: key => persistent.get(key) ?? null,
+    setItem: (key, value) => persistent.set(key, value) };
+  const boardsForResume = newBoards();
+  async function present(Component, id) {
+    const view = { dataset, contrast: { id, practice: false, revision: 0,
+      boards: boardsForResume, phase: "prompt", color: "white" } };
+    await act(async () => root.render(createElement(Component, { view })));
+    const { palette, set } = board(0).closest(".board-shell").dataset;
+    assert.ok(palette && set);
+    return [palette, set];
+  }
+  const random = t.mock.method(Math, "random", () => 0);
+  const initial = await present(module.exports.ContrastExercise, 1);
+  random.mock.mockImplementation(() => 0.9);
+  const pairs = new Set([initial.join("/")]);
+  for (let i = 2; i <= 131; i++) pairs.add((await present(module.exports.ContrastExercise, i)).join("/"));
+  assert.deepEqual(await present(module.exports.ContrastExercise, 1), initial, "after 130 other exercises");
+  await act(async () => root.render(null));
+  saved.clear();
+  const reopened = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), reopened, reopened.exports);
+  assert.deepEqual(await present(reopened.exports.ContrastExercise, 1), initial, "after tab close");
+  await act(async () => root.render(null));
+  random.mock.restore();
+  assert.equal(persistent.size, 1);
+  assert.equal(pairs.size, 25, "fixed seed exercises all combinations");
 
   // A completed tactic can share either position, even with different clocks.
   for (const match of [0, 1, null]) {

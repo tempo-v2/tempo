@@ -134,10 +134,17 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
     catch { startSelection.current = []; }
   }
-  const [round, setRound] = useState(0);
+  // A playable root carries its accepted reset revision, even when Start
+  // or Resume recovers a lost reply. Later moves replace that playback.
+  const roundKey = (storageKey ?? launch) + "/look-round";
+  const [round, setRound] = useState(() => {
+    try { return JSON.parse(sessionStorage.getItem(roundKey)); }
+    catch { return null; }
+  });
   const [response, show] = useState(null);
   const view = response?.view;
-  const look = usePracticeLook(view && ["drill", view.session_id, view.incarnation], round);
+  const look = usePracticeLook(view && ["drill", view.session_id, view.incarnation,
+    round?.incarnation === view.incarnation ? round.revision : 0]);
   const [busy, setBusy] = useState(true);
   const [failure, fail] = useState(null);
   const [filterRejected, rejectFilter] = useState(null);
@@ -181,8 +188,11 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try {
       const result = await delivery;
       latest.current = result;
-      if (mounted.current && (operation === "restart" || operation === "filter" || result.status === "reset"))
-        setRound(result.revision);
+      if (result.playback?.reset === true) {
+        const next = { incarnation: result.incarnation, revision: result.revision };
+        try { sessionStorage.setItem(roundKey, JSON.stringify(next)); } catch {}
+        if (mounted.current) setRound(next);
+      }
       if (mayPresent()) {
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
@@ -197,7 +207,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
-  }, []);
+  }, [roundKey]);
   const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
@@ -211,6 +221,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     setStopFailure(null);
     try {
       await stopSession(sessionId, saved, storageKey);
+      try { sessionStorage.removeItem(roundKey); } catch {}
       if (storageKey) try {
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");
@@ -225,7 +236,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop, launch]);
+  }, [sessionId, storageKey, stop, launch, roundKey]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
