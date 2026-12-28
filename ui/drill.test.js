@@ -414,7 +414,7 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
       if (path === "/api/drill/stop") return Response.json({ stopped: true });
       assert.ok(["/api/drill/start", "/api/drill/resume"].includes(path));
       return Response.json({ session_id: "fixed", incarnation: "issued", color: "white", status: "playing",
-        revision, fen, legal_moves: ["e2e4"], playback: revision < 2 ? { before: fen, moves: [], reset: true } : null });
+        revision, fen, legal_moves: ["e2e4"], playback: revision < 2 || revision === 3 ? { before: fen, moves: [], reset: true } : null });
     },
   };
   const look = document => {
@@ -436,14 +436,30 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
   await withDrill(options, async ({ document }) => assert.deepEqual(look(document), restarted));
   // A duplicated tab inherited only the original session state. Its old
   // Start response must not replace the other tab's accepted restart.
-  options.boardGlobals.sessionStorage = store(duplicate);
+  options.boardGlobals.sessionStorage = store(new Map(duplicate));
   revision = 0;
-  await withDrill(options, async ({ document, calls, button, click }) => {
+  await withDrill(options, async ({ document, calls }) => {
     assert.deepEqual(look(document), first);
     revision = 2;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
     assert.equal(calls.at(-1).path, "/api/drill/resume");
     assert.deepEqual(look(document), restarted);
+  });
+  // Another restart is recorded before a delayed revision 2 reaches
+  // the original copied tab. Its next Resume advances to the newer root.
+  revision = 3;
+  let newer;
+  await withDrill(options, async ({ document }) => {
+    newer = look(document);
+    assert.notDeepEqual(newer, restarted);
+  });
+  options.boardGlobals.sessionStorage = store(duplicate);
+  revision = 2;
+  await withDrill(options, async ({ document, button, click }) => {
+    assert.deepEqual(look(document), restarted, "delayed revision 2 belongs to root 1");
+    revision = 4;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.deepEqual(look(document), newer);
     assert.equal(shared.size, 1);
     await click(button("Back to study options"));
     assert.equal(shared.size, 0);

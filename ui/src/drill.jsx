@@ -124,8 +124,8 @@ function drillPlayback(view, operation, body, issued) {
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
-// A duplicated tab inherits a snapshot of sessionStorage. Share just the
-// root revision under an opaque session digest. Four candidate slots per
+// A duplicated tab inherits a snapshot of sessionStorage. Share recent
+// root revisions under an opaque session digest. Four candidate slots per
 // address bound each lookup, with at most 256 small records across all tabs.
 function sharedRound(view, revision) {
   if (!view?.session_id || !view.incarnation) return revision;
@@ -133,6 +133,7 @@ function sharedRound(view, revision) {
     const digest = sha256(new TextEncoder().encode(JSON.stringify([view.session_id, view.incarnation])));
     const id = bytesToHex(digest);
     let oldest;
+    let roots = [];
     for (let i = 0; i < 4; i++) {
       const key = "tempo.drill.look." + (64 * i + digest[i] % 64);
       const row = JSON.parse(localStorage.getItem(key));
@@ -141,8 +142,9 @@ function sharedRound(view, revision) {
           localStorage.removeItem(key);
           return null;
         }
-        if (Number.isSafeInteger(row.revision) && row.revision >= revision) {
-          return row.revision <= view.revision ? row.revision : revision;
+        // A delayed delivery may precede another tab's latest restart.
+        if (Array.isArray(row.roots)) {
+          roots = row.roots.slice(0, 8).filter(n => Number.isSafeInteger(n) && n > 0);
         }
         oldest = { key };
         break;
@@ -150,7 +152,14 @@ function sharedRound(view, revision) {
       const touched = Number.isSafeInteger(row?.touched) ? row.touched : 0;
       if (!oldest || touched < oldest.touched) oldest = { key, touched };
     }
-    if (revision > 0) localStorage.setItem(oldest.key, JSON.stringify({ id, revision, touched: Date.now() }));
+    const addressed = Math.max(revision, ...roots.filter(n => n <= view.revision));
+    if (revision > 0 && !roots.includes(revision)) {
+      roots = [...roots, revision].sort((a, b) => b - a).slice(0, 8);
+      if (roots.includes(revision)) {
+        try { localStorage.setItem(oldest.key, JSON.stringify({ id, roots, touched: Date.now() })); } catch {}
+      }
+    }
+    return addressed;
   } catch {} // Storage is optional. The tab still owns its last known draw.
   return revision;
 }
