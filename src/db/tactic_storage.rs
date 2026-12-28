@@ -144,7 +144,7 @@ impl Database {
             if Self::version(&conn)? == super::TREND_SCHEMA {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 ensure!(Self::version(&tx)? == super::TREND_SCHEMA);
-                tx.execute_batch(include_str!("../paste_review.sql"))?;
+                super::install_review_layout(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA)?;
                 tx.commit()?;
                 return Ok(());
