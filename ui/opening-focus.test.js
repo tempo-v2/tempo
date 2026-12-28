@@ -29,6 +29,15 @@ test("mounted Opening study settles the original start before starting a differe
   for (const scenario of [
     { label: "lost repertoire reply reuses its command", blocked: true, retained: true, destination: "this repertoire", lostWiden: true },
     { label: "Daily preserves a replacement focus", blocked: true, retained: true, destination: "Daily Study", replacedFocus: true },
+    { label: "Repertoire preserves a replacement focus", blocked: true, retained: true, destination: "this repertoire", replacedFocus: true },
+    ...["Daily Study", "this repertoire"].map(destination => ({
+      label: destination + " retries only guarded Next despite status outage",
+      destination, blocked: false, retained: true, outage: true,
+    })),
+    ...["Daily Study", "this repertoire"].flatMap(destination => ["Italian", "Renamed", undefined].map(title => ({
+      label: destination + " keeps guarded retry through stale status with title " + title,
+      destination, blocked: true, retained: true, stalePoll: true, title,
+    }))),
     ...["Daily Study", "this repertoire"].flatMap(destination => [true, false].map(blocked => ({
       label: "retained " + (blocked ? "blocked" : "completed") + " line to " + destination,
       destination, blocked, retained: true,
@@ -130,6 +139,7 @@ test("mounted Opening study settles the original start before starting a differe
       let day = firstDay;
       let revision = 0;
       let focus = null;
+      let stalePolls = 0;
       let withdrawn = false;
       let oldDeliveries = 0;
       let recallDeliveries = 0;
@@ -228,7 +238,17 @@ test("mounted Opening study settles the original start before starting a differe
             return Response.json({ move: ["only_move"], played: [] });
           }
           case "/api/study/next": {
-            nexts.push(JSON.parse(options.body));
+            const payload = JSON.parse(options.body);
+            nexts.push(payload);
+            if (scenario.destination && (stops.length || scopeEffects.length)) {
+              if (scenario.replacedFocus && payload.handoff) {
+                focus = { ...focus, request: "other", scope: { ...focus.scope, line: "peer" } };
+                return Response.json({ code: "focus_changed", error: "The selection changed." }, { status: 409 });
+              }
+              if ((scenario.outage || scenario.stalePoll) && nexts.filter(n => n.handoff).length === 1) {
+                return Response.json({ code: "study_preparing" }, { status: 503 });
+              }
+            }
             activeStudy = false;
             return Response.json(null);
           }
@@ -283,6 +303,11 @@ test("mounted Opening study settles the original start before starting a differe
               scopeReads.push({ addressDataset, dataset });
               if (addressDataset !== dataset) return stale();
               trace.push({ revision, day });
+              if (scenario.stalePoll && (stops.length || scopeEffects.length)) {
+                stalePolls++;
+                return Response.json({ revision, day, focus: { dataset, day, request: "retained",
+                  scope: { repertoire: "sicilian", color: "black", line: "najdorf" } } });
+              }
               return failFocusStatus
                 ? Response.json({ code: "view_unavailable" }, { status: 503 })
                 : Response.json({ revision, day, focus: statusDataset ? {
@@ -295,6 +320,7 @@ test("mounted Opening study settles the original start before starting a differe
               assert.equal(intent.dataset, dataset);
               assert.equal(intent.request, focus?.request);
               stops.push(intent);
+              failFocusStatus = Boolean(scenario.outage);
               focus = scenario.replacedFocus ? { ...focus, request: "other" } : null;
               revision += 1;
               return Response.json({ request: intent.request, active: false });
@@ -328,7 +354,7 @@ test("mounted Opening study settles the original start before starting a differe
               return Response.json({ error: "This opening is no longer available" }, { status: 400 });
             }
             accept(intent);
-            failFocusStatus = Boolean(scenario.failStatus);
+            failFocusStatus = Boolean(scenario.failStatus || scenario.outage);
             return Response.json({ request: intent.request, active: true });
           }
           case scopePath + "/availability": {
@@ -477,21 +503,32 @@ test("mounted Opening study settles the original start before starting a differe
             scope: { repertoire: "sicilian", color: "black", line: "najdorf" } };
           if (scenario.destination) {
             availability = scenario.blocked;
+            if (scenario.title) session.set("tempo.opening-focus-label", JSON.stringify({
+              request: "retained", dataset, name: scenario.title,
+            }));
             await mount("reload");
             await until(() => availabilityReads > 0, "read retained line");
+            if (scenario.title) assert.ok(focusHeading().includes(scenario.title));
             const destination = "Continue with " + scenario.destination;
             assert.ok(button(destination), destination);
             assert.match(document.body.textContent, scenario.blocked ? /other cards/ : /learned the available moves/);
             assert.equal(stops.length + scopeEffects.length, 0);
             const before = nexts.length;
             await click(destination);
+            const total = before + (scenario.outage || scenario.stalePoll ? 2 : 1);
+            await until(() => nexts.length >= total, "loads the next card");
+            if (scenario.stalePoll) assert.ok(stalePolls > 0);
+            const daily = scenario.destination === "Daily Study";
+            const handoff = { destination: daily ? "daily" : "repertoire", day,
+              request: daily ? "retained" : trace.find(value => value.action === "start").request };
+            assert.deepEqual(nexts.slice(before), Array(total - before).fill({ dataset, after: null, handoff }));
             if (scenario.replacedFocus) {
+              await until(() => document.body.textContent.includes("The selection changed."), "terminal selection conflict");
               assert.equal(focus.request, "other");
-              assert.equal(nexts.length, before);
+              assert.equal(button("Retry next card"), undefined);
+              await until(() => button(destination), "refreshed selection permits a new choice");
               return;
             }
-            await until(() => nexts.length > before, "loads the next card");
-            assert.equal(nexts.length, before + 1);
             if (scenario.destination === "Daily Study") {
               assert.deepEqual(stops, [{ action: "stop", request: "retained", dataset }]);
               assert.equal(focus, null);

@@ -23,7 +23,7 @@ import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } fr
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { commandAttempt, readView, readViewWithRetry, retryView, selectionAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, retryView, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
@@ -557,12 +557,12 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       });
       if (rejection) throw rejection;
       if (!receipt.active) throw new Error("The selection changed. Check again.");
-      if (matchesStudyDataset(dataset) && !shownCard.current &&
-          (matchesFocus() || focusRequestFor(dataset) === intent.request)) {
+      if (matchesStudyDataset(dataset) && !shownCard.current) {
         rememberFocus(null);
         focusBasis.current = { dataset, request: intent.request };
         invalidateCounts.current?.();
-        setQueuedNext({ after: null, dataset });
+        setQueuedNext({ after: null, dataset,
+          handoff: { destination: "repertoire", day, request: intent.request } });
       }
     } catch (problem) {
       if (matchesFocus()) setFocusError(problem.message);
@@ -586,17 +586,11 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
         throw new Error("Could not confirm the end of focused study.");
       }
       if (daily) {
-        // Stop acknowledges only the addressed request. Another tab may
-        // already own a newer selection, which must not be advanced here.
-        const status = await readViewWithRetry("study/opening-focus?" + new URLSearchParams({ dataset }));
         if (!matchesStudyDataset(dataset) || shownCard.current) return;
-        if (status?.focus !== null || status.day !== focus.day) {
-          setFocusStatusAttempt(attempt => attempt + 1);
-          throw new Error("The selection changed. Check again.");
-        }
         rememberFocus(null);
         invalidateCounts.current?.();
-        setQueuedNext({ after: null, dataset });
+        setQueuedNext({ after: null, dataset,
+          handoff: { destination: "daily", day: focus.day, request } });
       } else if (matchesFocus()) {
         rememberFocus(null);
         invalidateCounts.current?.();
@@ -673,6 +667,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     waiting.current = true;
     cancelRecovery();
     retry.current = op;
+    setFocusError(null);
     setError(previous => previous?.studyNext || previous?.openingAdvance ? previous : null);
     setPending(true);
     try { await op(failedNext); retry.current = null; setError(null); }
@@ -699,10 +694,12 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       (shownCard.current?.dataset === dataset &&
        shownCard.current?.opening?.run === error.openingAdvance.run &&
        shownCard.current?.opening?.revision === error.openingAdvance.revision);
+    // Guarded retries are fenced by Queue, even if a disposable poll is stale.
+    const scopeChanged = () => !error?.studyNext?.handoff && focusRequestFor(dataset) !== retryWindow.focusRequest;
     function schedule() {
       clearTimeout(timer);
       if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset) || !currentAdvance()) return;
-      if (focusRequestFor(dataset) !== retryWindow.focusRequest) {
+      if (scopeChanged()) {
         setError(current => current === error ? { ...error, nextRecovery: undefined, openingRecovery: undefined } : current);
         return;
       }
@@ -710,7 +707,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       timer = setTimeout(() => {
         if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset) || !currentAdvance()) return;
         if (document.hidden || covered.current || actionMenuShown.current || waiting.current ||
-            focusRequestFor(dataset) !== retryWindow.focusRequest) {
+            scopeChanged()) {
           schedule();
           return;
         }
@@ -864,6 +861,14 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     try {
       view = await requestNext(payload, failedNext);
     } catch (error) {
+      if (payload.handoff && error.code === "focus_changed") {
+        if (mounted.current && hasCurrentDataset(payload.dataset)) {
+          rememberFocus(null);
+          setFocusError(error.message);
+          setFocusStatusAttempt(attempt => attempt + 1);
+        }
+        return;
+      }
       if (error.code === "stale_dataset") retry.current = resumeStudy;
       throw error;
     }
@@ -1580,12 +1585,12 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     {noteButton && !showingTacticResult && <div className="controls">{noteButton}</div>}
   </>;
   const focusControls = <>
+    {focusError && <p role="alert">{focusError}</p>}
     {focusStatusFailed && <p role="status">Could not check focused Study. {opening && "You can still play the move on this board. "}{" "}
       <button onClick={() => setFocusStatusAttempt(attempt => attempt + 1)}>Retry focused study status</button></p>}
     {focus && <section className="study-action" aria-label="Focused opening study">
       <h2>{focusName ? `Learning new moves from ${focusName}`
         : focus.scope?.line ? "Learning new moves from a saved line" : "Learning new moves from a repertoire"}</h2>
-      {focusError && <p role="alert">{focusError}</p>}
       {focus.paused && <p>New opening moves are paused in Settings.</p>}
       {!focus.paused && !focus.remaining_slots && scopeUnseen !== false &&
         <p>Today’s new-opening allowance is used. Add a slot to continue.</p>}

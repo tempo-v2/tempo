@@ -798,6 +798,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::due_and_order_guards_use_published_capture_waiting
     check_boundary daily_store::tests::guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry
     check_boundary preview_tests::study_addition_receipts_stay_with_the_original_dataset
+    check_boundary preview_tests::opening_focus_continuation_fences_peer_selection
     check_boundary preview_tests::opening_focus_reads_require_the_observed_dataset
     check_boundary daily_store::tests::focused_repertoire_preserves_its_saved_rank_when_unrelated_routes_are_unavailable
     check_boundary daily_store::tests::focused_retry_waits_for_four_other_cards_without_losing_the_line

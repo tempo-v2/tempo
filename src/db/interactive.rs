@@ -107,7 +107,7 @@ mod tests {
         let background = writer.submit(true, observe_lease)?;
         let next = study::next(writer.clone());
         let delivery = tokio::spawn(async move {
-            next.execute((crate::study::Next { after: None, dataset: Some(dataset) }, None)).await
+            next.execute((crate::study::Next { after: None, dataset: Some(dataset) }, None, None)).await
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             while writer.queued_study() == 0 {

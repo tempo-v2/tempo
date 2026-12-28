@@ -489,31 +489,45 @@ pub(crate) fn contrast_command(
     Ok(reply)
 }
 
+pub(crate) type Selection = (
+    Next,
+    Option<queue_store::TacticSource>,
+    Option<daily_store::focus::Handoff>,
+);
+
+pub(crate) fn select_next(db: &mut Connection, selection: Selection) -> Result<Option<Review>> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    select_in(tx, selection, Utc::now().timestamp())
+}
+
+#[cfg(test)]
 pub fn next_requested(
     db: &mut Connection,
     (input, source): (Next, Option<queue_store::TacticSource>),
 ) -> Result<Option<Review>> {
-    match source {
-        Some(source) => next_with_source(db, input, Utc::now().timestamp(), Some(source)),
-        None => next(db, input),
-    }
+    select_next(db, (input, source, None))
 }
 
+#[cfg(test)]
 pub fn next(db: &mut Connection, input: Next) -> Result<Option<Review>> {
     next_at(db, input, Utc::now().timestamp())
 }
 
+#[cfg(test)]
 pub fn next_at(db: &mut Connection, input: Next, now: i64) -> Result<Option<Review>> {
-    next_with_source(db, input, now, None)
+    select_in(db.transaction_with_behavior(Immediate)?, (input, None, None), now)
 }
 
-fn next_with_source(
-    db: &mut Connection,
-    input: Next,
+fn select_in(
+    tx: Transaction<'_>,
+    (input, source, handoff): Selection,
     now: i64,
-    source: Option<queue_store::TacticSource>,
 ) -> Result<Option<Review>> {
-    let tx = db.transaction_with_behavior(Immediate)?;
+    if let Some(handoff) = handoff {
+        db::check_dataset(&tx, input.dataset.as_deref().unwrap_or_default())?;
+        anyhow::ensure!(source.is_none() && input.after.is_none(), daily_store::focus::SelectionChanged);
+        handoff.check(&tx, now)?;
+    }
     if let Some(view) = crate::contrast::current(&tx)? {
         if input.after.is_some() || input.dataset.is_some() {
             crate::study::check_dataset(input.dataset.as_deref(), &db::dataset(&tx)?)?;

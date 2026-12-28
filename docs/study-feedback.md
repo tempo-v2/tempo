@@ -566,6 +566,21 @@ contextual route and keep their own retries. See [operation details](contrast.md
   shortcut. Starting learning remains an explicit command. A completed
   selection can launch Drill with the same scope when the current focus
   matches. Drill never submits a Study assessment.
+- A completed or retry-blocked saved line stays selected until the learner
+  chooses a destination. Continuing in the repertoire starts the same
+  repertoire and color without a line. Daily Study stops the addressed
+  line. Retry an uncertain change using its original request. After a
+  confirmed receipt, send Next immediately with the dataset and a
+  `handoff` containing `day`, `request` and `destination` (`repertoire`
+  or `daily`). Preparing or interrupted selection retries only this Next.
+  Status, availability and titles cannot authorize or suppress delivery.
+- Queue checks the dataset and one latest focus row inside Next's immediate
+  transaction before resume, lease or charge. Today's matching request
+  must be active for a whole repertoire or stopped for Daily. Even a newer
+  start followed by stop invalidates the handoff. A selection conflict
+  returns 409 `focus_changed`, writes nothing and ends retry. Refresh the
+  controls for a new choice. Ordinary Next keeps its existing behavior,
+  including current-attempt recovery on reload, slot limits and retry spacing.
 - A fresh launch receipt supplies the initial opaque request identity only
   for retry comparison. The matching status read must not retire a pending
   Next. A different request, ended focus or dataset change still fences the
