@@ -35,18 +35,27 @@ export function drawLook(random = Math.random) {
     set: sets[Math.floor(random() * sets.length)] };
 }
 
-// One browser seed, no attempt history. A storage event reconciles tabs
-// that initialized concurrently. Blocked storage degrades to this page.
+// One browser seed, no attempt history. Only first creation needs a lock.
+// The board remains usable with its normal styles while that request settles.
 const seedKey = "tempo-v2-practice-seed";
 let pageSeed;
-function browserSeed() {
+function fallbackSeed() {
+  return pageSeed ??= Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+}
+
+function savedSeed() {
   try {
     const saved = window.localStorage.getItem(seedKey);
     if (saved && /^[a-f0-9]{32}$/.test(saved)) return saved;
   } catch {}
-  pageSeed ??= Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-  try { window.localStorage.setItem(seedKey, pageSeed); } catch {}
-  return pageSeed;
+}
+
+function initializeSeed() {
+  const saved = savedSeed();
+  if (saved) return saved;
+  const seed = fallbackSeed();
+  try { window.localStorage.setItem(seedKey, seed); } catch {}
+  return seed;
 }
 
 function assignedLook(seed, id) {
@@ -72,12 +81,16 @@ export function usePracticeLook(identity) {
   const [seed, setSeed] = useState(null);
   useLayoutEffect(() => {
     if (!active) return;
-    const refresh = event => {
-      if (event.key === seedKey || event.key === null) setSeed(browserSeed());
-    };
-    window.addEventListener("storage", refresh);
-    setSeed(browserSeed());
-    return () => window.removeEventListener("storage", refresh);
+    const saved = savedSeed();
+    if (saved) { setSeed(saved); return; }
+    let current = true;
+    try {
+      if (!navigator.locks) { setSeed(initializeSeed()); return; }
+      navigator.locks.request(seedKey, { signal: AbortSignal.timeout(200) }, initializeSeed)
+        .catch(() => savedSeed() ?? fallbackSeed())
+        .then(value => { if (current) setSeed(value); });
+    } catch { setSeed(fallbackSeed()); }
+    return () => { current = false; };
   }, [active]);
   return useMemo(() => seed && id && assignedLook(seed, id), [seed, id]);
 }

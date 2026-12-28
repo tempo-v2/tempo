@@ -53,7 +53,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
   const render = extra => act(async () => root.render(createElement(mod.exports.Drill, { ...props, ...extra })));
   try {
     await render();
-    await exercise({ document, calls, click, button, render });
+    await exercise({ document, calls, click, button, render, navigate: () => act(async () => root.render(null)) });
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis, previous);
@@ -430,4 +430,34 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
   });
   revision = 2;
   await withDrill(options, async ({ document }) => assert.deepEqual(look(document), restarted));
+});
+
+test("Position Review leaves no round storage when navigating away during Start", async () => {
+  const launch = crypto.randomUUID();
+  const accessed = [];
+  const pending = Promise.withResolvers();
+  const stopped = [];
+  await withDrill({
+    props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line", reviewLaunch: launch } },
+    boardGlobals: { sessionStorage: {
+      getItem: key => { accessed.push(key); return null; },
+      setItem: key => accessed.push(key),
+      removeItem: key => accessed.push(key),
+    } },
+    reply: async (path, body) => {
+      if (path === "/api/drill/start") return pending.promise;
+      stopped.push({ path, body });
+      return Response.json({ stopped: true });
+    },
+  }, async ({ calls, navigate }) => {
+    assert.equal(calls[0].body.session_id, launch);
+    await navigate();
+    await act(async () => pending.resolve(Response.json({ session_id: launch, incarnation: "issued",
+      color: "white", revision: 0, status: "playing", fen: new Chess().fen(), legal_moves: ["e2e4"],
+      playback: { before: new Chess().fen(), moves: [], reset: true } })));
+  });
+  const [{ path, body }] = stopped;
+  assert.equal(path, "/api/drill/stop");
+  assert.equal(body.session_id, launch);
+  assert.deepEqual(accessed.filter(key => key.endsWith("/look-round")), []);
 });

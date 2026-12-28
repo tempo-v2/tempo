@@ -136,8 +136,9 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   }
   // A playable root carries its accepted reset revision, even when Start
   // or Resume recovers a lost reply. Later moves replace that playback.
-  const roundKey = (storageKey ?? launch) + "/look-round";
+  const roundKey = storageKey && storageKey + "/look-round";
   const [round, setRound] = useState(() => {
+    if (!roundKey) return null;
     try { return JSON.parse(sessionStorage.getItem(roundKey)); }
     catch { return null; }
   });
@@ -188,10 +189,10 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try {
       const result = await delivery;
       latest.current = result;
-      if (result.playback?.reset === true) {
+      if (mayPresent() && result.playback?.reset === true) {
         const next = { incarnation: result.incarnation, revision: result.revision };
-        try { sessionStorage.setItem(roundKey, JSON.stringify(next)); } catch {}
-        if (mounted.current) setRound(next);
+        try { if (roundKey) sessionStorage.setItem(roundKey, JSON.stringify(next)); } catch {}
+        setRound(next);
       }
       if (mayPresent()) {
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
@@ -221,8 +222,8 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     setStopFailure(null);
     try {
       await stopSession(sessionId, saved, storageKey);
-      try { sessionStorage.removeItem(roundKey); } catch {}
       if (storageKey) try {
+        sessionStorage.removeItem(roundKey);
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");
         sessionStorage.removeItem(storageKey + "/stop");
