@@ -19,7 +19,7 @@ function ShuffleSetting() {
       }} />
       Shuffle boards and pieces
     </label>
-    <p>Each new puzzle or opening exercise pairs one of 12 boards with one of 5 piece sets. Boards include wood grain and marble.</p>
+    <p>Each new puzzle or opening exercise pairs one of 12 boards with one of 10 piece sets. Boards include wood grain and marble.</p>
     {error && <p role="alert">{error}</p>}
   </>;
 }

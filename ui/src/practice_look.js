@@ -29,7 +29,8 @@ export function useShuffle() {
 
 const palettes = ["brown", "green", "blue", "walnut", "grey",
   "plum", "lagoon", "terracotta", "maple", "rosewood", "carrara", "jade"];
-const sets = ["cburnett", "merida", "geometric", "staunton", "minimal"];
+const sets = ["cburnett", "merida", "geometric", "staunton", "minimal",
+  "arcade", "deco", "bubble", "imperial", "blade"];
 
 export function drawLook(random = Math.random) {
   return { palette: palettes[Math.floor(random() * palettes.length)],

@@ -73,8 +73,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   const initial = await present(module.exports.ContrastExercise, 1);
   random.mock.mockImplementation(() => 0.9);
   const pairs = new Set([initial.join("/")]);
-  for (let i = 2; i <= 513; i++) pairs.add((await present(module.exports.ContrastExercise, i)).join("/"));
-  assert.deepEqual(await present(module.exports.ContrastExercise, 1), initial, "after 512 other exercises");
+  for (let i = 2; i <= 769; i++) pairs.add((await present(module.exports.ContrastExercise, i)).join("/"));
+  assert.deepEqual(await present(module.exports.ContrastExercise, 1), initial, "after 768 other exercises");
   await act(async () => root.render(null));
   saved.clear();
   const reopened = { exports: {} };
@@ -83,7 +83,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   await act(async () => root.render(null));
   random.mock.restore();
   assert.equal(persistent.size, 0);
-  assert.equal(pairs.size, 60, "fixed addresses exercise all combinations");
+  assert.equal(pairs.size, 120, "fixed addresses exercise all combinations");
 
   // A completed tactic can share either position, even with different clocks.
   for (const match of [0, 1, null]) {

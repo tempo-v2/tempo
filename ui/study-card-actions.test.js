@@ -750,6 +750,9 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         assert.equal(document.querySelector(".study-panel .promotion"), null);
         const icons = () => [...picker().querySelectorAll("button[aria-label]")];
         assert.deepEqual(icons().map(node => node.getAttribute("aria-label")), ["Queen", "Rook", "Bishop", "Knight"]);
+        const issuedSet = chessboard().closest(".board-shell").dataset.set;
+        assert.ok(issuedSet);
+        assert.ok(icons().every(node => node.querySelector(".promotion-icon")?.dataset.set === issuedSet));
         assert.deepEqual(icons().map(node => node.querySelector(".promotion-icon")?.getAttribute("data-piece")),
           ["queen", "rook", "bishop", "knight"].map(role => `${color}-${role}`));
         await act(async () => {
