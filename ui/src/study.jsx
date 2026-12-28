@@ -530,15 +530,17 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     return Boolean(focus && matchesStudyDataset(focus.dataset) && focusContextBasis.current === focus.dataset &&
       focusBasis.current?.request === focus.request && focusBasis.current.dataset === focus.dataset);
   }
+  const [pendingContinuation, setPendingContinuation] = useState(null);
+  const continuation = pendingContinuation?.intent.dataset === recoveryDataset && !staleDataset
+    ? pendingContinuation : null;
   function canChangeFocus() {
-    return matchesFocus() && !covered.current;
+    return !continuation && matchesFocus() && !covered.current;
   }
-  async function continueRepertoire() {
+  function continueFocus(daily) {
     if (!canChangeFocus() || stoppingFocus || waiting.current || shownCard.current) return;
-    setStoppingFocus(true);
-    setFocusError(null);
+    const { dataset, day, request, revision, scope: { repertoire, color } } = focus;
+    if (daily) return deliverContinuation({ day, intent: { action: "stop", request, dataset } });
     try {
-      const { dataset, day, revision, scope: { repertoire, color } } = focus;
       const journal = "tempo.opening-focus:" + dataset;
       const saved = sessionStorage.getItem(journal);
       const intent = saved ? JSON.parse(saved) : { action: "start", dataset, day, expected: revision,
@@ -550,48 +552,72 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       }
       const envelope = saved ?? JSON.stringify(intent);
       if (!saved) sessionStorage.setItem(journal, envelope);
-      const deliver = () => settleOpeningStart(journal, envelope, intent);
-      const { receipt, rejection } = await deliver().catch(problem => {
-        if (problem.code === "stale_dataset" || sessionStorage.getItem(journal) !== envelope) throw problem;
-        return deliver();
-      });
-      if (rejection) throw rejection;
-      if (!receipt.active) throw new Error("The selection changed. Check again.");
-      if (matchesStudyDataset(dataset) && !shownCard.current) {
+      return deliverContinuation({ day, intent, journal, envelope });
+    } catch (problem) {
+      setFocusError(problem.message);
+    }
+  }
+  async function deliverStop(intent) {
+    const receipt = await commandAttempt("study/opening-focus", intent, 3000);
+    if (receipt?.request !== intent.request || receipt.active !== false) {
+      throw new Error("Could not confirm the end of focused study.");
+    }
+  }
+  async function deliverContinuation(change) {
+    const { day, intent, journal, envelope } = change;
+    const { dataset, request } = intent;
+    const daily = intent.action === "stop";
+    if (stoppingFocus || waiting.current || shownCard.current || covered.current || !matchesStudyDataset(dataset)) return;
+    setStoppingFocus(true);
+    setFocusError(null);
+    setPendingContinuation(null);
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!matchesStudyDataset(dataset)) return;
+        if (!daily && sessionStorage.getItem(journal) !== envelope) {
+          throw new Error("The selection changed. Check again.");
+        }
+        let outcome;
+        try {
+          if (daily) await deliverStop(intent);
+          else outcome = await settleOpeningStart(journal, envelope, intent);
+        } catch (problem) {
+          if (problem.code === "stale_dataset") {
+            invalidateDataset(dataset);
+            return;
+          }
+          if ([400, 409, 422].includes(problem.status)) throw problem;
+          if (!attempt) continue;
+          // Polls can already show the accepted change or another tab's choice.
+          // Retain the exact original command until we have its own receipt.
+          if (matchesStudyDataset(dataset)) setPendingContinuation(change);
+          throw problem;
+        }
+        if (outcome?.rejection) throw outcome.rejection;
+        if (!daily && !outcome.receipt.active) throw new Error("The selection changed. Check again.");
+        if (!matchesStudyDataset(dataset) || shownCard.current) return;
         rememberFocus(null);
-        focusBasis.current = { dataset, request: intent.request };
+        if (!daily) focusBasis.current = { dataset, request };
         invalidateCounts.current?.();
         setQueuedNext({ after: null, dataset,
-          handoff: { destination: "repertoire", day, request: intent.request } });
+          handoff: { destination: daily ? "daily" : "repertoire", day, request } });
+        return;
       }
     } catch (problem) {
-      if (matchesFocus()) setFocusError(problem.message);
+      if (matchesStudyDataset(dataset)) setFocusError(problem.message);
     } finally {
       setFocusStatusAttempt(attempt => attempt + 1);
       setStoppingFocus(false);
     }
   }
-  async function stopOpeningFocus(daily = false) {
+  async function stopOpeningFocus() {
     if (!canChangeFocus() || stoppingFocus) return;
     setStoppingFocus(true);
     setFocusError(null);
     try {
       const { dataset, request } = focus;
-      const deliver = () => commandAttempt("study/opening-focus", { action: "stop", request, dataset }, 3000);
-      const receipt = await deliver().catch(problem => {
-        if (!daily || problem.code === "stale_dataset" || problem.status < 500) throw problem;
-        return deliver();
-      });
-      if (receipt?.request !== request || receipt.active !== false) {
-        throw new Error("Could not confirm the end of focused study.");
-      }
-      if (daily) {
-        if (!matchesStudyDataset(dataset) || shownCard.current) return;
-        rememberFocus(null);
-        invalidateCounts.current?.();
-        setQueuedNext({ after: null, dataset,
-          handoff: { destination: "daily", day: focus.day, request } });
-      } else if (matchesFocus()) {
+      await deliverStop({ action: "stop", request, dataset });
+      if (matchesFocus()) {
         rememberFocus(null);
         invalidateCounts.current?.();
         onOpeningFocusStop?.();
@@ -755,6 +781,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     dismissStudyNotice();
     const firstDataset = !recoveryBasis.current;
     recoveryBasis.current = dataset;
+    setPendingContinuation(null);
+    setFocusError(null);
     focusContextBasis.current = null;
     rememberFocus(null);
     // The launch receipt already identifies this retry. Observing the same
@@ -1586,9 +1614,11 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   </>;
   const focusControls = <>
     {focusError && <p role="alert">{focusError}</p>}
+    {continuation && <button disabled={pending || stoppingFocus}
+      onClick={() => deliverContinuation(continuation)}>Retry continuation</button>}
     {focusStatusFailed && <p role="status">Could not check focused Study. {opening && "You can still play the move on this board. "}{" "}
       <button onClick={() => setFocusStatusAttempt(attempt => attempt + 1)}>Retry focused study status</button></p>}
-    {focus && <section className="study-action" aria-label="Focused opening study">
+    {focus && !continuation && <section className="study-action" aria-label="Focused opening study">
       <h2>{focusName ? `Learning new moves from ${focusName}`
         : focus.scope?.line ? "Learning new moves from a saved line" : "Learning new moves from a repertoire"}</h2>
       {focus.paused && <p>New opening moves are paused in Settings.</p>}
@@ -1690,7 +1720,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     {focusControls}
     {!boardPlaceholder && continuationError}
     {!boardPlaceholder && loaded && !card && readStatus}
-    {!waitingForCard && loaded && !card && !error && <div className="study-action">
+    {!waitingForCard && loaded && !card && !error && !continuation && <div className="study-action">
       <p role="status">{waitingForRetry
         ? "This line is waiting for a retry. Complete other cards before trying the missed move again."
         : focus && scopeUnseen === false ? "You’ve learned the available moves in this selection."
@@ -1702,9 +1732,9 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       <div className="controls">
         {focus?.scope?.line && <>
           <button className="primary" disabled={pending || stoppingFocus}
-            onClick={continueRepertoire}>Continue with this repertoire</button>
+            onClick={() => continueFocus(false)}>Continue with this repertoire</button>
           <button disabled={pending || stoppingFocus}
-            onClick={() => stopOpeningFocus(true)}>Continue with Daily Study</button>
+            onClick={() => continueFocus(true)}>Continue with Daily Study</button>
         </>}
         <button onClick={() => {
           if (focus) setFocusAvailabilityAttempt(attempt => attempt + 1);

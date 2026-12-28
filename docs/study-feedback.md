@@ -569,8 +569,13 @@ contextual route and keep their own retries. See [operation details](contrast.md
 - A completed or retry-blocked saved line stays selected until the learner
   chooses a destination. Continuing in the repertoire starts the same
   repertoire and color without a line. Daily Study stops the addressed
-  line. Retry an uncertain change using its original request. After a
-  confirmed receipt, send Next immediately with the dataset and a
+  line. Retry an uncertain change, including an incomplete success reply,
+  once with the original request. If still unresolved, keep Retry continuation
+  in the mounted Study view even when a status poll shows a new selection.
+  Retry only for the original dataset and only while the original Start
+  journal still matches. Reload uses Current then ordinary Study resume.
+  The existing Start journal remains available through Learn a saved opening.
+  After a confirmed receipt, send Next immediately with the dataset and a
   `handoff` containing `day`, `request` and `destination` (`repertoire`
   or `daily`). Preparing or interrupted selection retries only this Next.
   Status, availability and titles cannot authorize or suppress delivery.
