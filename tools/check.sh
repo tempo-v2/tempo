@@ -20,6 +20,7 @@ case "${1:-develop}" in
     # actual server as well so production modules cannot rely on that alias.
     time cargo check --locked --bin tempo
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
+    python3 -B -m unittest discover -s tools -p test_stage_trend_history.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
     time cargo test --locked -p opening-study > "$output" || { cat "$output"; exit 1; }
@@ -43,6 +44,31 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary db::interactive::queries::tests::trend_rechecks_never_reopen_games_review_or_puzzle_collection
+    check_boundary capture_publication::simplest::trend_tests::partial_score_prefix_resumes_only_unverified_roots_before_qualification
+    check_boundary capture_publication::simplest::trend_tests::unresolved_played_exchange_is_not_equivalence_to_a_verified_fork
+    check_boundary capture_publication::simplest::trend_tests::staged_recheck_reuses_every_root_except_the_missing_exchange_variation
+    check_boundary capture_publication::simplest::trend_tests::every_line_and_fork_family_is_graded_by_the_played_move
+    check_boundary capture_publication::simplest::trend_tests::shortest_mate_proof_supersedes_material_even_for_a_played_alternate
+    check_boundary capture_publication::simplest::trend_tests::winning_exchange_checks_the_played_alternative_before_credit
+    check_boundary db::trend_history::tests::incomplete_live_frame_uses_matching_archive_without_reopening_work
+    check_boundary capture_publication::simplest::trend_tests::staged_frames_prefer_compatible_evidence_and_recheck_eligibility
+    check_boundary capture_publication::simplest::trend_tests::verified_nonpreferred_roots_count_the_played_family
+    check_boundary capture_publication::simplest::trend_tests::unavailable_alternate_variation_retries_only_the_played_exchange
+    check_boundary capture_publication::simplest::trend_tests::predecessor_reviews_preserve_the_near_best_short_circuit
+    check_boundary jobs::reads::trend_tests::runner_uses_only_games_refresh_signal
+    check_boundary db::trend_upgrade::tests::retained_and_fresh_scans_share_coverage_authority
+    check_boundary games::trends::recovery_tests::accepted_mate_replays_before_reporting_resumes
+    check_boundary games::trends::recovery_tests::failed_negative_coalesces_and_never_replaces_newer_results
+    check_boundary games::trends::recovery_tests::missing_initial_projection_is_fenced_until_repaired
+    check_boundary games::trends::correction_tests::never_publish_mixed_dates_or_complete_with_new_work
+    check_boundary games::trends::tests::dense_history_pages_fit_the_optional_json_limit
+    check_boundary games::trends::tests::reads_only_projections_and_addresses_sequence_starts
+    check_boundary games::trends::tests::late_mate_replaces_material_and_corrects_both_neighbors
+    check_boundary db::trend_history::tests::retained_observations_validate_learner_and_replay_without_training
+    check_boundary db::trend_history::tests::retained_verdicts_require_proven_payoff_and_current_authority
+    check_boundary capture_publication::simplest::trend_tests::analytics_recheck_reuses_scores_without_training_or_reopening_review
+    check_boundary capture_publication::simplest::trend_tests::current_review_counts_proved_alternatives_without_requiring_a_puzzle
     check_boundary writer::tests::optional_caller_disconnect_vetoes_commit_and_releases_writer
     check_boundary coverage::scan::tests::coverage_drains_with_a_saturated_shared_pool
     check_boundary coverage::scan::tests::report_publication_respects_lock_caller_and_study
@@ -402,6 +428,7 @@ case "${1:-develop}" in
     check_boundary stalled_cache_reads_and_writes_do_not_trap_engine_results -p tempo-stockfish-analysis --test contract
     check_boundary separate_lane_does_not_wait_for_an_unfinished_exact_search -p tempo-stockfish-analysis --test contract
     check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
+    check_boundary capture_publication::simplest::retained_mate_tests::retained_long_mate_excludes_current_material_trend_in_both_orders
     check_boundary capture_publication::simplest::retained_mate_tests::schema_95_migration_preserves_empty_verdict_authority_without_worker_replay
     check_boundary capture_publication::simplest::retained_mate_tests::older_scored_mate_fences_both_destinations
     check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
@@ -656,6 +683,8 @@ case "${1:-develop}" in
     check_boundary games::fork_review::tests::http_fork_review_reads_games_facts_without_tactics_storage
     check_boundary games::fork_review::tests::browse_keeps_exact_counts_and_deep_pages_under_the_reader_step_budget
     check_boundary capture_publication::tests::played_best_fork_is_verified_for_browse_without_study_publication
+    check_boundary capture_publication::tests::retained_pin_is_independent_of_capture_order_and_lesson
+    check_boundary capture_publication::tests::replaced_capture_keeps_receipt_without_supplemental_proof
     check_boundary capture_publication::tests::replay_hints_are_written_only_by_the_games_owner
     check_boundary game_pipeline::tests::a_better_knight_capture_excludes_the_pawn_fork_and_stays_in_replay
     check_boundary db::tests::retained_archives_recover_only_verified_detector_roots_for_fork_review
@@ -803,7 +832,7 @@ case "${1:-develop}" in
     check_boundary paste_engine::tests::long_legal_history_reaches_the_exact_turn
     check_boundary opening_engine::tests::move_analysis_preempts_paste_scan_after_physical_cleanup
     time npm --prefix ui test -- paste-review.test.js paste-save.test.js
-    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

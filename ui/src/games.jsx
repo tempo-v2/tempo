@@ -11,6 +11,7 @@ import { More } from "./library.jsx";
 import { emptyArchive, observeGameArchive } from "./game_archive.js";
 import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
+import { TacticalTrends } from "./tactical_trends.jsx";
 import { MissedTactics } from "./missed_tactics.jsx";
 import { PositionNote } from "./position_note.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -175,8 +176,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           for (const movement of selection.continuation) play(root, movement);
         }
         setGame(result);
-        setExample(selection.movement ? selection : null);
-        if (selection.movement && !desktop) {
+        const reviewExample = selection.movement || selection.trendOutcome;
+        setExample(reviewExample ? selection : null);
+        if (reviewExample && !desktop) {
           requestAnimationFrame(() => boardHeading.current?.scrollIntoView({ block: "start" }));
         }
         setReplayPosition({ ply: targetPly, variation: null });
@@ -495,15 +497,15 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
         {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
-        {visibleGame && example && <section aria-label={example.motif ? "Review missed tactic" : "Review fork"} tabIndex={-1} ref={forkReviewPanel}>
-          <h3>{example.motif ?? forkLabel(example.piece)}</h3>
-          <p>{tacticLine ?? (`Verified fork move · ${exampleSan}`)}{example.material_gain && ` · +${example.material_gain} material`}</p>
+        {visibleGame && example && <section aria-label={example.trendOutcome ? "Tactical opportunity" : example.motif ? "Review missed tactic" : "Review fork"} tabIndex={-1} ref={forkReviewPanel}>
+          <h3>{example.motif ?? forkLabel(example.piece)}{example.trendOutcome && " · " + example.trendOutcome}</h3>
+          <p>{example.trendOutcome ? (exampleSan ? "Verified move · " + exampleSan : "No saved solution move") : tacticLine ?? (`Verified fork move · ${exampleSan}`)}{example.material_gain && ` · +${example.material_gain} material`}</p>
           <div className="controls">
             <button onClick={() => reviewPosition(example.ply)}>{example.motif ? "Before your move" : "Before the fork"}</button>
             <button aria-pressed={!variation && ply > example.ply}
               onClick={() => reviewPosition(example.ply + 1)}>Played continuation · {playedSan}</button>
-            <button aria-pressed={Boolean(variation)} onClick={() =>
-              showVariation(example.motif ? "tactic" : "fork", example.ply, example.movement, example.continuation)}>{example.motif ? "Show tactic" : "Correct fork"} · {exampleSan}</button>
+            {example.movement && <button aria-pressed={Boolean(variation)} onClick={() =>
+              showVariation(example.motif ? "tactic" : "fork", example.ply, example.movement, example.continuation)}>{example.motif ? "Show tactic" : "Correct fork"} · {exampleSan}</button>}
             {example.exercise && onPracticeTactic && <button onClick={() => onPracticeTactic({
               ...example.exercise, dataset: game.dataset, game: game.id, ply: example.ply,
               motif: example.motif,
@@ -541,10 +543,13 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           <button aria-pressed={mode === "games"} onClick={() => chooseArchive("games")}>All games</button>
           <button aria-pressed={mode === "forks"} onClick={() => chooseArchive("forks")}>Forks</button>
           <button aria-pressed={mode === "missed"} onClick={() => chooseArchive("missed")}>Missed tactics</button>
+          <button aria-pressed={mode === "trends"} onClick={() => chooseArchive("trends")}>Tactical trends</button>
           <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
-        <p>Scan archive checks openings and selected tactics. The count includes only games that completed every check. Other mistakes can go undetected.</p>
-        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${jobResult(scan)}`
+        {mode !== "trends" && <p>Scan archive checks openings and selected tactics. The count includes only games that completed every check. Other mistakes can go undetected.</p>}
+        {mode === "trends" && dataset && <TacticalTrends key={dataset} dataset={dataset}
+          selected={example} open={openReplay} onDatasetChanged={invalidateForkDataset} />}
+        {scan && mode !== "trends" && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${jobResult(scan)}`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}

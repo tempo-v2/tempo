@@ -19,6 +19,16 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
+/// The same accepted detector revision establishes coverage on either side
+/// of a stopped upgrade, independent of fresh or archive job origin.
+pub(crate) fn trend_lane(detector: Detector, version: i64) -> Option<bool> {
+    match (detector, version) {
+        (Detector::Mate, scanner::SHARED_MATE_VERSION) => Some(true),
+        (Detector::Simple, scanner::SHARED_MATERIAL_VERSION) => Some(false),
+        _ => None,
+    }
+}
+
 pub(crate) fn advance_tactic_scope(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     let before = tx.total_changes();
     capture_publication::eligibility::repair_qualification(tx)?;
@@ -69,6 +79,7 @@ pub(crate) fn refresh_eligibility(
     tx: &rusqlite::Transaction<'_>, game: &str, added: bool,
 ) -> Result<(bool, bool)> {
     let day = games::archived_source_day(tx, game)?;
+    games::trends::intake_date(tx, game, day)?;
     let was_excluded = !added && capture_publication::eligibility::excluded(tx, game)?;
     let eligible = capture_publication::eligibility::refresh(tx, game, day, added)?;
     if !added && was_excluded == eligible {
@@ -480,6 +491,10 @@ fn apply_detector_window(
                 admissions.findings += inserted as u64;
             }
         }
+    }
+    if let Some(mates) = trend_lane(batch.detector, batch.version) {
+        games::trends::scan(tx, &batch.game, mates, batch.finished,
+            batch.findings.iter().filter_map(|o| match o { Observation::Simple(f) => Some(f.ply), _ => None }))?;
     }
     job_store::settle_detector_window(tx, &checkpoint, found, batch.cursor.as_deref(), false)?;
     ensure!(

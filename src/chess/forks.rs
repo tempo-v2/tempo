@@ -426,7 +426,7 @@ fn counterplay(board: &Chess, deadline: Instant) -> Result<i16> {
     Ok(counter)
 }
 
-pub(super) fn root_for_move(
+pub(crate) fn root_for_move(
     board: &Chess,
     movement: Move,
     deadline: Instant,

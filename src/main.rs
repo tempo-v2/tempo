@@ -457,6 +457,11 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<games::trends::RevisionChanged>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":"trend_revision_changed","error":self.0.to_string()
+            }))).into_response();
+        }
         if self.0.is::<games::DatasetChanged>() || self.0.is::<job_store::UploadDatasetChanged>() {
             return (
                 StatusCode::CONFLICT,
@@ -1055,6 +1060,20 @@ async fn fork_review(
     Query(filter): Query<games::fork_review::Filter>,
 ) -> ViewResult {
     api.browse(filter).await
+}
+
+async fn tactical_trends(
+    State(api): State<application::TacticalTrends>,
+    Query(query): Query<games::trends::Query>,
+) -> ViewResult {
+    api.read(query).await
+}
+
+async fn tactical_opportunities(
+    State(api): State<application::TacticalOpportunities>,
+    Query(query): Query<games::trends::Page>,
+) -> ViewResult {
+    api.read(query).await
 }
 
 async fn missed_tactics(
@@ -2565,6 +2584,8 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/games/preview", post(http_paste::preview).layer(DefaultBodyLimit::max(16384)))
         .route("/api/games/evaluate", post(http_paste::evaluate).layer(DefaultBodyLimit::max(16384)))
         .route("/api/games/forks", get(fork_review))
+        .route("/api/games/tactical-trends", get(tactical_trends))
+        .route("/api/games/tactical-opportunities", get(tactical_opportunities))
         .route("/api/games/missed-tactics", get(missed_tactics))
         .route("/api/games/tactic-scan-status", get(tactic_scan_status))
         .route(

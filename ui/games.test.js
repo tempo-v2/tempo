@@ -818,3 +818,133 @@ test("mounted Games preserves the addressed comparison repertoire when authoring
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+test("mounted Games bounds tactical trend reads, filters locally and replays a verified success", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  const root = createRoot(document.querySelector("main"));
+  const game = { dataset: "profile", white: "Learner", black: "Opponent", id: "g", learner_color: "white",
+    route: { fen: "", moves: ["e2e4"] } };
+  const date = "2026-12-27";
+  const requests = [], unexpected = [];
+  let revision = 1, stop, hold = false, active = 0, peak = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+    const { pathname, searchParams } = new URL(path, "http://tempo.test");
+    const query = Object.fromEntries(searchParams);
+    switch (pathname) {
+      case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "v1" } });
+      case "/api/context": return Response.json({ dataset: game.dataset });
+      case "/api/games/jobs": return Response.json([]);
+      case "/api/games/tactical-trends":
+        requests.push(query);
+        if (hold) {
+          peak = Math.max(peak, ++active);
+          stop = signal;
+          await new Promise(resolve => signal.addEventListener("abort", resolve));
+          active--;
+        }
+        if (query.range === "all") {
+          return Response.json({ dataset: game.dataset, revision, today: date, earliest: "1980-01-01",
+            start: query.end ? "2020-12-29" : "2023-12-29", end: query.end || date, pending: 0,
+            undated: 0, coverage: [], days: [] });
+        }
+        return Response.json({ dataset: game.dataset, revision, today: date, earliest: date,
+          start: "2026-09-29", end: date, pending: 1, undated: 0,
+          coverage: [{ day: date, games: 2, complete: 1 }],
+          days: [{ day: date, motif: "Fork", found: revision, missed: 0, equivalent: 1 },
+            { day: date, motif: "Pin", found: 0, missed: 3, equivalent: 0 }] });
+      case "/api/games/tactical-opportunities":
+        requests.push(query);
+        if (query.cursor) return Response.json({ error: "Stale results" }, { status: 409 });
+        return Response.json({ dataset: game.dataset, revision, next: "opaque", items: [
+          { game: game.id, white: game.white, black: game.black, day: date, ply: 0,
+            motif: "Fork", outcome: "found", played: "e2e4", solution: "e2e4" }] });
+      case "/api/games/archive/g":
+        requests.push(query);
+        return Response.json(game);
+      default:
+        unexpected.push(path);
+        return Response.json({}, { status: 403 });
+    }
+  });
+  const click = async label => {
+    const button = [...document.querySelectorAll("button")].find(item => item.textContent === label);
+    assert.ok(button, label);
+    await act(async () => button.click());
+  };
+  const accuracy = () => document.querySelector(".trend-summary dd")?.textContent;
+  const advance = ms => act(async () => t.mock.timers.tick(ms));
+  try {
+    const Games = await gamesComponent();
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    assert.deepEqual(requests, []);
+    await click("Tactical trends");
+    assert.deepEqual(requests, [{ dataset: "profile", range: "90" }]);
+    assert.equal(accuracy(), "25.0%");
+    assert.match(document.body.textContent, /Partial coverage/);
+    await click("Fork");
+    await click("7d");
+    assert.equal(accuracy(), "100.0%");
+    assert.equal(requests.length, 1);
+    await click("View this 7-day window");
+    assert.deepEqual(requests.at(-1), { dataset: "profile", revision: "1", start: "2026-12-21", end: date, motif: "Fork" });
+    await click("Found");
+    assert.equal(requests.at(-1).outcome, "found");
+    await act(async () => document.querySelector(".trend-game").click());
+    assert.match(document.querySelector('[aria-label="Tactical opportunity"]').textContent, /Fork · Found.*Verified move · e4/);
+    assert.deepEqual(requests.at(-1), { dataset: "profile" });
+    await click("Next page");
+    assert.equal(requests.at(-1).cursor, "opaque");
+    assert.match(document.body.textContent, /Analysis has changed/);
+    revision++;
+    await click("Reload trends");
+    assert.equal(accuracy(), "100.0%");
+    await click("Clear motif");
+    assert.equal(accuracy(), "40.0%");
+    assert.equal(document.querySelector(".trend-game"), null);
+    await click("All history");
+    assert.match(document.body.textContent, /Showing up to 1,095 days/);
+    await click("Earlier history");
+    assert.deepEqual(requests.at(-1), { dataset: "profile", range: "all", end: "2023-12-28" });
+    assert.match(document.body.textContent, /No dated games in this period/);
+    assert.equal(accuracy(), "—");
+    await click("Later history");
+    assert.deepEqual(requests.at(-1), { dataset: "profile", range: "all" });
+    await click("90 days");
+    hold = true;
+    await advance(15000);
+    assert.ok(stop && !stop.aborted);
+    await advance(30000);
+    assert.equal(peak, 1);
+    await act(async () => {
+      document.hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(stop.aborted, true);
+    const before = requests.length;
+    await advance(30000);
+    assert.equal(requests.length, before);
+    await act(async () => {
+      document.hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(requests.length, before + 1);
+    await click("All games");
+    assert.equal(stop.aborted, true);
+    await advance(30000);
+    assert.equal(requests.length, before + 1);
+    assert.deepEqual(unexpected, []);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+});

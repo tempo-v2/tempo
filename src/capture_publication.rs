@@ -522,16 +522,17 @@ pub(crate) enum PreparedMaterial {
     Committed(String),
     UnsafeCapture,
     CaptureAnswerRecheck(answer_recheck::RecheckDecision),
-    CaptureAnswers(Vec<String>),
+    CaptureAnswers(Vec<String>, Option<games::trends::Motif>),
     MateTakesPrecedence,
-    HangingPieceTakesPrecedence,
+    VerifiedRoot(games::trends::Motif),
     NeedPosition(String),
     NeedForkComparison(Vec<String>),
-    Unproved,
+    Unproved(Option<games::trends::Motif>),
     Lesson {
         solution: PublishedExercise,
         label: &'static str,
         class: GameLineClass,
+        opportunity: Option<games::trends::Motif>,
         feedback: LessonFeedback,
     },
 }
@@ -634,6 +635,61 @@ fn pre_precedence_fork_verdict(db: &Connection, work: &Work) -> Result<Option<St
     Ok((work.token == chess::id(&identity)).then_some(outcome))
 }
 
+/// Retained independent detectors saved a unique score winner. Its
+/// geometry alone is insufficient. Use the current legal payoff and
+/// safety tests on that exact move, without asking for new engine work.
+pub(crate) fn retained_opportunity(
+    board: &Chess,
+    best: &str,
+    deadline: Instant,
+) -> Result<Option<games::trends::Motif>> {
+    use line_tactics::Family::{Discovery, Pin, Skewer};
+    use tactic_qualification::material::{CandidateView, verified_root};
+    let movement = chess::parse_move(board, best)?;
+    let captures = [best.to_owned()];
+    let fork = chess::forks::root_for_move(board, movement, deadline)?;
+    let lines = line_tactics::roots_for_move(board, movement, &[Pin, Skewer, Discovery], deadline)?;
+    let view = CandidateView {
+        captures: if movement.is_capture() { &captures } else { &[] },
+        forks: fork.as_slice(),
+        lines: &lines,
+    };
+    let Some(choice) = verified_root(board, view, best, deadline)? else {
+        return Ok(None);
+    };
+    if !safe_material_route(board, &choice.payoff.movements, &choice.payoff.endings, deadline)?
+        || chess::mates::has_short_mate(board, deadline)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(simplest::family(&choice.motif)))
+}
+
+// Supplemental analytics runs only during read-side preparation. A short
+// remaining budget or unavailable proof cannot prevent teaching settlement.
+fn supplemental_deadline(deadline: Instant) -> Option<Instant> {
+    let now = Instant::now();
+    (deadline.saturating_duration_since(now) >= Duration::from_millis(100))
+        .then_some(now + Duration::from_millis(25))
+}
+
+fn optional_opportunity(board: &Chess, best: &str, deadline: Instant) -> Option<games::trends::Motif> {
+    retained_opportunity(board, best, supplemental_deadline(deadline)?).ok().flatten()
+}
+
+// No capture answers can be published once Catalog has replaced this lesson.
+// Checking the group and proving its best move share one supplemental budget.
+fn replaced_capture(
+    board: &Chess, answers: Option<&[String]>, deadline: Instant,
+) -> Option<PreparedMaterial> {
+    let answers = answers?;
+    let deadline = supplemental_deadline(deadline)?;
+    if !safe_answers(board, answers, deadline).ok()? {
+        return None;
+    }
+    retained_opportunity(board, answers.first()?, deadline).ok().flatten().map(PreparedMaterial::VerifiedRoot)
+}
+
 pub(crate) fn prepare_submission(
     db: &Connection,
     work: &Work,
@@ -656,14 +712,12 @@ pub(crate) fn prepare_submission(
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
-    let shared_publication = catalog::material_verdict_revision(db, &work.game, work.ply)? > 0;
     if candidate.capture_answer_recheck {
         ensure!(
             followups.is_empty(),
             InvalidEvidence(anyhow::anyhow!("Unexpected capture follow-up"))
         );
-        let decision = answer_recheck::prepare(db, &candidate, evidence, deadline)?;
-        return Ok((!shared_publication || prepared_learner_mate(Some(&decision))).then_some(decision));
+        return answer_recheck::prepare(db, &candidate, evidence, deadline);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
@@ -684,9 +738,8 @@ pub(crate) fn prepare_submission(
     {
         return Ok(Some(PreparedMaterial::MateTakesPrecedence));
     }
-    if shared_publication
-        || (db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
-            && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?)
+    if db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
+        && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?
     {
         return Ok(None);
     }
@@ -701,9 +754,13 @@ pub(crate) fn prepare_submission(
                 Decision::Unique(best) if best != candidate.played => Some(vec![best.to_owned()]),
                 _ => None,
             });
+        if catalog::material_verdict_revision(db, &work.game, work.ply)? > 0 {
+            return Ok(replaced_capture(&board, answers.as_deref(), deadline));
+        }
         return match answers {
             Some(answers) if safe_answers(&board, &answers, deadline)? => {
-                Ok(Some(PreparedMaterial::CaptureAnswers(answers)))
+                let opportunity = answers.first().and_then(|root| optional_opportunity(&board, root, deadline));
+                Ok(Some(PreparedMaterial::CaptureAnswers(answers, opportunity)))
             }
             Some(_) => Ok(Some(PreparedMaterial::UnsafeCapture)),
             None => Ok(None),
@@ -712,8 +769,14 @@ pub(crate) fn prepare_submission(
     let Decision::Unique(best) = decision else {
         return Ok(None);
     };
-    if best == candidate.played
-        || allows_short_mate(&board, best, deadline)?
+    let opportunity = || {
+        if candidate.recheck { None } else { optional_opportunity(&board, best, deadline) }
+    };
+    // A newer lesson suppresses only lesson preparation, never the root proof.
+    if best == candidate.played || catalog::material_verdict_revision(db, &work.game, work.ply)? > 0 {
+        return Ok(opportunity().map(PreparedMaterial::VerifiedRoot));
+    }
+    if allows_short_mate(&board, best, deadline)?
         || candidate
             .retained_root
             .as_deref()
@@ -726,42 +789,60 @@ pub(crate) fn prepare_submission(
         .iter()
         .any(|capture| capture == best)
     {
-        return Ok(Some(PreparedMaterial::HangingPieceTakesPrecedence));
+        return Ok(Some(PreparedMaterial::Unproved(opportunity())));
     }
     if !candidate.recheck && !catalog::can_publish_game_line(db, &work.game, work.ply)? {
-        return Ok(None);
+        return Ok(opportunity().map(PreparedMaterial::VerifiedRoot));
     }
-    if matches!(work.kind, FindingKind::Line(_)) {
-        return prepare_line(&board, &candidate, best, engine, followups, deadline);
+    let mut prepared = if matches!(work.kind, FindingKind::Line(_)) {
+        prepare_line(&board, &candidate, best, engine, followups, deadline)?
+    } else {
+        prepare_fork(&board, &candidate, best, engine, followups, deadline)?
+    };
+    if let Some(PreparedMaterial::Lesson { opportunity: slot, .. } | PreparedMaterial::Unproved(slot)) = &mut prepared {
+        *slot = opportunity();
     }
+    Ok(prepared)
+}
+
+fn prepare_fork(
+    board: &Chess,
+    candidate: &Candidate,
+    best: &str,
+    engine: &str,
+    followups: &[ScoredPosition],
+    deadline: Instant,
+) -> Result<Option<PreparedMaterial>> {
+    let work = &candidate.work;
     let root = candidate
         .forks
         .iter()
         .find(|root| root.movement == best)
         .ok_or_else(|| anyhow::anyhow!("Qualified fork is absent from the detector result"))?;
-    let targets = chess::forks::verified_targets(&board, root)?;
+    let targets = chess::forks::verified_targets(board, root)?;
     let alternatives =
-        chess::forks::direct_captures(&board, root, deadline).map_err(|_| Unavailable)?;
+        chess::forks::direct_captures(board, root, deadline).map_err(|_| Unavailable)?;
     let followups =
-        match compare_direct_captures(&board, work, engine, best, alternatives, followups)? {
+        match compare_direct_captures(board, work, engine, best, alternatives, followups)? {
             CaptureComparison::Continue(followups) => followups,
             CaptureComparison::Decision(decision) => return Ok(Some(decision)),
         };
-    let proof = scored_fork(&board, root, followups, deadline)?;
+    let proof = scored_fork(board, root, followups, deadline)?;
     ensure!(Instant::now() < deadline, Unavailable);
     let payoff = match proof {
         ScoredFork::Need(fen) => return Ok(Some(PreparedMaterial::NeedPosition(fen))),
-        ScoredFork::Unproved => return Ok(Some(PreparedMaterial::Unproved)),
+        ScoredFork::Unproved => return Ok(Some(PreparedMaterial::Unproved(None))),
         ScoredFork::Proved(payoff) => payoff,
     };
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
-    if !safe_material_route(&board, &payoff.movements, &payoff.endings, deadline)? {
-        return Ok(Some(PreparedMaterial::Unproved));
+    if !safe_material_route(board, &payoff.movements, &payoff.endings, deadline)? {
+        return Ok(Some(PreparedMaterial::Unproved(None)));
     }
     Ok(Some(PreparedMaterial::Lesson {
-        solution: material_exercise(&card, &board, payoff, "4")?,
+        solution: material_exercise(&card, board, payoff, "4")?,
         label: root.piece.label(),
         class: GameLineClass::Fork,
+        opportunity: None,
         feedback: LessonFeedback::ForkTargets(targets),
     }))
 }
@@ -788,7 +869,7 @@ fn prepare_line(
         }
     }
     let Some((root, proof)) = selected else {
-        return Ok(Some(PreparedMaterial::Unproved));
+        return Ok(Some(PreparedMaterial::Unproved(None)));
     };
     let followups =
         match compare_direct_captures(board, work, engine, best, proof.direct_captures, followups)? {
@@ -803,7 +884,7 @@ fn prepare_line(
         &proof.payoff.endings,
         deadline,
     )? {
-        return Ok(Some(PreparedMaterial::Unproved));
+        return Ok(Some(PreparedMaterial::Unproved(None)));
     }
     let moves = serde_json::to_string(&(&proof.payoff.movements, &proof.payoff.endings))?;
     let revision = chess::id(&["game-line-1", &work.token, &moves]);
@@ -811,6 +892,7 @@ fn prepare_line(
         solution: material_exercise(&card, board, proof.payoff, &revision)?,
         label: root.kind.label(),
         class: GameLineClass::Motif(root.kind.route_preference()),
+        opportunity: None,
         feedback: LessonFeedback::Arrows(proof.arrows),
     }))
 }
@@ -852,7 +934,7 @@ fn compare_direct_captures<'a>(
         return Ok(CaptureComparison::Decision(PreparedMaterial::MateTakesPrecedence));
     }
     if !tactic_qualification::leads_by_clear_margin(&lines, best) {
-        return Ok(CaptureComparison::Decision(PreparedMaterial::Unproved));
+        return Ok(CaptureComparison::Decision(PreparedMaterial::Unproved(None)));
     }
     Ok(CaptureComparison::Continue(remaining))
 }
@@ -1048,6 +1130,19 @@ fn prepared_learner_mate(prepared: Option<&PreparedMaterial>) -> bool {
     )
 }
 
+fn prepared_opportunity(prepared: Option<&PreparedMaterial>) -> Option<games::trends::Motif> {
+    match prepared? {
+        PreparedMaterial::VerifiedRoot(motif) => Some(*motif),
+        PreparedMaterial::Lesson { opportunity, .. }
+        | PreparedMaterial::Unproved(opportunity)
+        | PreparedMaterial::CaptureAnswers(_, opportunity)
+        | PreparedMaterial::CaptureAnswerRecheck(
+            answer_recheck::RecheckDecision::Answers(_, opportunity),
+        ) => *opportunity,
+        _ => None,
+    }
+}
+
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     work: &Work,
@@ -1067,15 +1162,29 @@ pub(crate) fn publish(
         game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
     }
-    if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
-        settle_replaced_material(tx, &candidate, evidence)?;
-        return Ok(("kept".to_owned(), admissions));
-    }
     if material_authority && learner_mate {
         games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
     }
     let accepted_mate = material_authority
         && game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+    // Games accepts the proved comparison regardless of Catalog's lesson state.
+    // Keep this in the same transaction as settlement, including its kept paths.
+    let before = tx.total_changes();
+    if let Some(motif) = prepared_opportunity(prepared)
+        && !accepted_mate && !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
+    {
+        use games::trends::{Outcome, Verdict};
+        let Evidence::Evaluated { lines, .. } = evidence else { return Err(StaleWork.into()) };
+        let solution = lines.first().ok_or(StaleWork)?.first_move.as_str();
+        let outcome = if solution == candidate.played { Outcome::Found } else { Outcome::Missed };
+        games::trends::record_live(tx, &work.game, work.ply, 0, &candidate.played,
+            Some(Verdict { motif, outcome, solution }))?;
+    }
+    let replaced = !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0;
+    if replaced && (work.kind == FindingKind::Capture || candidate.recheck) {
+        settle_replaced_material(tx, &candidate, evidence)?;
+        return Ok(("kept".to_owned(), admissions));
+    }
     if candidate.capture_answer_recheck {
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
@@ -1089,7 +1198,6 @@ pub(crate) fn publish(
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
         .map_err(InvalidEvidence)?;
-    let before = tx.total_changes();
     let verified_move = match decision {
         Decision::Unique(best) => Some(best),
         _ => None,
@@ -1128,11 +1236,11 @@ pub(crate) fn publish(
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let capture_answers = match prepared {
-        Some(PreparedMaterial::CaptureAnswers(answers)) => Some(answers.as_slice()),
+        Some(PreparedMaterial::CaptureAnswers(answers, _)) => Some(answers.as_slice()),
         _ => None,
     };
     let committed_answer_set = match &prepared {
-        Some(PreparedMaterial::CaptureAnswers(answers)) if !mate_precedence && answers.len() > 1 => {
+        Some(PreparedMaterial::CaptureAnswers(answers, _)) if !mate_precedence && answers.len() > 1 => {
             Some(serde_json::to_string(answers)?)
         }
         _ => None,
@@ -1157,7 +1265,8 @@ pub(crate) fn publish(
             !held && !mate_precedence && capture_answers.is_some(),
         )?;
     }
-    let (outcome, removed) = if held {
+    // Fork and line receipts still retain their unique move for Games.
+    let (outcome, removed) = if held || replaced {
         ("kept", false)
     } else if mate_precedence {
         if catalog::active_game_material(tx, &work.game, work.ply)? {
@@ -1260,9 +1369,6 @@ pub(crate) fn publish(
 
 fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence) -> Result<()> {
     let work = &candidate.work;
-    if let FindingKind::Line(id) = work.kind {
-        return line_qualification::settle(tx, id, "kept", None, false);
-    }
     if candidate.capture_answer_recheck || candidate.recheck {
         let pending = if candidate.capture_answer_recheck {
             "capture_answer_recheck"
@@ -1274,10 +1380,9 @@ fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidenc
             params![work.game, work.ply],
         )?;
     } else {
-        let finding = table(work.kind);
         tx.execute(
-            &format!("UPDATE {finding} SET outcome='kept',last_error=NULL,evidence=?3
-                      WHERE game_id=?1 AND ply=?2 AND outcome IS NULL"),
+            "UPDATE capture_qualification SET outcome='kept',last_error=NULL,evidence=?3
+             WHERE game_id=?1 AND ply=?2 AND outcome IS NULL",
             params![work.game, work.ply, serde_json::to_string(evidence)?],
         )?;
     }
@@ -1293,7 +1398,7 @@ fn apply_line_lesson(
     permit: PublicationPermit,
 ) -> Result<&'static str> {
     let (solution, label, class, feedback) = match prepared {
-        Some(PreparedMaterial::Unproved | PreparedMaterial::HangingPieceTakesPrecedence) => {
+        Some(PreparedMaterial::Unproved(_)) => {
             return Ok("kept");
         }
         Some(PreparedMaterial::Lesson {
@@ -1301,6 +1406,7 @@ fn apply_line_lesson(
             label,
             class,
             feedback,
+            ..
         }) => (solution, label, *class, feedback),
         _ if !catalog::can_publish_game_line(tx, &work.game, work.ply)? => return Ok("kept"),
         _ => return Err(StaleWork.into()),
@@ -1396,7 +1502,7 @@ fn finish_fork_recheck(
         Some(
             PreparedMaterial::Committed(_)
             | PreparedMaterial::UnsafeCapture
-            | PreparedMaterial::CaptureAnswers(_)
+            | PreparedMaterial::CaptureAnswers(_, _)
             | PreparedMaterial::CaptureAnswerRecheck(_)
             | PreparedMaterial::NeedPosition(_)
             | PreparedMaterial::NeedForkComparison(_)
@@ -1405,9 +1511,9 @@ fn finish_fork_recheck(
             return Err(StaleWork.into());
         }
         Some(
-            PreparedMaterial::Unproved
-            | PreparedMaterial::MateTakesPrecedence
-            | PreparedMaterial::HangingPieceTakesPrecedence,
+            PreparedMaterial::Unproved(_)
+            | PreparedMaterial::VerifiedRoot(_)
+            | PreparedMaterial::MateTakesPrecedence,
         )
         | None => "kept",
     };
@@ -1475,7 +1581,7 @@ pub(crate) fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) 
         } else { error })
 }
 
-fn safe_answers(board: &Chess, answers: &[String], deadline: Instant) -> Result<bool> {
+pub(crate) fn safe_answers(board: &Chess, answers: &[String], deadline: Instant) -> Result<bool> {
     for answer in answers {
         if allows_short_mate(board, answer, deadline)? {
             return Ok(false);

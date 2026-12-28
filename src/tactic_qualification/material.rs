@@ -111,6 +111,31 @@ pub(crate) fn best_material(
     allow_found: bool,
     deadline: Instant,
 ) -> Result<Option<(Choice, i64, i64)>> {
+    select_material(board, candidates, lines, played, allow_found, false, deadline)
+}
+
+/// Use the same full score frame and proof rules, but require the witness
+/// at the played root. The preferred lesson can be a different material win.
+pub(crate) fn played_material(
+    board: &Chess,
+    candidates: CandidateView<'_>,
+    lines: &[Root],
+    played: &str,
+    deadline: Instant,
+) -> Result<Option<Motif>> {
+    Ok(select_material(board, candidates, lines, played, true, true, deadline)?
+        .map(|(choice, _, _)| choice.motif))
+}
+
+fn select_material(
+    board: &Chess,
+    candidates: CandidateView<'_>,
+    lines: &[Root],
+    played: &str,
+    allow_found: bool,
+    played_only: bool,
+    deadline: Instant,
+) -> Result<Option<(Choice, i64, i64)>> {
     let side = if board.turn() == Color::White {
         Side::White
     } else {
@@ -135,6 +160,28 @@ pub(crate) fn best_material(
         return Ok(None);
     }
 
+    let eligible = lines.iter().filter_map(|line| {
+        if played_only && line.first_move != played { return None; }
+        cp(line.score)
+            .filter(|score| best - score <= tactic_qualification::EQUIVALENT_CP)
+            .map(|score| (&line.first_move, score))
+    });
+    let chosen = select_proof(board, candidates, eligible, deadline)?;
+    Ok(chosen.map(|choice| (choice, best, played_score.order(side).1)))
+}
+
+/// A predecessor verdict already names the unique winning root. No
+/// comparison score is needed to rank proofs of that one move.
+pub(crate) fn verified_root(
+    board: &Chess, candidates: CandidateView<'_>, best: &str, deadline: Instant,
+) -> Result<Option<Choice>> {
+    select_proof(board, candidates, std::iter::once((&best.to_owned(), 0)), deadline)
+}
+
+fn select_proof<'a>(
+    board: &Chess, candidates: CandidateView<'_>,
+    eligible: impl Iterator<Item = (&'a String, i64)> + Clone, deadline: Instant,
+) -> Result<Option<Choice>> {
     let mut chosen: Option<Choice> = None;
     let mut consider = |choice: Choice| {
         if chosen
@@ -144,11 +191,6 @@ pub(crate) fn best_material(
             chosen = Some(choice);
         }
     };
-    let eligible = lines.iter().filter_map(|line| {
-        cp(line.score)
-            .filter(|score| best - score <= tactic_qualification::EQUIVALENT_CP)
-            .map(|score| (&line.first_move, score))
-    });
     for (movement, cp) in eligible.clone() {
         if candidates.captures.contains(movement) && !allows_short_mate(board, movement, deadline)?
         {
@@ -227,32 +269,39 @@ pub(crate) fn best_material(
         // A capture made safe by the motif is still a one-move win. Attribute
         // it to the motif only when Chess proves that effect at the same root.
         let movement = &choice.payoff.movements[0];
-        let mut attributed = None;
-        for root in candidates
-            .lines
-            .iter()
-            .filter(|root| &root.movement == movement)
-        {
-            if attributed
-                .as_ref()
-                .is_some_and(|(kind, _): &(line_tactics::Kind, _)| {
-                    kind.route_preference() <= root.kind.route_preference()
-                })
-            {
-                continue;
-            }
-            if let Some(proof) =
-                line_tactics::prove(board, root, deadline).map_err(|_| ProofUnavailable)?
-                && proof.payoff.forced_plies == 1
-            {
-                attributed = Some((root.kind, proof));
-            }
-        }
-        if let Some((kind, proof)) = attributed {
+        if let Some((kind, proof)) = capture_line(board, candidates.lines, movement, deadline)? {
             choice.motif = Motif::Line(kind);
             choice.arrows = proof.arrows;
             choice.payoff = proof.payoff;
         }
     }
-    Ok(chosen.map(|choice| (choice, best, played_score.order(side).1)))
+    Ok(chosen)
+}
+
+/// Attribute an already accepted clean capture to a line tactic only when
+/// Chess proves a one-ply payoff at this exact root.
+pub(crate) fn capture_line(
+    board: &Chess,
+    lines: &[line_tactics::Root],
+    movement: &str,
+    deadline: Instant,
+) -> Result<Option<(line_tactics::Kind, line_tactics::Proof)>> {
+    let mut attributed = None;
+    for root in lines.iter().filter(|root| root.movement == movement) {
+        if attributed
+            .as_ref()
+            .is_some_and(|(kind, _): &(line_tactics::Kind, _)| {
+                kind.route_preference() <= root.kind.route_preference()
+            })
+        {
+            continue;
+        }
+        if let Some(proof) =
+            line_tactics::prove(board, root, deadline).map_err(|_| ProofUnavailable)?
+            && proof.payoff.forced_plies == 1
+        {
+            attributed = Some((root.kind, proof));
+        }
+    }
+    Ok(attributed)
 }

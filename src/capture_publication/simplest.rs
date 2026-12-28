@@ -9,11 +9,17 @@ use crate::{
     tactic_worker_protocol::{Failure, FindingKind, Root, Score, ScoredPosition, Side, Work},
 };
 use anyhow::{Context, Result, ensure};
+use games::trends::{Motif as Family, Outcome, Verdict};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
+
+mod recheck;
+#[cfg(test)]
+mod trend_tests;
+pub(crate) use recheck::{RECHECK_INSTALL, admit_rechecks, rechecks_pending, stage_recheck};
 
 const DEPTH: u8 = crate::tactic_worker_protocol::FORK_COMPARISON_DEPTH;
 const FRESH_TURNS: u8 = 8;
@@ -48,7 +54,7 @@ pub(crate) fn record(
     finding: &SimpleFinding,
     archive: bool,
 ) -> Result<usize> {
-    ensure!((1..COLLECTION_SLOT).contains(&revision), "Invalid simple detector revision");
+    ensure!((1..recheck::RECHECK_SLOT).contains(&revision), "Invalid simple detector revision");
     if crate::capture_publication::eligibility::material_excluded(tx, game)? {
         return Ok(0);
     }
@@ -148,6 +154,20 @@ enum PendingScope {
     Collection,
 }
 
+/// Only ordinary qualification and collection receipts can hold up review
+/// or archive completion. Exclude rechecks before any head or page limit.
+fn status_source(_db: &Connection, index: &str) -> Result<String> {
+    // Predecessor fixtures have neither analytics receipts nor status indexes.
+    #[cfg(test)]
+    if db::Database::version(_db)? < 119 {
+        return Ok(format!("simple_game_tactic_work INDEXED BY simple_tactic_{index} WHERE"));
+    }
+    Ok(format!(
+        "simple_game_tactic_work INDEXED BY simple_status_{index} WHERE revision<>{} AND",
+        recheck::RECHECK_SLOT
+    ))
+}
+
 /// During an eligible date correction the old flag can hide real work. Inspect
 /// only addressed dirty eligible games and bounded unfinished-row pages. More
 /// unexplored addresses mean the exact optional status is unavailable.
@@ -159,11 +179,11 @@ fn hidden_core_pending(db: &Connection, scope: PendingScope) -> Result<bool> {
         if cutoff::material_excluded(db, game)? {
             continue;
         }
-        let mut query = db.prepare_cached(
+        let mut query = db.prepare_cached(&format!(
             "SELECT archive,review_saved,collection_detector_revision IS NOT NULL
-            FROM simple_game_tactic_work INDEXED BY simple_tactic_hidden_scope
-            WHERE game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2",
-        )?;
+             FROM {} game_id=?1 AND cutoff_excluded=1 AND outcome IS NULL LIMIT ?2",
+            status_source(db, "hidden_scope")?
+        ))?;
         let rows = query
             .query_map(params![game, PAGE + 1], |r| {
                 Ok((
@@ -204,7 +224,10 @@ fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
         if cutoff::material_excluded(db, game)? {
             continue;
         }
-        let mut query=db.prepare_cached("SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_cutoff_game_work WHERE game_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
+        let mut query = db.prepare_cached(&format!(
+            "SELECT id FROM {} game_id=?1 AND id>?2 ORDER BY id LIMIT ?3",
+            status_source(db, "cutoff_game_work")?
+        ))?;
         let work = query
             .query_map(params![game, after_work, PAGE + 1], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -217,10 +240,14 @@ fn hidden_reuse_pending(db: &Connection) -> Result<bool> {
     Ok(false)
 }
 
-fn pending_heads(db: &Connection, queries: &[&str], scope: PendingScope) -> Result<bool> {
+fn pending_heads(db: &Connection, queries: &[(&str, &str)], scope: PendingScope) -> Result<bool> {
     let mut stale = false;
-    for sql in queries {
-        match pending_head(db, sql)? {
+    for &(index, condition) in queries {
+        let sql = format!(
+            "SELECT game_id FROM {} cutoff_excluded=0 AND outcome IS NULL AND {condition} LIMIT 1",
+            status_source(db, index)?
+        );
+        match pending_head(db, &sql)? {
             Some(true) => return Ok(true),
             Some(false) => stale = true,
             None => {}
@@ -550,7 +577,7 @@ pub(super) fn offer(
     };
     if let Some(root) = found.legal.get(found.cursor) {
         let mut reply = json!({"status":"ok", "work":found.work, "root":root});
-        if found.revision == crate::scanner::SHARED_MATERIAL_VERSION {
+        if found.current_material() {
             let candidates: Candidates = serde_json::from_str(&found.candidates)?;
             if let Some(exchange) = candidates.exchange {
                 if exchange.roots.iter().any(|candidate| candidate.witness.first() == Some(root)) {
@@ -564,7 +591,7 @@ pub(super) fn offer(
         }
         return Ok(reply);
     }
-    if found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection
+    if found.current_material() && !found.collection
         && let Some(probe) = load_exchange_progress(db, id)?.pending
     {
         return Ok(json!({"status":"ok","work":found.work,"exchange_probe":probe}));
@@ -716,9 +743,55 @@ pub(crate) enum Prepared {
 #[derive(Default)]
 pub(crate) struct Review {
     learner_mate: bool,
+    opportunity: Option<Opportunity>,
+    unresolved: bool,
+    defer_alternative: bool,
+    variations: Option<recheck::Variations>,
     missed: Option<Missed>,
     verified_fork: Option<forks::ForkRoot>,
     better_capture: Option<String>,
+}
+
+pub(super) fn family(motif: &Motif) -> Family {
+    match motif {
+        Motif::Capture => Family::HangingPiece,
+        Motif::Fork(_) => Family::Fork,
+        Motif::Line(line_tactics::Kind::Skewer) => Family::Skewer,
+        Motif::Line(line_tactics::Kind::Pin) => Family::Pin,
+        Motif::Line(line_tactics::Kind::DiscoveredAttack) => Family::DiscoveredAttack,
+        Motif::Line(line_tactics::Kind::DiscoveredCheck) => Family::DiscoveredCheck,
+    }
+}
+
+struct Opportunity {
+    motif: Family,
+    outcome: Outcome,
+    solution: String,
+}
+
+impl Opportunity {
+    /// Equally good play is only a conversion when it executed a proved root.
+    fn classify(
+        motif: Family, root: &str, played: &str, accepted: bool, missed: bool,
+    ) -> Self {
+        let found = root == played || accepted;
+        Self {
+            motif,
+            outcome: if found { Outcome::Found } else if missed { Outcome::Missed } else { Outcome::Equivalent },
+            solution: if found { played } else { root }.into(),
+        }
+    }
+}
+
+fn record_observation(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
+    if review.unresolved {
+        return Ok(());
+    }
+    let revision = if found.recheck() { crate::scanner::SHARED_MATERIAL_VERSION } else { found.revision };
+    games::trends::record_live(
+        tx, &found.work.game, found.work.ply, revision, &found.played,
+        review.opportunity.as_ref().map(|o| Verdict { motif: o.motif, outcome: o.outcome, solution: &o.solution }),
+    )
 }
 
 struct Missed {
@@ -820,7 +893,7 @@ fn prepare_exchange_variation(
     }
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
     let invalid = || super::InvalidEvidence(anyhow::anyhow!("Invalid exchange root variation"));
-    ensure!(found.revision == crate::scanner::SHARED_MATERIAL_VERSION && followups.len() == 1 && followups[0].fen == found.work.fen, invalid());
+    ensure!(found.current_material() && followups.len() == 1 && followups[0].fen == found.work.fen, invalid());
     ensure!(candidates.exchange.is_some_and(|exchange| exchange.roots.iter().any(|candidate|
         candidate.witness.first().is_some_and(|first| first == root)
     )), invalid());
@@ -860,7 +933,8 @@ pub(crate) fn prepare(
     }
     ensure!(!crate::capture_publication::eligibility::material_excluded(db, &work.game)?, StaleWork);
     let cursor = found.cursor;
-    let shared = found.revision == crate::scanner::SHARED_MATERIAL_VERSION && !found.collection;
+    let rechecking = found.recheck();
+    let shared = found.current_material() && !found.collection;
     let progress = if shared && cursor >= found.legal.len() {
         load_exchange_progress(db, id)?
     } else {
@@ -967,9 +1041,9 @@ pub(crate) fn prepare(
     };
     let played = lines.iter().find(|root| root.first_move == found.played)
         .filter(|root| matches!(root.score, Score::Centipawns { .. }));
+    let grouped_played = grouped_captures.as_ref().is_some_and(|answers| answers.contains(&found.played));
     let ordinary_miss = chosen.as_ref().filter(|(_, best, played_cp)|
-        (played.is_none() || best - played_cp > tactic_qualification::EQUIVALENT_CP)
-            && grouped_captures.as_ref().is_none_or(|answers| !answers.contains(&found.played))
+        (played.is_none() || best - played_cp > tactic_qualification::EQUIVALENT_CP) && !grouped_played
     ).map(|(choice, best_cp, played_cp)| Missed {
         motif: choice.motif.label(),
         moves: choice.payoff.movements.clone(),
@@ -977,16 +1051,101 @@ pub(crate) fn prepare(
         chosen_cp: choice.cp,
         best_cp: *best_cp,
     });
-    let review = if shared || reviewing {
-        let mut review = review_marks(&board, &candidates, lines, &found.played)?;
+    let mut review = if shared || reviewing {
+        let mut review = if rechecking { Review::default() } else { review_marks(&board, &candidates, lines, &found.played)? };
+        if let Some((choice, _, _)) = &chosen {
+            let root = &choice.payoff.movements[0];
+            let mut motif = family(&choice.motif);
+            // Group membership proves the same gain even outside the near-best
+            // window. Only a proof at the played root can change its family.
+            if grouped_played && root != &found.played && !found.review_saved {
+                motif = Family::HangingPiece;
+                if rechecking {
+                    if let Some((kind, _)) = material::capture_line(
+                        &board, &candidates.lines, &found.played, deadline,
+                    ).map_err(|_| Unavailable)? {
+                        motif = family(&Motif::Line(kind));
+                    }
+                } else {
+                    review.defer_alternative = candidates.lines.iter().any(|l| l.movement == found.played);
+                }
+            }
+            review.opportunity = Some(Opportunity::classify(
+                motif, root, &found.played, grouped_played, ordinary_miss.is_some(),
+            ));
+        }
         review.missed = ordinary_miss;
         Some(review)
     } else {
         None
     };
+    let near_played = played.is_some_and(|root|
+        lines[0].score.order(side).1 - root.score.order(side).1 <= tactic_qualification::EQUIVALENT_CP);
+    let alternate_material = shared && !found.review_saved && near_played && (candidates.captures.contains(&found.played)
+        || candidates.forks.iter().any(|f| f.movement == found.played)
+        || candidates.lines.iter().any(|l| l.movement == found.played))
+        && review.as_ref().and_then(|r| r.opportunity.as_ref())
+            .is_some_and(|o| o.outcome == Outcome::Equivalent);
+    if alternate_material && rechecking {
+        let actual = material::played_material(&board, CandidateView {
+            captures: &candidates.captures, forks: &candidates.forks, lines: &candidates.lines,
+        }, lines, &found.played, deadline).map_err(|error| {
+            if error.is::<material::ProofUnavailable>() { anyhow::Error::new(Unavailable) } else { error }
+        })?;
+        if let Some(actual) = actual && let Some(review) = &mut review {
+            review.opportunity = Some(Opportunity::classify(
+                family(&actual), &found.played, &found.played, true, false,
+            ));
+        }
+    } else if alternate_material && let Some(review) = &mut review {
+        // The Games verdict is ready. Proving another root belongs to a separate
+        // receipt and never postpones acceptance of that verdict.
+        review.defer_alternative = true;
+    }
     let safe_capture = chosen.as_ref().is_some_and(|(choice, _, _)|
         choice.payoff.forced_plies == 1 && candidates.captures.contains(&choice.payoff.movements[0])
     );
+    // A preferred immediate win suppresses exchange lesson construction.
+    // It does not disprove a different exchange actually played in the game.
+    if shared && safe_capture && !found.review_saved && near_played
+        && let Some(exchange) = &candidates.exchange
+        && exchange.roots.iter().any(|candidate| candidate.gain > 0
+            && candidate.witness.first() == Some(&found.played))
+        && let Some(review) = &mut review
+        && review.opportunity.as_ref().is_some_and(|o| o.outcome == Outcome::Equivalent)
+    {
+        if rechecking {
+            let saved: Option<String> = db.query_row(
+                "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
+            )?;
+            let variations = recheck::variations(&board, saved.as_deref(), &found.played)?;
+            match exchange::played_exchange(&board, exchange, &found.played, &variations, &progress.checked, deadline)? {
+                exchange::QualifiedDemo::Probe(probe) => {
+                    let mut progress = progress;
+                    progress.pending = Some(probe);
+                    return Ok(Prepared::ExchangeCheckpoint {
+                        saved: serde_json::to_string(&progress)?, queues_probe: true,
+                    });
+                }
+                exchange::QualifiedDemo::Verified(_) => {
+                    review.opportunity = Some(Opportunity::classify(
+                        Family::WinningExchange, &found.played, &found.played, true, false,
+                    ));
+                }
+                exchange::QualifiedDemo::Unresolved => review.unresolved = true,
+            }
+        } else {
+            review.defer_alternative = true;
+            // The primary capture already qualifies. A missing optional
+            // variation may only delay the separate played-root check.
+            let saved = db.query_row(
+                "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1",
+                [id], |row| row.get::<_, Option<String>>(0),
+            ).ok().flatten();
+            let variations = recheck::variations(&board, saved.as_deref(), &found.played).unwrap_or_default();
+            review.variations = Some(recheck::Variations::prepared(work, lines, &variations, Some(&found.played))?);
+        }
+    }
     let check_exchange = match progress.reviewed {
         Some(exchange::ReviewedMotif::Exchange) => true,
         Some(exchange::ReviewedMotif::Ordinary | exchange::ReviewedMotif::ReviewOnly) => false,
@@ -996,11 +1155,37 @@ pub(crate) fn prepare(
         let saved: Option<String> = db.query_row(
             "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
         )?;
-        let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-        match exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)? {
+        let variations = recheck::variations(&board, saved.as_deref(), &found.played)?;
+        let played_exchange = near_played && candidates.roots.iter().any(|candidate|
+            candidate.gain > 0 && candidate.witness.first() == Some(&found.played));
+        let conclusion = exchange::conclude(&board, candidates, lines, &variations, &progress.checked, found.review_saved, deadline)?;
+        if !rechecking && !found.review_saved && (played_exchange || alternate_material)
+            && !matches!(conclusion, exchange::Conclusion::Probe(_))
+            && let Some(review) = &mut review
+        {
+            review.variations = Some(recheck::Variations::prepared(
+                work, lines, &variations, played_exchange.then_some(found.played.as_str()),
+            )?);
+        }
+        match conclusion {
             exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if found.review_saved =>
                 return Ok(empty()),
-            exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved => {}
+            exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved if chosen.is_none() && !candidates.complete => {
+                if let Some(review) = &mut review { review.unresolved = true; }
+            }
+            exchange::Conclusion::Inapplicable => {}
+            exchange::Conclusion::Unresolved => {
+                // A different verified fork or line cannot resolve whether
+                // the learner converted an equally good exchange.
+                if let Some(review) = &mut review {
+                    let unproved_play = played_exchange
+                        && review.opportunity.as_ref().is_some_and(|o| o.outcome == Outcome::Equivalent);
+                    review.unresolved = chosen.is_none() || unproved_play;
+                    if !rechecking && unproved_play && !variations.contains_key(&found.played) {
+                        review.defer_alternative = true;
+                    }
+                }
+            }
             exchange::Conclusion::Probe(probe) => {
                 let mut progress = progress;
                 progress.pending = Some(probe);
@@ -1012,14 +1197,42 @@ pub(crate) fn prepare(
                 let chosen = lines.iter().find(|root| root.first_move == demonstration.moves[0])
                     .and_then(score).context("Missing exchange root score")?;
                 let played = lines.iter().find(|root| root.first_move == found.played).and_then(score);
-                let missed = (!played.is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP))
-                    .then_some(Missed {
+                let is_miss = !played.is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP);
+                let check_alternate = played_exchange && demonstration.moves[0] != found.played;
+                let ordinary_found = review.as_ref().and_then(|r| r.opportunity.as_ref())
+                    .is_some_and(|o| o.outcome == Outcome::Found);
+                let defer_alternative = !ordinary_found && !rechecking && demonstration.moves[0] != found.played
+                    && (check_alternate || alternate_material);
+                let mut unresolved = false;
+                let alternate = if check_alternate && !ordinary_found && rechecking {
+                    match exchange::played_exchange(
+                        &board, candidates, &found.played, &variations, &progress.checked, deadline,
+                    )? {
+                        exchange::QualifiedDemo::Probe(probe) => {
+                            let mut progress = progress;
+                            progress.pending = Some(probe);
+                            return Ok(Prepared::ExchangeCheckpoint {
+                                saved: serde_json::to_string(&progress)?, queues_probe: true,
+                            });
+                        }
+                        exchange::QualifiedDemo::Verified(_) => true,
+                        exchange::QualifiedDemo::Unresolved => { unresolved = true; false }
+                    }
+                } else { false };
+                let opportunity = if ordinary_found && demonstration.moves[0] != found.played {
+                    review.as_mut().and_then(|prior| prior.opportunity.take())
+                } else {
+                    Some(Opportunity::classify(
+                        Family::WinningExchange, &demonstration.moves[0], &found.played, alternate, is_miss,
+                    ))
+                };
+                let missed = is_miss.then_some(Missed {
                         motif: "Winning exchange", moves: demonstration.moves,
                         played_cp: played, chosen_cp: chosen, best_cp: best,
                     });
                 return Ok(Prepared::SharedReview {
                     gain: missed.as_ref().map(|_| demonstration.gain),
-                    review: Review { missed, ..review.unwrap_or_default() },
+                    review: Review { missed, opportunity, unresolved, defer_alternative, ..review.unwrap_or_default() },
                     may_enroll,
                     motif: exchange::ReviewedMotif::Exchange,
                 });
@@ -1269,7 +1482,7 @@ pub(crate) fn apply(
                 "INSERT INTO simple_tactic_previous_generation(work,generation,cursor) VALUES(?1,?2,?3)",
                 params![id, found.generation, found.cursor + found.exchange_step],
             )?;
-            let progress = if found.revision == crate::scanner::SHARED_MATERIAL_VERSION && found.review_saved {
+            let progress = if found.current_material() && found.review_saved {
                 let reviewed = load_exchange_progress(tx, id)?.reviewed;
                 Some(serde_json::to_string(&exchange::Progress { reviewed, ..Default::default() })?)
             } else {
@@ -1284,6 +1497,7 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Review(review) => {
+            ensure!(!found.recheck(), StaleWork);
             if review.learner_mate {
                 if catalog::active_game_material(tx, &work.game, work.ply)? {
                     permit.require()?;
@@ -1304,6 +1518,18 @@ pub(crate) fn apply(
         Prepared::SharedReview { review, gain, may_enroll, motif } => {
             let eligible = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
+            if eligible && review.defer_alternative {
+                admissions.searches = recheck::defer_alternative(tx, id, work, review.variations.as_ref())?;
+            } else if eligible {
+                record_observation(tx, &found, review)?;
+            } else {
+                record_observation(tx, &found, &Review::default())?;
+            }
+            if found.recheck() {
+                settle_receipt(tx, id, &found, "kept")?;
+                settle_turn(tx, &found, false)?;
+                return Ok(("kept".to_owned(), admissions));
+            }
             if eligible && found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? {
                 save_review(tx, &found, review)?;
                 if let Some(gain) = gain {
@@ -1333,6 +1559,7 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Finish(lesson) => {
+            ensure!(!found.recheck(), StaleWork);
             let outcome = if found.revision > catalog::material_verdict_revision(tx, &work.game, work.ply)? {
                 let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
                 catalog::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
@@ -1360,11 +1587,20 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Shared(lesson, mate) => {
-            let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?;
+            if !found.collection && (*mate || game_mates::has_accepted_mate(tx, &work.game, work.ply)?
+                || game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?) {
+                record_observation(tx, &found, &Review::default())?;
+            }
+            let outcome = if found.recheck() {
+                "kept"
+            } else {
+                finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?
+            };
             settle_receipt(tx, id, &found, outcome)?;
             outcome
         }
         Prepared::Collection(lesson) => {
+            ensure!(!found.recheck(), StaleWork);
             let outcome = finish_retained_collection(tx, &found, lesson.as_ref(), permit)?;
             settle_receipt(tx, id, &found, outcome)?;
             outcome
@@ -1655,7 +1891,15 @@ fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Res
         return games::missed_tactics::withdraw_material_review(tx, game, *ply);
     }
     save_review_marks(tx, found, review)?;
-    save_missed_review(tx, found, review.missed.as_ref())
+    save_missed_review(tx, found, review.missed.as_ref())?;
+    // Predecessor reviews stop before proving any equivalent played move.
+    // Only an accepted miss carries an observation, never a negative fact.
+    if found.revision == 1 && review.missed.is_some() && review.opportunity.as_ref()
+        .is_some_and(|opportunity| opportunity.outcome == Outcome::Missed)
+    {
+        record_observation(tx, found, review)?;
+    }
+    Ok(())
 }
 
 fn save_review_marks(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
@@ -1708,7 +1952,7 @@ mod tests {
 
     const FORK_AND_CAPTURE: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
 
-    fn scores(board: &Chess, values: &[(&str, i32)]) -> Vec<Root> {
+    pub(super) fn scores(board: &Chess, values: &[(&str, i32)]) -> Vec<Root> {
         let side = if board.turn() == Color::White {
             Side::White
         } else {
@@ -3073,16 +3317,24 @@ mod retained_mate_tests;
 
 /// Games review finishes when the verdict is saved. Study work can continue afterward.
 pub(crate) fn review_pending(db: &Connection) -> Result<bool> {
-    pending_heads(db,&[
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor=0 LIMIT 1",
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation WHERE cutoff_excluded=0 AND outcome IS NULL AND review_saved=0 AND cursor>0 LIMIT 1",
-    ],PendingScope::Review)
+    pending_heads(
+        db,
+        &[
+            ("review_ready", "review_saved=0 AND cursor=0"),
+            ("review_continuation", "review_saved=0 AND cursor>0"),
+        ],
+        PendingScope::Review,
+    )
 }
 
 pub(crate) fn archive_shared_pending(db: &Connection) -> Result<bool> {
-    pending_heads(db,&[
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=0 AND cursor=0 LIMIT 1",
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=0 AND cursor>0 LIMIT 1",
-        "SELECT game_id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready WHERE cutoff_excluded=0 AND archive=1 AND outcome IS NULL AND review_saved=1 LIMIT 1",
-    ],PendingScope::Archive)
+    pending_heads(
+        db,
+        &[
+            ("review_ready", "archive=1 AND review_saved=0 AND cursor=0"),
+            ("review_continuation", "archive=1 AND review_saved=0 AND cursor>0"),
+            ("study_ready", "archive=1 AND review_saved=1"),
+        ],
+        PendingScope::Archive,
+    )
 }

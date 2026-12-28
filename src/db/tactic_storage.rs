@@ -70,7 +70,7 @@ fn upgrade_study_storage(db: &mut Connection) -> Result<()> {
         [chrono::Local::now().date_naive().to_string()],
     )?;
     super::check_daily_encounter(&tx)?;
-    tx.pragma_update(None, "user_version", SCHEMA)?;
+    tx.pragma_update(None, "user_version", super::DAILY_ENCOUNTER_SCHEMA)?;
     tx.commit()?;
     Ok(())
 }
@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -118,6 +118,7 @@ impl Database {
             check_layout(&db)?;
             super::check_capture_grant(&db)?;
             super::check_daily_encounter(&db)?;
+            super::trend_upgrade::check(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -143,11 +144,15 @@ impl Database {
             Self::version(&db)?,
             TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA
         ) {
-            return upgrade_study_storage(&mut db);
+            upgrade_study_storage(&mut db)?;
+        }
+        if Self::version(&db)? == super::DAILY_ENCOUNTER_SCHEMA {
+            return super::trend_upgrade::upgrade(&mut db);
         }
         if Self::version(&db)? == SCHEMA {
             super::check_capture_grant(&db)?;
             super::check_daily_encounter(&db)?;
+            super::trend_upgrade::check(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -207,7 +212,8 @@ impl Database {
             "Busy after publication"
         );
         check_layout(&db)?;
-        upgrade_study_storage(&mut db)
+        upgrade_study_storage(&mut db)?;
+        super::trend_upgrade::upgrade(&mut db)
     }
 }
 

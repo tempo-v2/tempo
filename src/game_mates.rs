@@ -191,6 +191,26 @@ pub(crate) fn is_cataloged_mate(db: &Connection, card: &str) -> Result<bool> {
     )?)
 }
 
+// A scored learner mate vetoes material credit. Only a proved short mate
+// supplies a positive mate opportunity, regardless of acceptance order.
+const SHORT_MATE_REVISION: i64 = 100;
+const MATERIAL_MATE_VETO: i64 = SHORT_MATE_REVISION - 1;
+
+fn record_opportunity(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<()> {
+    let accepted = finding.proof.accepts(&finding.played);
+    let solution = if accepted {
+        &finding.played
+    } else {
+        finding.proof.routes.first().and_then(|route| route.first())
+            .ok_or_else(|| anyhow::anyhow!("Mate finding has no route"))?
+    };
+    use crate::games::trends::{Motif, Outcome, Verdict, record_live};
+    record_live(tx, game, finding.ply, SHORT_MATE_REVISION, &finding.played, Some(Verdict {
+        motif: Motif::Mate, outcome: if accepted { Outcome::Found } else { Outcome::Missed },
+        solution,
+    }))
+}
+
 pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
     let already_saved = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)",
@@ -210,6 +230,7 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
     if already_saved {
         return Ok(0);
     }
+    record_opportunity(tx, game, finding)?;
     let existing = catalog_card(tx, game, finding.ply)?;
     let mut card = None;
     let outcome = if finding.proof.accepts(&finding.played) {
@@ -327,11 +348,14 @@ pub(crate) fn has_material_mate(
 pub(crate) fn accept_material_mate(
     tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str,
 ) -> Result<()> {
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT INTO game_material_mate_facts(game_id,ply,fen,played) VALUES(?1,?2,?3,?4)
          ON CONFLICT DO NOTHING",
         params![game, ply, fen, played],
     )?;
+    if inserted != 0 {
+        crate::games::trends::record_live(tx, game, ply, MATERIAL_MATE_VETO, played, None)?;
+    }
     Ok(())
 }
 
@@ -372,6 +396,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
             && proof.routes.iter().all(|moves| moves.len() == usize::from(proof.distance) * 2 - 1),
         "Invalid archived mate finding"
     );
+    record_opportunity(tx, game, finding)?;
     let predecessor_card = catalog_card(tx, game, finding.ply)?;
     let played = proof.accepts(&finding.played);
     let theme = if proof.distance == 1 { chess::PuzzleTheme::MateInOne } else { chess::PuzzleTheme::MateInTwo };

@@ -85,6 +85,12 @@ impl JobReads {
         games::archive_page(&self.0, after, through, limit)
     }
 
+    pub fn trend_rechecks_pending(&self)->Result<bool> {
+        crate::capture_publication::simplest::rechecks_pending(&self.0)
+    }
+    pub fn trend_redate_pending(&self)->Result<bool> {
+        games::trends::date_refresh_due(&self.0)
+    }
     pub fn cutoff_repair_pending(&self)->Result<bool> {crate::game_tactics_cutoff::pending(&self.0)}
     pub fn qualification_pending(&self)->Result<bool> {crate::capture_publication::eligibility::pending(&self.0)}
     pub fn cutoff_reuse_pending(&self)->Result<bool> {crate::capture_publication::eligibility::reuse_pending(&self.0)}
@@ -225,5 +231,43 @@ mod tests {
                 ("interrupt_prefix_query", "progress_handler"),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod trend_tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn runner_uses_only_games_refresh_signal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("runner.sqlite");
+        let mut db = Database::init(&path)?;
+        let reader = Database::read(&path)?;
+        reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "trend_head", column_name: "redating" | "singleton", .. }
+            | AuthAction::Read { table_name: "trend_pending" | "trend_repair", column_name: "", .. } => Authorization::Allow,
+            AuthAction::Read { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let reader = JobReads::from_connection_for_test(reader);
+        assert!(!reader.trend_redate_pending()?);
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx,"a",None)?;
+        games::trends::intake_date(&tx,"a",None)?;
+        games::trends::intake_date(&tx,"a",Some("2026-12-15".parse()?))?;
+        tx.commit()?;
+        assert!(reader.trend_redate_pending()?);
+        // The former scheduling query cannot run with the signal-only capability.
+        let forbidden = reader.0.query_row("SELECT EXISTS(SELECT 1 FROM trend_redate)", [], |r|r.get::<_,bool>(0));
+        assert!(forbidden.is_err());
+        assert!(reader.0.prepare("SELECT game FROM trend_repair").is_err());
+        assert!(reader.0.prepare("SELECT outcome FROM trend_pending").is_err());
+        let tx = db.transaction()?;
+        games::trends::redate(&tx)?;
+        tx.commit()?;
+        assert!(!reader.trend_redate_pending()?);
+        Ok(())
     }
 }

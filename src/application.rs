@@ -1225,6 +1225,20 @@ impl ForkReview {
     }
 }
 
+store_capability!(TacticalTrends, Query<games::trends::Query, serde_json::Value>, queries::tactical_trends, database);
+impl TacticalTrends {
+    pub(super) async fn read(&self, query: games::trends::Query) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(TacticalOpportunities, Query<games::trends::Page, serde_json::Value>, queries::tactical_opportunities, database);
+impl TacticalOpportunities {
+    pub(super) async fn read(&self, query: games::trends::Page) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(MissedTactics, Query<games::missed_tactics::Query, games::missed_tactics::Page>, queries::missed_tactics, database);
 
 impl MissedTactics {

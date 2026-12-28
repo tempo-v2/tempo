@@ -46,7 +46,7 @@ fn reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
 }
 
 pub(crate) enum RecheckDecision {
-    Answers(Vec<String>),
+    Answers(Vec<String>, Option<games::trends::Motif>),
     Unchanged,
     LearnerMate,
 }
@@ -80,7 +80,7 @@ pub(super) fn prepare(
     candidate: &Candidate,
     evidence: &Evidence,
     deadline: Instant,
-) -> Result<PreparedMaterial> {
+) -> Result<Option<PreparedMaterial>> {
     let board = checked_position(&candidate.work.fen, &candidate.position, &candidate.played)?;
     let saved = saved_evidence(db, candidate)?;
     if let Some(saved) = &saved {
@@ -103,15 +103,19 @@ pub(super) fn prepare(
                 .is_some());
     let decision = if learner_mate {
         RecheckDecision::LearnerMate
+    } else if catalog::material_verdict_revision(db, &candidate.work.game, candidate.work.ply)? > 0 {
+        return Ok(super::replaced_capture(&board, answers.as_deref(), deadline));
     } else {
         match answers {
             Some(answers) if super::safe_answers(&board, &answers, deadline)? => {
-                RecheckDecision::Answers(answers)
+                let opportunity = answers.first()
+                    .and_then(|root| super::optional_opportunity(&board, root, deadline));
+                RecheckDecision::Answers(answers, opportunity)
             }
             _ => RecheckDecision::Unchanged,
         }
     };
-    Ok(PreparedMaterial::CaptureAnswerRecheck(decision))
+    Ok(Some(PreparedMaterial::CaptureAnswerRecheck(decision)))
 }
 
 pub(super) fn apply(
@@ -129,7 +133,7 @@ pub(super) fn apply(
             apply_learner_mate(tx, candidate, permit)?,
             Some(serde_json::to_string(evidence)?),
         ),
-        RecheckDecision::Answers(answers) => (
+        RecheckDecision::Answers(answers, _) => (
             match game_mates::material_claim(tx, &work.game, work.ply)? {
                 game_mates::MaterialClaim::AwaitingMateAudit
                 | game_mates::MaterialClaim::AwaitingCapture => {

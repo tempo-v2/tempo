@@ -331,6 +331,8 @@ query!(
     ForkReview,
     games::fork_review::browse
 );
+query!(tactical_trends, games::trends::Query, Value, TacticalTrends, games::trends::browse);
+query!(tactical_opportunities, games::trends::Page, Value, TacticalOpportunities, games::trends::opportunities);
 query!(
     missed_tactics,
     games::missed_tactics::Query,
@@ -469,6 +471,66 @@ mod tests {
         S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>,
     {
         Ok(routes.call(request).await?)
+    }
+
+    #[test]
+    fn trend_rechecks_never_reopen_games_review_or_puzzle_collection() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&root.path().join("status.sqlite3"))?;
+        let dataset = db::dataset(&db)?;
+        crate::games::test_puzzle_game(&db, "verified", Some("2026.09.01"))?;
+        let scan = job_store::start(&mut db, job_store::NewJob::Command(job_store::StartJob {
+            provider: "archive".into(), operation: "scan".into(),
+        }), &job_store::Admission::Enabled)?;
+        assert_eq!(job_store::next(&mut db, None, true)?.context("Scan")?.id, scan);
+        let tx = db.transaction()?;
+        job_store::start_archive_scan(&tx, scan, "fixture")?;
+        tx.execute("UPDATE jobs SET status='done' WHERE id=?1 OR parent_id=?1", [scan])?;
+        tx.commit()?;
+        let status = |db: &mut rusqlite::Connection| -> anyhow::Result<_> {
+            let before = db.total_changes();
+            let query = serde_json::from_value(json!({"dataset":dataset}))?;
+            let progress = serde_json::to_value(crate::game_pipeline::tactic_scan_status(db,query)?)?;
+            let puzzles = game_puzzle_archive_status(db,GamePuzzleArchiveQuery{dataset:dataset.clone()})?;
+            assert_eq!(db.total_changes(), before);
+            assert!(!puzzles.retained_controls);
+            Ok((progress["qualification_pending"].as_bool().context("Missing review status")?, puzzles.phase))
+        };
+        assert_eq!(status(&mut db)?, (false, "complete"));
+        // More than a repair page. Only the worker and Activity own these receipts.
+        let tx = db.transaction()?;
+        for ply in (0..128).step_by(2) {
+            tx.execute("INSERT INTO trend_recheck_stage(game,ply,position_id,played,fen,candidates,legal,scores,cursor)
+                VALUES ('verified',?1,'unused','a1a2','unused','{}','[\"a1a2\",\"a1a3\"]','[]',0)",[ply])?;
+        }
+        for _ in 0..8 {
+            assert_eq!(crate::capture_publication::simplest::admit_rechecks(&tx)?.searches, 16);
+        }
+        tx.commit()?;
+        assert_eq!(status(&mut db)?, (false, "complete"));
+        db.execute("UPDATE simple_game_tactic_work SET cursor=1",[])?;
+        assert_eq!(status(&mut db)?, (false, "complete"));
+        for hidden in [false, true] {
+            if hidden {
+                db.execute("UPDATE simple_game_tactic_work SET cutoff_excluded=1",[])?;
+                db.execute("INSERT INTO qualification_repair(game_id,target_excluded) VALUES('verified',0)",[])?;
+                assert_eq!(status(&mut db)?, (false, "complete"));
+            }
+            db.execute("INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,cutoff_excluded)
+               VALUES('verified',130,2,1,'unused','unused','unused','[]','[]',?1)",[hidden])?;
+            assert_eq!(status(&mut db)?, (true, "qualifying"));
+            db.execute("DELETE FROM simple_game_tactic_work WHERE revision=2",[])?;
+            assert_eq!(status(&mut db)?, (false, "complete"));
+        }
+        // The repair cursor must still reach a real retained reuse receipt
+        // even with more than one repair page of unrelated analytics work.
+        db.execute("INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,cutoff_excluded,outcome)
+            VALUES('verified',132,1,1,'unused','unused','unused','[]','[]',1,'kept')",[])?;
+        db.execute("INSERT INTO game_puzzle_reuse_pending(work,archive,cutoff_excluded) VALUES(?1,1,1)",[db.last_insert_rowid()])?;
+        let archive = game_puzzle_archive_status(&mut db,GamePuzzleArchiveQuery{dataset})?;
+        assert!(archive.retained_controls);
+        assert_eq!(archive.phase,"qualifying");
+        Ok(())
     }
 
     #[tokio::test]

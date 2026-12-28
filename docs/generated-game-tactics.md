@@ -568,3 +568,98 @@ the newest exact publication by indexed seek. Games owns verified evidence,
 Catalog owns training availability and Queue owns invalidation. Review analysis,
 Study attempts and Learning history are never inputs to the collection decision.
 The existing detector job budgets, single writer and retry identities apply.
+
+## Tactical trends (schema 119)
+
+Games records performance independently of exercise collection, Study,
+holds and grading. Qualification supplies a typed outcome, played move,
+proved solution, motif and revision per learner turn. Games keeps one fact
+per game and ply. A complete negative supersedes older material. An exact
+short mate supersedes material. An accepted engine mate invalidates a
+material result in either arrival order. Only a proved short mate supplies
+a mate opportunity. Replays have zero effects. Missing evidence
+cannot establish completion.
+
+A proved answer is found. An unrelated material alternative within 30 CP
+of best is equivalent. Other verified failures are missed. Short mates use
+the proof's accepted roots. Only the first turn of adjacent same-family
+learner chances counts. Group both mate distances together and all forks
+together. A gap starts a new sequence until a verified chance bridges it.
+Count equivalents separately. Accuracy is found / (found + missed), undefined
+without scored chances.
+
+Insertion or replacement updates the addressed start and the next learner
+turn two plies later. Games updates daily totals atomically. Failed optional
+projection writes roll back to a savepoint. Games retains the highest failed
+verdict revision per game and ply, including the played move and either a
+complete negative or the verified motif, outcome and solution. One paced
+archive turn reapplies one result through the same revision and sequence
+checks. It clears that receipt only when the projection or a superseding
+revision commits. Failed date or scan updates retain a separate game marker
+for restoring the current date and marking coverage incomplete. Tactical
+reads stay unavailable while any recovery or date transfer is pending.
+Writing a recovery receipt never updates the chart revision. Games checks
+each receipt table for presence only, together with the date transfer signal,
+for both read freshness and Runner readiness. Removing a receipt advances
+the chart revision in the repair transaction so old cursors cannot resume.
+Both scan completions and settled material candidates determine coverage.
+Source day corrections use the paced archive writer in 12-fact pages.
+During a date change only tactical reporting returns view unavailable, so
+a partial transfer cannot mix old and new calendar totals. A newly admitted
+candidate reopens coverage until its authoritative qualification settles.
+Current scan turns retain 40 material or four mate observations and 128
+trigger-inclusive writes. Activity reports recheck searches through the
+existing worker backlog. Ordinary review and puzzle archive progress
+exclude analytics receipts before the indexed head or date-repair page limit.
+An analytics recheck cannot reopen either completion status or archive controls.
+
+Before stopped migration stage scores with
+`python3 tools/stage_trend_history.py --archive PATH/TO/tactic-predecessor.json --database DATABASE`.
+Keep the original verified archive and remove the derived DATABASE.trend-history
+after verification. The atomic schema 118 upgrade imports verified results,
+reproves archived mates and stages missing settled material evidence from
+September 1, 2026 onward, respecting permanent retirement. Unfinished work
+retains its receipt. The Runner offers eight staged addresses per second
+to the existing qualification worker, checking eligibility again. A proved
+alternative counts under the family actually played. If it needs additional
+proof, a separate receipt allows normal Games review to proceed. If
+direct admission fails, the paced intake retains the scores and checked
+defenses before the ordinary review can compact its evidence.
+Retained v1 jobs report only accepted misses and skip extra proofs for equally
+good play. Their work does not certify complete current-detector coverage.
+Staging checks the saved position and legal move order against each accepted
+score cursor. Rechecks can reuse a nonempty partial prefix and request only
+missing evidence. Only complete qualification establishes a verdict.
+Rechecks have no training effects. The archive has no serving dependency.
+
+Games → Tactical trends reads GET /api/games/tactical-trends for a dataset
+and range (30, 90, 365, all) with optional start/end dates. All history shows up to
+1,095 days per page plus 179 prior days for rolling windows and comparisons.
+Earlier history ends the day before the current page starts. This keeps all
+nine motif families within the 2 MiB response limit. Include verified starts
+during partial periods. Undated games remain separate. On-demand GET
+/api/games/tactical-opportunities takes dataset, dates, revision and optional
+motif, outcome and cursor. Seek 25 starts plus one lookahead with archived
+player names. Stale revisions return 409. Both use individual single physical
+optional read lanes, standard deadline, two million VM steps and 2 MiB output.
+Neither starts work. Refresh every 15 seconds while visible, dispose obsolete
+requests on query change or unmount and replay selected rows at their ply.
+
+A completed independent detector comparison can supply evidence even for
+a game whose unfinished work was permanently retired. For the predecessor
+fork and line detectors, a winning root must match the accepted move,
+position and learner turn. Recheck the payoff with the same Chess proof
+used by shared qualification. A preferred move with no demonstrated gain
+does not count. For legacy captures verify the complete score comparison
+and the clean gain. This finite step runs without an engine. Earlier
+accepted reviews that were archived with scores also qualify after checking
+the exact move, route and score margin. Newer Games verdicts, including
+empty verdicts, take precedence. A short mate always wins at the same ply.
+Legacy evidence alone cannot establish complete current scan coverage.
+
+Remaining independent qualification receipts use the same safety tests
+when the learner played the unique winner. Supplemental proof runs before
+the writer with at most 25 ms and a 100 ms minimum remaining submission
+budget. An unavailable proof supplies no new credit. No teaching decision
+requires this proof. If a separate exchange variation is unavailable,
+keep the other scores and request only that move in the paced worker.

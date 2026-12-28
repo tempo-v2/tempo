@@ -1,4 +1,5 @@
 mod encounters;
+pub(crate) mod trends;
 pub(crate) use encounters::{DatedMainlines, MainlineBudget};
 pub(crate) mod better_captures;
 pub(crate) mod fork_review;
