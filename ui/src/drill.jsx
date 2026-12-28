@@ -1,3 +1,4 @@
+import { usePracticeLook } from "./practice_look.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { ChessBoard, useBoardPlayback } from "./board.jsx";
@@ -133,8 +134,10 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
     catch { startSelection.current = []; }
   }
+  const [round, setRound] = useState(0);
   const [response, show] = useState(null);
   const view = response?.view;
+  const look = usePracticeLook(view && ["drill", view.session_id, view.incarnation], round);
   const [busy, setBusy] = useState(true);
   const [failure, fail] = useState(null);
   const [filterRejected, rejectFilter] = useState(null);
@@ -178,6 +181,8 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try {
       const result = await delivery;
       latest.current = result;
+      if (mounted.current && (operation === "restart" || operation === "filter" || result.status === "reset"))
+        setRound(result.revision);
       if (mayPresent()) {
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
@@ -296,7 +301,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   let board;
   if (view && motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
-    board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
+    board = <ChessBoard look={look} boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
       shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked || cue.waiting}
       onMove={locked || cue.waiting ? undefined : playMove} />;

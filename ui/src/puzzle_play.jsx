@@ -1,3 +1,4 @@
+import { usePracticeLook } from "./practice_look.js";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs } from "./game_tactic_feedback.jsx";
 import { useLearningFeedback, useCorrectionMove } from "./learning_feedback.jsx";
@@ -340,6 +341,7 @@ export function PuzzleBoard({
   const finished = view.result !== null;
   const shortcutScope = useId();
   const flipIdentity = `${scope}/${view.dataset}/${view.play}`;
+  const look = usePracticeLook(["puzzle", flipIdentity]);
   const [review, setReview] = useState(null);
   const reviewPly = finished && review?.decision === decision ? review.ply : null;
   const solved = onSolved && view.result?.rating === "Good";
@@ -373,7 +375,7 @@ export function PuzzleBoard({
     failed ? presentation.game : new Chess(view.fen);
   const reviewMove = reviewPly > 0 ? play(shownGame, reviewRoute.moves[reviewPly - 1]) : null;
   const shownMove = !reviewing && correction ? motion.boardProps?.lastMove : reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
-  const board = <AnalysisBoard game={shownGame} orientation={view.color} learnerColor={view.color}
+  const board = <AnalysisBoard look={look} game={shownGame} orientation={view.color} learnerColor={view.color}
     threatActive={reviewing} threatScope={reviewing ? decision : flipIdentity}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     feedbackOverlay={cue.overlay} legal={correcting && !motion.moving && !motion.previewed ? [correction.guide] : view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}

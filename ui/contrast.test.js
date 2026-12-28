@@ -234,6 +234,14 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
       await act(async () => button(cross ? "Practise pair 1 · French" : "Practise this pair").click());
       assert.doesNotMatch(document.body.textContent, /Saved reply|Italian|Two Knights|French/);
     }
+    await until(() => board(1), "both comparison boards");
+    const look = i => {
+      const shell = board(i).closest(".board-shell");
+      return [shell.dataset.palette, shell.dataset.set];
+    };
+    const issuedLook = look(0);
+    assert.ok(issuedLook.every(Boolean));
+    assert.deepEqual(look(1), issuedLook);
     const first = mask % 2, second = 1 - first;
     const guess = side => answers[mask & (1 << side) ? side : 1 - side];
     await move(first, guess(first));
@@ -261,6 +269,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
       assert.deepEqual(calls[1], calls[2]);
     }
     await until(() => document.querySelectorAll(".learning-feedback").length === 2, "joint result");
+    assert.deepEqual(look(0), issuedLook);
+    assert.deepEqual(look(1), issuedLook);
     const proceed = () => [...document.querySelectorAll(".contrast button")].find(b => b.textContent === "Continue");
     if (mask !== 3) assert.match(document.body.textContent, /your reply in position/);
     for (const i of [0, 1]) if (!(mask & (1 << i))) {

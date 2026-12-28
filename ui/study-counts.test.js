@@ -45,15 +45,17 @@ test("Study shows provisional counts without granting them queue or command auth
   const desktopMedia = Object.assign(new window.EventTarget(), { matches: true });
   window.matchMedia = () => desktopMedia;
   const journal = new Map();
+  const looks = new Map();
+  const storage = key => key === "tempo-v2-practice-looks" ? looks : journal;
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
     sessionStorage: {
-      getItem: key => journal.get(key) ?? null,
-      setItem: (key, value) => journal.set(key, value),
-      removeItem: key => journal.delete(key),
+      getItem: key => storage(key).get(key) ?? null,
+      setItem: (key, value) => storage(key).set(key, value),
+      removeItem: key => storage(key).delete(key),
     },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));

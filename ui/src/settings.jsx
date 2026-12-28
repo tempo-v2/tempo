@@ -6,6 +6,24 @@ import { useNotifications } from "./notifications.jsx";
 import { QueueRebuild } from "./queue_rebuild.jsx";
 import { arrowLimitMax, saveArrowLimit, useArrowLimit } from "./arrow_limit.js";
 
+import { saveShuffle, useShuffle } from "./practice_look.js";
+
+function ShuffleSetting() {
+  const enabled = useShuffle();
+  const [error, setError] = useState("");
+  return <>
+    <label className="settings-toggle">
+      <input type="checkbox" checked={enabled} onChange={event => {
+        try { saveShuffle(event.target.checked); setError(""); }
+        catch { setError("This browser couldn’t save the shuffle preference."); }
+      }} />
+      Shuffle boards and pieces
+    </label>
+    <p>Choose a random board and piece set for each new puzzle or opening exercise in this browser.</p>
+    {error && <p role="alert">{error}</p>}
+  </>;
+}
+
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
 export function Settings({ appearance, sounds, pieceGlide, openingPlayback, openExplorer, onBackToOpenings }) {
@@ -14,6 +32,7 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
     {onBackToOpenings && <button type="button" onClick={onBackToOpenings}>Back to opening analysis</button>}
     <h2>Board and playback</h2><p>Dark mode, arrows and sounds change immediately in this browser. Save each timing change separately.</p>
     <AppearanceSetting appearance={appearance} />
+    <ShuffleSetting />
     <ArrowLimitSetting />
     <label className="settings-toggle">
       <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />

@@ -376,14 +376,6 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
 .promotion-pieces { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .25rem; width: 100%; }
 .promotion-pieces button { aspect-ratio: 1; padding: .15rem; }
 .promotion-icon { display: block; width: 100%; height: 100%; background: center / contain no-repeat; }
-.promotion-icon[data-piece="white-queen"] { background-image: url("@tempo-v2/core-components/assets/merida/wQ.svg"); }
-.promotion-icon[data-piece="white-rook"] { background-image: url("@tempo-v2/core-components/assets/merida/wR.svg"); }
-.promotion-icon[data-piece="white-bishop"] { background-image: url("@tempo-v2/core-components/assets/merida/wB.svg"); }
-.promotion-icon[data-piece="white-knight"] { background-image: url("@tempo-v2/core-components/assets/merida/wN.svg"); }
-.promotion-icon[data-piece="black-queen"] { background-image: url("@tempo-v2/core-components/assets/merida/bQ.svg"); }
-.promotion-icon[data-piece="black-rook"] { background-image: url("@tempo-v2/core-components/assets/merida/bR.svg"); }
-.promotion-icon[data-piece="black-bishop"] { background-image: url("@tempo-v2/core-components/assets/merida/bB.svg"); }
-.promotion-icon[data-piece="black-knight"] { background-image: url("@tempo-v2/core-components/assets/merida/bN.svg"); }
 :root[data-appearance="dark"] .board-display:focus-visible { outline-color: var(--focus); }
 .promotion button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 @media (min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px))) {
@@ -1195,3 +1187,9 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .tactical-trends .tempo-data-table :is(td, th) { vertical-align: middle; }
 .trend-game { display: flex; flex-wrap: wrap; justify-content: space-between; text-align: left; width: 100%; margin: .35rem 0; overflow-wrap: anywhere; }
 .tactical-trends button[aria-pressed=true] { background: var(--selected); color: var(--accent); }
+
+:root .board-shell[data-palette="brown"] .board-display { --tempo-board-light: #f0d9b5; --tempo-board-dark: #b58863; }
+:root .board-shell[data-palette="green"] .board-display { --tempo-board-light: #e5e3ce; --tempo-board-dark: #6e8268; }
+:root .board-shell[data-palette="blue"] .board-display { --tempo-board-light: #dee3e6; --tempo-board-dark: #6f8fa8; }
+:root .board-shell[data-palette="walnut"] .board-display { --tempo-board-light: #eac7a0; --tempo-board-dark: #86543e; }
+:root .board-shell[data-palette="grey"] .board-display { --tempo-board-light: #e3e4e7; --tempo-board-dark: #848794; }

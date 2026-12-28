@@ -1,3 +1,4 @@
+import { usePracticeLook } from "./practice_look.js";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess, SQUARES } from "chess.js";
 import { commandAttempt } from "./api.js";
@@ -46,7 +47,7 @@ function differences(boards) {
     .map(orig => ({ orig, brush: arrowBrush.teaching }));
 }
 
-function Position({ pair, side, held, locked, submit, highlights }) {
+function Position({ look, pair, side, held, locked, submit, highlights }) {
   const board = pair.boards[side];
   const other = pair.boards[1 - side];
   const blind = pair.phase === "prompt";
@@ -61,7 +62,7 @@ function Position({ pair, side, held, locked, submit, highlights }) {
   const borrowed = !blind && !board.correct && board.played === other.answer;
   return <article aria-label={"Position " + label(side)}>
     <h3>Position {label(side)} <span>{blind ? played ? played + " · Locked" : "Your move" : board.surrendered ? "Given up" : "You played " + played}</span></h3>
-    <ChessBoard game={game} identity={identity} orientation={pair.color} learnerColor={pair.color}
+    <ChessBoard look={look} game={game} identity={identity} orientation={pair.color} learnerColor={pair.color}
       legal={correcting ? [board.answer] : blind && !pendingMove ? board.legal : []}
       locked={held || locked || cue.waiting || (blind ? Boolean(pendingMove) : !correcting)}
       onMove={move => submit({ side, movement: move })} lastMove={moveSquares(pendingMove)}
@@ -80,6 +81,7 @@ function Position({ pair, side, held, locked, submit, highlights }) {
 // Current (or practice replay) settles revisions that already advanced.
 export function ContrastExercise({ analysisControls, view, held = false, onView, onFinish, onRefresh, onLeave }) {
   const { dataset, contrast: pair } = view;
+  const look = usePracticeLook(["comparison", dataset, pair.practice, pair.id]);
   const key = "tempo.contrast." + dataset + (pair.practice ? ".practice" : ".study");
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState(null);
@@ -145,7 +147,7 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
         : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
     {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
     <div className="contrast-positions">
-      {[0, 1].map(side => <Position key={side} pair={pair} side={side} held={held}
+      {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
     </div>
     {/* Keep both boards visible after a pass or final correction until the learner continues. */}
