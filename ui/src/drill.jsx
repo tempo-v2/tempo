@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { usePracticeLook } from "./practice_look.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
@@ -122,6 +124,37 @@ function drillPlayback(view, operation, body, issued) {
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
+// A duplicated tab inherits a snapshot of sessionStorage. Share just the
+// root revision under an opaque session digest. Four candidate slots per
+// address bound each lookup, with at most 256 small records across all tabs.
+function sharedRound(view, revision) {
+  if (!view?.session_id || !view.incarnation) return revision;
+  try {
+    const digest = sha256(new TextEncoder().encode(JSON.stringify([view.session_id, view.incarnation])));
+    const id = bytesToHex(digest);
+    let oldest;
+    for (let i = 0; i < 4; i++) {
+      const key = "tempo.drill.look." + (64 * i + digest[i] % 64);
+      const row = JSON.parse(localStorage.getItem(key));
+      if (row?.id === id) {
+        if (revision === null) {
+          localStorage.removeItem(key);
+          return null;
+        }
+        if (Number.isSafeInteger(row.revision) && row.revision >= revision) {
+          return row.revision <= view.revision ? row.revision : revision;
+        }
+        oldest = { key };
+        break;
+      }
+      const touched = Number.isSafeInteger(row?.touched) ? row.touched : 0;
+      if (!oldest || touched < oldest.touched) oldest = { key, touched };
+    }
+    if (revision > 0) localStorage.setItem(oldest.key, JSON.stringify({ id, revision, touched: Date.now() }));
+  } catch {} // Storage is optional. The tab still owns its last known draw.
+  return revision;
+}
+
 function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
@@ -137,15 +170,11 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   // A playable root carries its accepted reset revision, even when Start
   // or Resume recovers a lost reply. Later moves replace that playback.
   const roundKey = storageKey && storageKey + "/look-round";
-  const [round, setRound] = useState(() => {
-    if (!roundKey) return null;
-    try { return JSON.parse(sessionStorage.getItem(roundKey)); }
-    catch { return null; }
-  });
+  const round = useRef(null);
   const [response, show] = useState(null);
   const view = response?.view;
   const look = usePracticeLook(view && ["drill", view.session_id, view.incarnation,
-    round?.incarnation === view.incarnation ? round.revision : 0]);
+    response.round]);
   const [busy, setBusy] = useState(true);
   const [failure, fail] = useState(null);
   const [filterRejected, rejectFilter] = useState(null);
@@ -189,15 +218,20 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try {
       const result = await delivery;
       latest.current = result;
-      if (mayPresent() && result.playback?.reset === true) {
-        const next = { incarnation: result.incarnation, revision: result.revision };
-        try { if (roundKey) sessionStorage.setItem(roundKey, JSON.stringify(next)); } catch {}
-        setRound(next);
-      }
       if (mayPresent()) {
+        let prior = round.current;
+        if (!prior && roundKey) {
+          try { prior = JSON.parse(sessionStorage.getItem(roundKey)); } catch {}
+        }
+        const retained = prior?.session_id === result.session_id && prior.incarnation === result.incarnation &&
+          Number.isSafeInteger(prior.revision) && prior.revision >= 0 && prior.revision <= result.revision ? prior.revision : 0;
+        const root = result.playback?.reset === true ? result.revision : retained;
+        const revision = roundKey ? sharedRound(result, root) : root;
+        round.current = { session_id: result.session_id, incarnation: result.incarnation, revision };
+        if (roundKey) try { sessionStorage.setItem(roundKey, JSON.stringify(round.current)); } catch {}
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
-        show({ view: result, playback: drillPlayback(result, operation, body, issued) });
+        show({ view: result, round: revision, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
       if (mayPresent()) {
@@ -223,6 +257,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try {
       await stopSession(sessionId, saved, storageKey);
       if (storageKey) try {
+        sharedRound(saved ?? latest.current ?? round.current, null);
         sessionStorage.removeItem(roundKey);
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");

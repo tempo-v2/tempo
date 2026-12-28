@@ -391,15 +391,17 @@ test("empty Drill returns the selected side or exact saved line to learning with
 });
 
 test("Drill recovers a lost restart and retains that draw after a move and remount", async () => {
-  const storage = new Map();
-  const store = { getItem: key => storage.get(key) ?? null,
-    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
+  const store = storage => ({ getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) });
+  const session = new Map();
+  let duplicate;
+  const shared = new Map();
   const fen = new Chess().fen();
   let revision = 0;
   const options = {
     props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line" }, playbackDelayMs: 0 },
     boardGlobals: {
-      localStorage: store, sessionStorage: store,
+      localStorage: store(shared), sessionStorage: store(session),
       getComputedStyle: () => ({ getPropertyValue: () => "" }),
       requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
       ResizeObserver: class { observe() {} disconnect() {} },
@@ -409,7 +411,8 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
         revision++;
         throw new Error("lost");
       }
-      assert.equal(path, "/api/drill/start");
+      if (path === "/api/drill/stop") return Response.json({ stopped: true });
+      assert.ok(["/api/drill/start", "/api/drill/resume"].includes(path));
       return Response.json({ session_id: "fixed", incarnation: "issued", color: "white", status: "playing",
         revision, fen, legal_moves: ["e2e4"], playback: revision < 2 ? { before: fen, moves: [], reset: true } : null });
     },
@@ -422,6 +425,7 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
   let first, restarted;
   await withDrill(options, async ({ document, button, click }) => {
     first = look(document);
+    duplicate = new Map(session);
     await click(button("Restart line"));
   });
   await withDrill(options, async ({ document }) => {
@@ -430,6 +434,20 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
   });
   revision = 2;
   await withDrill(options, async ({ document }) => assert.deepEqual(look(document), restarted));
+  // A duplicated tab inherited only the original session state. Its old
+  // Start response must not replace the other tab's accepted restart.
+  options.boardGlobals.sessionStorage = store(duplicate);
+  revision = 0;
+  await withDrill(options, async ({ document, calls, button, click }) => {
+    assert.deepEqual(look(document), first);
+    revision = 2;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(calls.at(-1).path, "/api/drill/resume");
+    assert.deepEqual(look(document), restarted);
+    assert.equal(shared.size, 1);
+    await click(button("Back to study options"));
+    assert.equal(shared.size, 0);
+  });
 });
 
 test("Position Review leaves no round storage when navigating away during Start", async () => {
@@ -439,7 +457,7 @@ test("Position Review leaves no round storage when navigating away during Start"
   const stopped = [];
   await withDrill({
     props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line", reviewLaunch: launch } },
-    boardGlobals: { sessionStorage: {
+    boardGlobals: { localStorage: { getItem: key => { accessed.push(key); return null; }, setItem: key => accessed.push(key) }, sessionStorage: {
       getItem: key => { accessed.push(key); return null; },
       setItem: key => accessed.push(key),
       removeItem: key => accessed.push(key),
@@ -459,5 +477,5 @@ test("Position Review leaves no round storage when navigating away during Start"
   const [{ path, body }] = stopped;
   assert.equal(path, "/api/drill/stop");
   assert.equal(body.session_id, launch);
-  assert.deepEqual(accessed.filter(key => key.endsWith("/look-round")), []);
+  assert.deepEqual(accessed.filter(key => key.endsWith("/look-round") || key.startsWith("tempo.drill.look.")), []);
 });
