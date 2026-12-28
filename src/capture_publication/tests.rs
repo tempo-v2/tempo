@@ -3157,6 +3157,46 @@
     }
 
     #[test]
+    fn replaced_capture_keeps_receipt_without_supplemental_proof() -> Result<()> {
+        for recheck in [false, true] {
+            for enough_time in [false, true] {
+                let directory = tempfile::tempdir()?;
+                let mut db = Database::init(&directory.path().join("db"))?;
+                let (mut work, evidence) = queen_capture_work(&db, "2026.09.01")?;
+                if recheck {
+                    db.execute("UPDATE capture_qualification SET outcome='kept',evidence=?1",
+                        [serde_json::to_string(&evidence)?])?;
+                    db.execute("INSERT INTO capture_answer_recheck(game_id,ply) VALUES(?1,?2)",
+                        params![work.game, work.ply])?;
+                    db.execute("UPDATE capture_answer_recheck_status SET unresolved=1", [])?;
+                    work = next(&db, 0)?.context("retained answer recheck")?;
+                }
+                let tx = db.transaction()?;
+                catalog::accept_material_verdict(&tx, &work.game, work.ply, 1)?;
+                tx.commit()?;
+                // The mandatory learner-mate check can run, but a short turn
+                // must not prepare capture answers or start supplemental proof.
+                let deadline = if enough_time {
+                    test_deadline()
+                } else {
+                    Instant::now() + Duration::from_millis(90)
+                };
+                let prepared = prepare_submission(&db, &work, &evidence, &[], deadline)?;
+                assert_eq!(prepared.is_some(), enough_time);
+                assert_eq!(submit_prepared(&mut db, &work, &evidence, prepared, deadline)?, "kept");
+                assert_eq!(db.prepare("SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2
+                    AND first AND outcome='missed' AND solution=?3")?
+                    .exists(params![work.game, work.ply, QUEEN_CAPTURE_BEST])?, enough_time);
+                assert!(catalog::tactics(&db, "")?.is_empty());
+                let before = db.total_changes();
+                assert_eq!(submit(&mut db, &work, &evidence, test_deadline())?, "kept");
+                assert_eq!(db.total_changes(), before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores()
     -> Result<()> {
         let now = chrono::Utc::now().timestamp();

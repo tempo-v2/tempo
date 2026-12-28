@@ -80,7 +80,7 @@ pub(super) fn prepare(
     candidate: &Candidate,
     evidence: &Evidence,
     deadline: Instant,
-) -> Result<PreparedMaterial> {
+) -> Result<Option<PreparedMaterial>> {
     let board = checked_position(&candidate.work.fen, &candidate.position, &candidate.played)?;
     let saved = saved_evidence(db, candidate)?;
     if let Some(saved) = &saved {
@@ -103,6 +103,8 @@ pub(super) fn prepare(
                 .is_some());
     let decision = if learner_mate {
         RecheckDecision::LearnerMate
+    } else if catalog::material_verdict_revision(db, &candidate.work.game, candidate.work.ply)? > 0 {
+        return Ok(super::replaced_capture(&board, answers.as_deref(), deadline));
     } else {
         match answers {
             Some(answers) if super::safe_answers(&board, &answers, deadline)? => {
@@ -113,7 +115,7 @@ pub(super) fn prepare(
             _ => RecheckDecision::Unchanged,
         }
     };
-    Ok(PreparedMaterial::CaptureAnswerRecheck(decision))
+    Ok(Some(PreparedMaterial::CaptureAnswerRecheck(decision)))
 }
 
 pub(super) fn apply(

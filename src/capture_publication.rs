@@ -667,12 +667,27 @@ pub(crate) fn retained_opportunity(
 
 // Supplemental analytics runs only during read-side preparation. A short
 // remaining budget or unavailable proof cannot prevent teaching settlement.
-fn optional_opportunity(board: &Chess, best: &str, deadline: Instant) -> Option<games::trends::Motif> {
+fn supplemental_deadline(deadline: Instant) -> Option<Instant> {
     let now = Instant::now();
-    if deadline.saturating_duration_since(now) < Duration::from_millis(100) {
+    (deadline.saturating_duration_since(now) >= Duration::from_millis(100))
+        .then_some(now + Duration::from_millis(25))
+}
+
+fn optional_opportunity(board: &Chess, best: &str, deadline: Instant) -> Option<games::trends::Motif> {
+    retained_opportunity(board, best, supplemental_deadline(deadline)?).ok().flatten()
+}
+
+// No capture answers can be published once Catalog has replaced this lesson.
+// Checking the group and proving its best move share one supplemental budget.
+fn replaced_capture(
+    board: &Chess, answers: Option<&[String]>, deadline: Instant,
+) -> Option<PreparedMaterial> {
+    let answers = answers?;
+    let deadline = supplemental_deadline(deadline)?;
+    if !safe_answers(board, answers, deadline).ok()? {
         return None;
     }
-    retained_opportunity(board, best, now + Duration::from_millis(25)).ok().flatten()
+    retained_opportunity(board, answers.first()?, deadline).ok().flatten().map(PreparedMaterial::VerifiedRoot)
 }
 
 pub(crate) fn prepare_submission(
@@ -702,7 +717,7 @@ pub(crate) fn prepare_submission(
             followups.is_empty(),
             InvalidEvidence(anyhow::anyhow!("Unexpected capture follow-up"))
         );
-        return answer_recheck::prepare(db, &candidate, evidence, deadline).map(Some);
+        return answer_recheck::prepare(db, &candidate, evidence, deadline);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
@@ -739,6 +754,9 @@ pub(crate) fn prepare_submission(
                 Decision::Unique(best) if best != candidate.played => Some(vec![best.to_owned()]),
                 _ => None,
             });
+        if catalog::material_verdict_revision(db, &work.game, work.ply)? > 0 {
+            return Ok(replaced_capture(&board, answers.as_deref(), deadline));
+        }
         return match answers {
             Some(answers) if safe_answers(&board, &answers, deadline)? => {
                 let opportunity = answers.first().and_then(|root| optional_opportunity(&board, root, deadline));
