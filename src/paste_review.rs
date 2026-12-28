@@ -381,17 +381,23 @@ pub(crate) async fn command(
         blake3::hash(&serde_json::to_vec(&(&action, &input)).map_err(|e| ApiError(e.into()))?)
             .to_hex()
             .to_string();
-    let prepared = if action == "start" {
-        if let Some(row) = lookup(path.clone(), input.address.clone())
-            .await
-            .map_err(ApiError)?
-            && row.command == input.command
-        {
-            if row.digest != digest {
-                return Ok(Code::CONFLICT.into_response());
-            }
-            return row.response().map_err(ApiError);
+    if let Some(row) = lookup(path.clone(), input.address.clone())
+        .await
+        .map_err(ApiError)?
+        && row.command == input.command
+    {
+        if row.digest != digest {
+            return Ok(Code::CONFLICT.into_response());
         }
+        return row.response().map_err(ApiError);
+    }
+    let at = now();
+    if !(at - DAY..=at + 300000).contains(&input.issued)
+        || input.migrated_expires.is_some_and(|expires| expires <= at)
+    {
+        return Ok(Code::GONE.into_response());
+    }
+    let prepared = if action == "start" {
         let Ok(job) = Job::prepare(&mut input) else {
             return Ok(Code::UNPROCESSABLE_ENTITY.into_response());
         };
@@ -417,9 +423,6 @@ pub(crate) async fn command(
     } else {
         None
     };
-    if !(now() - DAY..=now() + 300000).contains(&input.issued) {
-        return Ok(Code::GONE.into_response());
-    }
     let deadline = start + Duration::from_secs(5);
     let result = writer
         .foreground_until(deadline, move |db| {

@@ -834,6 +834,7 @@ case "${1:-develop}" in
     check_boundary db::paste_review_upgrade_preserves_schema_119
     check_boundary paste_review::tests::repeated_contention_restart_and_stale_completion
     check_boundary paste_review::tests::accepted_without_worker_reopens_and_replays
+    check_boundary paste_review::tests::dispatch_rotates_without_game_or_learning_access
     check_boundary paste_review::tests::background_completes_after_browser_exits_and_worker_returns
     check_boundary tests::review_slot_is_independent_of_live_analysis -p tempo-stockfish-analysis --bin tempo-tactic-worker
     time npm --prefix ui test -- paste-review.test.js paste-save.test.js

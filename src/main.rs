@@ -2913,11 +2913,19 @@ mod preview_tests {
         assert_eq!(status, StatusCode::OK, "{book}");
         assert_eq!(book["kind"], "gap");
         assert_eq!(book["ply"], 0);
-        let evaluation = json!({"fen":game["route"]["fen"],"moves":["e2e4"],"played":"e7e5","depth":12});
+        // A valid start body with an expired command must dispatch once, resolve
+        // the absent receipt, and stop before the optional comparison or any write.
+        let evaluation = json!({
+            "dataset":dataset, "browser":"64de8936-b8b6-42a3-9694-ef2aad29d6b1",
+            "review":"24a06c10-f157-43c7-b59d-e8ba95c20f86",
+            "command":"46473e4f-c177-4db7-aae9-e93cd2953660", "issued":1,
+            "color":"black", "fen":game["route"]["fen"], "moves":game["route"]["moves"],
+            "boundary":{"kind":"gap","ply":0,"revision":book["revision"]},"records":[]
+        });
         let (status, _) = post_json(routes.clone(), "/api/games/review/start", evaluation.clone()).await?;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(status, StatusCode::GONE);
         let timely = dispatches();
-        assert_eq!(timely, (baseline.0 + 1, baseline.1));
+        assert_eq!(timely, (baseline.0 + 1, baseline.1 + 1));
 
         async fn delayed<S>(mut routes: S, path: &str, data: String) -> Result<StatusCode>
         where

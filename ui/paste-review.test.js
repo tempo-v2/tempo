@@ -354,6 +354,54 @@ test("a lost start receipt replays the exact command, replacements use the same 
   assert.notEqual(starts[2].review,starts[0].review);
 });
 
+for (const interruption of ["lock timeout","hidden tab"]) test("a control survives pre-journal " + interruption, async t => {
+  const calls = [];
+  const {tap,window,document,text,storage} = await submitPreview(t,{},jobServer((action,body,result)=>{
+    calls.push(action);
+    if (action === "start") Object.assign(result,{state:"running",records:[]});
+  }));
+  await tap("White");
+  const lock = navigator.locks.request;
+  const hide = hidden => act(async()=>{
+    Object.defineProperty(document,"hidden",{value:hidden,configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  for (const action of ["pause","resume"]) {
+    navigator.locks.request = (_, {signal}) => {
+      if (interruption === "lock timeout") return Promise.reject(new DOMException("busy","TimeoutError"));
+      return new Promise((_,reject)=>signal.addEventListener("abort",()=>reject(signal.reason)));
+    };
+    await tap(action === "pause" ? "Pause" : "Resume");
+    if (interruption === "hidden tab") await hide(true);
+    assert.equal(JSON.parse([...storage.values()][0]).pending,undefined);
+    navigator.locks.request = lock;
+    if (interruption === "hidden tab") await hide(false);
+    else await act(async()=>window.dispatchEvent(new window.Event("online")));
+    assert.equal(calls.at(-1),action);
+    assert.match(text(),action === "pause" ? /Analysis paused/ : /Analyzing game/);
+  }
+  assert.deepEqual(calls,["start","pause","resume"]);
+});
+
+test("an expired unaccepted replacement restores the previous review handle", async t => {
+  let first;
+  const {tap,storage,text} = await submitPreview(t,{},(path,options)=>{
+    const body = JSON.parse(options.body);
+    if (!first) first = { ...body, records:[{done:true},{done:true}],state:"complete" };
+    if (body.review !== first.review) return new Response(null,{status:410});
+    return Response.json(first);
+  });
+  await tap("White");
+  const prior = [...storage.values()][0];
+  await tap("Playing as white · Change side");
+  await tap("Black");
+  assert.match(text(),/expired/);
+  assert.equal([...storage.values()][0],prior);
+  await tap("New game");
+  await tap("Resume review");
+  assert.match(text(),/Playing as white.*Analysis complete/);
+});
+
 test("lost control responses replay one immutable intent before the next control", async t => {
   const controls = [];
   const {tap,text,window,storage} = await submitPreview(t,{},jobServer((action,body,result)=>{

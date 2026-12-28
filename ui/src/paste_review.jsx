@@ -271,9 +271,10 @@ function useScan(plan, history, book, writer) {
       request = new AbortController();
       const { signal } = request;
       const next = action;
-      let delay;
+      let delay, journaled = false;
       try {
-        const result = await syncReview(writer, book, plan, history, signal, next);
+        const result = await syncReview(writer, book, plan, history, signal, next, () => { journaled = true; });
+        if (next === action) action = null;
         signal.throwIfAborted();
         writer.command = result.command;
         failures = 0;
@@ -292,7 +293,9 @@ function useScan(plan, history, book, writer) {
         }
       } finally {
         request = null;
-        if (next === action) action = null;
+        // Until durable handoff, a lock timeout or hide must leave the
+        // intent queued. Thereafter recovery uses only the journaled request.
+        if (journaled && next === action) action = null;
         if (visible()) {
           if (signal.aborted) void refresh();
           else if (delay) timer = setTimeout(refresh, delay);

@@ -200,11 +200,12 @@ export async function clearReview(dataset, saved, signal) {
   });
 }
 
-function send(dataset, prior, action, input, signal) {
+function send(dataset, prior, action, input, signal, onJournaled) {
   signal.throwIfAborted();
   const body = { ...input, command: crypto.randomUUID(), issued: Date.now() };
   const entry = { browser: body.browser, review: body.review, pending: { action, body, prior } };
   write(dataset, entry);
+  onJournaled?.();
   return deliver(dataset, entry, signal);
 }
 
@@ -214,7 +215,7 @@ export function reviewSession(dataset, saved, route, color) {
   return { dataset, saved, route, color, previous, review: crypto.randomUUID() };
 }
 
-export function syncReview(session, book, plan, history, signal, action) {
+export function syncReview(session, book, plan, history, signal, action, onJournaled) {
   const { dataset, route, color, previous, saved } = session;
   return locked(dataset, signal, async () => {
     let latest = read(dataset);
@@ -235,7 +236,7 @@ export function syncReview(session, book, plan, history, signal, action) {
       if (!action) return deliver(dataset, latest, signal);
       if (session.command !== latest.command) throw stale();
       try {
-        return await send(dataset, latest, action, { ...identity(dataset, latest), expected: latest.command }, signal);
+        return await send(dataset, latest, action, { ...identity(dataset, latest), expected: latest.command }, signal, onJournaled);
       } catch (error) {
         // Completion can race Pause. Reconcile against the addressed review.
         if (error.conflict) return deliver(dataset, latest, signal);

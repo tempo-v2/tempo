@@ -207,3 +207,47 @@ async fn background_completes_after_browser_exits_and_worker_returns() -> Result
     task.await?;
     Ok(())
 }
+
+#[test]
+fn dispatch_rotates_without_game_or_learning_access() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("slots.db");
+    let db = Database::init(&path)?;
+    let mut first = request(&db)?;
+    let mut second = request(&db)?;
+    second.address.browser = "1f78853a-c7f3-4027-b737-16777d205ab9".into();
+    for input in [&mut first, &mut second] {
+        let job = Job::prepare(input)?;
+        decide(&db, "start", input, "new".into(), Some(job))?.unwrap();
+    }
+    drop(db);
+    let db = Connection::open(&path)?;
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Select
+        | AuthAction::Function { .. }
+        | AuthAction::Read {
+            table_name: "paste_reviews",
+            ..
+        }
+        | AuthAction::Read {
+            table_name: "metadata",
+            column_name: "dataset",
+            ..
+        }
+        | AuthAction::Update {
+            table_name: "paste_reviews",
+            ..
+        } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
+    assert!(db.prepare("SELECT id FROM games").is_err());
+    let at = now();
+    let mut turn = selected(&db, at)?;
+    assert_eq!(turn.address.browser, first.address.browser);
+    let (advanced, delay) = turn.job.advance(0, Ok(json!({"loss":0})));
+    assert_eq!(publish(&db, &turn, advanced, delay, at)?, 1);
+    assert_eq!(selected(&db, at)?.address.browser, second.address.browser);
+    assert_eq!(db.total_changes(), 1);
+    Ok(())
+}
