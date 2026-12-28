@@ -82,8 +82,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
   assert.deepEqual(await present(reopened.exports.ContrastExercise, 1), initial, "after tab close");
   await act(async () => root.render(null));
   random.mock.restore();
-  assert.equal(persistent.size, 1);
-  assert.equal(pairs.size, 25, "fixed seed exercises all combinations");
+  assert.equal(persistent.size, 0);
+  assert.equal(pairs.size, 25, "fixed addresses exercise all combinations");
 
   // A completed tactic can share either position, even with different clocks.
   for (const match of [0, 1, null]) {

@@ -391,7 +391,7 @@ test("empty Drill returns the selected side or exact saved line to learning with
 });
 
 test("Drill recovers a lost restart and retains that draw after a move and remount", async () => {
-  const storage = new Map([["tempo-v2-practice-seed", "0".repeat(32)]]);
+  const storage = new Map();
   const store = { getItem: key => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) };
   const fen = new Chess().fen();
@@ -426,7 +426,7 @@ test("Drill recovers a lost restart and retains that draw after a move and remou
   });
   await withDrill(options, async ({ document }) => {
     restarted = look(document);
-    assert.notDeepEqual(restarted, first, "fixed seed gives distinct draws for these revisions");
+    assert.notDeepEqual(restarted, first, "fixed address gives distinct draws for these revisions");
   });
   revision = 2;
   await withDrill(options, async ({ document }) => assert.deepEqual(look(document), restarted));

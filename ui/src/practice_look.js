@@ -1,5 +1,5 @@
 import { sha256 } from "@noble/hashes/sha2.js";
-import { useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 
 const preference = "tempo-v2-shuffle-practice";
 const changed = "tempo-shuffle-changed";
@@ -35,36 +35,16 @@ export function drawLook(random = Math.random) {
     set: sets[Math.floor(random() * sets.length)] };
 }
 
-// One browser seed, no attempt history. Only first creation needs a lock.
-// The board remains usable with its normal styles while that request settles.
-const seedKey = "tempo-v2-practice-seed";
-let pageSeed;
-function fallbackSeed() {
-  return pageSeed ??= Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
-}
-
-function savedSeed() {
-  try {
-    const saved = window.localStorage.getItem(seedKey);
-    if (saved && /^[a-f0-9]{32}$/.test(saved)) return saved;
-  } catch {}
-}
-
-function initializeSeed() {
-  const saved = savedSeed();
-  if (saved) return saved;
-  const seed = fallbackSeed();
-  try { window.localStorage.setItem(seedKey, seed); } catch {}
-  return seed;
-}
-
-function assignedLook(seed, id) {
+// Issued addresses already include a random dataset or session identity.
+// Hash the opaque address in a presentation-only domain so every browser
+// can reproduce the same independent draws without storing attempt history.
+function assignedLook(id) {
   let block = 0, bytes = [], index = 0;
   function pick(options) {
     const limit = 256 - 256 % options.length;
     for (;;) {
       if (index === bytes.length) {
-        bytes = sha256(new TextEncoder().encode(JSON.stringify([seed, id, block++])));
+        bytes = sha256(new TextEncoder().encode(JSON.stringify(["tempo.practice.look.v1", id, block++])));
         index = 0;
       }
       const byte = bytes[index++];
@@ -77,20 +57,5 @@ function assignedLook(seed, id) {
 export function usePracticeLook(identity) {
   const shuffle = useShuffle();
   const id = shuffle && identity ? JSON.stringify(identity) : null;
-  const active = Boolean(id);
-  const [seed, setSeed] = useState(null);
-  useLayoutEffect(() => {
-    if (!active) return;
-    const saved = savedSeed();
-    if (saved) { setSeed(saved); return; }
-    let current = true;
-    try {
-      if (!navigator.locks) { setSeed(initializeSeed()); return; }
-      navigator.locks.request(seedKey, { signal: AbortSignal.timeout(200) }, initializeSeed)
-        .catch(() => savedSeed() ?? fallbackSeed())
-        .then(value => { if (current) setSeed(value); });
-    } catch { setSeed(fallbackSeed()); }
-    return () => { current = false; };
-  }, [active]);
-  return useMemo(() => seed && id && assignedLook(seed, id), [seed, id]);
+  return useMemo(() => id && assignedLook(id), [id]);
 }
