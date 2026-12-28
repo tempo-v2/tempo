@@ -11,7 +11,7 @@ await build({
   outdir: "dist/assets",
   entryNames: "app",
   assetNames: "[name]-[hash]",
-  loader: { ".svg": "file" },
+  loader: { ".svg": "file", ".webp": "file" },
   banner: { js: `/* chess.js\n${license}*/` },
 });
 await Promise.all((await readdir("sounds"))

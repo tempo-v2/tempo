@@ -1193,3 +1193,35 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 :root .board-shell[data-palette="blue"] .board-display { --tempo-board-light: #dee3e6; --tempo-board-dark: #6f8fa8; }
 :root .board-shell[data-palette="walnut"] .board-display { --tempo-board-light: #eac7a0; --tempo-board-dark: #86543e; }
 :root .board-shell[data-palette="grey"] .board-display { --tempo-board-light: #e3e4e7; --tempo-board-dark: #848794; }
+:root .board-shell[data-palette="plum"] .board-display {
+  --tempo-board-light: #f2e3f4;
+  --tempo-board-dark: #92709e;
+}
+:root .board-shell[data-palette="lagoon"] .board-display {
+  --tempo-board-light: #d2f1ed;
+  --tempo-board-dark: #398489;
+}
+:root .board-shell[data-palette="terracotta"] .board-display {
+  --tempo-board-light: #ffe4c8;
+  --tempo-board-dark: #b3634e;
+}
+:root .board-shell[data-palette="maple"] .board-display {
+  --tempo-board-light: #ffe3ac;
+  --tempo-board-dark: #b07a3d;
+  --tempo-board-texture: url("./maple.webp");
+}
+:root .board-shell[data-palette="rosewood"] .board-display {
+  --tempo-board-light: #eed2b6;
+  --tempo-board-dark: #85443b;
+  --tempo-board-texture: url("./rosewood.webp");
+}
+:root .board-shell[data-palette="carrara"] .board-display {
+  --tempo-board-light: #f0f1f2;
+  --tempo-board-dark: #69798c;
+  --tempo-board-texture: url("./carrara.webp");
+}
+:root .board-shell[data-palette="jade"] .board-display {
+  --tempo-board-light: #e2edcf;
+  --tempo-board-dark: #377663;
+  --tempo-board-texture: url("./jade.webp");
+}
