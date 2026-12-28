@@ -496,7 +496,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             else baseline = trace;
             continue;
           }
-          assert.equal(menuTrigger().closest(".floating-actions").getAttribute("data-side"), desktop ? "right" : null);
+          assert.equal(menuTrigger().closest(".floating-actions").getAttribute("data-side"), "right");
           const board = document.querySelector(".board-display");
           await act(async () => {
             pressBoardKey(window, board, "ArrowLeft", { shiftKey: true });

@@ -1455,7 +1455,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     <FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"
     identity={actionIdentity} covered={studyCovered || !opening && Boolean(staleDataset)} groups={studyActionGroups}
     open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}
-    side={opening && desktop ? "right" : undefined}>
+    side="right">
     {exercise}
   </FloatingActionMenu>{noteAddress && !hideOpenNote &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
