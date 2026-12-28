@@ -115,6 +115,8 @@ pub enum Reader {
     OpeningPatterns,
     Spar,
     PastePreview,
+    PasteReview,
+    PasteDispatch,
     PasteBranches,
     SparReport,
 }
@@ -236,7 +238,7 @@ impl Reader {
             | OpeningBrowserAnchor
             | MarkedCards
             | TacticForEdit
-            | OpeningPatterns | PastePreview | Spar => &INTERACTIVE_READS,
+            | OpeningPatterns | PastePreview | PasteReview | Spar => &INTERACTIVE_READS,
             _ => &OPTIONAL_READS,
         }
     }

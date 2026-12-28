@@ -59,7 +59,8 @@ pub(crate) const OPENING_EDGE_SCHEMA: i32 = 115;
 pub(crate) const CONTRAST_SCHEMA: i32 = 116;
 const CAPTURE_GRANT_SCHEMA: i32 = 117;
 const DAILY_ENCOUNTER_SCHEMA: i32 = 118;
-pub(crate) const SCHEMA: i32 = 119;
+const TREND_SCHEMA: i32 = 119;
+pub(crate) const SCHEMA: i32 = 120;
 const DAILY_ENCOUNTER: &str = include_str!("daily_encounter.sql");
 
 fn check_daily_encounter(db: &Connection) -> Result<()> {
@@ -376,6 +377,7 @@ impl Database {
             check_capture_grant(&db)?;
             check_daily_encounter(&db)?;
             trend_upgrade::check(&db)?;
+            db.prepare("SELECT browser,dataset,review,command,digest,generation,state,expires,due,turn,payload FROM main.paste_reviews")?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -1180,7 +1182,8 @@ impl Database {
         if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
         if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
-        if version >= SCHEMA {
+        if version >= SCHEMA { db.execute_batch(include_str!("paste_review.sql"))?; }
+        if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
         }
@@ -1295,14 +1298,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -3870,4 +3873,21 @@ mod tests {
         assert!(!db.db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA)?);
         Ok(())
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn paste_review_upgrade_preserves_schema_119() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("prior.db");
+    let prior = Database::create(&path, TREND_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    drop(prior);
+    Database::migrate_empty_or_current(&path)?;
+    let current = Database::init(&path)?;
+    assert_eq!(dataset(&current)?, identity);
+    assert_eq!(Database::version(&current)?, SCHEMA);
+    assert_eq!(current.query_row("SELECT count(*) FROM paste_reviews", [], |r| r.get::<_,i64>(0))?, 0);
+    Ok(())
 }

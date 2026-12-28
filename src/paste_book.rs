@@ -188,10 +188,54 @@ pub(crate) async fn read(path: PathBuf, input: Input, received_at: Instant) -> V
 
 async fn read_with_clock(
     path: PathBuf,
-    mut input: Input,
+    input: Input,
     received_at: Instant,
     delivered_at: impl Fn(Reader) -> Instant,
 ) -> ViewResult {
+    let (view, until) = resolve(path, input, received_at, delivered_at).await?;
+    let response = Json(view).into_response();
+    if Instant::now() >= until {
+        return Err(ApiError(Unavailable.into()));
+    }
+    Ok(response)
+}
+
+pub(crate) async fn departure(
+    path: PathBuf,
+    dataset: String,
+    color: String,
+    fen: String,
+    moves: Vec<String>,
+    start: Instant,
+) -> Result<(String, usize, String), ApiError> {
+    let (view, _) = resolve(
+        path,
+        Input {
+            dataset,
+            color,
+            fen,
+            moves,
+            practice: None,
+        },
+        start,
+        |_| Instant::now(),
+    )
+    .await?;
+    let kind = match view.kind {
+        Kind::Miss => "miss",
+        Kind::Gap => "gap",
+        Kind::Covered => "covered",
+        _ => return Err(ApiError(Unavailable.into())),
+    };
+    Ok((kind.into(), view.ply, view.revision))
+}
+
+async fn resolve(
+    path: PathBuf,
+    mut input: Input,
+    received_at: Instant,
+    delivered_at: impl Fn(Reader) -> Instant,
+) -> Result<(Preview, Instant), ApiError> {
     #[cfg(test)]
     DISPATCHES.set(DISPATCHES.get() + 1);
     let deadline = received_at + Duration::from_secs(4);
@@ -222,11 +266,10 @@ async fn read_with_clock(
         }
         let (basis, game) = match lookup.map_err(ApiError)? {
             Lookup::Complete(view) => {
-                let response = Json(view).into_response();
                 if Instant::now() >= until {
                     return Err(ApiError(Unavailable.into()));
                 }
-                return Ok(response);
+                return Ok((view, until));
             }
             Lookup::Cold(basis, game) => (basis, game),
         };

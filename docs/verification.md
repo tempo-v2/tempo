@@ -294,22 +294,40 @@ checkmate, retry each move and compare the response to the persisted receipt.
 The game must advance exactly once per accepted move. Study effects remain
 independent of Spar and its optional analysis.
 
-Paste preview and evaluation each admit one 16 KiB request without queuing.
-Both must deliver an extraction within one second of ingress. An expired
-body returns HTTP 408 even if valid or malformed JSON is already buffered,
-with zero downstream calls. Preview's four seconds include reception,
-indexed lookup, at most one cold preparation and retry, and response
-encoding. Check delivery before interpreting success or failure from
-both lookup and cold preparation. Expiry returns unavailable even when
-the worker has buffered an error. The read does not write.
+Paste preview admits one 16 KiB request. Its four seconds include a one-second
+body limit, indexed lookup, one cold preparation and retry, and encoding.
+Only the departure and revision cross into the review job. Reopening performs
+the disclosure-aware lookup again. Practice answers never enter job storage.
 
-Evaluation keeps the ingress deadline of ten seconds at depth 12 or sixty
-at depth 20 through validation, comparison and encoding. Expiry returns
-HTTP 504 even for an invalid move that would otherwise return HTTP 422.
-For both Paste Review and Spar, the shared companion client checks the
-caller deadline before dispatch and after receiving the engine frame.
-A late score cannot become evidence. Cancellation keeps existing cleanup
-acknowledgment and the companion's physical permit through termination.
-The mounted Paste check counts dispatches for timely and delayed bodies.
-The preemption check buffers identical replies on a Unix socket and delays
-client polling in each consumer.
+POST under `/api/games/review/` accepts start, pause, resume and clear with
+a browser UUID, dataset, review UUID and immutable command UUID. A start
+replaces only its named predecessor and rechecks the route and book basis.
+Pause and resume name the previous command. Clear addresses the review
+through any progress. Replay returns the current receipt without new effects.
+A superseded command conflicts. The read-only status operation requires the
+three address fields. Two command deliveries (512 KiB, five seconds) and four
+status deliveries (2 KiB, one second body plus 750 ms read) can run. No ingress
+queue. Each response contains at most one bounded review. Hidden pages stop
+polling. A journal retains uncertain commands until reconciliation.
+
+Schema 120 adds at most 32 browser slots per library, each with one 512 KiB
+payload. The writer replaces one slot atomically. A clear erases its payload
+and retains a short-lived receipt. Only successful stages extend the 24-hour
+lifetime. The runner reclaims one expired slot or selects the oldest eligible
+turn, then moves it to the back after one stage. An idle runner checks each
+second. Optional reads and writes use the existing bounded executors.
+No Games, Study or Learning writes. No engine work inside a transaction.
+
+The worker reserves a separate physical engine for HistoryRoots. One search
+runs at a time with one bounded connection handshake. Depth 12 and 20 retain
+10 and 60 second deadlines including validation and IPC. Busy or missing
+capacity defers that stage for 1, 2, 4, 8 then 15 seconds until available.
+A failed calculation gets two attempts per stage with other turns first.
+The first confirmed mistake stays provisional until earlier turns finish.
+The runner checks cancellation each second and fences publication by review,
+generation and expiry even if cancellation races completion. The worker
+keeps its permit until physical cleanup. No browser request drives dispatch.
+
+Run the required boundary suite with the worker isolation test. Run
+`cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker native_review_and_live_analysis_overlap -- --ignored`
+with Stockfish installed for concurrent native searches.

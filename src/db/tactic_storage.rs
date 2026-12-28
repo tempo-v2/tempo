@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -138,6 +138,18 @@ impl Database {
     }
 
     pub(crate) fn migrate_games(path: &Path) -> Result<()> {
+        // The review store is additive. Do not rerun tactical history on a current predecessor.
+        {
+            let mut conn = Self::open(path)?;
+            if Self::version(&conn)? == super::TREND_SCHEMA {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                ensure!(Self::version(&tx)? == super::TREND_SCHEMA);
+                tx.execute_batch(include_str!("../paste_review.sql"))?;
+                tx.pragma_update(None, "user_version", SCHEMA)?;
+                tx.commit()?;
+                return Ok(());
+            }
+        }
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         if matches!(

@@ -1,0 +1,209 @@
+use super::*;
+use db::Database;
+fn request(db: &Connection) -> Result<Input> {
+    let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main;
+    Ok(serde_json::from_value(json!({
+     "dataset":db::dataset(db)?,"browser":"b7e80662-545b-403f-b9aa-dca483762b7d",
+     "review":"d33164ac-f233-4432-a152-036ec1086474","command":"27247c90-4cc9-4aac-855b-7c935a7962cc","issued":now(),
+     "fen":route.fen,"moves":route.moves,"color":"white","records":[],
+     "boundary":{"kind":"gap","ply":0,"revision":opening_book::game_revision(db)?.to_string()}
+    }))?)
+}
+fn selected(db: &Connection, at: i64) -> Result<Work> {
+    match pick(db, at)? {
+        Dispatch::Stage(work) => Ok(work),
+        _ => anyhow::bail!("missing review"),
+    }
+}
+#[test]
+fn repeated_contention_restart_and_stale_completion() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("review.db");
+    let db = Database::init(&path)?;
+    let mut input = request(&db)?;
+    let prepared = Job::prepare(&mut input)?;
+    let start = decide(&db, "start", &input, "start".into(), Some(prepared))?.unwrap();
+    let writes = db.total_changes();
+    let replay = decide(&db, "start", &input, "start".into(), None)?.unwrap();
+    assert_eq!(replay.expires, start.expires);
+    assert_eq!(db.total_changes(), writes);
+    let mut at = now();
+    for expected in [1, 2, 4, 8, 15, 15, 15, 15, 15, 15, 15, 15] {
+        let mut work = selected(&db, at)?;
+        let (progress, delay) = work.job.advance(0, Err(StageError::Busy));
+        assert_eq!((progress, delay), (false, 1000 * expected));
+        assert_eq!(publish(&db, &work, progress, delay, at)?, 1);
+        at += delay;
+        assert!(matches!(pick(&db, at - 1)?, Dispatch::Idle));
+        assert_eq!(get(&db, &input.address)?.unwrap().expires, start.expires);
+    }
+    assert!(at - input.issued > 120000);
+    let mut work = selected(&db, at)?;
+    let (progress, delay) = work.job.advance(0, Ok(json!({"loss":140})));
+    publish(&db, &work, progress, delay, at)?;
+    drop(db);
+    let db = Database::init(&path)?;
+    let mut held = selected(&db, at)?;
+    assert!(held.job.records[0].confirm);
+    input.expected = Some(input.command.clone());
+    input.command = "pause".into();
+    decide(&db, "pause", &input, "paused".into(), None)?.unwrap();
+    assert_eq!(publish(&db, &held, true, 0, at)?, 0);
+    assert!(matches!(pick(&db, at)?, Dispatch::Idle));
+    input.expected = Some(input.command.clone());
+    input.command = "resume".into();
+    decide(&db, "resume", &input, "resumed".into(), None)?.unwrap();
+    assert_eq!(publish(&db, &held, true, 0, at)?, 0);
+    held = selected(&db, at)?;
+    assert_eq!(held.job.next(), Some(0));
+    assert!(held.job.records[0].confirm);
+    for index in 0..2 {
+        let mut w = selected(&db, at)?;
+        assert_eq!(w.job.next(), Some(index));
+        w.job.advance(index, Ok(json!({"loss":0})));
+        assert_eq!(publish(&db, &w, true, 0, at)?, 1);
+    }
+    assert_eq!(get(&db, &input.address)?.unwrap().state, "complete");
+    let mut next = request(&db)?;
+    next.previous = Some(input.address.review.clone());
+    next.address.review = "replacement".into();
+    next.command = "replace".into();
+    let job = Job::prepare(&mut next)?;
+    let replacement = decide(&db, "start", &next, "replace".into(), Some(job))?.unwrap();
+    assert_eq!(publish(&db, &held, true, 0, at)?, 0);
+    assert!(decide(&db, "clear", &input, "clear".into(), None)?.is_err());
+    assert!(matches!(
+        pick(&db, replacement.expires)?,
+        Dispatch::Expire(_)
+    ));
+    Ok(())
+}
+#[tokio::test]
+async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("review.db");
+    let db = Database::init(&path)?;
+    let input = request(&db)?;
+    let address = input.address.clone();
+    let body = serde_json::to_value(&input)?;
+    let writer = Writer::start(db, None)?;
+    let invoke = |input| {
+        command(
+            path.clone(),
+            writer.clone(),
+            "start".into(),
+            input,
+            Instant::now(),
+        )
+    };
+    assert_eq!(invoke(input).await.map_err(|e| e.0)?.status(), Code::OK);
+    assert!(step(path.clone(), &writer).await?);
+    let before = lookup(path.clone(), address.clone()).await?.unwrap();
+    assert_eq!(before.state, "waiting");
+    let observer = Database::read(&path)?;
+    let version = || observer.query_row("pragma data_version", [], |r| r.get::<_, i64>(0));
+    let baseline = version()?;
+    assert_eq!(
+        invoke(serde_json::from_value(body)?)
+            .await
+            .map_err(|e| e.0)?
+            .status(),
+        Code::OK
+    );
+    assert_eq!(
+        status(path.clone(), address.clone())
+            .await
+            .map_err(|e| e.0)?
+            .status(),
+        Code::OK
+    );
+    assert_eq!(version()?, baseline);
+    let after = lookup(path, address).await?.unwrap();
+    assert_eq!(
+        (after.generation, after.expires),
+        (before.generation, before.expires)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn background_completes_after_browser_exits_and_worker_returns() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("r.db");
+    let db = Database::init(&path)?;
+    let mut input = request(&db)?;
+    input.records = Some(vec![
+        Some(Record {
+            done: true,
+            ..Default::default()
+        }),
+        Some(Record {
+            confirm: true,
+            ..Default::default()
+        }),
+    ]);
+    input.migrated_expires = Some(now() + 300000);
+    let address = input.address.clone();
+    let writer = Writer::start(db, None)?;
+    let receipt = command(
+        path.clone(),
+        writer.clone(),
+        "start".into(),
+        input,
+        Instant::now(),
+    )
+    .await
+    .map_err(|e| e.0)?;
+    assert_eq!(receipt.status(), Code::OK);
+    drop(receipt);
+    assert!(step(path.clone(), &writer).await?);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path.with_extension("tq"))?;
+    let peer = tokio::net::UnixListener::bind(wire::review_path(&path))?;
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(run(path.clone(), writer, shutdown));
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let (mut socket, _) = peer.accept().await?;
+        let request = wire::read_test_engine_request(&mut socket).await?;
+        assert!(matches!(
+            request.mode,
+            wire::EngineMode::HistoryRoots { depth: 20, .. }
+        ));
+        let board = chess::strict_position(&request.fen)?;
+        let lines = chess::legal(&board)
+            .into_iter()
+            .map(|first_move| wire::ReplyLine {
+                variation: vec![first_move.clone()],
+                first_move,
+                score: wire::Score::Centipawns { white: 10 },
+            })
+            .collect();
+        wire::send(
+            &mut socket,
+            &wire::SparRootsReply::Evaluated {
+                engine: "test".into(),
+                depth: 20,
+                lines,
+            },
+        )
+        .await?;
+        let observer = Database::read(&path)?;
+        loop {
+            let row = get(&observer, &address)?.unwrap();
+            if row.state == "complete" {
+                let job: Job = serde_json::from_str(&row.payload)?;
+                assert_eq!(job.records.len(), 2);
+                assert!(job.records.iter().all(|r| r.done));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    stop.send_replace(true);
+    task.await?;
+    Ok(())
+}

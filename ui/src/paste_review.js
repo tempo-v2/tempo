@@ -51,48 +51,6 @@ export function scanState(plan, records = []) {
   return { checked, first, ending, records };
 }
 
-export async function scanTurns(plan, previous, evaluate, publish, signal) {
-  const records = [...(previous.records ?? [])];
-  const save = (index, entry) => {
-    records[index] = entry;
-    publish(scanState(plan, [...records]));
-  };
-  // Give later turns a chance before retrying gaps. Never treat a failed
-  // evaluation as a clean move or promote a later hit to a definitive first.
-  for (let pass = 0; pass < 2; pass++) {
-    // A pair of slow confirmations can exhaust the whole budget. Carry
-    // turn-local failures across sessions so every other turn gets a chance.
-    // Only dispatch order changes. scanState always walks the actual game.
-    const failures = index => records[index]?.failures ?? 0;
-    const pending = [...plan.turns.keys()].filter(index => !records[index]?.done);
-    pending.sort((a, b) => failures(a) - failures(b) || plan.turns[a].ply - plan.turns[b].ply);
-    for (const index of pending) {
-      const turn = plan.turns[index];
-      signal.throwIfAborted();
-      let entry;
-      try {
-        if (!records[index]?.confirm) {
-          const quick = await evaluate(turn.ply, scanRules.quick, pass);
-          signal.throwIfAborted();
-          if (candidate(quick)) save(index, { ...records[index], confirm: true });
-          else entry = { done: true };
-        }
-        if (!entry) {
-          const deep = await evaluate(turn.ply, scanRules.deep, pass);
-          signal.throwIfAborted();
-          entry = { done: true, hit: candidate(deep) ? deep : null };
-        }
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error.stopScan) throw error;
-        save(index, { ...records[index], failures: Math.min(Number.MAX_SAFE_INTEGER, failures(index) + 1) });
-        continue;
-      }
-      save(index, entry);
-    }
-  }
-}
-
 // Include only the prefix before the review position. The player may have
 // continued without claiming either a threefold or a 50-move draw.
 export function terminalGap(game, history, start) {
