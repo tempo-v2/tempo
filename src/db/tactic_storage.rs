@@ -119,6 +119,7 @@ impl Database {
             super::check_capture_grant(&db)?;
             super::check_daily_encounter(&db)?;
             super::trend_upgrade::check(&db)?;
+            super::check_review_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -138,20 +139,21 @@ impl Database {
     }
 
     pub(crate) fn migrate_games(path: &Path) -> Result<()> {
-        // The review store is additive. Do not rerun tactical history on a current predecessor.
-        {
-            let mut conn = Self::open(path)?;
-            if Self::version(&conn)? == super::TREND_SCHEMA {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                ensure!(Self::version(&tx)? == super::TREND_SCHEMA);
-                super::install_review_layout(&tx)?;
-                tx.pragma_update(None, "user_version", SCHEMA)?;
-                tx.commit()?;
-                return Ok(());
-            }
-        }
+        // Resume interrupted conversions before requiring a complete database.
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
+        if Self::version(&db)? == super::TREND_SCHEMA {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            ensure!(Self::version(&tx)? == super::TREND_SCHEMA);
+            super::check_capture_grant(&tx)?;
+            super::check_daily_encounter(&tx)?;
+            super::check_contrast_layout(&tx)?;
+            super::trend_upgrade::check(&tx)?;
+            super::install_review_layout(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return Ok(());
+        }
         if matches!(
             Self::version(&db)?,
             TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA
@@ -165,6 +167,7 @@ impl Database {
             super::check_capture_grant(&db)?;
             super::check_daily_encounter(&db)?;
             super::trend_upgrade::check(&db)?;
+            super::check_review_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(

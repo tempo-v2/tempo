@@ -3916,5 +3916,9 @@ fn paste_review_upgrade_preserves_schema_119() -> Result<()> {
     assert_eq!(current.query_row("SELECT state FROM paste_reviews WHERE browser='browser'", [], |r| r.get::<_,String>(0))?, "paused");
     current.execute_batch("DROP INDEX paste_turn; CREATE INDEX paste_turn ON paste_reviews(due)")?;
     assert!(install_review_layout(&current).is_err());
+    drop(current);
+    assert!(Database::migrate_games(&path).is_err());
+    assert!(Database::migrate_tactic_storage(&path, &dir.path().join("unused")).is_err());
+    assert!(Database::init(&path).is_err());
     Ok(())
 }
