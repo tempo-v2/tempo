@@ -1,3 +1,4 @@
+import { usePracticeLook } from "./practice_look.js";
 import { CardAnalysis, useCardAnalysis } from "./card_analysis.jsx";
 import { ContrastExercise, decodeContrast } from "./contrast.jsx";
 import { MistakeSaveJournal } from "./mistake_note.jsx";
@@ -601,6 +602,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const mounted = useRef(true);
   const covered = useRef(studyCovered);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
+  const singleBoard = !opening && !card?.contrast && card?.activity_mode !== "full_line";
+  const look = usePracticeLook(singleBoard && attemptKey && ["study", attemptKey]);
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => {
     covered.current = studyCovered;
@@ -1608,7 +1611,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const boardMove = displayed ?? awaitingResult;
   const lastMove = correctingSingle ? undefined : boardMove ? [boardMove.slice(0, 2), boardMove.slice(2, 4)] : undefined;
   if (boardMove && !feedback) play(game, boardMove);
-  const board = card && <ChessBoard game={game} legal={correctingSingle ? [singleCorrection.guide] : card.legal} orientation={card.color} learnerColor={card.color}
+  const board = card && <ChessBoard look={look} game={game} legal={correctingSingle ? [singleCorrection.guide] : card.legal} orientation={card.color} learnerColor={card.color}
     feedbackOverlay={singleCue.overlay} identity={`study-${card.attempt}-${epoch}`} locked={studyCovered || pending || Boolean(error || staleDataset) || Boolean(card.result && !correctingSingle) || Boolean(awaitingResult) || correctiveMove.pending || correctingSingle && singleCue.waiting}
     badges={feedback && !studyCovered && !staleDataset ? boardGlyphs(lastMove, game, moveGlyphs?.move) : null}
     lastMove={lastMove} shapes={correctingSingle ? moveShapes(singleCorrection.guide) : singleCorrection ? [] : [...(feedback?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])]}

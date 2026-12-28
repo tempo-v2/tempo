@@ -53,7 +53,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
   const render = extra => act(async () => root.render(createElement(mod.exports.Drill, { ...props, ...extra })));
   try {
     await render();
-    await exercise({ document, calls, click, button, render });
+    await exercise({ document, calls, click, button, render, navigate: () => act(async () => root.render(null)) });
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis, previous);
@@ -388,4 +388,110 @@ test("empty Drill returns the selected side or exact saved line to learning with
       assert.equal(calls.length, 1);
     });
   }
+});
+
+test("Drill recovers a lost restart and retains that draw after a move and remount", async () => {
+  const store = storage => ({ getItem: key => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) });
+  const session = new Map();
+  let duplicate;
+  const shared = new Map();
+  const fen = new Chess().fen();
+  let revision = 0;
+  const options = {
+    props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line" }, playbackDelayMs: 0 },
+    boardGlobals: {
+      localStorage: store(shared), sessionStorage: store(session),
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
+    reply: async path => {
+      if (path === "/api/drill/restart") {
+        revision++;
+        throw new Error("lost");
+      }
+      if (path === "/api/drill/stop") return Response.json({ stopped: true });
+      assert.ok(["/api/drill/start", "/api/drill/resume"].includes(path));
+      return Response.json({ session_id: "fixed", incarnation: "issued", color: "white", status: "playing",
+        revision, fen, legal_moves: ["e2e4"], playback: revision < 2 || revision === 3 ? { before: fen, moves: [], reset: true } : null });
+    },
+  };
+  const look = document => {
+    const { palette, set } = document.querySelector(".board-shell").dataset;
+    assert.ok(palette && set);
+    return [palette, set];
+  };
+  let first, restarted;
+  await withDrill(options, async ({ document, button, click }) => {
+    first = look(document);
+    duplicate = new Map(session);
+    await click(button("Restart line"));
+  });
+  await withDrill(options, async ({ document }) => {
+    restarted = look(document);
+    assert.notDeepEqual(restarted, first, "fixed address gives distinct draws for these revisions");
+  });
+  revision = 2;
+  await withDrill(options, async ({ document }) => assert.deepEqual(look(document), restarted));
+  // A duplicated tab inherited only the original session state. Its old
+  // Start response must not replace the other tab's accepted restart.
+  options.boardGlobals.sessionStorage = store(new Map(duplicate));
+  revision = 0;
+  await withDrill(options, async ({ document, calls }) => {
+    assert.deepEqual(look(document), first);
+    revision = 2;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(calls.at(-1).path, "/api/drill/resume");
+    assert.deepEqual(look(document), restarted);
+  });
+  // Another restart is recorded before a delayed revision 2 reaches
+  // the original copied tab. Its next Resume advances to the newer root.
+  revision = 3;
+  let newer;
+  await withDrill(options, async ({ document }) => {
+    newer = look(document);
+    assert.notDeepEqual(newer, restarted);
+  });
+  options.boardGlobals.sessionStorage = store(duplicate);
+  revision = 2;
+  await withDrill(options, async ({ document, button, click }) => {
+    assert.deepEqual(look(document), restarted, "delayed revision 2 belongs to root 1");
+    revision = 4;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.deepEqual(look(document), newer);
+    assert.equal(shared.size, 1);
+    await click(button("Back to study options"));
+    assert.equal(shared.size, 0);
+  });
+});
+
+test("Position Review leaves no round storage when navigating away during Start", async () => {
+  const launch = crypto.randomUUID();
+  const accessed = [];
+  const pending = Promise.withResolvers();
+  const stopped = [];
+  await withDrill({
+    props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line", reviewLaunch: launch } },
+    boardGlobals: { localStorage: { getItem: key => { accessed.push(key); return null; }, setItem: key => accessed.push(key) }, sessionStorage: {
+      getItem: key => { accessed.push(key); return null; },
+      setItem: key => accessed.push(key),
+      removeItem: key => accessed.push(key),
+    } },
+    reply: async (path, body) => {
+      if (path === "/api/drill/start") return pending.promise;
+      stopped.push({ path, body });
+      return Response.json({ stopped: true });
+    },
+  }, async ({ calls, navigate }) => {
+    assert.equal(calls[0].body.session_id, launch);
+    await navigate();
+    await act(async () => pending.resolve(Response.json({ session_id: launch, incarnation: "issued",
+      color: "white", revision: 0, status: "playing", fen: new Chess().fen(), legal_moves: ["e2e4"],
+      playback: { before: new Chess().fen(), moves: [], reset: true } })));
+  });
+  const [{ path, body }] = stopped;
+  assert.equal(path, "/api/drill/stop");
+  assert.equal(body.session_id, launch);
+  assert.deepEqual(accessed.filter(key => key.endsWith("/look-round") || key.startsWith("tempo.drill.look.")), []);
 });

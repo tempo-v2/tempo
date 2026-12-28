@@ -261,6 +261,17 @@ test("Settings saves and restores dark mode locally and surfaces a failed save",
     assert.equal(document.documentElement.dataset.appearance, "light");
     assert.deepEqual([...saved.values()], ["light"]);
 
+    const shuffle = () => [...mountPoint.querySelectorAll("label")]
+      .find(label => label.textContent.trim() === "Shuffle boards and pieces").querySelector("input");
+    assert.equal(shuffle().checked, true);
+    await act(async () => {
+      shuffle().checked = false;
+      shuffle().dispatchEvent(new window.Event("click", { bubbles: true }));
+    });
+    assert.equal(saved.get("tempo-v2-shuffle-practice"), "off");
+    await act(async () => root.unmount());
+    await mount();
+    assert.equal(shuffle().checked, false);
     assert.throws(() => appearance.save("system"), /valid appearance/);
     saved.set([...saved.keys()][0], "unsupported");
     assert.equal(createAppearance().get(), "light");
