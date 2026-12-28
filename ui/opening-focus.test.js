@@ -27,6 +27,12 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    { label: "lost repertoire reply reuses its command", blocked: true, retained: true, destination: "this repertoire", lostWiden: true },
+    { label: "Daily preserves a replacement focus", blocked: true, retained: true, destination: "Daily Study", replacedFocus: true },
+    ...["Daily Study", "this repertoire"].flatMap(destination => [true, false].map(blocked => ({
+      label: "retained " + (blocked ? "blocked" : "completed") + " line to " + destination,
+      destination, blocked, retained: true,
+    }))),
     ...[true, false].map(parked => ({
       label: "Browse practises only a matching saved prefix with parked branch " + parked,
       fromBoard: true, practice: true, parked, name: "Italian",
@@ -289,13 +295,18 @@ test("mounted Opening study settles the original start before starting a differe
               assert.equal(intent.dataset, dataset);
               assert.equal(intent.request, focus?.request);
               stops.push(intent);
-              focus = null;
+              focus = scenario.replacedFocus ? { ...focus, request: "other" } : null;
               revision += 1;
               return Response.json({ request: intent.request, active: false });
             }
             trace.push(intent);
             assert.equal(session.get("tempo.opening-focus:" + intent.dataset), options.body, "send the journaled command");
             if (intent.dataset !== dataset) return stale();
+            if (scenario.lostWiden) {
+              if (focus.request === intent.request) return Response.json({ request: intent.request, active: true });
+              accept(intent);
+              throw new TypeError("Lost repertoire receipt");
+            }
             if (intent.line === "first") {
               oldDeliveries += 1;
               if (oldDeliveries === 1) {
@@ -326,7 +337,7 @@ test("mounted Opening study settles the original start before starting a differe
             availabilityReads += 1;
             if (addressDataset !== dataset || availability === null) return stale();
             return scenario.failStatus ? Response.json({ code: "view_unavailable" }, { status: 503 })
-              : Response.json({ request: focus?.request, unseen: availability });
+              : Response.json({ request: focus?.request, unseen: availability, waiting_for_retry: scenario.blocked && focus?.scope.line != null });
           }
           case "/api/study/add-new": {
             const intent = JSON.parse(options.body);
@@ -464,6 +475,35 @@ test("mounted Opening study settles the original start before starting a differe
         if (scenario.retained) {
           focus = { dataset, day, request: "retained", remaining_slots: 2, paused: false,
             scope: { repertoire: "sicilian", color: "black", line: "najdorf" } };
+          if (scenario.destination) {
+            availability = scenario.blocked;
+            await mount("reload");
+            await until(() => availabilityReads > 0, "read retained line");
+            const destination = "Continue with " + scenario.destination;
+            assert.ok(button(destination), destination);
+            assert.match(document.body.textContent, scenario.blocked ? /other cards/ : /learned the available moves/);
+            assert.equal(stops.length + scopeEffects.length, 0);
+            const before = nexts.length;
+            await click(destination);
+            if (scenario.replacedFocus) {
+              assert.equal(focus.request, "other");
+              assert.equal(nexts.length, before);
+              return;
+            }
+            await until(() => nexts.length > before, "loads the next card");
+            assert.equal(nexts.length, before + 1);
+            if (scenario.destination === "Daily Study") {
+              assert.deepEqual(stops, [{ action: "stop", request: "retained", dataset }]);
+              assert.equal(focus, null);
+            } else {
+              assert.deepEqual(focus.scope, { repertoire: "sicilian", color: "black", line: null });
+              assert.equal(stops.length, 0);
+              assert.equal(scopeEffects.length, 1);
+              assert.equal(session.has(journalKey), false);
+            }
+            assert.deepEqual([additions, unexpected], [[], []]);
+            return;
+          }
           availability = false;
           session.set(JSON.stringify(["tempo.drill.session", "white", null, null, null]), libraryId);
           await mount("reload");

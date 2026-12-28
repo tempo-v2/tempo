@@ -4765,6 +4765,50 @@
     }
 
     #[test]
+    fn focused_retry_waits_for_four_other_cards_without_losing_the_line() -> Result<()> {
+        use crate::{opening_retry, review, study::Next};
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("line-wait.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let book = catalog::save_opening(&db, &serde_json::from_value(json!({
+            "name":"Focus", "color":"white", "route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+        }))?, None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let request = "f1000000000000000000000000000001";
+        focus::apply(&mut db, serde_json::from_value(json!({
+            "action":"start","dataset":dataset,"day":day_at(now)?,"request":request,
+            "expected":0,"repertoire":book,"line":book,"color":"white"
+        }))?, now)?;
+        prepare_test_day(&mut db, now)?;
+        let next = || Next { after: None, dataset: Some(dataset.clone()) };
+        let issued = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
+        let command = |view: &serde_json::Value, action| serde_json::from_value(json!({
+            "dataset":dataset, "run":view["opening"]["run"],
+            "revision":view["opening"]["revision"], "action":action
+        }));
+        let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, now)?;
+        let corrected = review::opening_command_at(&mut db, command(&again["view"], json!({
+            "kind":"play", "movement":again["view"]["opening"]["guide"],
+        }))?, now)?;
+        review::opening_command_at(&mut db, command(&corrected["view"], json!({"kind":"leave"}))?, now)?;
+        let missed: String = db.query_row(
+            "UPDATE opening_route_miss SET required_completions=4 RETURNING card", [], |r| r.get(0),
+        )?;
+        prepare_test_day(&mut db, now)?;
+        assert!(review::next_at(&mut db, next(), now)?.is_none());
+        let status = || serde_json::to_value(focus::unseen(&db, now).unwrap()).unwrap();
+        for other in [&missed[..], "one", "two", "three"] {
+            opening_retry::completed(&db, other)?;
+            assert_eq!(status(), json!({"request":request,"unseen":true,"waiting_for_retry":true}));
+        }
+        assert!(opening_retry::completed(&db, "four")?);
+        assert_eq!(status(), json!({"request":request,"unseen":true}));
+        Ok(())
+    }
+
+    #[test]
     fn focused_availability_uses_the_published_line_and_leaves_stop_available() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut db = Database::init(&root.path().join("availability.sqlite3"))?;
