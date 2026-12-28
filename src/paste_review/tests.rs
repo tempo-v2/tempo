@@ -65,11 +65,13 @@ fn repeated_contention_restart_and_stale_completion() -> Result<()> {
     }
     assert_eq!(get(&db, &input.address)?.unwrap().state, "complete");
     let mut next = request(&db)?;
+    next.revalidate = true;
     next.previous = Some(input.address.review.clone());
     next.address.review = "replacement".into();
     next.command = "replace".into();
     let job = Job::prepare(&mut next)?;
     let replacement = decide(&db, "start", &next, "replace".into(), Some(job))?.unwrap();
+    assert_eq!(replacement.expires, at + DAY);
     assert_eq!(publish(&db, &held, true, 0, at)?, 0);
     assert!(decide(&db, "clear", &input, "clear".into(), None)?.is_err());
     assert!(matches!(

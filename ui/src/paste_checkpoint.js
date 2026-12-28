@@ -141,6 +141,14 @@ async function deliver(dataset, entry, signal) {
     const keepalive = Boolean(entry.pending) && new Blob([JSON.stringify(body)]).size <= 60 * 1024;
     result = await api("games/review/" + action, body, delivery, { requireJson: true, keepalive });
   } catch (error) {
+    // Completion or another controller may win before a pause or resume.
+    // Initial delivery and replay both resolve the exact addressed job.
+    if ((action === "pause" || action === "resume") && (error.status === 409 || error.status === 410)) {
+      const prior = { browser: entry.browser, review: entry.review, command: body.expected };
+      write(dataset, prior);
+      signal.throwIfAborted();
+      return deliver(dataset, prior, signal);
+    }
     if (error.status === 404 || error.status === 410) {
       write(dataset, error.status === 410 ? entry.pending?.prior : null);
       if (action === "clear" && error.status === 404) return { state: "cleared" };
@@ -148,7 +156,7 @@ async function deliver(dataset, entry, signal) {
     }
     if ([400, 409, 413, 422].includes(error.status)) {
       if (entry.pending) write(dataset, entry.pending.prior);
-      if (error.status === 409) throw Object.assign(stale(), { conflict: true });
+      if (error.status === 409) throw stale();
       throw Object.assign(new Error("This game could not be analyzed."), { terminal: true });
     }
     throw error;
@@ -233,15 +241,8 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
     }
     if (latest?.review === target) {
       if (latest.cleared) throw stale();
-      if (!action) return deliver(dataset, latest, signal);
-      if (session.command !== latest.command) throw stale();
-      try {
-        return await send(dataset, latest, action, { ...identity(dataset, latest), expected: latest.command }, signal, onJournaled);
-      } catch (error) {
-        // Completion can race Pause. Reconcile against the addressed review.
-        if (error.conflict) return deliver(dataset, latest, signal);
-        throw error;
-      }
+      if (!action || session.command !== latest.command) return deliver(dataset, latest, signal);
+      return send(dataset, latest, action, { ...identity(dataset, latest), expected: latest.command }, signal, onJournaled);
     }
     if (saved?.review && (latest?.review !== saved.review || latest.cleared)) throw stale();
     const migrating = saved && !saved.review;
@@ -249,6 +250,7 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
     const records = migrating ? restoreRecords(saved, route, color, book, plan, history) : [];
     const input = { dataset, browser: latest?.browser ?? crypto.randomUUID(), review: target,
       previous: latest?.review ?? null, fen: route.fen, moves: route.moves, color, boundary: basis, records,
+      ...(saved?.review && { revalidate: true }),
       ...(migrating && { migrated_expires: saved.expires }) };
     signal.throwIfAborted();
     session.sent = true;

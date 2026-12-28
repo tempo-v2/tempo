@@ -62,7 +62,7 @@ export function PasteReview({ dataset, sounds, close }) {
         controller.signal.throwIfAborted();
         const route = { fen: result.fen, moves: result.moves };
         position(route);
-        current = { ...current, route, color: result.color, boundary: result.boundary };
+        current = { review: current.review, route, color: result.color, boundary: result.boundary, expires: result.expires };
       }
       setBusy(false);
       setSource({ route: current.route });

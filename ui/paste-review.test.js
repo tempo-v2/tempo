@@ -350,6 +350,7 @@ test("a lost start receipt replays the exact command, replacements use the same 
   await tap("Playing as white · Change side");
   await tap("Black");
   assert.equal(starts[2].previous,starts[0].review);
+  assert.equal(starts[2].revalidate,undefined);
   assert.equal(starts[2].browser,starts[0].browser);
   assert.notEqual(starts[2].review,starts[0].review);
 });
@@ -425,6 +426,47 @@ test("lost control responses replay one immutable intent before the next control
   assert.equal(JSON.parse([...storage.values()][0]).cleared,true);
 });
 
+for (const recovery of ["online","reopen","clear"]) for (const action of ["pause","resume"]) {
+  test("a lost " + action + " conflict reconciles the same completed review on " + recovery, async t => {
+    const calls = [], controls = [];
+    let job;
+    const {tap,text,window,storage} = await submitPreview(t,{},(path,options)=>{
+      const operation = path.split("/").pop();
+      const body = JSON.parse(options.body);
+      calls.push(operation);
+      if (operation === "start") {
+        job = {...body,state:action === "pause" ? "running" : "paused",records:[{done:true}]};
+        return Response.json(job);
+      }
+      assert.equal(body.review,job.review);
+      assert.equal(body.browser,job.browser);
+      if (operation === action) {
+        controls.push(body);
+        if (controls.length === 1) throw new TypeError("409 lost");
+        return new Response(null,{status:409});
+      }
+      if (operation === "status") return Response.json({...job,state:"complete",records:[{done:true},{done:true}]});
+      if (operation === "clear") return Response.json({state:"cleared",command:body.command});
+      throw Error(path);
+    });
+    await tap("White");
+    await tap(action === "pause" ? "Pause" : "Resume");
+    assert.match(text(),/Reconnecting/);
+    if (recovery === "online") await act(async()=>window.dispatchEvent(new window.Event("online")));
+    else {
+      await tap("New game");
+      await tap(recovery === "clear" ? "Clear review" : "Resume review");
+    }
+    assert.deepEqual(controls[0],controls[1]);
+    assert.deepEqual(calls.slice(0,4),["start",action,action,"status"]);
+    assert.doesNotMatch(text(),/latest review changed/);
+    if (recovery === "clear") {
+      assert.equal(calls.at(-1),"clear");
+      assert.equal(JSON.parse([...storage.values()][0]).cleared,true);
+    } else assert.match(text(),/Analysis complete.*2 of 2 checked/);
+  });
+}
+
 test("clear forgets the route and reuses the opaque slot for the next game", async t => {
   const starts = [];
   const {tap,document,window,storage,text} = await submitPreview(t,{},jobServer((action,body)=>{
@@ -482,6 +524,8 @@ test("reopening revalidates the repertoire and replaces stale results, expired h
   await tap("Resume review");
   assert.equal(starts[1].previous,starts[0].review);
   assert.equal(starts[1].boundary.revision,revision);
+  assert.equal(starts[0].revalidate,undefined);
+  assert.equal(starts[1].revalidate,true);
   assert.deepEqual(starts[1].records,[]);
   await tap("New game");
   expired = true;

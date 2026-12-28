@@ -70,6 +70,8 @@ pub(crate) struct Input {
     boundary: Option<Boundary>,
     records: Option<Vec<Option<Record>>>,
     migrated_expires: Option<i64>,
+    #[serde(default)]
+    revalidate: bool,
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
@@ -314,11 +316,30 @@ fn decide(
         {
             return Ok(Err(Code::SERVICE_UNAVAILABLE));
         }
-        let expires = input.migrated_expires.unwrap_or(at + DAY).min(at + DAY);
+        let expires = if input.revalidate {
+            let Some(prior) = current.as_ref().filter(|r| r.state != "cleared") else {
+                return Ok(Err(Code::GONE));
+            };
+            let old: Job = serde_json::from_str(&prior.payload)?;
+            if (old.fen, old.moves, old.color)
+                != (job.fen.clone(), job.moves.clone(), job.color.clone())
+            {
+                return Ok(Err(Code::CONFLICT));
+            }
+            prior.expires
+        } else {
+            input.migrated_expires.unwrap_or(at + DAY).min(at + DAY)
+        };
         if expires <= at {
             return Ok(Err(Code::GONE));
         }
-        (job.state(), expires, serde_json::to_string(&job)?)
+        let paused = input.revalidate && current.as_ref().is_some_and(|r| r.state == "paused");
+        let state = if paused && job.next().is_some() {
+            "paused"
+        } else {
+            job.state()
+        };
+        (state, expires, serde_json::to_string(&job)?)
     } else {
         let Some(row) = current else {
             return Ok(Err(Code::NOT_FOUND));
