@@ -684,6 +684,7 @@ case "${1:-develop}" in
     check_boundary games::fork_review::tests::browse_keeps_exact_counts_and_deep_pages_under_the_reader_step_budget
     check_boundary capture_publication::tests::played_best_fork_is_verified_for_browse_without_study_publication
     check_boundary capture_publication::tests::retained_pin_is_independent_of_capture_order_and_lesson
+    check_boundary capture_publication::tests::replaced_capture_keeps_receipt_without_supplemental_proof
     check_boundary capture_publication::tests::replay_hints_are_written_only_by_the_games_owner
     check_boundary game_pipeline::tests::a_better_knight_capture_excludes_the_pawn_fork_and_stays_in_replay
     check_boundary db::tests::retained_archives_recover_only_verified_detector_roots_for_fork_review
