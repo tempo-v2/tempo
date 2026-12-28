@@ -27,7 +27,8 @@ export function useShuffle() {
   return useSyncExternalStore(subscribe, enabled, () => true);
 }
 
-const palettes = ["brown", "green", "blue", "walnut", "grey"];
+const palettes = ["brown", "green", "blue", "walnut", "grey",
+  "plum", "lagoon", "terracotta", "maple", "rosewood", "carrara", "jade"];
 const sets = ["cburnett", "merida", "geometric", "staunton", "minimal"];
 
 export function drawLook(random = Math.random) {
