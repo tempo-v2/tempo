@@ -166,7 +166,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   };
 }
 
-export function ChessBoard({ game, legal = [], orientation, learnerColor, identity, onMove, onRejectedMove, lastMove, shapes,
+export function ChessBoard({ look, game, legal = [], orientation, learnerColor, identity, onMove, onRejectedMove, lastMove, shapes,
   drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, threatNumbers,
   feedbackOverlay, boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
   const pieceGlideMs = useContext(PieceGlideContext);
@@ -245,14 +245,14 @@ export function ChessBoard({ game, legal = [], orientation, learnerColor, identi
             ref.current?.previewPromotion(move.slice(2, 4), piece.role);
             setPromotion(null);
             onMove(move);
-          }}><span className="promotion-icon" data-piece={`${turn}-${piece.role}`} aria-hidden="true" /></button>;
+          }}><span className="promotion-icon tempo-chess-icon" data-set={look?.set ?? "merida"} data-piece={`${turn}-${piece.role}`} aria-hidden="true" /></button>;
       })}
     </div>
     <button type="button" onClick={cancelPromotion}>Cancel</button>
   </div>;
-  return <div className="board-shell" ref={shell} data-board-shortcuts={shortcutScope ?? internalScope}
+  return <div className="board-shell" data-palette={look?.palette} data-set={look?.set} ref={shell} data-board-shortcuts={shortcutScope ?? internalScope}
     data-board-playable={onMove && !locked && !choices ? "" : undefined}>
-    <Board key={boardKey} ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs}
+    <Board pieceSet={look?.set} key={boardKey} ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs}
       ariaDescribedBy={internalScope} positionIdentity={key} positionRevision={0} fen={fen}
       surfaceOverlay={badges?.glyphs.length || threatNumbers?.length ? <>
         {badges?.glyphs.length > 0 && <BoardGlyphs {...badges} orientation={displayOrientation} />}

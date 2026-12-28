@@ -1,3 +1,4 @@
+import { usePracticeLook } from "./practice_look.js";
 import { MistakeNote } from "./mistake_note.jsx";
 import { arrowBrush } from "./arrow_presentation.js";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
@@ -335,6 +336,7 @@ export function OpeningLineBoard({
   card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, cardActions, actionsOpen, analysisControls,
 }) {
   const line = card.opening;
+  const look = usePracticeLook(["opening", card.dataset, line.run]);
   const auto = useRef(null);
   const submittedCard = useRef(null);
   const feedback = line.feedback;
@@ -415,7 +417,7 @@ export function OpeningLineBoard({
     visibleResult && (canShowBadge || actionsOpen));
   const badges = canShowBadge
     ? boardGlyphs([displayedAnswer.from, displayedAnswer.to], boardProps.game, annotations?.move) : null;
-  const board = <ChessBoard boardKey={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color} learnerColor={card.color}
+  const board = <ChessBoard look={look} boardKey={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color} learnerColor={card.color}
     shortcutsBlocked={held || blocked || moving || motion.previewed}
     locked={locked || cueLocked} badges={badges}
     feedbackOverlay={resultCue.overlay} shapes={shapes}

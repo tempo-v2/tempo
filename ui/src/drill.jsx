@@ -1,3 +1,6 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { usePracticeLook } from "./practice_look.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { ChessBoard, useBoardPlayback } from "./board.jsx";
@@ -121,6 +124,46 @@ function drillPlayback(view, operation, body, issued) {
     playback.moves[0] === body.uci && playback.moves.length <= 2 ? playback : null;
 }
 
+// A duplicated tab inherits a snapshot of sessionStorage. Share recent
+// root revisions under an opaque session digest. Four candidate slots per
+// address bound each lookup, with at most 256 small records across all tabs.
+function sharedRound(view, revision) {
+  if (!view?.session_id || !view.incarnation) return revision;
+  try {
+    const digest = sha256(new TextEncoder().encode(JSON.stringify([view.session_id, view.incarnation])));
+    const id = bytesToHex(digest);
+    let oldest;
+    let roots = [];
+    for (let i = 0; i < 4; i++) {
+      const key = "tempo.drill.look." + (64 * i + digest[i] % 64);
+      const row = JSON.parse(localStorage.getItem(key));
+      if (row?.id === id) {
+        if (revision === null) {
+          localStorage.removeItem(key);
+          return null;
+        }
+        // A delayed delivery may precede another tab's latest restart.
+        if (Array.isArray(row.roots)) {
+          roots = row.roots.slice(0, 8).filter(n => Number.isSafeInteger(n) && n > 0);
+        }
+        oldest = { key };
+        break;
+      }
+      const touched = Number.isSafeInteger(row?.touched) ? row.touched : 0;
+      if (!oldest || touched < oldest.touched) oldest = { key, touched };
+    }
+    const addressed = Math.max(revision, ...roots.filter(n => n <= view.revision));
+    if (revision > 0 && !roots.includes(revision)) {
+      roots = [...roots, revision].sort((a, b) => b - a).slice(0, 8);
+      if (roots.includes(revision)) {
+        try { localStorage.setItem(oldest.key, JSON.stringify({ id, roots, touched: Date.now() })); } catch {}
+      }
+    }
+    return addressed;
+  } catch {} // Storage is optional. The tab still owns its last known draw.
+  return revision;
+}
+
 function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
@@ -133,8 +176,14 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
     catch { startSelection.current = []; }
   }
+  // A playable root carries its accepted reset revision, even when Start
+  // or Resume recovers a lost reply. Later moves replace that playback.
+  const roundKey = storageKey && storageKey + "/look-round";
+  const round = useRef(null);
   const [response, show] = useState(null);
   const view = response?.view;
+  const look = usePracticeLook(view && ["drill", view.session_id, view.incarnation,
+    response.round]);
   const [busy, setBusy] = useState(true);
   const [failure, fail] = useState(null);
   const [filterRejected, rejectFilter] = useState(null);
@@ -179,9 +228,19 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       const result = await delivery;
       latest.current = result;
       if (mayPresent()) {
+        let prior = round.current;
+        if (!prior && roundKey) {
+          try { prior = JSON.parse(sessionStorage.getItem(roundKey)); } catch {}
+        }
+        const retained = prior?.session_id === result.session_id && prior.incarnation === result.incarnation &&
+          Number.isSafeInteger(prior.revision) && prior.revision >= 0 && prior.revision <= result.revision ? prior.revision : 0;
+        const root = result.playback?.reset === true ? result.revision : retained;
+        const revision = roundKey ? sharedRound(result, root) : root;
+        round.current = { session_id: result.session_id, incarnation: result.incarnation, revision };
+        if (roundKey) try { sessionStorage.setItem(roundKey, JSON.stringify(round.current)); } catch {}
         if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
         if (operation === "filter") setFilterOpen(false);
-        show({ view: result, playback: drillPlayback(result, operation, body, issued) });
+        show({ view: result, round: revision, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
       if (mayPresent()) {
@@ -192,7 +251,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
-  }, []);
+  }, [roundKey]);
   const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
@@ -207,6 +266,8 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try {
       await stopSession(sessionId, saved, storageKey);
       if (storageKey) try {
+        sharedRound(saved ?? latest.current ?? round.current, null);
+        sessionStorage.removeItem(roundKey);
         sessionStorage.removeItem(storageKey);
         sessionStorage.removeItem(storageKey + "/scope");
         sessionStorage.removeItem(storageKey + "/stop");
@@ -220,7 +281,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop, launch]);
+  }, [sessionId, storageKey, stop, launch, roundKey]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -296,7 +357,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   let board;
   if (view && motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
-    board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
+    board = <ChessBoard look={look} boardKey={key} {...boardProps} orientation={view.color} learnerColor={view.color} legal={view.revealed_uci ? [view.revealed_uci] : view.legal_moves} feedbackOverlay={cue.overlay}
       shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked || cue.waiting}
       onMove={locked || cue.waiting ? undefined : playMove} />;
