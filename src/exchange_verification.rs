@@ -456,7 +456,7 @@ fn competing_cards_follow_daily_cutoff_and_pending_changes() -> Result<()> {
         CREATE TABLE game_tactic_cutoff_exclusions(game_id PRIMARY KEY);
         CREATE TABLE retired_material_game(game_id PRIMARY KEY);
         CREATE TABLE daily_day(day PRIMARY KEY,cutoff);
-        CREATE TABLE prepared_queue(card_id PRIMARY KEY,kind,active,due_at,tactic_source,game_played_day,game_recency_exempt,availability_version);
+        CREATE TABLE prepared_queue(card_id PRIMARY KEY,kind,active,due_at,tactic_source,game_played_day,game_recency_exempt,availability_version,tactic_hold_until);
         CREATE TABLE queue_pending(card_id PRIMARY KEY);
         CREATE TABLE study_card_holds(card PRIMARY KEY,until_day);")?;
     // Include the production projection with no access to Learning or attempts.
@@ -478,7 +478,7 @@ fn competing_cards_follow_daily_cutoff_and_pending_changes() -> Result<()> {
         )?;
         db.execute("INSERT INTO games VALUES(?,'white','1-0')", [card])?;
         db.execute(
-            "INSERT INTO prepared_queue VALUES(?,'tactic',1,?,'games',?,1,5)",
+            "INSERT INTO prepared_queue VALUES(?,'tactic',1,?,'games',?,1,5,NULL)",
             (card, due, &day),
         )?;
     }
