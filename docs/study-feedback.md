@@ -676,7 +676,9 @@ contextual route and keep their own retries. See [operation details](contrast.md
   line to the existing study chooser. Editing the draft invalidates the
   shortcut. Starting learning remains an explicit command. A completed
   selection can launch Drill with the same scope when the current focus
-  matches. Drill never submits a Study assessment.
+  matches. A first blind Drill miss or reveal schedules Again. Correct
+  moves leave Study unchanged. Color and selected Drill both bind pending
+  commands and accepted receipts to the issuing dataset.
 - A completed or retry-blocked saved line stays selected until the learner
   chooses a destination. Continuing in the repertoire starts the same
   repertoire and color without a line. Daily Study stops the addressed

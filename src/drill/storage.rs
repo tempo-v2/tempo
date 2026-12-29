@@ -24,7 +24,7 @@ impl FromRef<Service> for Begin {
     }
 }
 impl Begin {
-    pub(super) async fn execute(self, admission: Admission, source: Start) -> Result<Vec<u8>> {
+    pub(super) async fn execute(self, admission: Admission, source: Start, expected_dataset: Option<String>) -> Result<Vec<u8>> {
         let slot = self.0.slot(&source.session_id, true)?;
         admission
             .project(
@@ -33,7 +33,7 @@ impl Begin {
                 move |db, stopped| {
                     let mut saved = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
                     let tx = db.transaction()?;
-                    if let Some(expected) = &source.dataset {
+                    if let Some(expected) = &expected_dataset {
                         crate::db::check_dataset(&tx, expected)?;
                     }
                     let read = Read {
@@ -42,11 +42,12 @@ impl Begin {
                     };
                     let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                     if let Some(existing) = saved.as_mut() {
+                        crate::db::check_dataset(&tx, &existing.issued_dataset)?;
                         ensure!(
                             existing.initial_scope == source.scope
                                 && existing.source.color == source.color
                                 && existing.source.line == source.line
-                                && existing.source.dataset == source.dataset,
+                                && existing.source.filterable == source.filterable,
                             Conflict::Revision
                         );
                         if let Some(root) = &existing.root {
@@ -61,10 +62,9 @@ impl Begin {
                         existing.check_disclosure(&withheld, stopped)?;
                         return Ok(existing.view.clone());
                     }
-                    let id = source.session_id.clone();
                     publish(
                         &mut saved,
-                        Session::new(&read, source, id)?,
+                        Session::new(&read, source, crate::db::dataset(&tx)?)?,
                         &withheld,
                         stopped,
                     )
@@ -127,6 +127,7 @@ impl Writer {
             let command = command(&cursor, next.last_action.as_ref().ok_or(Conflict::Revision)?)
                 .ok_or(Conflict::Revision)?;
             crate::writer::bounded_transaction(db, deadline, |tx| {
+                crate::db::check_dataset(tx, &next.issued_dataset)?;
                 if command.accepted(tx)? {
                     return Err(Conflict::MissAccepted.into());
                 }
@@ -134,15 +135,13 @@ impl Writer {
                 let saved = state.as_deref().and_then(Option::as_ref).ok_or(Conflict::Expired)?;
                 ensure!(saved.view.incarnation == cursor.incarnation, Conflict::Expired);
                 ensure!(saved.view.revision == cursor.revision, Conflict::Revision);
-                if let Some(expected) = &saved.source.dataset {
-                    crate::db::check_dataset(tx, expected)?;
-                }
+                crate::db::check_dataset(tx, &saved.issued_dataset)?;
                 let root = saved.root.as_ref().ok_or(Conflict::Expired)?;
                 let read = Read { db: tx, draw: rand::random };
                 ensure!(read.current(saved, root)?, Conflict::Expired);
                 let withheld = crate::study_disclosure::withheld_opening_positions(tx)?;
                 saved.check_disclosure(&withheld, &|| Instant::now() >= deadline)?;
-                command.apply(tx, root, saved.source.line.as_deref(), &saved.prefix, &answer,
+                command.apply(tx, &saved.issued_dataset, root, saved.source.line.as_deref(), &saved.prefix, &answer,
                               &saved.board, &saved.exact_reply.as_ref().ok_or(Conflict::Expired)?.0)
             })?;
             // Even when delivery was interrupted, publish the committed
@@ -184,15 +183,13 @@ impl Advance {
                         return Err(resolve(Conflict::Expired.into()));
                     };
                     let read = Read { draw: rand::random, db: &tx };
+                    crate::db::check_dataset(&tx, &saved.issued_dataset)?;
                     if cursor.revision != saved.view.revision && accepted()? {
                         // Acceptance is final. The correction is an optional
                         // projection and must still pass current disclosure.
                         let projection = || -> Result<()> {
                             ensure!(saved.last_revision == Some(cursor.revision)
                                 && saved.last_action.as_ref() == Some(&action), Conflict::Revision);
-                            if let Some(expected) = &saved.source.dataset {
-                                crate::db::check_dataset(&tx, expected)?;
-                            }
                             let root = saved.root.as_ref().ok_or(Conflict::Expired)?;
                             ensure!(read.current(saved, root)?, Conflict::Expired);
                             let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
@@ -202,9 +199,6 @@ impl Advance {
                         return Ok((saved.view.clone(), None, true));
                     }
                     let mut next = saved.clone();
-                    if let Some(expected) = &next.source.dataset {
-                        crate::db::check_dataset(&tx, expected)?;
-                    }
                     let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                     next.check_disclosure(&withheld, stopped)?;
                     if let Some(answer) = next.execute(&read, cursor.revision, action)? {
@@ -253,9 +247,7 @@ impl Recover {
                         Conflict::Expired
                     );
                     let tx = db.transaction()?;
-                    if let Some(expected) = &session.source.dataset {
-                        crate::db::check_dataset(&tx, expected)?;
-                    }
+                    crate::db::check_dataset(&tx, &session.issued_dataset)?;
                     // Resume is read-only. Refuse a stale presentation without
                     // replacing the cursor needed to stop the old repetition.
                     if let Some(root) = &session.root {
@@ -392,12 +384,12 @@ async fn prepared_duplicate_after_stop_recovers_committed_miss() -> Result<()> {
     let id = "a".repeat(32);
     let start = Start {
         session_id: id.clone(), scope: Scope::new(vec![book.clone()])?,
-        color: "white".into(), line: Some(book), dataset: Some(crate::db::dataset(&db)?),
+        color: "white".into(), line: Some(book), filterable: false,
     };
     let service = Service::with_misses(path.clone(), Writer::new(crate::writer::Writer::start(db, None)?));
     let db = crate::db::Database::read(&path)?;
     let read = Read { draw: rand::random, db: &db };
-    let issued = Session::new(&read, start, id.clone())?;
+    let issued = Session::new(&read, start, crate::db::dataset(&db)?)?;
     *service.registry.slot(&id, true)?.lock().unwrap() = Some(issued.clone());
     let prepare = || -> Result<Miss> {
         let mut next = issued.clone();
@@ -412,14 +404,21 @@ async fn prepared_duplicate_after_stop_recovers_committed_miss() -> Result<()> {
     // Both readers finished before the first writer could publish.
     let first = prepare()?;
     let duplicate = prepare()?;
+    let copied = prepare()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     service.misses.clone().accept(service.registry.clone(), first, deadline).await?;
     let stop = Stop::from_ref(&service);
     let cursor = stop.cursor(Resume { session_id: id.clone(), incarnation: None }, deadline)?;
     stop.remove(&cursor, deadline)?;
     assert!(!service.registry.sessions.lock().unwrap().contains_key(&id));
-    let error = service.misses.accept(service.registry, duplicate, deadline).await.unwrap_err();
+    let error = service.misses.clone().accept(service.registry.clone(), duplicate, deadline).await.unwrap_err();
     assert_eq!(error.downcast_ref::<Conflict>().map(Conflict::code), Some("drill_miss_accepted"));
+    service.misses.0.foreground(|db| {
+        db.execute("UPDATE metadata SET dataset='copied'", [])?;
+        Ok(())
+    }).await?;
+    let stale = service.misses.accept(service.registry, copied, deadline).await.unwrap_err();
+    assert!(stale.is::<crate::db::DatasetMismatch>(), "{stale:#}");
     assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?, 1);
     assert_eq!(db.query_row("SELECT count(*) FROM drill_miss_receipt", [], |row| row.get::<_, i64>(0))?, 1);
     Ok(())

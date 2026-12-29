@@ -111,6 +111,8 @@ impl Service {
 }
 #[derive(Deserialize)]
 pub(crate) struct StartRequest {
+    #[serde(default)]
+    general: bool,
     session_id: String,
     color: String,
     repertoire_id: Option<String>,
@@ -148,7 +150,7 @@ struct Start {
     scope: Scope,
     color: String,
     line: Option<String>,
-    dataset: Option<String>,
+    filterable: bool,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +210,7 @@ struct View {
 }
 #[derive(Clone)]
 struct Session {
+    issued_dataset: String,
     source: Start,
     initial_scope: Scope,
     root: Option<route::Root>,
@@ -341,8 +344,9 @@ impl Session {
         Ok(())
     }
 
-    fn new(read: &Read<'_>, source: Start, id: String) -> Result<Self> {
+    fn new(read: &Read<'_>, source: Start, issued_dataset: String) -> Result<Self> {
         let mut s = Self {
+            issued_dataset,
             board: Chess::default(),
             root: None,
             preparing: None,
@@ -350,7 +354,7 @@ impl Session {
             exact_reply: None,
             view: View {
                 incarnation: format!("{:032x}", rand::random::<u128>()),
-                session_id: id,
+                session_id: source.session_id.clone(),
                 revision: 0,
                 fen: String::new(),
                 color: source.color.clone(),
@@ -535,7 +539,7 @@ impl Session {
         );
         self.view.playback = None;
         if let Action::Filter(scope) = &action {
-            ensure!(self.source.dataset.is_none(), Conflict::Revision);
+            ensure!(self.source.filterable, Conflict::Revision);
             self.source.scope = scope.clone();
             self.view.repertoire_ids = scope.0.to_vec();
             self.reset(read, None, false)?;

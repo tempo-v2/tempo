@@ -472,10 +472,31 @@ async fn selected_line_grades_only_blind_misses_and_recovers_receipts() -> Resul
         }).await?;
         view = response("restart", cursor(&view)).await?;
         view = play(&view, "e2e4").await?;
+        // Legacy general starts have no client dataset. They still pin
+        // the issuing database and cannot grade after reidentification.
+        let legacy = json!({"session_id":"7".repeat(32),"color":"white"});
+        let general = response("start",legacy.clone()).await?;
+        assert_eq!(general["status"], "playing");
+        let bound = json!({"session_id":"8".repeat(32),"color":"white","general":true,"dataset":dataset});
+        let selected_general = response("start",bound.clone()).await?;
+        let mut filter = cursor(&selected_general);
+        filter["repertoire_ids"] = json!([book]);
+        let filtered = response("filter",filter).await?;
+        assert_eq!(filtered["status"], "playing");
         writer.foreground(|db| {
             db.execute("UPDATE metadata SET dataset='other-profile'", [])?;
             Ok(())
         }).await?;
+        for (op, input) in [
+            ("reveal", cursor(&general)), ("resume", cursor(&general)), ("start", legacy),
+            ("start", bound), ("reveal", cursor(&filtered)),
+            ("reveal", cursor(&before)), // stopped selected session with copied receipt
+        ] {
+            let result = post(op,input).await?;
+            assert_eq!(result.status(),reqwest::StatusCode::CONFLICT, "{op}");
+            assert_eq!(result.json::<Value>().await?["code"],"stale_dataset", "{op}");
+        }
+        assert_eq!(read.query_row("SELECT count(*) FROM attempts",[], |r| r.get::<_,i64>(0))?,2);
         let move_result = post("move", json!({
             "session_id":view["session_id"], "incarnation":view["incarnation"],
             "revision":view["revision"], "uci":"g1f3"
@@ -734,10 +755,10 @@ fn replay_preserves_branch_and_consumes_zero_learning_or_queue_work() -> Result<
         session_id: "test".into(),
         scope: Scope::new(vec![])?,
         line: None,
-        dataset: None,
+        filterable: true,
         color: "white".into(),
     };
-    let mut s = Session::new(&read, src, "test".into())?;
+    let mut s = Session::new(&read, src, crate::db::dataset(&writer)?)?;
     assert_eq!(s.view.status, "empty");
     writer.execute(
         "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
@@ -786,9 +807,9 @@ fn replay_preserves_branch_and_consumes_zero_learning_or_queue_work() -> Result<
                 scope: Scope::new(vec![repertoire.clone()])?,
                 color: "white".into(),
                 line: None,
-                dataset: None,
+                filterable: true,
             },
-            "canonical".into(),
+            crate::db::dataset(&writer)?,
         )
     };
     crate::opening_catalog::set_test_canonical_route(&writer, &repertoire, None)?;
@@ -1003,10 +1024,10 @@ fn increasing_archived_misses_changes_the_reply_in_a_live_repetition() -> Result
                     color: "white".into(),
                     scope: Scope::new(vec![rep.clone()])?,
                     line: None,
-                    dataset: None,
+                    filterable: true,
                     session_id: "test".into(),
                 };
-                let mut session = Session::new(&read, start, "test".into())?;
+                let mut session = Session::new(&read, start, crate::db::dataset(&db)?)?;
                 session.execute(&read, 0, Action::Move("e2e4".into()))?;
                 Ok(session.view.last_move.expect("opponent response"))
             })
@@ -1076,11 +1097,11 @@ fn lost_final_page_followed_by_reset_recovers_at_the_new_frontier() -> Result<()
     let start = Start {
         scope: Scope::new(vec![repertoire.clone()])?,
         line: None,
-        dataset: None,
+        filterable: true,
         color: "white".into(),
         session_id: "test".into(),
     };
-    let mut session = Session::new(&read, start, "test".into())?;
+    let mut session = Session::new(&read, start, crate::db::dataset(&db)?)?;
     assert_eq!(session.view.status, "preparing");
     session.execute(&read, 0, Action::Continue)?;
     assert_eq!(session.view.status, "playing");

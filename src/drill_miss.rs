@@ -2,7 +2,7 @@
 //! contains no answer or board view, so recovery cannot bypass disclosure.
 use crate::{chess, drill_routes::Root, opening_catalog, opening_miss, opening_retry, review};
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 pub(crate) struct Command<'a> {
     pub session: &'a str,
@@ -13,17 +13,20 @@ pub(crate) struct Command<'a> {
 
 impl Command<'_> {
     pub fn accepted(&self, db: &Connection) -> Result<bool> {
-        Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM drill_miss_receipt
-             WHERE (session,incarnation,revision,action)=(?1,?2,?3,?4))",
-            (self.session, self.incarnation, self.revision, self.action),
+        let matched: Option<bool> = db.query_row(
+            "SELECT dataset=?5 FROM drill_miss_receipt
+             WHERE (session,incarnation,revision,action)=(?1,?2,?3,?4)",
+            (self.session, self.incarnation, self.revision, self.action, crate::db::dataset(db)?),
             |r| r.get(0),
-        )?)
+        ).optional()?;
+        ensure!(matched != Some(false), crate::db::DatasetMismatch);
+        Ok(matched.is_some())
     }
 
     pub fn apply(
         &self,
         db: &Connection,
+        dataset: &str,
         root: &Root,
         line: Option<&str>,
         prefix: &[String],
@@ -92,8 +95,8 @@ impl Command<'_> {
             chrono::Utc::now().timestamp(),
         )?;
         db.execute(
-            "INSERT INTO drill_miss_receipt(id,session,incarnation,revision,action,card,version)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO drill_miss_receipt(id,session,incarnation,revision,action,card,version,dataset)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             (
                 assessment,
                 self.session,
@@ -102,6 +105,7 @@ impl Command<'_> {
                 self.action,
                 &card,
                 version,
+                dataset,
             ),
         )?;
         ensure!(

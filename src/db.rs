@@ -76,7 +76,7 @@ pub(crate) const PAIR_PURPOSE: &str = "
 
 const PRACTICE_LAYOUT: &str = "CREATE TABLE drill_miss_receipt(
     id INTEGER PRIMARY KEY REFERENCES attempts(id),
-    session TEXT NOT NULL, incarnation TEXT NOT NULL, revision INTEGER NOT NULL,
+    dataset TEXT NOT NULL, session TEXT NOT NULL, incarnation TEXT NOT NULL, revision INTEGER NOT NULL,
     action TEXT NOT NULL, card TEXT NOT NULL, version TEXT NOT NULL,
     UNIQUE(session,incarnation,revision)
 ) STRICT";

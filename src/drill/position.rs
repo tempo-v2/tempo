@@ -393,10 +393,10 @@ mod tests {
                     session_id: "test".into(),
                     color: color.into(),
                     scope: Scope::new(vec![book.clone()])?,
-                    dataset: Some(request.dataset.clone()),
+                    filterable: false,
                     line: exact.then(|| choice.line.clone()),
                 };
-                let mut session = Session::new(&read, source, "test".into())?;
+                let mut session = Session::new(&read, source, request.dataset.clone())?;
                 assert_eq!(session.view.status, "playing");
                 let action = Action::Move(learner.into());
                 session.execute(&read, 0, action.clone())?;
