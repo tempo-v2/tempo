@@ -3,7 +3,8 @@ import { api, readView, visibleOpeningReport, visibleRead } from "./api.js";
 
 // One visible, disposable observation for all mounted workspace readers.
 // A hint, failed proof or changed basis can only invalidate. Even after a
-// successful observation each reader needs its own new addressed response.
+// successful observation each addressed reader needs its own new response.
+// Only addressless predecessor drafts have an explicit permission here.
 const observers = new Set();
 let subscription;
 let observation = null;
@@ -19,9 +20,12 @@ function observeDisclosure(update) {
       const proof = await readView("openings/consistency/disclosure", signal).catch(() => null);
       if (signal.aborted || document.hidden) return;
       const basis = proof?.disclosure_basis;
-      if (typeof basis === "string" && basis && typeof proof.dataset === "string" &&
-          observation?.dataset === proof.dataset && observation.basis === basis) return;
-      publishObservation({ dataset: proof?.dataset, basis, generation: ++generation });
+      const valid = typeof basis === "string" && basis && typeof proof.dataset === "string";
+      const legacyAllowed = Boolean(valid && proof.legacy_drafts_allowed === true);
+      const sameBasis = valid && observation?.dataset === proof.dataset && observation.basis === basis;
+      if (sameBasis && observation.legacyAllowed === legacyAllowed) return;
+      publishObservation({ dataset: proof?.dataset, basis, legacyAllowed,
+        generation: sameBasis ? observation.generation : ++generation });
     }, 5000, () => publishObservation(null));
   }
   return () => {
@@ -33,7 +37,7 @@ function observeDisclosure(update) {
     }
   };
 }
-export function useWorkspaceDisclosure(enabled) {
+function useObservation(enabled) {
   const [value, setValue] = useState(null);
   useLayoutEffect(() => {
     if (!enabled) {
@@ -44,7 +48,16 @@ export function useWorkspaceDisclosure(enabled) {
     setValue(observation);
     return stop;
   }, [enabled]);
-  return enabled ? value?.generation ?? null : null;
+  return enabled ? value : null;
+}
+
+export function useWorkspaceDisclosure(enabled) {
+  return useObservation(enabled)?.generation ?? null;
+}
+
+export function useLegacyDraftPermission(dataset) {
+  const proof = useObservation(Boolean(dataset));
+  return !document.hidden && proof?.legacyAllowed && proof.dataset === dataset;
 }
 
 // Cancellation fences publication immediately. Keep the slot until fetch and

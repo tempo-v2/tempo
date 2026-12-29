@@ -467,12 +467,12 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
       if (!branchesReady) return;
       const [main, ...variations] = completeBranches;
       onDraft({ fen: rootFen, moves: main, variations, start_at: branchStart, color: selected?.color,
-        destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
+        destination: selected, dataset, source: "browser", analysisRef: null, continuationId: crypto.randomUUID() });
       return;
     }
     if (matched === moves.length || continuationStart >= moves.length) return;
     onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
-      destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
+      destination: selected, dataset, source: "browser", analysisRef: null, continuationId: crypto.randomUUID() });
   }
 
   const next = !replyWithheld && inBook ? chosen.next : [];

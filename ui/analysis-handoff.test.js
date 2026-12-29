@@ -626,6 +626,7 @@ for (const covered of [false, true]) test(`Browse hands off all imported leaves 
   await screen.click("1. e4");
   await screen.until(() => screen.button("Add branches to repertoire") && !screen.button("Add branches to repertoire").disabled, "authorized source at rewound cursor");
   await screen.click("Add branches to repertoire");
+  assert.equal(handoff.analysisRef, null, "fresh Browse authoring is independent of Study");
   assert.deepEqual(handoff.moves, main);
   assert.deepEqual(handoff.variations, [sibling]);
   assert.equal(handoff.start_at, 1);
@@ -837,13 +838,15 @@ test("Library protects addressed opening handoffs and legacy Study saves without
   const sounds = { play() {}, cancel() {} };
   const draft = { dataset, continuationId: "draft", source: "browser",
     fen, moves: ["g1f3"], color: "white", start_at: 0, destination: "new" };
+  let unrestricted = false;
   const calls = [];
   t.mock.method(globalThis, "fetch", async path => {
     const { pathname, searchParams } = new URL(path, "https://tempo.test");
     calls.push(pathname);
     if (pathname === "/api/context") return reply({ dataset });
     if (pathname === "/api/openings/repertoires") return reply([]);
-    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis: "blind" });
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset,
+      disclosure_basis: unrestricted ? "open" : "blind", legacy_drafts_allowed: unrestricted });
     if (pathname === "/api/study/card-analysis") {
       calls.push(Object.fromEntries(searchParams));
       return reply({ dataset, withheld: true });
@@ -862,9 +865,18 @@ test("Library protects addressed opening handoffs and legacy Study saves without
   assert.ok(!screen.button("Discard line draft"));
   await screen.clear();
   await screen.render("Library", { sounds, fromGame: draft });
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/, "predecessor Browser draft has no issued address");
+  unrestricted = true;
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.match(screen.document.body.textContent, /Nf3/);
+  await screen.clear();
+  unrestricted = false;
+  const before = calls.length;
+  await screen.render("Library", { sounds, fromGame: { ...draft, analysisRef: null } });
   assert.match(screen.document.body.textContent, /Nf3/);
   assert.equal(calls.filter(path => path === "/api/study/card-analysis").length, 1);
-  assert.equal(calls.filter(path => path === "/api/openings/consistency/disclosure").length, 1);
+  assert.equal(calls.slice(before).filter(path => path === "/api/openings/consistency/disclosure").length, 0);
   assert.ok(!calls.includes("/api/openings"));
 });
 

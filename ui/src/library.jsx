@@ -1,4 +1,4 @@
-import { issuedAnalysisPath, useCardDetail, useWorkspaceDisclosure } from "./analysis_source.js";
+import { issuedAnalysisPath, useCardDetail, useLegacyDraftPermission, useWorkspaceDisclosure } from "./analysis_source.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { AnalyzeLine, EditOpening, renderComparisonEditor } from "./edit_opening.jsx";
 import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection, useLineEditStatus, usePendingLineEdit } from "./line_edit_journal.js";
@@ -292,9 +292,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const studyDraft = continuation?.source === "study";
   const analysisRef = continuation?.analysisRef;
   const studyProof = useStudyDraftAuthorization(analysisRef, continuation?.dataset);
-  // A predecessor Study draft without an address stays parked. Its exact
-  // pending save, if any, remains recoverable independently of the view.
-  const studyConcealed = (studyDraft || Boolean(analysisRef)) && !studyProof.authorized;
+  // Older targeted Study drafts shared the Browser envelope. Only new
+  // ordinary Browser drafts explicitly declare that no card was used.
+  const legacy = studyDraft && !analysisRef || continuation?.source === "browser" && analysisRef === undefined;
+  const legacyAllowed = useLegacyDraftPermission(legacy ? continuation.dataset : null);
+  const studyConcealed = legacy ? !legacyAllowed : Boolean(analysisRef && !studyProof.authorized);
   const libraryDraft = continuation?.source === "library" || studyDraft;
   const uncoveredReply = continuation?.uncoveredReply;
   const continuationDataset = continuation?.dataset;
@@ -618,7 +620,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   }
   function continuationDraft(overrides = {}) {
     return { ...draft, name, color, destination, source: continuation?.source, dataset: continuationDataset,
-      ...(analysisRef ? { analysisRef } : {}), ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
+      ...(analysisRef !== undefined ? { analysisRef } : {}), ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
       continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
       possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
@@ -1333,7 +1335,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
     {((libraryDraft && !savedBranchVisible) || studyConcealed) && canUseDraftProfile && <section aria-label="Retained library draft">
       <p role="status">{studyConcealed ? analysisRef ? "Study must authorize this draft before it can be displayed."
-        : "This older Study draft has no issued card address. Reopen the original analysis to start a new draft."
+        : "This older draft needs a fresh check with no blind Study exercise active."
         : "The saved starting position must be available before displaying this draft."}</p>
       {studyConcealed && studyProof.retry && <button onClick={studyProof.retry}>Retry Study authorization</button>}
       {saveRequest ? <button type="button" disabled={busy || saveSuperseded} onClick={save}>Retry save</button>

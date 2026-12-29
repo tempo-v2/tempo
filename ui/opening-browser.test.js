@@ -923,6 +923,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let heldList;
   let withheldSavedLinePage = false;
   let savedLineBasis = "first disclosure";
+  let legacyAllowed = true;
   let savedLineRevision = 3;
   let nestedSavedLineReads = 0;
   let changedSavedLinePage = false;
@@ -960,7 +961,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
-      case "/api/openings/consistency/disclosure": return Response.json({ dataset, disclosure_basis: savedLineBasis });
+      case "/api/openings/consistency/disclosure": return Response.json({ dataset, disclosure_basis: savedLineBasis, legacy_drafts_allowed: legacyAllowed });
       case "/api/study/next":
       case "/api/study/opening-line": return Response.json({});
       case "/api/spar": return Response.json({ lines: [], games: [] });
@@ -1337,6 +1338,19 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(session.has(legacyKey), false, "resuming A migrates its own legacy parked draft");
     assert.deepEqual(JSON.parse(session.get(parkedA)).saveRequest, pending.saveRequest);
     assert.equal(local.get(journalKey), JSON.stringify(pending));
+    const priorDeliveries = deliveries.length;
+    const peer = new BroadcastChannel("tempo-opening-disclosure");
+    try {
+      legacyAllowed = false;
+      await act(async () => peer.postMessage(null));
+      assert.equal(Boolean(button("Undo")), false, "predecessor moves stay concealed during blind Study");
+      assert.ok(button("Retry save") && !button("Retry save").disabled);
+      assert.equal(local.get(journalKey), JSON.stringify(pending));
+      legacyAllowed = true;
+      await act(async () => peer.postMessage(null));
+      assert.ok(button("Undo"), "legacy draft restored in place");
+      assert.equal(deliveries.length, priorDeliveries);
+    } finally { peer.close(); }
 
     await submit("Retry save");
     assert.deepEqual(deliveries.at(-1), pending.saveRequest);
