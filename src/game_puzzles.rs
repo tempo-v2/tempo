@@ -235,6 +235,8 @@ fn refresh_study_publication(
         }
         return Ok(false);
     }
+    // Losing one occurrence must never clear a surviving version's hold.
+    tx.execute("DELETE FROM exchange_check WHERE card=?1", [&card])?;
     tx.execute(
         "UPDATE game_puzzle_study SET publication_current=0,needs_rebind=0 WHERE puzzle=?1",
         [&puzzle],

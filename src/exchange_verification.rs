@@ -32,7 +32,10 @@ const PICK: &str = "SELECT c.game,c.ply,c.puzzle,c.version,s.card,x.status
  JOIN games g ON g.id=c.game
  LEFT JOIN exchange_check x ON x.card=s.card
  WHERE c.verified_motif=?1 AND s.publication_current=1 AND s.withdrawn=0
- AND (x.card IS NULL OR (x.status IN ('pending','disputed') AND x.retry<=?2))
+ AND (x.card IS NULL OR (x.status IN ('pending','disputed') AND x.retry<=?2)
+ OR (x.status IN ('verified','rejected') AND NOT EXISTS(
+ SELECT 1 FROM game_puzzle_collection source WHERE source.game=x.game AND source.ply=x.ply
+ AND source.puzzle=x.puzzle AND source.version=x.version AND source.verified_motif=?1)))
  AND NOT EXISTS(SELECT 1 FROM game_tactic_cutoff_exclusions WHERE game_id=c.game)
  AND NOT EXISTS(SELECT 1 FROM retired_material_game WHERE game_id=c.game)
  ORDER BY CASE WHEN p.held_until>?4 THEN 5 WHEN p.urgent THEN 0
@@ -218,7 +221,7 @@ fn apply(db: &Connection, w: &Work, result: Option<bool>, now: i64) -> Result<()
         Some(false) => ("disputed", now + 60),
         None => (if disputed { "disputed" } else { "pending" }, now + 900),
     };
-    if w.previous.is_some() && result != Some(true) {
+    if matches!(w.previous.as_deref(), Some("disputed" | "pending")) && result != Some(true) {
         db.execute(
             "UPDATE exchange_check SET status=?,retry=?,game=?,ply=? WHERE card=?",
             (status, retry, &w.game, w.ply, &w.card),
@@ -371,6 +374,11 @@ fn holds_fence_daily_and_practice_without_changing_user_holds() -> Result<()> {
         "UPDATE game_puzzle_collection SET verified_motif='Winning exchange',mate=0",
         [],
     )?;
+    for game in ["shared", "third"] {
+        games::test_puzzle_game(&tx, game, Some(&day))?;
+        tx.execute("INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,first_piece,verified_motif)
+         SELECT ?,ply,puzzle,version,played_day,motif,mate,first_piece,verified_motif FROM game_puzzle_collection WHERE game='sample'",[game])?;
+    }
     game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?;
     tx.commit()?;
     while !queue_store::seed_batch(&mut db)? {}
@@ -392,7 +400,17 @@ fn holds_fence_daily_and_practice_without_changing_user_holds() -> Result<()> {
     assert!(game_puzzles::start(&mut db, launch()).is_err());
     daily_store::prepare_test_day(&mut db, now)?;
     assert!(daily_store::order::head(&db, &day)?.is_none());
+    assert_eq!(w.game, "sample");
+    for removed in ["third", "sample"] {
+        let tx = db.transaction()?;
+        game_puzzles::withdraw_material(&tx, removed, 7)?;
+        tx.commit()?;
+        assert!(game_puzzles::start(&mut db, launch()).is_err());
+        daily_store::prepare_test_day(&mut db, now)?;
+        assert!(daily_store::order::head(&db, &day)?.is_none());
+    }
     let retry = pick(&db, now + 60)?.unwrap();
+    assert_eq!(retry.game, "shared");
     assert_eq!(retry.previous.as_deref(), Some("disputed"));
     db.execute("INSERT INTO study_card_holds VALUES(?,NULL)", [&w.card])?;
     apply(&db, &retry, Some(true), now + 60)?;

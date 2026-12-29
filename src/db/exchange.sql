@@ -4,7 +4,7 @@ CREATE TABLE exchange_check (
  status TEXT NOT NULL CHECK(status IN ('pending','disputed','verified','rejected')),
  retry INTEGER NOT NULL, primary_puzzle TEXT NOT NULL, primary_version TEXT NOT NULL,
  alias_puzzle TEXT, alias_version TEXT,
- UNIQUE(puzzle,version), UNIQUE(primary_puzzle,primary_version), UNIQUE(alias_puzzle,alias_version), UNIQUE(game,ply)
+ UNIQUE(puzzle,version), UNIQUE(primary_puzzle,primary_version), UNIQUE(alias_puzzle,alias_version)
 ) STRICT, WITHOUT ROWID;
 
 CREATE VIEW queue_exchange_priority AS
@@ -34,13 +34,4 @@ END;
 
 CREATE TRIGGER exchange_remove AFTER DELETE ON game_puzzle_study BEGIN
  DELETE FROM exchange_check WHERE card=old.card;
-END;
-
-CREATE TRIGGER exchange_source_removed AFTER DELETE ON game_puzzle_collection BEGIN
- DELETE FROM exchange_check WHERE game=old.game AND ply=old.ply;
-END;
-
-CREATE TRIGGER exchange_source_changed AFTER UPDATE OF puzzle,version,verified_motif ON game_puzzle_collection
- WHEN (old.puzzle,old.version,old.verified_motif) IS NOT (new.puzzle,new.version,new.verified_motif) BEGIN
- DELETE FROM exchange_check WHERE game=old.game AND ply=old.ply;
 END;

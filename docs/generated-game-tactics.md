@@ -759,8 +759,9 @@ eligible after one minute. A second disagreement rejects this version.
 Missing evidence pauses selection and retries the same depth after 15
 minutes. Untested publications retain their original qualification.
 A failed write leaves no new decision. A successful verification removes
-only the verification hold. Replacement or withdrawal clears the old
-decision. Queue projects the hold as a distinct nonexpiring marker and
+only the verification hold. Replacement or final withdrawal clears the old
+decision. Losing one shared occurrence preserves a hold while a surviving
+source can be checked again. Queue projects the hold as a distinct nonexpiring marker and
 invalidates due coverage and prepared order atomically. User holds, active
 attempts, receipts, pending obligations, Learning and game reports survive.
 A retained practice link can become unavailable before launch.
