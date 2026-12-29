@@ -533,13 +533,7 @@ pub(crate) enum PreparedMaterial {
         label: &'static str,
         class: GameLineClass,
         opportunity: Option<games::trends::Motif>,
-        feedback: LessonFeedback,
     },
-}
-
-pub(crate) enum LessonFeedback {
-    ForkTargets([String; 2]),
-    Arrows(Vec<[String; 2]>),
 }
 
 fn retained_fork_verdict(db: &Connection, work: &Work) -> Result<Option<String>> {
@@ -819,7 +813,7 @@ fn prepare_fork(
         .iter()
         .find(|root| root.movement == best)
         .ok_or_else(|| anyhow::anyhow!("Qualified fork is absent from the detector result"))?;
-    let targets = chess::forks::verified_targets(board, root)?;
+    chess::forks::verified_targets(board, root)?;
     let alternatives =
         chess::forks::direct_captures(board, root, deadline).map_err(|_| Unavailable)?;
     let followups =
@@ -843,7 +837,6 @@ fn prepare_fork(
         label: root.piece.label(),
         class: GameLineClass::Fork,
         opportunity: None,
-        feedback: LessonFeedback::ForkTargets(targets),
     }))
 }
 
@@ -893,7 +886,6 @@ fn prepare_line(
         label: root.kind.label(),
         class: GameLineClass::Motif(root.kind.route_preference()),
         opportunity: None,
-        feedback: LessonFeedback::Arrows(proof.arrows),
     }))
 }
 
@@ -1397,7 +1389,7 @@ fn apply_line_lesson(
     prepared: Option<&PreparedMaterial>,
     permit: PublicationPermit,
 ) -> Result<&'static str> {
-    let (solution, label, class, feedback) = match prepared {
+    let (solution, label, class) = match prepared {
         Some(PreparedMaterial::Unproved(_)) => {
             return Ok("kept");
         }
@@ -1405,9 +1397,8 @@ fn apply_line_lesson(
             solution,
             label,
             class,
-            feedback,
             ..
-        }) => (solution, label, *class, feedback),
+        }) => (solution, label, *class),
         _ if !catalog::can_publish_game_line(tx, &work.game, work.ply)? => return Ok("kept"),
         _ => return Err(StaleWork.into()),
     };
@@ -1421,28 +1412,7 @@ fn apply_line_lesson(
     publication.apply()?;
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let best = &solution.route().moves[0];
-    match feedback {
-        LessonFeedback::ForkTargets(targets) => game_tactic_feedback::publish(
-            tx,
-            &card,
-            &work.fen,
-            best,
-            solution.version(),
-            played,
-            evidence,
-            targets,
-        )?,
-        LessonFeedback::Arrows(arrows) => game_tactic_feedback::publish_with_arrows(
-            tx,
-            &card,
-            &work.fen,
-            best,
-            solution.version(),
-            played,
-            evidence,
-            arrows,
-        )?,
-    }
+    game_tactic_feedback::publish(tx, &card, &work.fen, best, solution.version(), played, evidence)?;
     Ok("published")
 }
 
@@ -1470,7 +1440,7 @@ fn finish_fork_recheck(
         Some(PreparedMaterial::Lesson {
             solution,
             label,
-            feedback: LessonFeedback::ForkTargets(targets),
+            class: GameLineClass::Fork,
             ..
         }) => {
             let (card, previous): (String, String) = tx.query_row(
@@ -1490,7 +1460,6 @@ fn finish_fork_recheck(
                     solution.version(),
                     &candidate.played,
                     evidence,
-                    targets,
                 )?;
                 let day = games::archived_source_day(tx, &work.game)?;
                 catalog::publish_game_puzzle_day(tx, &card, day)?;
@@ -1506,7 +1475,7 @@ fn finish_fork_recheck(
             | PreparedMaterial::CaptureAnswerRecheck(_)
             | PreparedMaterial::NeedPosition(_)
             | PreparedMaterial::NeedForkComparison(_)
-            | PreparedMaterial::Lesson { feedback: LessonFeedback::Arrows(_), .. },
+            | PreparedMaterial::Lesson { class: GameLineClass::Motif(_), .. },
         ) => {
             return Err(StaleWork.into());
         }
@@ -1803,7 +1772,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
         }
         if fork {
             match fork_lesson(&card, &board, &finding.forks, best, deadline) {
-                Ok((exercise, label, targets)) => {
+                Ok((exercise, label, _)) => {
                     catalog::revise_game_fork(tx, &card, &exercise, label)?;
                     game_tactic_feedback::publish(
                         tx,
@@ -1813,7 +1782,6 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
                         exercise.version(),
                         &played,
                         &evidence,
-                        &targets,
                     )?;
                 }
                 Err(error) if error.is::<UnprovedForkPayoff>() => {
@@ -1823,7 +1791,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
             }
         } else {
             catalog::qualify_game_tactic(tx, &game, ply, &fen, &played, Some(&[best.to_owned()]))?;
-            game_tactic_feedback::publish(tx, &card, &fen, best, "", &played, &evidence, &[])?;
+            game_tactic_feedback::publish(tx, &card, &fen, best, "", &played, &evidence)?;
         }
     }
     ensure!(Instant::now() < deadline, Unavailable);

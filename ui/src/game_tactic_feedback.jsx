@@ -1,4 +1,3 @@
-import { arrowBrush } from "./arrow_presentation.js";
 import { MoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useState } from "react";
 import { Chess } from "chess.js";
@@ -14,20 +13,11 @@ function validScore(score) {
 
 export function decodeTacticFeedback(value, fen, answer) {
   if (!value || !isMove(answer) || !isMove(value.best) || ![10, 14].includes(value.depth) ||
-      !validScore(value.best_score) || !Array.isArray(value.arrows) ||
-      value.arrows.length > 2) return null;
+      !validScore(value.best_score)) return null;
   try {
     const board = new Chess(fen);
     const color = board.turn();
     const best = play(board, value.best);
-    const square = value => typeof value === "string" && /^[a-h][1-8]$/.test(value);
-    for (const arrow of value.arrows) {
-      if (!Array.isArray(arrow) || arrow.length !== 2) return null;
-      const [orig, dest] = arrow;
-      if (!square(orig) || !square(dest) || board.get(dest)?.color !== board.turn() ||
-          !board.attackers(dest, color).includes(orig)) return null;
-    }
-    if (value.arrows.length === 2 && value.arrows[0].join("") === value.arrows[1].join("")) return null;
     const move = (root) => {
       if (!isMove(root?.first_move) || !validScore(root.score)) {
         throw new Error("Invalid tactic comparison");
@@ -41,8 +31,7 @@ export function decodeTacticFeedback(value, fen, answer) {
       submittedGlyphs: tried ? value.tried_glyphs : value.submitted_is_game === true ? value.game_glyphs : [],
       playedBest: value.game.first_move === value.best,
       differentBest: value.best !== answer,
-      glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
-      shapes: value.best === answer ? value.arrows.map(([orig, dest]) => ({ orig, dest, brush: arrowBrush.tacticalTarget })) : [] };
+      glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs } };
   } catch {
     return null;
   }

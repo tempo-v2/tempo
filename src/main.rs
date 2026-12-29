@@ -21,6 +21,7 @@ mod explorer_provider;
 mod full_line;
 mod full_line_store;
 mod tactic_correction;
+mod tactic_lesson;
 mod game_departure;
 mod game_feedback;
 mod game_ir;
@@ -1124,6 +1125,19 @@ async fn read_game_note(
 ) -> ViewResult {
     api.read(query.dataset, position_notes::Key { game, ply })
         .await
+}
+
+async fn read_tactic_explanation(
+    State(api): State<application::ReadTacticExplanation>,
+    uri: axum::http::Uri,
+    UrlPath((kind, id)): UrlPath<(db::interactive::tactic_explanation::Kind, i64)>,
+    Query(address): Query<db::interactive::tactic_explanation::Address>,
+) -> ViewResult {
+    if uri.path_and_query().is_none_or(|value| value.as_str().len() > 1024)
+        || address.dataset.is_empty() || id <= 0 || address.miss_ply >= chess::MAX_PLIES {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    }
+    api.read(kind, id, address).await
 }
 
 async fn read_tactic_feedback(
@@ -2427,6 +2441,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/puzzle-correction", post(study_correction))
         .route("/api/tactics/plays/correction", post(practice_correction))
         .route("/api/study", get(current))
+        .route("/api/tactics/explanations/{kind}/{activity}", get(read_tactic_explanation))
         .route("/api/move-glyphs/{kind}/{id}", get(read_move_glyphs))
         .route(
             "/api/study/tactic-feedback/{attempt}",
