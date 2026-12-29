@@ -119,7 +119,7 @@ request. It cannot issue, grade or write. A missing or mismatched identity
 returns 409, a withheld pair returns 409 opening_answer_withheld and a
 closed pair returns null in the contrast field. Hide obsolete answers,
 retain unresolved commands and restore only a matching authorized pair.
-One optional slot has no queue, an 8 KiB input limit, a 250 ms deadline,
+One optional slot reserved before JSON extraction has no queue, an 8 KiB input limit, a 250 ms total deadline,
 two million SQLite steps and a 2 MiB reply limit.
 
 Study returns a positive opaque attempt id and a boolean practice flag
