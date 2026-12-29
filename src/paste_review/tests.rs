@@ -273,3 +273,92 @@ fn dispatch_rotates_without_game_or_learning_access() -> Result<()> {
     assert_eq!(db.total_changes(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn retained_report_respects_current_blind_positions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("retained.sqlite");
+    let db = Database::init(&path)?;
+    let route = chess::parse_gap_pgn("1. f3 e5 2. g4 Nc6 *")?.main;
+    for (card, ply, answer) in [
+        ("mate", 3, "d8h4"),
+        ("other", 2, "g2g3"),
+        ("book", 0, "e2e4"),
+    ] {
+        let board = chess::board_at(&route, ply)?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES(?1,'tactic','Blind',?2,?3,?4,?5)",
+            params![
+                card,
+                chess::color_name(board.turn()),
+                chess::fen(&board),
+                chess::position_id(&board),
+                json!([answer]).to_string()
+            ],
+        )?;
+    }
+    let mut start = serde_json::to_value(request(&db)?)?;
+    start["moves"] = json!(route.moves);
+    start["color"] = json!("black");
+    start["migrated_expires"] = json!(now() + DAY);
+    start["records"] = json!([{"done":true},{"done":true,"hit":{
+        "best":"d8h4","mate":"missed","bestScore":{"kind":"mate","winner":"black","moves":1},
+        "playedScore":{"kind":"centipawns","white":20},"secondScore":{"kind":"centipawns","white":15}
+    }}]);
+    let address = serde_json::to_value(serde_json::from_value::<Address>(start.clone())?)?;
+    let preview =
+        json!({"fen":route.fen,"moves":route.moves,"dataset":start["dataset"],"color":"black"});
+    let writer = Writer::start(db, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let app = std::sync::Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+    let server =
+        tokio::spawn(axum::serve(listener, crate::router(dir.path(), port, app)).into_future());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let post = async |endpoint: &str, body: &Value| -> Result<Value> {
+        Ok(client
+            .post(format!("http://127.0.0.1:{port}/api/games/{endpoint}"))
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let issue = async |card: &'static str| -> Result<()> {
+        writer
+            .foreground(move |db| crate::study_store::issue(db, Some((card, "tactic"))))
+            .await
+    };
+    let saved = post("review/start", &start).await?;
+    assert_eq!(saved["records"][1]["hit"]["best"], "d8h4");
+    let observer = Database::read(&path)?;
+    let version = || observer.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+    issue("other").await?;
+    assert_eq!(post("review/status", &address).await?, saved);
+    issue("mate").await?;
+    let before = version()?;
+    let withheld = json!({"state":"complete","expires":saved["expires"],"command":saved["command"],
+        "fen":route.fen,"moves":route.moves,"color":"black","withheld":true});
+    assert_eq!(post("review/status", &address).await?, withheld);
+    assert_eq!(post("review/start", &start).await?, withheld);
+    assert_eq!(version()?, before);
+    let mut fresh = start.clone();
+    fresh["browser"] = json!("06cf04fd-98ba-4c84-bc3f-384d1378eb30");
+    assert_eq!(post("review/start", &fresh).await?, withheld);
+    issue("book").await?;
+    assert_eq!(post("review/status", &address).await?, withheld);
+    assert_eq!(post("preview", &preview).await?["withheld"], true);
+    writer
+        .foreground(|db| crate::study_store::issue(db, None))
+        .await?;
+    assert_eq!(post("review/status", &address).await?, saved);
+    assert_eq!(post("review/start", &start).await?, saved);
+    server.abort();
+    writer.close();
+    Ok(())
+}
