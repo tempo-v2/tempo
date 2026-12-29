@@ -176,7 +176,7 @@ pub fn worker(
         }
         if next_random_seed.is_some_and(|due| Instant::now() >= due) {
             let deadline = Instant::now() + ARCHIVE_TURN_INTERVAL;
-            next_random_seed = match writer.archive_write(deadline, crate::game_puzzles::random_index::advance) {
+            next_random_seed = match writer.archive_write(deadline, crate::db::random_index::advance) {
                 Ok(true) => None,
                 Ok(false) => Some(Instant::now() + ARCHIVE_TURN_INTERVAL),
                 Err(error) => {

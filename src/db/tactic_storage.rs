@@ -125,7 +125,7 @@ impl Database {
             super::check_exchange_layout(&db)?;
             super::check_drill_layout(&db)?;
             super::check_practice_layout(&db)?;
-            crate::game_puzzles::random_index::check(&db)?;
+            crate::db::random_index::check(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -186,7 +186,7 @@ impl Database {
             } else {
                 super::install_practice_layout(&tx)?;
             }
-            crate::game_puzzles::random_index::install(&tx)?;
+            crate::db::random_index::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -210,7 +210,7 @@ impl Database {
             super::check_exchange_layout(&db)?;
             super::check_drill_layout(&db)?;
             super::check_practice_layout(&db)?;
-            crate::game_puzzles::random_index::check(&db)?;
+            crate::db::random_index::check(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(

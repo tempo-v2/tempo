@@ -1,9 +1,9 @@
-//! Games keeps a dense 1-based slot range for every eligible family.
+//! Store maintains a dense 1-based slot range for every eligible family.
 //! The narrow address mirror lets exchange qualification recheck an exact
 //! primary or alias without opening the collection or a Study projection.
 //! Each deletion fills its single gap from the tail. Only a completed seed
 //! can serve draws, and normal writes maintain either side of its cursor.
-use crate::games::trends;
+use crate::tactic_family;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Transaction};
 
@@ -13,11 +13,20 @@ fn layout() -> String {
     // Compile the same closed taxonomy used by the trend producer into
     // the two publication triggers. No caller labels enter the DDL.
     let mut case = String::from("CASE new.verified_motif");
-    for (label, family) in trends::FAMILIES {
+    for (label, family) in tactic_family::FAMILIES {
         case.push_str(&format!(" WHEN '{label}' THEN '{family}'"));
     }
     case.push_str(" ELSE 'Unclassified' END");
-    include_str!("random_index.sql").replace("{family}", &case)
+    let mut families = std::collections::BTreeSet::from(["Unclassified"]);
+    families.extend(tactic_family::FAMILIES.iter().map(|&(_, family)| family));
+    let values = families
+        .into_iter()
+        .map(|family| format!("('{family}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    include_str!("random_index.sql")
+        .replace("{family}", &case)
+        .replace("{families}", &values)
 }
 
 pub(crate) fn install(db: &Connection) -> Result<()> {
@@ -90,7 +99,7 @@ pub(crate) fn advance(tx: &Transaction<'_>) -> Result<bool> {
             ply,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
-            trends::family(&motif),
+            tactic_family::family(&motif),
         ))?;
         count += 1;
     }

@@ -1,5 +1,6 @@
 pub(crate) mod interactive;
 mod missed_only;
+pub(crate) mod random_index;
 mod trend_history;
 mod trend_upgrade;
 
@@ -498,7 +499,7 @@ impl Database {
             check_exchange_layout(&db)?;
             check_drill_layout(&db)?;
             check_practice_layout(&db)?;
-            crate::game_puzzles::random_index::check(&db)?;
+            crate::db::random_index::check(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -692,7 +693,7 @@ impl Database {
 
     #[cfg(test)]
     fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
-        crate::game_puzzles::random_index::remove_fixture(db)?;
+        crate::db::random_index::remove_fixture(db)?;
         // Rewind schema 123 before a disposable predecessor drops the
         // enrollment table and Queue columns referenced by the projection.
         db.execute_batch("DROP TABLE IF EXISTS drill_miss_receipt; DROP TABLE IF EXISTS game_puzzle_drills; DROP VIEW IF EXISTS queue_exchange_priority;
@@ -1315,7 +1316,7 @@ impl Database {
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
         if version >= MOTIF_SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
         if version >= PRACTICE_SCHEMA { install_practice_layout(&db)?; }
-        if version >= SCHEMA { crate::game_puzzles::random_index::install(&db)?; }
+        if version >= SCHEMA { crate::db::random_index::install(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
@@ -4199,7 +4200,7 @@ fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> 
 
 #[test]
 fn random_index_resumes_schema_125_and_tracks_shared_qualification() -> Result<()> {
-    use crate::game_puzzles::random_index::{advance, ready};
+    use crate::db::random_index::{advance, ready};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("random-practice.db");
     let prior = Database::create(&path, PRACTICE_SCHEMA)?;
@@ -4255,15 +4256,29 @@ fn random_index_resumes_schema_125_and_tracks_shared_qualification() -> Result<(
     assert_eq!(fork_slots(&db)?, (126,126));
     assert_eq!(db.query_row("SELECT puzzle FROM game_puzzle_random_slots WHERE family='Pin'",
         [], |r| r.get::<_, String>(0))?, "p129");
+    // One shared version can be a verified fork in one game and a pin
+    // in another. Neither occurrence address decides the other's family.
+    db.execute(
+        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
+         VALUES('also-pin',1,'p003','v','2026-09-03','ignored',0,'Pin')",
+        [],
+    )?;
+    let shared = |db: &Connection| db.query_row(
+        "SELECT count(*) FROM game_puzzle_random_slots WHERE puzzle='p003'",
+        [], |r| r.get::<_, i64>(0));
+    assert_eq!(shared(&db)?, 2);
     db.execute("UPDATE exchange_check SET status='verified'", [])?;
     assert_eq!(fork_slots(&db)?, (128,128));
     db.execute("UPDATE exchange_check SET status='rejected',alias_puzzle='p003'", [])?;
     assert_eq!(fork_slots(&db)?, (126,126));
+    assert_eq!(shared(&db)?, 0);
     db.execute("DELETE FROM exchange_check", [])?;
+    assert_eq!(shared(&db)?, 2);
     db.execute("DELETE FROM game_puzzle_collection WHERE game='before'", [])?;
     assert_eq!(fork_slots(&db)?, (128,128));
     db.execute("DELETE FROM game_puzzle_collection WHERE game='p003'", [])?;
     assert_eq!(fork_slots(&db)?, (127,127));
+    assert_eq!(shared(&db)?, 1);
     db.execute("DROP TRIGGER random_close_gap", [])?;
     drop(db);
     assert!(Database::init(&path).is_err());
