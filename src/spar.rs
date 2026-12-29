@@ -1517,6 +1517,19 @@ mod tests {
         let mut saved = game(&db, "game")?;
         saved.route = chess::parse_gap_pgn("1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. d3 *")?.main;
         saved.repertoire_basis = None;
+        saved.line.moves = saved.route.moves[..6].to_vec();
+        saved.line.moves.push("h5f7".into());
+        saved.departure = Some(6);
+        db.execute("UPDATE spar_lines SET payload=?1 WHERE id='line'", [serde_json::to_string(&saved.line)?])?;
+        let legacy = command(&dataset, "prior-finish", Action::Finish {
+            game: "cached".into(), revision: 1, resign: false,
+        });
+        saved.id = "cached".into();
+        let mut response = json!(saved);
+        response["request"] = json!("prior-finish");
+        response["dataset"] = json!(dataset);
+        db.execute("INSERT INTO spar_receipts VALUES ('prior-finish',?1,?2)",
+            (serde_json::to_string(&legacy)?,response.to_string()))?;
         for id in ["cached","cold"] {
             saved.id = id.into();
             persist(&db, &saved)?;
@@ -1550,6 +1563,9 @@ mod tests {
         let base = format!("http://127.0.0.1:{port}/api/spar");
         let read = async |which: &str| -> Result<(u16, Value)> {
             let r = match which {
+                "prior" => client.post(&base).json(&legacy),
+                "catalog" => client.get(format!("{base}?dataset={dataset}&color=white")),
+                "note" => client.get(format!("{base}?dataset={dataset}&color=white&game=cached&departure=true")),
                 "proof" => client.get(format!("{base}/review?dataset={dataset}&game=cold")),
                 "review" => client.get(format!("{base}/review?dataset={dataset}&game=cached")),
                 "replay" => client.get(format!("{base}?dataset={dataset}&color=white&game=cached")),
@@ -1565,9 +1581,15 @@ mod tests {
         writer.foreground(move |db| crate::study_store::issue(db, Some((&puzzle.id,"tactic")))).await?;
         assert_eq!(crate::study_disclosure::withheld_opening_positions(&db::Database::read(&path)?)?, [position]);
         let hidden = [read("cached").await?,read("cold").await?,read("review").await?,read("proof").await?];
-        assert_eq!(read("replay").await?.1["route"]["moves"], json!(saved.route.moves));
+        let replay = read("replay").await?;
+        assert_eq!(replay.1["route"]["moves"], json!(saved.route.moves));
+        let deliveries = [replay,read("prior").await?,read("catalog").await?,read("note").await?];
+        assert_eq!(deliveries.map(|(status, body)| (status,body.to_string().contains("h5f7"))),
+            [(200,false),(200,false),(200,false),(409,false)]);
         assert_eq!(read("game").await?.0, 200);
         writer.foreground(|db| crate::study_store::issue(db, None)).await?;
+        assert_eq!(read("note").await?.1["expected"], "h5f7");
+        assert_eq!(read("catalog").await?.1["lines"][0]["moves"][6], "h5f7");
         assert_eq!(read("cached").await?, prior);
         assert_eq!(read("review").await?, moments);
         assert_eq!(read("proof").await?.1["moments"][0]["mate"]["routes"][0][2], "h5f7");

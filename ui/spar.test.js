@@ -43,6 +43,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let lostMove = null;
   let failOpponent = false;
   let timingRecoveryCase = false;
+  let noteHidden = false, reportOnly = false;
   let automaticRetry = false;
   let unavailableAttempts = 0;
   const automaticRequests = [];
@@ -88,7 +89,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
           const pending = heldReport;
           heldReport = null;
           await pending.promise;
-        } else if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
+        } else if (withheld || reportOnly) return Response.json({code:"opening_answer_withheld"}, {status:409});
         return Response.json({game:"saved",revision:2,learner:{status:"no_departure"},opponent:{status:"unknown"},
           tactics:{status:"complete",missed:[]}});
       }
@@ -120,6 +121,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       if (url.pathname === "/api/spar/evidence") return Response.json({kind:"complete"});
       assert.equal(url.pathname,"/api/spar");
       if (!body) {
+        if (url.searchParams.has("departure")) {
+          if (noteHidden) return Response.json({code:"opening_answer_withheld"},{status:409});
+          return Response.json({game:game.id,revision:game.revision,departure:game.departure,
+            expected:game.line.moves[game.departure]});
+        }
         if (url.searchParams.has("game") && failLatest) throw new Error("Saved game unavailable");
         return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
       }
@@ -356,6 +362,18 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.match(document.body.textContent, /Qualified alternatives d4/);
     await click("Review continuation");
     assert.ok(button("Return to game replay"));
+    reportOnly=true;
+    await act(async()=>new Promise(resolve=>setTimeout(resolve,3300)));
+    assert.match(document.body.textContent,/Finish the active Study exercise/);
+    assert.match(document.body.textContent,/Qualified alternatives d4/);
+    assert.ok(button("Return to game replay"), "an authorized engine continuation survives repertoire refusal");
+    reportOnly=false;
+    noteHidden=true;
+    await changeStudy(true);
+    assert.equal(button(note), undefined, "the expected named move stays hidden");
+    noteHidden=false;
+    await changeStudy(false);
+    assert.ok(button(note));
     await changeStudy(true);
     assert.doesNotMatch(document.body.textContent, /Qualified alternatives|Missed mate/);
     assert.equal(button("Return to game replay"), undefined);
