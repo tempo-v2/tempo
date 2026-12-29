@@ -127,6 +127,11 @@ case "${1:-develop}" in
     check_boundary repertoire_consistency::tests::comparison_offers_start_from_both_repertoires_and_respect_blind_study
     check_boundary review::tests::opening_handoff_requires_the_exact_leave_and_reports_only_a_successor
     check_boundary contrast::tests::practice_is_isolated
+    check_boundary practice::tests::only_learning_grades_success_and_guidance_never_grades
+    check_boundary db::practice_upgrade_preserves_pending_motif_and_ordinary_starts
+    check_boundary lichess_catalog::tests::pack_first_learns_and_practice_only_grades_misses
+    check_boundary contrast_discovery::tests::practice_again_reaches_daily_once_after_spacing
+    check_boundary game_puzzles::tests::drill_miss_survives_restart_and_a_correct_drill
     check_boundary contrast::tests::failed_receipt_rolls_back_grade_and_preserves_issued_answers
     check_boundary contrast_learning::tests::comparison_spacing_graduation_and_reactivation
     check_boundary contrast_learning::tests::contrast_upgrade_preserves_114_and_is_atomic
@@ -797,7 +802,7 @@ case "${1:-develop}" in
     check_boundary opening_reply_job::tests::branch_deletion_trims_transpositions_and_preserves_shared_replies
     check_boundary opening_reply_job::tests::branch_preview_is_fenced_by_disclosure_and_publication
     check_boundary drill::tests::resume_missing_session_does_not_allocate_a_replacement
-    check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
+    check_boundary drill::tests::selected_line_grades_only_blind_misses_and_recovers_receipts
     check_boundary daily_store::add_new::tests::focused_slots_use_the_pause_at_receipt_commit
     check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot
     check_boundary daily_store::add_new::tests::unavailable_opening_add_new_does_not_block_tactic_add_new

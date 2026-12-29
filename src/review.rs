@@ -155,36 +155,42 @@ pub(crate) fn move_full_line_at(
             due_day: None,
             game_study: None,
         };
-        if issued.mode == "practice" {
-            if matches!(surface, FullLineSurface::Tactics { .. })
-                && full_line_store::game_study_intent(&tx, input.play)?
-                && (matches!(rating, Rating::Again) || !full_line_store::is_game_drill(&tx, input.play)?)
-            {
-                settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
-            }
-        } else {
-            let first = issued.mode == "first";
-            let (card, attempt) = if first {
-                let FullLineSurface::Tactics { first_card } = surface else {
+        use crate::practice::Purpose;
+        let purpose = match issued.mode.as_str() {
+            "practice" => Purpose::Practice,
+            "first" | "study" => Purpose::Learning,
+            _ => return Err(Conflict::Attempt.into()),
+        };
+        if purpose.grades(matches!(rating, Rating::Good)) {
+            if purpose == Purpose::Practice {
+                let FullLineSurface::Tactics { .. } = surface else {
                     return Err(Conflict::Attempt.into());
                 };
-                full_line_store::admit(&tx, input.play, &issued, first_card(&issued.puzzle))?
+                settle_practice_miss(&tx, input.play, &issued, now, &mut outcome)?;
             } else {
-                let attempt = issued.review.ok_or(Conflict::Attempt)?;
-                (full_line_store::reviewed_card(&tx, attempt)?, attempt)
-            };
-            let study = matches!(surface, FullLineSurface::Study);
-            // Complete the issued board and its receipt even when a card has
-            // since been withdrawn or rebound to a different publication.
-            if !study || (crate::catalog::study_available(&tx, &card)?
-                && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
-            {
-                (outcome.repeat, outcome.due_day) =
-                    record_rating(&tx, &card, attempt, None, rating, now)?;
-            }
-            if study {
-                completed_card(&tx, &card)?;
-                finish_attempt(&tx, attempt, now)?;
+                let first = issued.mode == "first";
+                let (card, attempt) = if first {
+                    let FullLineSurface::Tactics { first_card } = surface else {
+                        return Err(Conflict::Attempt.into());
+                    };
+                    full_line_store::admit(&tx, input.play, &issued, first_card(&issued.puzzle))?
+                } else {
+                    let attempt = issued.review.ok_or(Conflict::Attempt)?;
+                    (full_line_store::reviewed_card(&tx, attempt)?, attempt)
+                };
+                let study = matches!(surface, FullLineSurface::Study);
+                // Complete the issued board and its receipt even when a card has
+                // since been withdrawn or rebound to a different publication.
+                if !study || (crate::catalog::study_available(&tx, &card)?
+                    && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
+                {
+                    (outcome.repeat, outcome.due_day) =
+                        record_rating(&tx, &card, attempt, None, rating, now)?;
+                }
+                if study {
+                    completed_card(&tx, &card)?;
+                    finish_attempt(&tx, attempt, now)?;
+                }
             }
         }
         Some(outcome)
@@ -196,59 +202,48 @@ pub(crate) fn move_full_line_at(
     Ok(full_line::MoveReply { view, before_fen })
 }
 
-fn settle_game_puzzle(
+fn settle_practice_miss(
     tx: &Transaction<'_>,
     play: i64,
     issued: &full_line_store::Play,
-    rating: Rating,
     now: i64,
     outcome: &mut crate::study::FullLineOutcome,
 ) -> Result<()> {
     use crate::study::GamePuzzleStudyEffect;
-    // Catalog resolves the exact target before Queue can check its hold.
-    tx.execute_batch("SAVEPOINT game_puzzle_enrollment")?;
-    let card = match crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? {
-        Some(card) if !queue_store::permanently_held(tx, &card)? => card,
+    // Resolve the issued publication only on failure. Pack repeats must
+    // already have an exact binding and cannot enroll a replacement.
+    tx.execute_batch("SAVEPOINT practice_enrollment")?;
+    let target = if full_line_store::is_game_practice(tx, play)? {
+        crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)?
+    } else {
+        full_line_store::practice_card(tx, &issued.puzzle, &issued.version)?
+    };
+    let card = match target {
+        Some(card) if queue_store::can_repeat(tx, &card)? && !queue_store::permanently_held(tx, &card)? => card,
         _ => {
-            tx.execute_batch("ROLLBACK TO game_puzzle_enrollment; RELEASE game_puzzle_enrollment")?;
+            tx.execute_batch("ROLLBACK TO practice_enrollment; RELEASE practice_enrollment")?;
             outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
             return Ok(());
         }
     };
-    tx.execute_batch("RELEASE game_puzzle_enrollment")?;
+    tx.execute_batch("RELEASE practice_enrollment")?;
     let day = learning::day_at(now)?;
-    let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;
-    let missed = matches!(rating, Rating::Again);
-    if !first_grade && !missed {
-        outcome.game_study = Some(GamePuzzleStudyEffect::AlreadyCounted);
-        return Ok(());
-    }
-
+    let first_grade = full_line_store::record_tactics_grade(tx, &card, &day, play)?;
     if first_grade && crate::capture_recall::needs_confirmation(tx, &card)? {
         crate::capture_recall::restart(tx, &card, opening_retry::completion_basis(tx)?)?;
         queue_store::enqueue_capture_recall(tx, &card, now)?;
-        outcome.game_study = Some(GamePuzzleStudyEffect::ReviewQueued);
-        return Ok(());
-    }
-    if first_grade {
-        let (day, _) = save_rating(tx, &card, rating, now)?;
-        queue_store::cancel_capture_introduction(tx, &card)?;
-        outcome.due_day = day;
-    }
-    outcome.game_study = Some(if missed {
-        let miss = queue_store::GamePuzzleMiss::for_play(play)?;
-        if queue_store::admit_game_puzzle_miss(tx, &card, miss, now)? {
-            GamePuzzleStudyEffect::ReviewQueued
-        } else {
-            GamePuzzleStudyEffect::Unavailable
-        }
     } else {
-        GamePuzzleStudyEffect::Scheduled
-    });
+        if first_grade {
+            outcome.due_day = save_rating(tx, &card, Rating::Again, now)?.0;
+            queue_store::cancel_capture_introduction(tx, &card)?;
+        }
+        let miss = queue_store::PracticeMiss::for_play(play)?;
+        anyhow::ensure!(queue_store::admit_practice_miss(tx, &card, miss, now)?, Conflict::Attempt);
+    }
+    outcome.game_study = Some(GamePuzzleStudyEffect::ReviewQueued);
     Ok(())
 }
 
-/// The application coordinates Learning and Queue; neither owner calls Study.
 pub fn record_rating(
     db: &Connection,
     card: &str,
@@ -355,6 +350,25 @@ fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {
     Ok(())
 }
 
+fn next_opening_review(db: &Connection, card: &str, version: &str, now: i64) -> Result<()> {
+    let (due, day) = learning::next_study_day(now)?;
+    db.execute(
+        "INSERT INTO opening_next_study_day(card,version,due_day,due_at) VALUES(?1,?2,?3,?4)
+         ON CONFLICT(card) DO UPDATE SET version=excluded.version,due_day=excluded.due_day,due_at=excluded.due_at",
+        (card, version, day, due),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn practice_opening_again(
+    db: &Connection, route: &opening_retry::Address, card: &str, version: &str,
+    epoch: i64, assessment: i64, now: i64,
+) -> Result<()> {
+    save_rating(db, card, Rating::Again, now)?;
+    queue_store::admit_drill_miss(db, route, card, version, epoch, assessment, now)?;
+    next_opening_review(db, card, version, now)
+}
+
 fn opening_assessment(
     db: &Connection,
     assessment: &opening_line::Assessment,
@@ -387,12 +401,7 @@ fn opening_assessment(
     };
     match assessment.rating {
         Rating::Again => {
-            let (due, day) = learning::next_study_day(now)?;
-            db.execute(
-                "INSERT INTO opening_next_study_day(card,version,due_day,due_at) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(card) DO UPDATE SET version=excluded.version,due_day=excluded.due_day,due_at=excluded.due_at",
-                (&assessment.card,&assessment.version,day,due),
-            )?;
+            next_opening_review(db, &assessment.card, &assessment.version, now)?;
         }
         Rating::Good => {
             if let Some((route, checkpoint)) = assessment.route.as_ref().zip(assessment.checkpoint)

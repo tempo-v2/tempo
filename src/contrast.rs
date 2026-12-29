@@ -1,7 +1,7 @@
 //! Issued comparisons. The application applies the returned first assessment in
 //! the same writer transaction as the attempt and immutable command receipt.
 //! No discovery, repertoire, Queue or Learning access during play or resume.
-use crate::{chess, contrast_content::Pair, db};
+use crate::{chess, contrast_content::Pair, db, practice::Purpose};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -406,36 +406,34 @@ pub(crate) fn command(
         attempt.practice == input.practice && attempt.revision == input.revision,
         Conflict
     );
-    let (view, assessment) = match (input.finish, input.side, input.movement, input.surrender) {
-        (None, None, None, Some(true)) if !attempt.practice && !attempt.graded() => {
+    let (view, verdict) = match (input.finish, input.side, input.movement, input.surrender) {
+        (None, None, None, Some(true)) if !attempt.graded() => {
             attempt.progress.surrendered = true;
             attempt.revision += 1;
-            (
-                attempt.view()?,
-                Some((
-                    attempt.issued.key.clone(),
-                    attempt.issued.evidence.clone(),
-                    false,
-                )),
-            )
+            (attempt.view()?, Some(false))
         }
         (Some(true), None, None, None) if attempt.complete() => (Value::Null, None),
         (None, Some(side), Some(movement), None) => {
             let result = attempt.play(side, &movement)?;
             attempt.revision += 1;
-            (
-                attempt.view()?,
-                result.filter(|_| !attempt.practice).map(|passed| {
-                    (
-                        attempt.issued.key.clone(),
-                        attempt.issued.evidence.clone(),
-                        passed,
-                    )
-                }),
-            )
+            (attempt.view()?, result)
         }
         _ => return Err(Conflict.into()),
     };
+    let purpose = if attempt.practice {
+        Purpose::Practice
+    } else {
+        Purpose::Learning
+    };
+    let assessment = verdict
+        .filter(|&passed| purpose.grades(passed))
+        .map(|passed| {
+            (
+                attempt.issued.key.clone(),
+                attempt.issued.evidence.clone(),
+                passed,
+            )
+        });
     let disclosure = if attempt.graded() && input.finish.is_none() {
         let positions = attempt.positions();
         if attempt.practice {

@@ -19,7 +19,7 @@ export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section className="drill-start">
       <h1>Drill openings</h1>
-      <p>Recall learned moves without changing your review schedule. Choose a side to begin.</p>
+      <p>Recall learned moves. Misses and reveals go to Study as Again. Correct moves leave your schedule unchanged.</p>
       <div className="controls">
         <button onClick={() => { try { sessionStorage.setItem("tempo.drill.color","white"); } catch {} choose("white"); }}>White</button>
         <button onClick={() => { try { sessionStorage.setItem("tempo.drill.color","black"); } catch {} choose("black"); }}>Black</button>
@@ -171,6 +171,10 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   // their independent resumable sessions, including pending Stop requests.
   const launch = opening?.reviewLaunch;
   const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  // Preserve only the addressed command. A new Position Review can resolve
+  // a lost receipt for this line, but must never display the old board.
+  const pendingKey = JSON.stringify(["tempo.drill.pending", color, opening?.dataset,
+    opening?.repertoire, opening?.line, Boolean(launch)]);
   const startSelection = useRef(launch ? [] : null);
   if (startSelection.current === null) {
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
@@ -209,6 +213,27 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   }, [storageKey, sessionId]);
   const send = useCallback(async (operation, body) => {
     if (active.current || document.hidden) return;
+    if (operation === "start" || operation === "resume") {
+      let pending;
+      try { pending = JSON.parse(sessionStorage.getItem(pendingKey)); } catch {}
+      if (["move", "reveal"].includes(pending?.operation) && pending.body?.session_id) {
+        ({ operation, body } = pending);
+      }
+    }
+    const journaled = operation === "move" || operation === "reveal";
+    const intent = journaled && JSON.stringify({ operation, body });
+    if (journaled) {
+      try { sessionStorage.setItem(pendingKey, intent); }
+      catch {
+        setBusy(false);
+        fail({ operation, body, message: "Unable to save this drill command. Enable tab storage and retry." });
+        return;
+      }
+    }
+    function settle() {
+      if (!journaled) return;
+      try { if (sessionStorage.getItem(pendingKey) === intent) sessionStorage.removeItem(pendingKey); } catch {}
+    }
     const epoch = visibilityEpoch.current;
     const mayPresent = () => mounted.current && !document.hidden && epoch === visibilityEpoch.current;
     const issued = latest.current;
@@ -226,6 +251,17 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     if (operation === "filter") rejectFilter(null);
     try {
       const result = await delivery;
+      if (journaled && (result?.session_id !== body.session_id || result.incarnation !== body.incarnation ||
+          !Number.isSafeInteger(result.revision) || result.revision !== body.revision + 1)) {
+        throw new Error("Drill reply was not confirmed. Retry the same command.");
+      }
+      if (mounted.current) settle();
+      if (journaled && body.session_id !== sessionId) {
+        if (mayPresent()) fail({ code: "previous_drill", message: result.revealed_uci
+          ? "Previous drill saved as Again. Retry to start this line."
+          : "Previous drill confirmed. Retry to start this line." });
+        return;
+      }
       latest.current = result;
       if (mayPresent()) {
         let prior = round.current;
@@ -238,20 +274,25 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
         const revision = roundKey ? sharedRound(result, root) : root;
         round.current = { session_id: result.session_id, incarnation: result.incarnation, revision };
         if (roundKey) try { sessionStorage.setItem(roundKey, JSON.stringify(round.current)); } catch {}
-        if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
+        if (operation === "filter" || operation === "start" || operation === "resume" || !issued) {
+          setSelected(result.repertoire_ids ?? body.repertoire_ids ?? startSelection.current);
+        }
         if (operation === "filter") setFilterOpen(false);
         show({ view: result, round: revision, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
       if (mayPresent()) {
-        if (e.code === "opening_answer_withheld") show(null);
+        if (["drill_miss_accepted", "drill_session_expired", "drill_revision_conflict", "stale_dataset"].includes(e.code)) settle();
+        if (e.code === "drill_miss_accepted" || e.code === "opening_answer_withheld") show(null);
         if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
-        else fail({ message: e.message, operation, body, code: e.code });
+        else fail({ message: e.code === "drill_miss_accepted"
+          ? "Again saved in Study. This drill has ended. Retry to start a new drill." : e.message,
+          operation, body, code: e.code });
       }
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
-  }, [roundKey]);
+  }, [roundKey, pendingKey, sessionId]);
   const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
@@ -363,11 +404,14 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       onMove={locked || cue.waiting ? undefined : playMove} />;
   }
   function retry() {
-    if (failure.code === "drill_revision_conflict") {
+    if (failure.code === "previous_drill" || (failure.body?.session_id !== sessionId &&
+        ["drill_miss_accepted", "drill_session_expired", "drill_revision_conflict"].includes(failure.code))) {
+      void start();
+    } else if (failure.code === "drill_revision_conflict") {
       setFilterOpen(false);
-      void send("resume", { session_id: sessionId, incarnation: latest.current?.incarnation });
-    } else if (failure.code === "drill_session_expired") {
-      startSelection.current = selected;
+      void send("resume", { session_id: sessionId, incarnation: latest.current?.incarnation ?? failure.body.incarnation });
+    } else if (["drill_session_expired", "drill_miss_accepted"].includes(failure.code)) {
+      if (latest.current) startSelection.current = selected;
       setFilterOpen(false);
       latest.current = null;
       setSessionId(crypto.randomUUID().replaceAll("-", ""));
@@ -377,7 +421,8 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
-    {opening && <p>Recall learned moves without changing your review schedule.</p>}
+    {view?.revealed_uci ? <p role="status">Again · Queued for Study review</p>
+      : <p>Misses and reveals go to Study as Again. Correct moves leave your schedule unchanged.</p>}
     {!opening && <button aria-expanded={filterOpen} disabled={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}

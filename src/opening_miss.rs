@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 pub(crate) const EXTERNAL_OPENING_MISS_V1_RESULT: &str =
     r#"{"surface":"external_opening_miss_v1"}"#;
 
-fn record_assessment(db: &Connection, card: &str) -> Result<i64> {
+pub(crate) fn record_assessment(db: &Connection, card: &str) -> Result<i64> {
     Ok(db.query_row(
         "INSERT INTO attempts(card_id,result,assessment_kind)
          VALUES (?1,?2,'external_opening_miss') RETURNING id",

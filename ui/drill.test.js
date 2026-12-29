@@ -99,6 +99,7 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
     const fen = () => board().getAttribute("data-fen");
     assert.equal(fen(), before);
+    assert.match(document.body.textContent, /Again · Queued for Study review/);
     assert.match(document.body.textContent, /Correct the move/);
     await act(async () => {
       pressBoardKey(window, board(), "ArrowRight");
@@ -494,4 +495,43 @@ test("Position Review leaves no round storage when navigating away during Start"
   assert.equal(path, "/api/drill/stop");
   assert.equal(body.session_id, launch);
   assert.deepEqual(accessed.filter(key => key.endsWith("/look-round") || key.startsWith("tempo.drill.look.")), []);
+});
+
+test("Drill replays an uncertain reveal before Start and confirms Again after server restart", async () => {
+  const session = new Map();
+  const opening = { color: "white", dataset: "test", repertoire: "open", line: "line", name: "Initial" };
+  const reveals = [];
+  await withDrill({
+    props: { opening },
+    boardGlobals: {
+      sessionStorage: { getItem: key => session.get(key) ?? null,
+        setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key) },
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
+    reply: async (path, body) => {
+      if (path === "/api/drill/reveal") {
+        reveals.push(body);
+        if (reveals.length === 1) throw new TypeError("Lost reply");
+        return Response.json({code:"drill_miss_accepted", error:"Expired"}, {status:409});
+      }
+      assert.equal(path, "/api/drill/start");
+      return Response.json({ session_id: body.session_id, incarnation: "issued", color: "white",
+        status: "playing", revision: 0, fen: new Chess().fen(), legal_moves: ["e2e4"] });
+    },
+  }, async ({ calls, document, button, click, navigate, render }) => {
+    await click(button("Show move"));
+    assert.match(document.body.textContent, /Lost reply/);
+    await navigate();
+    await render({ opening: { ...opening, name: undefined } });
+    assert.deepEqual(calls.map(call => call.path), ["/api/drill/start", "/api/drill/reveal", "/api/drill/reveal"]);
+    assert.deepEqual(reveals[0], reveals[1]);
+    assert.match(document.body.textContent, /Again saved in Study/);
+    assert.equal(button("Show move"), undefined);
+    await click(button("Retry"));
+    assert.equal(calls.at(-1).path, "/api/drill/start");
+    assert.notEqual(calls.at(-1).body.session_id, reveals[0].session_id);
+    assert.ok(button("Show move"));
+  });
 });

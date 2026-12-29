@@ -155,8 +155,8 @@ fn bury_game_miss(scenario: GameMissBury) -> Result<()> {
     tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now, due))?;
     let tactics_play = 1;
     let obligation = -tactics_play;
-    let miss = queue_store::GamePuzzleMiss::for_play(tactics_play)?;
-    assert!(queue_store::admit_game_puzzle_miss(&tx, &card, miss, now)?);
+    let miss = queue_store::PracticeMiss::for_play(tactics_play)?;
+    assert!(queue_store::admit_practice_miss(&tx, &card, miss, now)?);
     tx.commit()?;
     let learning = db::learning_snapshot(&db, &card)?;
 

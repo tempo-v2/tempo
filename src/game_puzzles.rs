@@ -681,7 +681,7 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
             &input.revision,
         )?
         .ok_or(Conflict::Attempt)?;
-        ensure!(full_line_store::is_game_drill(&tx, prior.play)? == input.misses_only, Conflict::Submission);
+        ensure!(full_line_store::legacy_drill_request(&tx, prior.play)? == input.misses_only, Conflict::Submission);
         return Ok(prior);
     }
     let current: bool = tx.query_row(
@@ -908,18 +908,6 @@ pub(crate) fn enroll_issued(
         Some(publication) => enroll(tx, puzzle, publication),
         None => Ok(None),
     }
-}
-
-/// Accept at most one scheduled grade per game puzzle and Study day. The
-/// originating Tactics play owns the durable assessment and replay receipt.
-pub(crate) fn record_tactics_grade(
-    tx: &Transaction<'_>, card: &str, day: &str, play: i64,
-) -> Result<bool> {
-    Ok(tx.execute(
-        "INSERT INTO game_puzzle_tactics_grade(card,study_day,play) VALUES (?1,?2,?3)
-         ON CONFLICT(card,study_day) DO NOTHING",
-        (card, day, play),
-    )? == 1)
 }
 
 /// At most four predecessor rows and four addressed publications per turn.

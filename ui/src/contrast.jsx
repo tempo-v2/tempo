@@ -146,6 +146,10 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
         ? <button disabled={held} onClick={() => send(failure.command)}>Retry comparison</button>
         : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
     {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
+    {blind && pair.practice && <button disabled={held || pending || Boolean(failure)}
+      onClick={() => {
+        if (window.confirm("Give up? This counts as a miss for this pair. Play the corrections to continue.")) submit({ surrender: true });
+      }}>Give up</button>}
     <div className="contrast-positions">
       {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
@@ -197,7 +201,7 @@ export function PracticePair({ start, onClose }) {
   }, [start, attempt]);
   return <section aria-label="Practise this pair">
     <h1>Contrast training</h1>
-    <p>Practice only · Your review schedule stays the same.</p>
+    <p>A miss schedules this pair for review. Getting both right leaves your schedule unchanged.</p>
     {view ? <ContrastExercise view={view} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
       error ? <p role="alert">{error.message} <button onClick={refresh}>Retry practice</button></p>
       : <p role="status">Opening comparison…</p>}

@@ -115,6 +115,11 @@ pub(crate) fn prepare(db: &Connection, now: i64) -> Result<()> {
         })
         .optional()?
     {
+        // A manual miss can supersede a prepared offer before Daily leases it.
+        db.execute(
+            "DELETE FROM contrast_offer WHERE singleton=1 AND id=?1",
+            [&id],
+        )?;
         refresh(db, &id)?;
         db.execute("DELETE FROM contrast_dirty WHERE id=?1", [id])?;
     }

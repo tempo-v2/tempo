@@ -232,25 +232,6 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   </div>;
 }
 
-function GameStudyFeedback({ result }) {
-  switch (result?.game_study) {
-    case "scheduled": {
-      const due = new Date(result.due_day + "T12:00:00");
-      const label = Number.isNaN(due.getTime()) ? null :
-        new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(due);
-      return <p role="status">{label ? "Scheduled for " + label : "Scheduled in Study"}</p>;
-    }
-    case "review_queued":
-      return <p role="status">Queued for Study review</p>;
-    case "already_counted":
-      return <p role="status">Today’s Study grade already counted</p>;
-    case "unavailable":
-      return <p role="status">Study scheduling is unavailable for this puzzle</p>;
-    default:
-      return null;
-  }
-}
-
 function themeOf(entry) {
   return entry.motif.trim() || "Unclassified";
 }
@@ -403,7 +384,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   async function start(entry, prior, jump) {
     const command = prior ?? {
       kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
-        practice: true, ...(entry.drill ? { misses_only: true } : {}), request: focus ? entry.practiceRequest : crypto.randomUUID() },
+        practice: true, request: focus ? entry.practiceRequest : crypto.randomUUID() },
     };
     if (!admitStartDelivery("foreground", command.intent)) {
       if (focus) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
@@ -646,9 +627,6 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
       </>}
       continuation={<>
-        <GameStudyFeedback result={view.result} />
-        {entry.drill && view.result?.rating === "Good" && !view.result.game_study &&
-          <p role="status">Solved · Study unchanged</p>}
         <p>{entry.motif}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {focus && !startState && (focusedPlay ?
@@ -719,8 +697,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         resetPage();
       }}>Clear filters</button>}
     </div>
+    <p>Misses and reveals go to Study as Again. Correct solves leave your schedule unchanged.</p>
     {theme && !invalidRange && <div>
-      <p>Misses go to Study as Again. Correct solves leave your schedule unchanged.</p>
       <button disabled={!rows.length || startSlots >= 2 || startState?.pending}
         onClick={() => start({ ...rows[0], drill: viewIdentity })}>Drill {theme}</button>
     </div>}

@@ -340,19 +340,19 @@ pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result
 
 /// Use a distinct obligation namespace for Tactics receipts. Ordinary
 /// attempts use positive SQLite row identifiers.
-pub(crate) struct GamePuzzleMiss(i64);
+pub(crate) struct PracticeMiss(i64);
 
-impl GamePuzzleMiss {
+impl PracticeMiss {
     pub(crate) fn for_play(play: i64) -> Result<Self> {
-        ensure!(play > 0, "Invalid game puzzle play");
+        ensure!(play > 0, "Invalid practice play");
         Ok(Self(-play))
     }
 }
 
-/// Admit an external game-puzzle miss ahead of spaced retries. Each
+/// Admit an external practice miss ahead of spaced retries. Each
 /// acceptance owns its own work identity, even when it replaces pending work.
-pub(crate) fn admit_game_puzzle_miss(
-    db: &Connection, card: &str, miss: GamePuzzleMiss, now: i64,
+pub(crate) fn admit_practice_miss(
+    db: &Connection, card: &str, miss: PracticeMiss, now: i64,
 ) -> Result<bool> {
     if !can_repeat(db, card)? || permanently_held(db, card)? {
         return Ok(false);
@@ -391,6 +391,25 @@ fn save_repeat(
         daily_store::order::retain_retry_successor(db, revision)?;
     }
     Ok(())
+}
+
+/// A route pauses at one decision. Keep its pause when independent
+/// recall encounters another weakness and admit that card separately.
+pub(crate) fn admit_drill_miss(
+    db: &Connection, route: &opening_retry::Address, card: &str, version: &str,
+    epoch: i64, assessment: i64, now: i64,
+) -> Result<()> {
+    if let Some(prior) = opening_retry::for_route(db, &route.line, &route.version)?
+        && prior.route.ply != route.ply
+    {
+        ensure!(!matches!(admit_repeat(db, card, assessment, now)?, RepeatOutcome::None),
+            "Drill target unavailable");
+        return Ok(());
+    }
+    let checkpoint = opening_retry::issued_checkpoint(db, route, card, version, epoch)?;
+    opening_retry::record(db, route, card, version, epoch, assessment, checkpoint,
+        opening_retry::completion_basis(db)?)?;
+    invalidate_opening_retry_order(db)
 }
 
 pub fn admit_opening_repeat(

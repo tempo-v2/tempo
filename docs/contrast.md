@@ -128,7 +128,15 @@ graduation. Expiring observations cannot reactivate a pair. Calendar days
 order recency independently from these source-specific counters.
 A miss resets the interval and saves a random 3–15 distinct other-card
 requirement. The ten-card frequency limit still applies. Corrections are
-ungraded. Manual practice changes no schedules.
+ungraded. Manual practice uses the issued pair identity and first joint verdict. Two
+correct guesses leave Learning and Queue untouched. A miss or confirmed
+surrender (surrender=true instead of a move) records Again on that pair
+alone in the same transaction as progress, receipt and one dirty marker.
+Queue drops any prepared offer for that pair before clearing its marker and
+checks spacing before offering it again, including practice-only candidates.
+A blind overlapping Daily comparison blocks manual disclosure and grading.
+After Daily grading, correction, Continue and receipt replay cannot reassess
+or clear a newer manual miss. Retained receipts keep their original effects.
 
 Schema 116 adds comparison storage and a nullable Study cursor during stopped
 migration from 115. Upgrading from 114 first installs the schema 115 opening

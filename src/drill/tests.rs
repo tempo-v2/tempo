@@ -8,7 +8,9 @@ use drill_signals::Signal;
 async fn resume_missing_session_does_not_allocate_a_replacement() -> Result<()> {
     let _drill = HTTP_TEST.lock().await;
     let directory = tempfile::tempdir()?;
-    let service = Service::new(directory.path().join("unused.sqlite3"));
+    let path = directory.path().join("unused.sqlite3");
+    let writer = crate::writer::Writer::start(crate::db::Database::init(&path)?, None)?;
+    let service = Service::with_misses(path, Writer::new(writer));
     let router = Router::new().route("/resume", post(resume)).with_state(service.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -18,7 +20,7 @@ async fn resume_missing_session_does_not_allocate_a_replacement() -> Result<()> 
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     let value: serde_json::Value = response.json().await?;
     assert_eq!(value["code"], "drill_session_expired");
-    assert!(service.sessions.lock().unwrap().is_empty());
+    assert!(service.registry.sessions.lock().unwrap().is_empty());
     server.abort();
     Ok(())
 }
@@ -42,7 +44,7 @@ async fn position_ingress_does_not_block_recall() -> Result<()> {
     }))?, None)?;
     db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
     // This registration cannot supply a Drill session registry.
-    let service = Service::new(path);
+    let service = Service::with_misses(path.clone(), Writer::new(crate::writer::Writer::start(crate::db::Database::open(&path)?, None)?));
     // Each mounted handler must work with only its own opaque operation.
     let router = Router::new()
         .route("/position", post(resolve))
@@ -110,7 +112,7 @@ async fn blind_positions_fence_live_and_replayed_recall() -> Result<()> {
     }))?, None)?;
     db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
     let dataset = crate::db::dataset(&db)?;
-    let service = Service::new(path.clone());
+    let service = Service::with_misses(path.clone(), Writer::new(crate::writer::Writer::start(crate::db::Database::open(&path)?, None)?));
     let ranking = Router::new()
         .route("/position", post(resolve))
         .with_state(storage::Source::from_ref(&service));
@@ -216,7 +218,7 @@ async fn blind_positions_fence_live_and_replayed_recall() -> Result<()> {
 }
 
 #[tokio::test]
-async fn selected_line_recalls_its_own_branch_without_writing_learning() -> Result<()> {
+async fn selected_line_grades_only_blind_misses_and_recovers_receipts() -> Result<()> {
     use serde_json::{Value, json};
     let _drill = HTTP_TEST.lock().await;
     let directory = tempfile::tempdir()?;
@@ -374,12 +376,60 @@ async fn selected_line_recalls_its_own_branch_without_writing_learning() -> Resu
         )?;
         let attempts: i64 =
             read.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))?;
-        assert_eq!((changed, attempts), (0, 0));
+        assert_eq!((changed, attempts), (1, 1));
+        assert_eq!(read.query_row(
+            "SELECT count(*) FROM drill_miss_receipt d
+             JOIN opening_route_miss m ON (m.assessment,m.card,m.answer_version)=(d.id,d.card,d.version)
+             JOIN opening_next_study_day n ON (n.card,n.version)=(d.card,d.version)
+             WHERE m.line=?1 AND m.ply=2 AND m.required_completions BETWEEN 3 AND 15",
+            [&line], |r| r.get::<_, i64>(0))?, 1);
 
         let cursor = |view: &Value| json!({
             "session_id":view["session_id"], "incarnation":view["incarnation"],
             "revision":view["revision"]
         });
+        // Re-deliver an interrupted reveal. A different miss on the same
+        // physical route must not erase its existing retry.
+        assert_eq!(response("reveal",cursor(&before)).await?, reveal);
+        let mut wrong_start = selection.clone();
+        wrong_start["session_id"] = json!("b".repeat(32));
+        let wrong_first = response("start",wrong_start).await?;
+        writer.foreground(|db| {
+            db.execute_batch("CREATE TEMP TRIGGER deny_drill_receipt BEFORE INSERT ON drill_miss_receipt
+                BEGIN SELECT RAISE(ABORT,'receipt failure'); END;")?;
+            Ok(())
+        }).await?;
+        let mut rejected = cursor(&wrong_first);
+        rejected["uci"] = json!("d2d4");
+        assert!(!post("move",rejected).await?.status().is_success());
+        writer.foreground(|db| {
+            db.execute_batch("DROP TRIGGER temp.deny_drill_receipt")?;
+            Ok(())
+        }).await?;
+        assert_eq!(response("resume",cursor(&wrong_first)).await?,wrong_first);
+        assert_eq!(read.query_row("SELECT count(*) FROM attempts",[], |r| r.get::<_,i64>(0))?,1);
+        assert_eq!(read.query_row("SELECT count(*) FROM learning WHERE last_at<>1 OR due_at<>2",[],
+            |r| r.get::<_,i64>(0))?,1);
+        let wrong = play(&wrong_first,"d2d4").await?;
+        assert_eq!(wrong["status"],"wrong");
+        assert_eq!(play(&wrong_first,"d2d4").await?, wrong);
+        let corrected = play(&wrong,"e2e4").await?;
+        assert_eq!(corrected["last_move"],"e7e5");
+        assert_eq!(read.query_row("SELECT count(*) FROM drill_miss_receipt",[],
+            |r| r.get::<_,i64>(0))?,2);
+        assert_eq!(read.query_row("SELECT ply FROM opening_route_miss WHERE line=?1",
+            [&line], |r| r.get::<_,i64>(0))?,2);
+        assert_eq!(read.query_row("SELECT count(*) FROM opening_next_study_day",[],
+            |r| r.get::<_,i64>(0))?,2);
+        assert_eq!(response("stop",cursor(&corrected)).await?["stopped"],true);
+        let mut retry = cursor(&wrong_first);
+        retry["uci"] = json!("d2d4");
+        let recovered = post("move",retry.clone()).await?;
+        assert_eq!(recovered.status(),reqwest::StatusCode::CONFLICT);
+        assert_eq!(recovered.json::<Value>().await?["code"],"drill_miss_accepted");
+        retry["uci"] = json!("a2a3");
+        assert_eq!(post("move",retry).await?.json::<Value>().await?["code"],"drill_session_expired");
+        assert_eq!(read.query_row("SELECT count(*) FROM attempts",[], |r| r.get::<_,i64>(0))?,2);
         let unavailable_line = line.clone();
         let canonical = writer.foreground(move |db| {
             let canonical: String = db.query_row(
@@ -433,7 +483,9 @@ async fn selected_line_recalls_its_own_branch_without_writing_learning() -> Resu
             tx.commit()?;
             Ok(())
         }).await?;
-        view = play(&view, "g1f3").await?;
+        view = play(&view, "d2d4").await?;
+        assert_eq!(read.query_row("SELECT count(*) FROM drill_miss_receipt",[],
+            |r| r.get::<_,i64>(0))?,2);
         assert_eq!(view["status"], "reset");
         assert_eq!(view["playback"]["moves"], json!([]));
 
@@ -1026,7 +1078,7 @@ fn lost_final_page_followed_by_reset_recovers_at_the_new_frontier() -> Result<()
 
 #[test]
 fn failed_start_reservations_do_not_consume_capacity() -> Result<()> {
-    let service = Service::new(PathBuf::new());
+    let service = Registry { database: PathBuf::new(), sessions: Default::default() };
     for id in 0..SESSION_LIMIT * 2 {
         drop(service.slot(&format!("{id:032x}"), true)?);
     }

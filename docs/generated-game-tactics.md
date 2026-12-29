@@ -771,10 +771,13 @@ A retained practice link can become unavailable before launch.
 
 Collection uses the existing visible dataset, motif, optional dates and piece
 and one 25-row cursor page at a time. Drill starts at the first visible row.
-Next stays in the same query. The chosen action supplies misses_only on Start,
-independent of labels or ordering. Store binds it to one play and request.
-Schema 124 defaults existing plays and omitted fields to ordinary practice.
-A correct drill solution commits only play progress and replay receipts.
+Next stays in the same query. All game puzzle starts issue practice, including
+dashboard sets, direct game links and unfiltered selections. Correct solves
+commit only play progress and replay receipts. The former misses_only value
+is checked only for exact request replay. It cannot authorize a grade.
+Pack repeats use the same rule against their existing exact Study binding.
+First pack plays remain learning. Schema 125 preserves prior receipts and
+uses this policy for every newly accepted practice verdict.
 Again uses the existing atomic game miss path including same-day deduplication,
 new review obligations, capture confirmation and eligibility holds. Delivery
 retries reuse the saved command. No archive scan or Study selection is needed.

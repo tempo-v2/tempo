@@ -1,6 +1,6 @@
 //! Drill snapshot and publication operations. Keep the received permit through
 //! encoding and hold the session lock across validation and publication.
-use super::{Action, Conflict, Cursor, Read, Resume, Service, Session, Start, position, publish};
+use super::{Action, Conflict, Cursor, Read, Resume, Registry, Service, Session, Start, position, publish};
 use crate::{
     maia_model,
     optional_read::{self, Admission},
@@ -12,15 +12,15 @@ use axum::extract::FromRef;
 pub(crate) struct Source(std::path::PathBuf);
 impl FromRef<Service> for Source {
     fn from_ref(service: &Service) -> Self {
-        Self(service.database.clone())
+        Self(service.registry.database.clone())
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct Begin(Service);
+pub(crate) struct Begin(Registry);
 impl FromRef<Service> for Begin {
     fn from_ref(service: &Service) -> Self {
-        Self(service.clone())
+        Self(service.registry.clone())
     }
 }
 impl Begin {
@@ -76,12 +76,77 @@ impl Begin {
 }
 
 #[derive(Clone)]
-pub(crate) struct Advance(Service);
+pub(crate) struct Advance(Registry, Writer);
 impl FromRef<Service> for Advance {
     fn from_ref(service: &Service) -> Self {
-        Self(service.clone())
+        Self(service.registry.clone(), service.misses.clone())
     }
 }
+#[derive(Clone)]
+pub(crate) struct Writer(crate::writer::Writer);
+
+struct Miss {
+    next: Session,
+    cursor: Cursor,
+    answer: String,
+}
+
+fn command<'a>(cursor: &'a Cursor, action: &'a Action) -> Option<crate::drill_miss::Command<'a>> {
+    let action = match action {
+        Action::Reveal => "reveal",
+        Action::Move(m) if m.len() <= 5 => m,
+        _ => return None,
+    };
+    Some(crate::drill_miss::Command {
+        session: &cursor.session_id,
+        incarnation: &cursor.incarnation,
+        revision: cursor.revision,
+        action,
+    })
+}
+
+impl Writer {
+    pub(crate) fn new(writer: crate::writer::Writer) -> Self {
+        Self(writer)
+    }
+
+    async fn accept(self, registry: Registry, miss: Miss, deadline: Instant) -> Result<()> {
+        self.0.foreground_until(deadline, move |db| {
+            let Miss { next, cursor, answer } = miss;
+            // A stop, reset or competing answer can win while waiting for
+            // the writer. Reacquire the registered incarnation and revision.
+            let slots = registry.sessions.try_lock().map_err(|_| optional_read::Unavailable)?;
+            let slot = slots.get(&cursor.session_id).ok_or(Conflict::Expired)?.state.clone();
+            let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+            drop(slots);
+            let saved = state.as_ref().ok_or(Conflict::Expired)?;
+            let command = command(&cursor, next.last_action.as_ref().ok_or(Conflict::Revision)?)
+                .ok_or(Conflict::Revision)?;
+            crate::writer::bounded_transaction(db, deadline, |tx| {
+                if command.accepted(tx)? {
+                    return Err(Conflict::MissAccepted.into());
+                }
+                ensure!(saved.view.incarnation == cursor.incarnation, Conflict::Expired);
+                ensure!(saved.view.revision == cursor.revision, Conflict::Revision);
+                if let Some(expected) = &saved.source.dataset {
+                    crate::db::check_dataset(tx, expected)?;
+                }
+                let root = saved.root.as_ref().ok_or(Conflict::Expired)?;
+                let read = Read { db: tx, draw: rand::random };
+                ensure!(read.current(saved, root)?, Conflict::Expired);
+                let withheld = crate::study_disclosure::withheld_opening_positions(tx)?;
+                saved.check_disclosure(&withheld, &|| Instant::now() >= deadline)?;
+                command.apply(tx, root, saved.source.line.as_deref(), &saved.prefix, &answer,
+                              &saved.board, &saved.exact_reply.as_ref().ok_or(Conflict::Expired)?.0)
+            })?;
+            // Even when delivery was interrupted, publish the committed
+            // correction before allowing any other session operation.
+            *state = Some(next);
+            Ok(())
+        }).await
+    }
+}
+
 impl Advance {
     pub(super) async fn execute(
         self,
@@ -89,46 +154,75 @@ impl Advance {
         cursor: Cursor,
         action: Action,
     ) -> Result<Vec<u8>> {
-        let slot = self.0.slot(&cursor.session_id, false)?;
-        admission
+        let slot = self.0.slot(&cursor.session_id, false);
+        let (bytes, miss, deadline) = admission
             .project(
-                self.0.database,
+                self.0.database.clone(),
                 optional_read::VM_BUDGET,
                 move |db, stopped| {
-                    let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
-                    let saved = state.as_mut().ok_or(Conflict::Expired)?;
-                    ensure!(
-                        saved.view.incarnation == cursor.incarnation,
-                        Conflict::Expired
-                    );
-                    let mut next = saved.clone();
                     let tx = db.transaction()?;
+                    let recover = || -> Result<()> {
+                        if let Some(key) = command(&cursor, &action)
+                            && key.accepted(&tx)?
+                        {
+                            return Err(Conflict::MissAccepted.into());
+                        }
+                        Ok(())
+                    };
+                    let slot = match slot {
+                        Ok(slot) => slot,
+                        Err(error) => {
+                            recover()?;
+                            return Err(error);
+                        }
+                    };
+                    let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+                    let Some(saved) = state.as_ref().filter(|s| s.view.incarnation == cursor.incarnation) else {
+                        recover()?;
+                        return Err(Conflict::Expired.into());
+                    };
+                    let mut next = saved.clone();
                     if let Some(expected) = &next.source.dataset {
                         crate::db::check_dataset(&tx, expected)?;
                     }
-                    let read = Read {
-                        draw: rand::random,
-                        db: &tx,
-                    };
+                    let read = Read { draw: rand::random, db: &tx };
+                    if cursor.revision != saved.view.revision {
+                        let replay = saved.last_revision == Some(cursor.revision)
+                            && saved.last_action.as_ref() == Some(&action);
+                        let current = match &saved.root {
+                            Some(root) if replay => read.current(saved, root)?,
+                            _ => replay,
+                        };
+                        if !current {
+                            recover()?;
+                        }
+                    }
                     let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-                    // Check before interpreting a guess so correct and incorrect
-                    // guesses cannot be distinguished at a protected decision.
                     next.check_disclosure(&withheld, stopped)?;
-                    next.execute(&read, cursor.revision, action)?;
-
-                    publish(&mut state, next, &withheld, stopped)
+                    if let Some(answer) = next.execute(&read, cursor.revision, action)? {
+                        next.check_disclosure(&withheld, stopped)?;
+                        Ok((next.view.clone(), Some(Miss { next, cursor, answer })))
+                    } else {
+                        Ok((publish(&mut state, next, &withheld, stopped)?, None))
+                    }
                 },
-                optional_read::encode,
+                |(view, miss), deadline, cancelled| {
+                    Ok((optional_read::encode(view, deadline, cancelled)?, miss, deadline))
+                },
             )
-            .await
+            .await?;
+        if let Some(miss) = miss {
+            self.1.accept(self.0, miss, deadline).await?;
+        }
+        Ok(bytes)
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct Recover(Service);
+pub(crate) struct Recover(Registry);
 impl FromRef<Service> for Recover {
     fn from_ref(service: &Service) -> Self {
-        Self(service.clone())
+        Self(service.registry.clone())
     }
 }
 impl Recover {
@@ -217,7 +311,7 @@ use std::{
 pub(crate) struct Stop(Arc<Mutex<HashMap<String, Slot>>>);
 impl FromRef<Service> for Stop {
     fn from_ref(service: &Service) -> Self {
-        Self(service.sessions.clone())
+        Self(service.registry.sessions.clone())
     }
 }
 impl Stop {
