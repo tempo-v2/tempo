@@ -285,7 +285,8 @@ function usePracticeReport(view, scope, onView) {
   restore.current = onView;
   const waiting = accepted === view;
   useLayoutEffect(() => {
-    if (scope === "study" || !waiting && !view.result) return;
+    // A nonzero step already displays an issued prefix and opponent arrow.
+    if (scope === "study" || !waiting && !view.result && view.step === 0) return;
     let fresh = !waiting && !document.hidden;
     const clear = () => {
       fresh = false;
