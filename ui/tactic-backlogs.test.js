@@ -161,6 +161,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const impactURL = "/api/games/tactical-impact?dataset=" + dataset + "&revision=1&end=" + reportDate;
     let candidates = [];
     let stalePuzzle = false;
+    let failMotifList = false;
+    let holdCursor = false;
+    let releaseCursor;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
@@ -185,6 +188,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           (!params.has("through") || entry.played_day <= params.get("through")));
         const next = params.get("motif") === "Hanging piece" && !params.has("after") ? "older" : null;
         if (params.get("motif") === "Mate in 1") {
+          if (failMotifList) return Response.json({ code: "view_unavailable", error: "List unavailable" }, { status: 503 });
+          if (params.has("after") && holdCursor) await new Promise(resolve => { releaseCursor = resolve; });
           return Response.json(params.has("after")
             ? { dataset, rows: [{ ...firstPuzzle, game: "another-game" }], motifs, next: null }
             : { dataset, rows, motifs, next: "older-mate" });
@@ -944,11 +949,49 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await tick(700);
     await act(async () => root.render(null));
     restoreSolved = true;
+    failMotifList = true;
     await dashboard();
     await click("From your games");
+    await tick(300);
+    await tick(2000);
+    assert.equal(starts().length, beforePage);
+    assert.ok(button("View source game"), "list failure leaves the saved result visible");
+    failMotifList = false;
+    const retryAt = requests.length;
+    await click("Retry puzzle list");
+    const motifPath = "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Mate+in+1";
+    assert.deepEqual(requests.slice(retryAt), reads(motifPath), "retry reloads just the originating list");
     await tick(1499);
     assert.equal(starts().length, beforePage);
+    failMotifList = true;
     await tick(1);
+    await tick(300);
+    assert.match(document.body.textContent, /List unavailable/);
+    assert.equal(starts().length, beforePage);
+    failMotifList = false;
+    holdCursor = true;
+    await click("Retry");
+    assert.equal(requests.at(-1).path, motifPath + "&after=older-mate");
+    assert.equal(typeof releaseCursor, "function");
+    await dashboard(true);
+    async function visibility(hidden) {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      await flush();
+    }
+    try {
+      await visibility(true);
+      holdCursor = false;
+      await act(async () => releaseCursor());
+      await flush();
+      assert.equal(starts().length, beforePage, "a late cursor read cannot advance while hidden");
+      await visibility(false);
+      assert.equal(starts().length, beforePage, "Capture holds the recovered next page");
+    } finally {
+      delete document.hidden;
+    }
+    await dashboard();
+    await flush();
     assert.equal(starts().length, beforePage + 1, "a restored solved motif follows the issued page cursor once");
     assert.equal(starts().at(-1).body.misses_only, true);
     assert.equal(JSON.parse(storage.getItem(playKey)).entry.game, "another-game");

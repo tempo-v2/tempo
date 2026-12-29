@@ -376,7 +376,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   useEffect(() => {
-    const restoringCollection = (play?.entry.drill ?? play?.entry.collection) === viewIdentity && snapshot?.identity !== viewIdentity;
+    const restoringCollection = (play?.entry.drill ?? play?.entry.collection) === viewIdentity &&
+      (!visible?.page || visible.error);
     if (focus || (play && !restoringCollection) || invalidRange) return;
     return visibleRead(async signal => {
       try {
@@ -676,6 +677,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         {setControls || <>
           <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
           <h2>{entry.drill ? "Motif drill" : "Game puzzle"}</h2>
+          {collection === viewIdentity && visible?.error && <span role="alert">{visible.error}{" "}
+            <button onClick={() => setListRetry(value => value + 1)}>Retry puzzle list</button></span>}
         </>}
         {startState?.pending && <span role="status">Opening puzzle…</span>}
         {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
