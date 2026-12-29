@@ -10,7 +10,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import { GamePuzzles } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, subscribeOpeningDisclosure, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -49,6 +49,8 @@ function useList(endpoint, dataset, onDisclosure) {
   useEffect(() => {
     if (!session.endpoint) return session.dataset ? subscribeOpeningDisclosure(conceal) : undefined;
     const { endpoint, dataset } = session;
+    const puzzles = endpoint === "tactics";
+    const protectedList = dataset || puzzles;
     let active = true;
     let request;
     let refresh = true;
@@ -90,9 +92,16 @@ function useList(endpoint, dataset, onDisclosure) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
         }
         // Recheck the disclosure without replacing an unchanged paginated view.
-        if (polling && reply.disclosure_basis === basis) return;
+        const nextBasis = puzzles ? page[0]?.disclosure_basis : reply.disclosure_basis;
+        if (polling && nextBasis === basis && (basis || !tail)) return;
+        if (puzzles && appendPage && page.length && nextBasis !== basis) {
+          tail = basis = undefined;
+          update(() => emptyList);
+          refresh = true;
+          return;
+        }
         const disclosureChange = dataset && basis && reply.disclosure_basis !== basis ? Symbol() : null;
-        if (dataset) basis = reply.disclosure_basis;
+        if (protectedList) basis = nextBasis;
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
           disclosureChange,
@@ -108,7 +117,7 @@ function useList(endpoint, dataset, onDisclosure) {
         if (error.code === "stale_dataset") {
           retired = true;
           update(() => ({ ...emptyList, error }));
-        } else if (error.code === "opening_answer_withheld" || (dataset && !refresh)) {
+        } else if (error.code === "opening_answer_withheld" || (protectedList && !refresh)) {
           tail = undefined;
           basis = undefined;
           update(() => ({ ...emptyList, disclosureChange: Symbol(), error: { ...error, append: false } }));
@@ -118,15 +127,15 @@ function useList(endpoint, dataset, onDisclosure) {
         if (active) {
           update(() => ({ busy: false }));
           if (refresh && !document.hidden) void read();
-          else if (dataset && !retired && !document.hidden) timer = setTimeout(() => void read(false, true), 5000);
+          else if (protectedList && !retired && !document.hidden) timer = setTimeout(() => void read(false, true), 5000);
         }
       }
     }
     function visibilityChanged() {
       if (document.hidden) {
         clearTimeout(timer);
-        if (request || dataset) refresh = true;
-        if (dataset) {
+        if (request || protectedList) refresh = true;
+        if (protectedList) {
           tail = undefined;
           basis = undefined;
           update(() => emptyList);
@@ -136,7 +145,7 @@ function useList(endpoint, dataset, onDisclosure) {
         void read();
       }
     }
-    const unsubscribe = dataset && subscribeOpeningDisclosure(() => {
+    const unsubscribe = protectedList && subscribeOpeningDisclosure(() => {
       conceal();
       if (retired) return;
       tail = basis = undefined;
@@ -1522,7 +1531,26 @@ export function Tactics({ onCapture, openGame, openOpportunity, sounds, captured
 
 function TacticLibrary({ sounds, captured }) {
   const list = useList("tactics");
-  const [problem, setProblem] = useState(captured);
+  const [selected, setSelected] = useState(captured?.id);
+  const [extra, setExtra] = useState(null);
+  const listed = list.rows.find(row => row.id === selected);
+  const lookup = selected && !listed && list.disclosureBasis && list.more ? selected : null;
+  const detail = listed ?? (lookup && extra?.id === lookup &&
+    extra.disclosure_basis === list.disclosureBasis ? extra : null);
+  const problem = detail && !detail.withheld ? detail : null;
+  useEffect(() => {
+    setExtra(null);
+    if (!lookup) return;
+    const subscription = visibleOpeningReport(async signal => {
+      try {
+        const rows = await readViewWithRetry("tactics?" + new URLSearchParams({ selected: lookup }), signal);
+        if (!signal.aborted) setExtra(rows.find(row => row.id === lookup) ?? null);
+      } catch {
+        if (!signal.aborted) setExtra({ id: lookup, disclosure_basis: list.disclosureBasis, unavailable: true, withheld: true });
+      }
+    }, 5000, () => setExtra(null));
+    return subscription.stop;
+  }, [lookup, list.disclosureBasis]);
   const { desktop, ref: details } = useBoardDetails(problem?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
   const [ply, setPly] = useState(0);
@@ -1531,7 +1559,7 @@ function TacticLibrary({ sounds, captured }) {
   useEffect(() => {
     if (!captured || lastCapture.current === captured) return;
     lastCapture.current = captured;
-    setProblem(captured);
+    setSelected(captured.id);
     setPly(0);
     void load();
   }, [captured, load]);
@@ -1552,12 +1580,14 @@ function TacticLibrary({ sounds, captured }) {
         {desktop && problem && <h2>{problem.name}</h2>}
         {problem && <div ref={setControlsTarget} />}
         <h2>Puzzle library</h2>
-        {!list.rows.length && <p>No puzzles saved yet.</p>}
+        {detail?.withheld && <p role="status">{detail.unavailable ? "Puzzle preview unavailable." :
+          "Finish the active Study exercise to see this puzzle."}</p>}
+        {!list.rows.length && !list.busy && !list.error && <p>No puzzles saved yet.</p>}
         <TempoDataTable label="Saved puzzles" rows={list.rows} rowKey={row => row.id} maxRows={20}
           sortable columnOrder={["name"]} columns={{
-            name: { label: "Puzzle name", compare: (a, b) => a.name.localeCompare(b.name),
+            name: { label: "Puzzle name", compare: (a, b) => (a.name ?? "").localeCompare(b.name ?? ""),
               render: row => <button type="button" aria-pressed={problem?.id === row.id}
-                onClick={() => { setProblem(row); setPly(0); }}>{row.name}</button> },
+                onClick={() => { setSelected(row.id); setPly(0); }}>{row.withheld ? "Hidden during Study" : row.name}</button> },
           }} />
         <More list={list} />
       </div>

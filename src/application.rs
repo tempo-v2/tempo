@@ -778,12 +778,12 @@ impl SaveLearningSettings {
     }
 }
 
-store_capability!(Tactics, Query<String, Vec<catalog::Tactic>>, queries::tactics, database);
+store_capability!(Tactics, queries::PersonalTactics, queries::tactics, database);
 
 impl Tactics {
     pub(super) async fn tactics(&self, q: Page) -> ViewResult {
         self.0
-            .execute(q.after)
+            .execute(q.after, q.selected)
             .await
             .map(json_view)
             .map_err(ApiError)

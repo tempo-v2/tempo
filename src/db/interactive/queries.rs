@@ -223,13 +223,48 @@ query!(
     OpeningSettings,
     |db, ()| db::Database::with_read_snapshot(db, |tx| crate::learning_store::settings(tx))
 );
-query!(
-    tactics,
-    String,
-    Vec<catalog::Tactic>,
-    Tactics,
-    |db, after| catalog::personal_tactics(db, &after)
-);
+pub(crate) struct PersonalTactics(PathBuf);
+
+pub(crate) fn tactics(database: PathBuf) -> PersonalTactics {
+    PersonalTactics(database)
+}
+
+impl PersonalTactics {
+    pub(crate) async fn execute(&self, after: String, selected: Option<String>) -> anyhow::Result<Vec<u8>> {
+        optional_read::read_until(Reader::Tactics, self.0.clone(), move |db, stopped| {
+            let snapshot = db.transaction()?;
+            let rows = match selected {
+                Some(id) => {
+                    anyhow::ensure!(after.is_empty() && id.len() <= 256, "Invalid puzzle selection");
+                    catalog::personal_preview(&snapshot, &id)?
+                }
+                None => catalog::personal_tactics(&snapshot, &after)?,
+            };
+            if rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let hidden = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
+            let basis = crate::opening_disclosure::basis(&hidden);
+            let check = || {
+                anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                Ok(())
+            };
+            let mut page = Vec::with_capacity(rows.len());
+            for puzzle in rows {
+                check()?;
+                let mut row = if crate::chess::route_crosses_positions(&puzzle.route, &hidden, &check)? {
+                    json!({"id": puzzle.id, "withheld": true})
+                } else {
+                    serde_json::to_value(puzzle)?
+                };
+                row["disclosure_basis"] = json!(basis);
+                page.push(row);
+            }
+            Ok(page)
+        }).await
+    }
+}
+
 fn dataset_view(db: &mut rusqlite::Connection, (): ()) -> anyhow::Result<Value> {
     Ok(json!({"dataset":db::dataset(db)?}))
 }

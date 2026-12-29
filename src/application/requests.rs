@@ -8,6 +8,7 @@ use serde::Deserialize;
 pub(crate) struct Page {
     #[serde(default)]
     pub(super) after: String,
+    pub(super) selected: Option<String>,
 }
 
 #[derive(Deserialize)]

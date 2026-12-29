@@ -1970,18 +1970,22 @@ pub(crate) fn game_material_recipe(
 
 #[cfg(test)]
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    tactics_page(db, after, "tactic_listed", "")
+    tactics_page(db, after, "tactic_listed", ">", "")
 }
 
 pub(crate) fn personal_tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    tactics_page(db, after, "tactic_personal_listed", "AND game_id IS NULL")
+    tactics_page(db, after, "tactic_personal_listed", ">", "AND game_id IS NULL")
 }
 
-fn tactics_page(db: &Connection, after: &str, index: &str, predicate: &str) -> Result<Vec<Tactic>> {
+pub(crate) fn personal_preview(db: &Connection, id: &str) -> Result<Vec<Tactic>> {
+    tactics_page(db, id, "tactic_personal_listed", "=", "AND game_id IS NULL")
+}
+
+fn tactics_page(db: &Connection, after: &str, index: &str, comparison: &str, predicate: &str) -> Result<Vec<Tactic>> {
     let mut q = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
              SELECT id,name,route,game_id,game_ply,source_url
-             FROM tactics INDEXED BY {index} WHERE id>?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
+             FROM tactics INDEXED BY {index} WHERE id{comparison}?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
          )
          SELECT page.id,page.name,
                 CASE WHEN v.fen IS NULL THEN page.route
