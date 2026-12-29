@@ -968,3 +968,93 @@ for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]
   await hint();
   assert.equal(scans, outcome === "busy twice" ? 4 : 3, "unchanged basis never polls the scan");
 });
+
+test("Visible Study card analysis conceals issued answers and restores the same draft without restarting Stockfish", async t => {
+  const screen = await mount(t, 'export { CardAnalysis } from "./src/card_analysis.jsx";');
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const channel of [...channels]) channel.onmessage(); });
+  let poll;
+  const arm = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 5000) { poll = callback; return; }
+    return arm(callback, delay, ...args);
+  });
+  const dataset = "issued";
+  const board = new Chess();
+  board.move("e4");
+  const route = { fen: board.fen(), moves: ["c7c5"] };
+  const editor = { kind: "tactic", editable: true, card: "original", version: "issued" };
+  const allowed = { dataset, boards: [{ route, editor, color: "black", ply: 0 }] };
+  let basis = "open", reads = 0, engines = 0, hold, draft;
+  t.mock.method(globalThis, "fetch", async path => {
+    const url = new URL(path, "https://tempo.test");
+    switch (url.pathname) {
+      case "/api/study/card-analysis":
+        assert.deepEqual(Object.fromEntries(url.searchParams), { dataset, kind: "tactic", id: "11" });
+        reads++;
+        if (hold) return hold.promise;
+        return reply(basis === "blind" ? { dataset, withheld: true } : allowed);
+      case "/api/openings/consistency/disclosure": return reply({ dataset, disclosure_basis: basis });
+      case "/api/openings/engine-moves": engines++; break;
+      case "/api/openings/pgn": return reply({ main: { fen: route.fen, moves: ["e7e5"] }, variations: [] });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("CardAnalysis", {
+    opened: { ref: { dataset, kind: "tactic", id: 11 } }, sounds: { play() {}, cancel() {} },
+    showLichess: true, close() {}, onAuthor: line => { draft = line; },
+  });
+  const answer = () => [...screen.document.querySelectorAll("button")].find(node => node.textContent.includes("c5"));
+  const controls = ["Edit", "Delete", "Analyze on Lichess", "Add analysis line to repertoire"];
+  const concealed = () => {
+    assert.equal(Boolean(answer()), false, "protected Sicilian reply is absent");
+    for (const label of controls) assert.equal(Boolean(screen.button(label)), false, label);
+    assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+  };
+  await screen.until(answer, "issued Sicilian reply");
+  for (const label of controls) assert.ok(screen.button(label), label);
+  hold = Promise.withResolvers();
+  await hint();
+  concealed();
+  const stale = hold;
+  hold = null;
+  basis = "blind";
+  await hint();
+  await act(async () => stale.resolve(reply(allowed)));
+  concealed();
+  assert.match(screen.document.body.textContent, /protected Study answer/);
+  basis = "settled";
+  await act(async () => poll());
+  await screen.until(answer, "released answer after missed hint");
+  await screen.click("Paste PGN");
+  await screen.paste("1...e5");
+  await screen.click("Import PGN branches");
+  await screen.until(() => engines, "Stockfish on the draft");
+  const previous = engines;
+  const count = reads;
+  await act(async () => poll());
+  assert.equal(reads, count, "stable proof avoids reloading the card");
+  basis = "blind";
+  await act(async () => poll());
+  concealed();
+  assert.match(screen.document.body.textContent, /protected Study answer/);
+  basis = "unrelated";
+  await hint();
+  await screen.click("Add analysis line to repertoire");
+  assert.deepEqual(draft.moves, ["e7e5"]);
+  await act(async () => new Promise(resolve => arm(resolve, 180)));
+  assert.equal(engines, previous);
+  await screen.visibility(true);
+  concealed();
+  await screen.visibility(false);
+  await screen.until(() => screen.button("Edit"), "freshly authorized editor");
+  await screen.clear();
+  assert.equal(channels.size, 0);
+});
