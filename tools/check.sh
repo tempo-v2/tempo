@@ -44,12 +44,6 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
-    python3 -B tools/check_tactic_explanation.py
-    python3 -B -m unittest discover -s tools -p test_tactic_explanation_guard.py
-    check_boundary chess::evidence::tests::legal_witnesses_and_issued_defenses
-    check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
-    check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
-    check_boundary db::interactive::tactic_explanation::tests::optional_delivery_never_gates_answer_or_correction
     check_boundary db::interactive::queries::tests::trend_rechecks_never_reopen_games_review_or_puzzle_collection
     check_boundary capture_publication::simplest::trend_tests::partial_score_prefix_resumes_only_unverified_roots_before_qualification
     check_boundary capture_publication::simplest::trend_tests::unresolved_played_exchange_is_not_equivalence_to_a_verified_fork
@@ -461,6 +455,12 @@ case "${1:-develop}" in
     check_boundary capture_publication::line_qualification::tests::qualification_publishes_discovered_check_that_denies_interposition
     check_boundary tactic_worker_socket::tests::duplicate_game_line_verdict_settles_without_queue_reads
     check_boundary chess::line_tactics::tests::discovered_check_denies_interposition_on_the_movers_threat_ray
+    python3 -B tools/check_tactic_explanation.py
+    python3 -B -m unittest discover -s tools -p test_tactic_explanation_guard.py
+    check_boundary chess::evidence::tests::legal_witnesses_and_issued_defenses
+    check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
+    check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
+    check_boundary db::interactive::tactic_explanation::tests::optional_delivery_never_gates_answer_or_correction
     check_boundary game_tactic_feedback::tests::archived_markup_cannot_gate_comparisons
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers

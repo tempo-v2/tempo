@@ -122,8 +122,19 @@ fn net(board: &Chess) -> Result<KingNet> {
             .collect(),
     };
     for reply in board.legal_moves() {
-        if reply.role() == Role::King && !reply.is_castle() {
-            net.flights.push(reply.to().to_string());
+        if reply.role() == Role::King {
+            // A castle's internal destination is the rook's starting square.
+            let landing = if reply.is_castle() {
+                board
+                    .clone()
+                    .play(reply)?
+                    .board()
+                    .king_of(defender)
+                    .context("Missing king after castling")?
+            } else {
+                reply.to()
+            };
+            net.flights.push(landing.to_string());
         } else {
             net.other_replies += 1;
         }

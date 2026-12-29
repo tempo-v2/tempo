@@ -329,3 +329,22 @@ test("en passant marks the captured pawn and then the landing square across moti
     assert.ok(after.shapes.some(s=>s.orig==="d6" && !s.dest));
   }
 });
+
+test("the mating net includes the king's castling destination on the issued defense",async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  const start="4k2r/8/R7/8/8/7Q/8/1RK5 w k - 0 1";
+  const line=["a6a7","e8g8","h3h7"];
+  const timeline=frames(start,line);
+  const net={king:"e8",flights:["d8","f8","g8"],other_replies:7,blocked:[],checkers:[],
+    covered:[["h3","d7"],["a7","e7"],["a7","f7"]]};
+  timeline[1].net=net;
+  timeline[3].net={king:"g8",flights:[],other_replies:0,blocked:["f8"],checkers:["h7"],
+    covered:[["a7","f7"],["a7","g7"],["a7","h7"],["h7","h8"]]};
+  const reply={...evidence("study-play"), lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"mate",distance:2,net}}};
+  const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-play",17,0,start,line]));
+  const first=presentLessonFrame(lesson,0,start,false);
+  assert.match(first.text,/d8, f8 and g8/);
+  assert.deepEqual(first.shapes.filter(s=>s.brush==="red").map(s=>s.orig),net.flights);
+  assert.match(presentLessonFrame(lesson,2,timeline[2].fen,false).progress,/O-O/);
+});

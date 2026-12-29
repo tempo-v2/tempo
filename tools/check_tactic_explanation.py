@@ -29,11 +29,11 @@ for name, imports in {
         if source.count(statement) != 1:
             raise SystemExit(f"{name} changed its dependencies, review {statement}")
         source = source.replace(statement, "")
-    if re.search(r'\b(import|require|fetch|XMLHttpRequest|localStorage|sessionStorage|document|window|globalThis)\b|\bexport\s+(?!function\s)', source):
+    if re.search(r'\b(import|require|fetch|XMLHttpRequest|localStorage|sessionStorage|document|window|globalThis|navigator|location|indexedDB|self|WebSocket|EventSource|Worker|BroadcastChannel|caches|process|eval|Function)\b|\bexport\s+(?!function\s)', source):
         raise SystemExit(f"{name} changed its dependencies or acquired an ambient capability")
 
 
-for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.rs",
+for file in ["src/chess.rs", "src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.rs",
              "src/chess/forks.rs", "src/chess/mates.rs", "src/chess/exchanges.rs",
              "src/chess/line_tactics.rs"]:
     # Production helpers can follow inline tests. Account for the exact
@@ -48,6 +48,24 @@ mod tests {{
     use crate::chess::{helpers};
     use std::time::Duration;""", "", 1)
     allowed = "super|anyhow|std|pgn_reader|serde"
+    if file == "src/chess.rs":
+        # The parent defines clean_capture_before as well as existing PGN
+        # parsers. Keep their exact stream, formatting and timing imports.
+        allowed = "anyhow|pgn_reader|serde"
+        source = source.replace("#[cfg(test)]\nmod tests {\n    use super::*;", "", 1)
+        source = source.replace("use canonical UCI", "")
+        source = source.replace("use line_tactics::{Kind, Root};", "")
+        source = source.replace("""use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    ops::ControlFlow,
+    time::Instant,
+};""", "")
+        for path in ("str::from_utf8", "convert::Infallible", "mem::replace", "io::Read",
+                     "io::SeekFrom::Start", "io::Seek", "fmt::Display", "fmt::Formatter",
+                     "fmt::Result", "error::Error", "sync::atomic::AtomicBool",
+                     "sync::atomic::Ordering::Relaxed"):
+            source = source.replace("std::" + path, "")
     if file == "src/tactic_lesson.rs":
         allowed = "serde"
         source = source.replace("use crate::chess::evidence::{Contrast, Evidence, Frame, Pattern};", "")
@@ -55,6 +73,13 @@ mod tests {{
     # Only an approved path with an explicit module separator may pass.
     if re.search(rf'\buse\b(?!\s+(?:{allowed})\s*::)', source):
         raise SystemExit(f"{file} acquired an unapproved import")
+    # Strip one leading parent qualifier. A second parent inside a
+    # grouped use would cross the Chess boundary into the application.
+    parents = source.replace("use super::", "").replace("pub(super)", "")
+    for name in ("clean_capture_before", "clean_piece_capture", "parse_move", "Route", "MAX_PLIES"):
+        parents = parents.replace("super::" + name, "")
+    if re.search(r'\bsuper\b|\b(?:include(?:_bytes|_str)?|env|option_env)!', parents):
+        raise SystemExit(f"{file} escaped the proof module")
     # Strip the exact permitted standard library paths first. This covers
     # nested imports (including groups and aliases) and fully qualified uses.
     source = source.replace("std::time::Instant", "").replace("std::iter::once", "")
@@ -71,8 +96,10 @@ mod tests {{
         raise SystemExit(f"{file} must remain a pure value consumer")
     # Unimported module paths can also acquire capabilities. Include the
     # sibling chess modules and primitive types used by these algorithms.
-    paths = set(re.findall(r'(?<![\w:])([a-z_]\w*)\s*::', source))
+    paths = set(re.findall(r'(?<![.\w:])([a-z_]\w*)\s*::', source))
     permitted = set(allowed.split("|")) - {"std"}
+    if file == "src/chess.rs":
+        permitted.update({"blake3", "fen", "uci", "forks", "limit", "line_tactics", "self", "io"})
     if file.startswith("src/chess/"):
         permitted.update({"attacks", "exchanges", "forks", "limit", "line_tactics",
                           "mates", "i16", "str", "u8"})

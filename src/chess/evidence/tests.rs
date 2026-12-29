@@ -92,6 +92,17 @@ fn legal_witnesses_and_issued_defenses() -> Result<()> {
             Some(Contrast::EscapesMate { distance: 2, .. })
         ));
     }
+    let castle = proof(
+        "4k2r/8/R7/8/8/7Q/8/1RK5 w k - 0 1",
+        "a6a7 e8g8 h3h7",
+        Some("a6b6"),
+    )?;
+    let Pattern::Mate { distance: 2, net } = castle.pattern else {
+        panic!("expected mate after castling")
+    };
+    assert_eq!(net.flights, ["d8", "f8", "g8"]);
+    assert_eq!(net.other_replies, 7);
+    assert_eq!(castle.frames[3].net.as_ref().unwrap().king, "g8");
     let both = "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1";
     assert!(proof(both, "a1a8", Some("e1e8"))?.contrast.is_none());
     assert!(proof(both, "a1a8", Some("a1b8"))?.contrast.is_none());
