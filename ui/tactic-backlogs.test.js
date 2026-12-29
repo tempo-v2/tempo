@@ -154,7 +154,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const trendsURL = "/api/games/tactical-trends?dataset=" + dataset + "&range=90";
     const impactURL = "/api/games/tactical-impact?dataset=" + dataset + "&revision=1&end=" + reportDate;
     let candidates = [];
-    let stalePuzzle = false;
+    let stalePuzzle = false, withheld = false, demoBlocked = false;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
@@ -215,9 +215,15 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           if (holdFirstStart) return new Promise(resolve => { releaseFirstStart = () => resolve(Response.json(gameView)); });
           return Response.json(gameView);
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
+          if (demoBlocked) return Response.json({code:"opening_answer_withheld"}, {status:409});
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
             : { gain: 4, moves: ["d1d5", "e6d5"] });
+        case "/api/tactics/plays/74":
+          if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
+          return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
+            solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, payoff: true });
         case "/api/tactics/plays/73":
+          if (withheld) return Response.json({code:"opening_answer_withheld", error:"Finish Study"}, {status:409});
           if (restoreFailures > 0) {
             restoreFailures--;
             return Response.json({ error: "Saved play temporarily unavailable", code: "view_unavailable" }, { status: 503 });
@@ -240,6 +246,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
               legal: [], result: { rating: "Again" }, solution: { fen: board.fen(), moves: ["f7g7"] },
               before_fen: board.fen() });
           }
+          if (body.play === 74 && withheld) return Response.json({dataset, play:74, step:body.step,
+            accepted:true, code:"opening_answer_withheld"});
           if (body.play === 74) return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
             solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, before_fen: exchangeBoard.fen(), payoff: true });
           if (loseGameCorrectionReply) {
@@ -501,7 +509,15 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
     holdUnrelated = false;
     assert.ok(!requests.some(request => request.path === "/api/tactics/plays/73"));
+    withheld = true;
     await click("Reveal answer");
+    await flush();
+    assert.match(document.body.textContent, /Finish the active Study/);
+    assert.doesNotMatch(document.body.textContent, /Rxd5/);
+    withheld = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await flush();
+    assert.equal(requests.filter(request => request.path.endsWith("/plays/move") && request.body.play === 74).length, 1);
     assert.ok(!requests.some(request => request.path.includes("/demonstrations/")));
     let hidden = true;
     Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -515,21 +531,39 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       const last = document.querySelector('[aria-label="Last position"]');
       assert.ok(last && !last.disabled);
       await act(async () => last.click());
-      await renderJump(true);
       assert.match(document.querySelector('[aria-label="Solution review"]').textContent, /exd5/);
+      await renderJump(true);
+      assert.doesNotMatch(document.body.textContent, /Winning exchange/);
       assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 1);
+      await renderJump(false);
+      for (demoBlocked of [true, false]) {
+        await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+        await flush();
+        assert.equal(document.body.textContent.includes("Winning exchange"), !demoBlocked);
+        assert.ok(document.body.textContent.includes("Rxd5"));
+      }
+      const moves = () => requests.filter(request => request.path.endsWith("/plays/move")).length;
+      const sent = moves();
+      for (withheld of [true, false]) {
+        await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+        await flush();
+        assert.equal(document.body.textContent.includes("Winning exchange"), !withheld);
+        assert.equal(document.body.textContent.includes("Rxd5"), !withheld);
+        assert.equal(moves(), sent);
+      }
     } finally {
       delete document.hidden;
     }
 
     await act(async () => root.render(null));
     storage.removeItem("tempo.game-puzzle-play." + dataset);
+    requests.splice(0);
     alternativeFinish = true;
     await renderJump(false);
     await flush();
     await click("Review solution");
     await flush();
-    assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 2);
+    assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 1);
     const alternativeReplay = document.querySelector('[aria-label="Solution review"]');
     assert.match(alternativeReplay.textContent, /Nxd5/);
     assert.doesNotMatch(alternativeReplay.textContent, /Rxd5/);
@@ -762,9 +796,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await flush();
     await click("View period opportunities");
     await act(async () => document.querySelector(".trend-game").click());
-    assert.deepEqual(opportunities, [{ id: firstPuzzle.game, dataset, ply: firstPuzzle.ply, played: "f7f6",
+    const report = opportunities[0].report;
+    assert.deepEqual(opportunities, [{ id: firstPuzzle.game, dataset, ply: firstPuzzle.ply, report }]);
+    assert.deepEqual(report.read().data.rows, [{ id: firstPuzzle.game, ply: firstPuzzle.ply, played: "f7f6",
       motif: "Mate", trendOutcome: "Missed", movement: "f7g7", continuation: ["f7g7"] }]);
     await click("Practise recommended set");
+    assert.equal(report.read(), null, "a retained opportunity has no report after the last consumer leaves");
     shuffle.mock.restore();
     assert.equal(starts().length, 1);
     assert.equal(starts()[0].body.puzzle, firstPuzzle.puzzle);
@@ -774,7 +811,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Pause set");
     await act(async () => root.render(null));
     await dashboard();
+    withheld = true;
     await click("Resume practice set");
+    assert.match(document.body.textContent, /Finish Study/);
+    assert.equal(button("Reveal answer"), undefined);
+    withheld = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await flush();
     assert.equal(starts().length, 1, "a saved play is loaded by identity");
     assert.ok(requests.some(request => request.path === "/api/tactics/plays/73"));
     await click("Reveal answer");

@@ -838,6 +838,17 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     assert.ok(button("Reveal answer"));
     assert.doesNotMatch(studyText(), /Bxh3|Qxh3|Engine preference/);
     assert.equal(captureFeedbackReads, 0);
+    // This remount also retries the retained Mark. Deliver its disclosure
+    // hint separately so initial hydration and revalidation have exact budgets.
+    const receivers = new Set();
+    const hints = [];
+    const channel = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = class {
+      constructor(name) { this.name = name; receivers.add(this); }
+      postMessage() { if (this.name === "tempo-opening-disclosure") hints.push(this.name); }
+      close() { receivers.delete(this); }
+    };
+    t.after(() => { globalThis.BroadcastChannel = channel; });
     current = () => ({ ...missedCapture, result: { rating: "Again", display_move: "f1h3",
       answers: ["f1h3", "d3h3"], played_in_game: "d2d1" } });
     await remount();
@@ -846,6 +857,13 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     const submitted = [...document.querySelectorAll("p.feedback")].find(row => row.textContent.includes("Played in Study"));
     assert.deepEqual([...submitted.querySelectorAll("img")].map(node => node.alt), ["White is winning"]);
     assert.equal(captureFeedbackReads, 1);
+    assert.deepEqual(hints, ["tempo-opening-disclosure"]);
+    await act(async () => {
+      for (const peer of receivers) if (peer.name === hints[0]) peer.onmessage?.({data:null});
+    });
+    globalThis.BroadcastChannel = channel;
+    assert.equal(captureFeedbackReads, 2);
+    assert.match(studyText(), /Engine preference · Bxh3 · \+6\.52/);
     await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
       current=()=>({...card,attempt:22});
       await remount();

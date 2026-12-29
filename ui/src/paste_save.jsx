@@ -12,7 +12,7 @@ import { TacticCapture } from "./tactic_capture.jsx";
 
 // Snapshot the selected variation once. Later engine updates cannot change
 // the position, solution or save request being reviewed in the dialog.
-export function PasteSave({ mode, dataset, fen, moves, color, line, onClose }) {
+export function PasteSave({ mode, dataset, fen, moves, color, line, onClose, withheld }) {
   const [draft] = useState(() => {
     const start = position({ fen, moves });
     if (!dataset || !line?.length || line.length > MAX_PLIES || start.turn() !== color[0]) return null;
@@ -27,11 +27,11 @@ export function PasteSave({ mode, dataset, fen, moves, color, line, onClose }) {
   });
   if (!draft) return <div role="alert">Choose a legal reply within the game length limit.
     <button onClick={onClose}>Back to review</button></div>;
-  return mode === "card" ? <TacticCapture solverDraft={draft} onClose={onClose} />
-    : <SaveReply draft={draft} onClose={onClose} />;
+  return mode === "card" ? <TacticCapture solverDraft={draft} withheld={withheld} onClose={onClose} />
+    : <SaveReply draft={draft} withheld={withheld} onClose={onClose} />;
 }
 
-function SaveReply({ draft, onClose }) {
+function SaveReply({ draft, onClose, withheld }) {
   const { dataset, color, continuationId, fen, moves, start_at } = draft;
   const [notation] = useState(() => position(draft).history().join(" "));
   const { notify } = useNotifications();
@@ -42,13 +42,14 @@ function SaveReply({ draft, onClose }) {
   const [pending, setPending] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const pages = useRepertoirePages(undefined, !pending, color, dataset);
+  const pages = useRepertoirePages(undefined, !pending && !withheld, color, dataset);
   const selected = pages.rows.find(row => row.id === book);
   useLayoutEffect(() => {
+    if (withheld) return;
     const element = dialog.current;
     element.showModal();
     return () => element.close();
-  }, []);
+  }, [withheld]);
 
   async function save(event) {
     event.preventDefault();
@@ -100,6 +101,7 @@ function SaveReply({ draft, onClose }) {
     }
   }
 
+  if (withheld) return null;
   return <dialog ref={dialog} className="tactic-capture" aria-label="Add to repertoire"
     onCancel={event => { event.preventDefault(); if (!sending.current) onClose(); }}>
     <div className="tactic-capture-heading"><h2>Add to repertoire</h2>

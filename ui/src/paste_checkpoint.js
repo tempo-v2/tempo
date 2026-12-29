@@ -152,7 +152,7 @@ async function deliver(dataset, entry, signal) {
     return result;
   }
   if (!["running","waiting","paused","complete","failed"].includes(result.state) ||
-      !Array.isArray(result.records) || !result.command) throw Error("Invalid review receipt");
+      (result.withheld !== true && !Array.isArray(result.records)) || !result.command) throw Error("Invalid review receipt");
   const confirmed = { browser: entry.browser, review: entry.review, command: result.command };
   if (entry.pending || entry.command !== result.command) write(dataset, confirmed);
   return result;
@@ -229,6 +229,18 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
   return locked(dataset, signal, async () => {
     let latest = read(dataset);
     const basis = { kind: book.kind, ply: book.ply, revision: book.revision };
+    // A protected Resume has no comparison basis. Recover the same address
+    // before deciding whether a changed repertoire calls for replacement.
+    if (saved?.review && !saved.boundary) {
+      const current = currentReview(dataset, saved);
+      const report = await deliver(dataset, current, signal);
+      signal.throwIfAborted();
+      if (report.withheld) return report;
+      if (!report.boundary) throw stale();
+      saved.boundary = report.boundary;
+      if (boundary(book) === boundary(saved.boundary)) return report;
+      latest = read(dataset);
+    }
     const reuse = saved?.review && boundary(book) === boundary(saved.boundary);
     const target = reuse ? saved.review : session.review;
     const atTarget = matches(latest, browser, target);

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { disposableAttempt } from "./api.js";
-import { position } from "./board.jsx";
+import { disposableAttempt, subscribeOpeningDisclosure } from "./api.js";
+import { position, Replay } from "./board.jsx";
 import { moveLabel } from "./opening_workspace.jsx";
 import { playerColor, scanPlan, scanState } from "./paste_review.js";
 import { ReviewBoard } from "./paste_board.jsx";
@@ -173,13 +173,22 @@ async function comparisonPass(input, signal, deadline) {
   }
 }
 
+function Withheld({ color, route, sounds, message }) {
+  const [ply, seek] = useState(0);
+  return <>
+    <p role="status">{message || "Finish the active Study exercise to see this report."}</p>
+    <Replay {...{route, color, sounds, ply}} onPly={seek} />
+  </>;
+}
+
 function Lookup({ dataset, color, route, sounds, change, writer }) {
   const [book, setBook] = useState(null);
   const retry = useRef(null);
   useEffect(() => {
-    let request, settled = false, away = false, offline = window.navigator.onLine === false;
+    let timer, request, settled = false, away = false, offline = window.navigator.onLine === false;
     async function refresh(event) {
       if (settled) return;
+      clearTimeout(timer);
       if (event?.type === "pagehide") away = true;
       if (event?.type === "pageshow") away = false;
       if (event?.type === "pageshow" || (event?.type === "visibilitychange" && !document.hidden))
@@ -192,7 +201,7 @@ function Lookup({ dataset, color, route, sounds, change, writer }) {
         return;
       }
       if (request) return;
-      setBook(null);
+      setBook(last => last?.withheld ? last : null);
       request = new AbortController();
       const { signal } = request;
       try {
@@ -200,6 +209,7 @@ function Lookup({ dataset, color, route, sounds, change, writer }) {
         if (!signal.aborted) {
           settled = result.kind !== "unavailable";
           setBook(result);
+          if (result.withheld) timer = setTimeout(refresh, 5000);
         }
       } catch {
         if (!signal.aborted) setBook({ kind: "unavailable" });
@@ -209,6 +219,11 @@ function Lookup({ dataset, color, route, sounds, change, writer }) {
         if (signal.aborted && !settled && !away && !document.hidden && !offline) void refresh();
       }
     }
+    const unsubscribe = subscribeOpeningDisclosure(() => {
+      if (settled) return; // Session observes the accepted job's disclosure.
+      if (request) request.abort();
+      else void refresh();
+    });
     retry.current = () => { offline = false; void refresh(); };
     const events = ["online", "offline", "pagehide", "pageshow"];
     for (const name of events) window.addEventListener(name, refresh);
@@ -216,6 +231,8 @@ function Lookup({ dataset, color, route, sounds, change, writer }) {
     void refresh();
     return () => {
       settled = true;
+      clearTimeout(timer);
+      unsubscribe();
       request?.abort();
       retry.current = null;
       for (const name of events) window.removeEventListener(name, refresh);
@@ -225,6 +242,7 @@ function Lookup({ dataset, color, route, sounds, change, writer }) {
   return <>
     <button onClick={change}>Playing as {color} · Change side</button>
     {!book ? <p role="status">Finding the first departure…</p> :
+      book.withheld ? <Withheld {...{color, route, sounds}} /> :
       book.kind === "unsupported" ? <p role="alert">Repertoire review requires a game from the standard starting position.</p> :
       book.kind === "unavailable" ? <p role="alert">Repertoire comparison unavailable. <button
         onClick={() => retry.current?.()}>Retry</button></p> :
@@ -250,12 +268,13 @@ function waitForRetry(signal, ms) {
 // The browser observes the job. Visibility, navigation and transport failures
 // affect delivery only. The Mac owns scheduling and confirmed checkpoints.
 function useScan(plan, history, book, writer) {
-  const [view, update] = useState({ records: [], message: "Starting analysis" });
+  const [view, update] = useState({ records: [], message: "Starting analysis",
+    hidden: document.hidden || Boolean(writer.saved?.review && !writer.saved.boundary) });
   const control = useRef();
   useEffect(() => {
     let stopped = false, away = false, offline = window.navigator.onLine === false;
     let timer, request, action, failures = 0;
-    const message = value => update(last => ({ ...last, message: value }));
+    const conceal = message => update({ records: [], hidden: true, message });
     const visible = () => !stopped && !document.hidden && !offline && !away;
     async function refresh() {
       if (!visible() || request) return;
@@ -272,15 +291,16 @@ function useScan(plan, history, book, writer) {
         failures = 0;
         const labels = { waiting: "Waiting for Stockfish", running: "Analyzing game",
           paused: "Analysis paused", failed: "Analysis incomplete", complete: "Analysis complete" };
-        update({ ...result, message: labels[result.state] });
-        if (result.state === "waiting" || result.state === "running") delay = 1500;
+        if (result.withheld) conceal();
+        else update({ ...result, message: labels[result.state] });
+        delay = !result.withheld && ["waiting", "running"].includes(result.state) ? 1500 : 5000;
       } catch (error) {
         if (signal.aborted) return;
         if (error.terminal) {
           stopped = true;
-          update({ records: [], message: error.message });
+          conceal(error.message);
         } else {
-          message("Reconnecting to Tempo…");
+          conceal("Reconnecting to Tempo…");
           delay = Math.min(15000, 1000 * 2 ** failures++);
         }
       } finally {
@@ -305,10 +325,18 @@ function useScan(plan, history, book, writer) {
       if (!visible()) {
         clearTimeout(timer);
         request?.abort();
-        if (offline) message("Offline · waiting to reconnect");
+        conceal(offline ? "Offline · waiting to reconnect" : "Checking report…");
       } else void refresh();
     }
+    function invalidate() {
+      if (stopped) return;
+      conceal("Checking report…");
+      if (request) request.abort();
+      else void refresh();
+    }
+    const unsubscribe = subscribeOpeningDisclosure(invalidate);
     control.current = next => {
+      if (!next) return invalidate();
       if (action || !visible()) return;
       action = next;
       if (request) request.abort();
@@ -320,13 +348,14 @@ function useScan(plan, history, book, writer) {
     void refresh();
     return () => {
       stopped = true;
+      unsubscribe();
       clearTimeout(timer);
       request?.abort();
       for (const event of events) window.removeEventListener(event, changed);
       document.removeEventListener("visibilitychange", changed);
     };
   }, [plan, history, book, writer]);
-  return { ...scanState(plan, view.records), message: view.message, paused: view.state === "paused",
+  return { ...scanState(plan, view.records), hidden: view.hidden, message: view.message, paused: view.state === "paused",
     failed: view.state === "failed", active: view.state, send: action => control.current(action) };
 }
 
@@ -346,6 +375,7 @@ function Session({ dataset, color, route, sounds, book, writer }) {
     {hit.provisional ? "Mistake (earlier moves pending)" : name} · {moveLabel(history[hit.ply])} · {hit.mate ? (hit.mate === "allowed" ? "Allowed mate" : "Missed mate") : hit.loss + " cp"}
   </button> : <span>{name} · {finished ? "No mistake found" : scan.failed ? "Incomplete" : scan.paused ? "Paused" : "Checking…"}</span>;
   return <>
+    {scan.hidden ? <Withheld {...{color, route, sounds}} message={scan.message} /> : <>
     <div className="controls">
       <button aria-pressed={!selection.hit} onClick={() => pick()}>Opening · {opening}</button>
       {stop(same ? "First mistake · Endgame" : "First mistake", scan.first)}
@@ -354,8 +384,9 @@ function Session({ dataset, color, route, sounds, book, writer }) {
     <p role="status">{scan.message}
       {" · "}{scan.checked} of {plan.turns.length} checked{" "}
       {!finished && scan.active && (scan.paused || scan.failed ? <button onClick={() => scan.send("resume")}>Resume</button> :
-        <button onClick={() => scan.send("pause")}>Pause</button>)}</p>
-    <ReviewBoard key={selection.id} {...{ dataset, color, route, sounds, book, history }}
+        <button onClick={() => scan.send("pause")}>Pause</button>)}</p></>}
+    <ReviewBoard key={selection.id} withheld={scan.hidden} onWithheld={() => scan.send()}
+      {...{ dataset, color, route, sounds, book, history }}
       start={selection.hit?.ply ?? start} hit={selection.hit} />
   </>;
 }

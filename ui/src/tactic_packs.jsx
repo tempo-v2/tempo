@@ -3,7 +3,7 @@ import { readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -558,7 +558,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
           return;
         }
       } catch (error) {
-        if (!signal.aborted) setPlayIssue({ message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
+        if (!signal.aborted) setPlayIssue({ code: error.code, message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
       } finally {
         if (signal.aborted && claim.step === undefined) claim.step = null;
         finishRead();
@@ -1044,6 +1044,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
     onClick={() => run(indexIssue.retry)}>Retry</button></p>;
   const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
     onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
+  useWithheldResume(overlayOpen ? null : playIssue, playIssue?.retry);
   const playRecovery = playIssue && <p role="alert">{playIssue.message} <button onClick={playIssue.retry}>Retry</button></p>;
   const startRecovery = startIssue && <p role="alert">{startIssue.message} <button onClick={startIssue.retry}>Retry</button></p>;
   const displayedDecision = view && moveDecision(view);

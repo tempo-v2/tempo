@@ -2,7 +2,7 @@ import { arrowBrush } from "./arrow_presentation.js";
 import { MoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useState } from "react";
 import { Chess } from "chess.js";
-import { api, visibleRead } from "./api.js";
+import { readView, visibleOpeningReport } from "./api.js";
 import { isMove } from "./answer-journal.js";
 import { play } from "./board.jsx";
 
@@ -64,17 +64,17 @@ export function useGameTacticFeedback(card, visible) {
   const fen = attempt ? (puzzle?.solution.fen ?? card.fen) : null;
   const answer = attempt ? (puzzle?.solution.moves[0] ?? card.result?.display_move) : null;
   useEffect(() => {
-    if (!attempt) return;
-    return visibleRead(async signal => {
+    if (!attempt) { setSaved(null); return; }
+    return visibleOpeningReport(async signal => {
       try {
-        const result = await api(`study/tactic-feedback/${attempt}?dataset=${encodeURIComponent(dataset)}`,
-          undefined, signal);
+        const result = await readView(`study/tactic-feedback/${attempt}?dataset=${encodeURIComponent(dataset)}`,
+          signal);
         const feedback = decodeTacticFeedback(result, fen, answer);
         if (!signal.aborted) setSaved({ dataset, attempt, fen, answer, feedback });
       } catch {
-        // The accepted result and its correction are already available.
+        if (!signal.aborted) setSaved(null);
       }
-    });
+    }, 5000, () => setSaved(null)).stop;
   }, [dataset, attempt, fen, answer]);
   return saved?.dataset === dataset && saved.attempt === attempt && saved.fen === fen &&
     saved.answer === answer ? saved.feedback : null;

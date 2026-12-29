@@ -183,3 +183,75 @@ for (const repeated of [false,true]) test("retained lookup wakes once without a 
   assert.match(text(),/Analysis complete/);
   assert.equal(checks,3);
 });
+
+for (const initial of ["start", "status", "preview"]) test("mounted paste protects " + initial + " and resumes the same game", async t => {
+  let blocked = initial !== "status";
+  const calls = [];
+  const {tap, text, storage, window, document} = await submitPreview(t, {}, jobServer((action, _, job) => {
+    calls.push(action);
+    if (blocked) return Response.json({...job, withheld:true, records:undefined, boundary:undefined});
+    job.records = [{done:true,hit:{loss:230,best:"d2d4"}},{done:true}];
+  }), undefined, () => blocked && initial === "preview" ?
+    Response.json({kind:"unavailable",ply:0,answers:[],revision:"v1",withheld:true}) : null);
+  const change = hidden => act(async () => {
+    Object.defineProperty(document, "hidden", {value:hidden, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  await tap("White");
+  if (initial === "status") {
+    assert.match(text(), /230 cp/);
+    await change(true);
+    assert.doesNotMatch(text(), /230 cp|Repertoire miss/);
+    blocked = true;
+    await change(false);
+  }
+  if (initial !== "preview") assert.ok(JSON.parse([...storage.values()][0]).command);
+  else assert.deepEqual(calls, []);
+  assert.match(text(), /finish.*Study/i);
+  assert.doesNotMatch(text(), /230 cp|Repertoire miss/);
+  assert.ok(document.querySelector('[aria-label="Game moves"]'));
+  if (initial === "start") {
+    await tap("New game");
+    await tap("Resume review");
+    assert.match(text(), /finish.*Study/i);
+  }
+  blocked = false;
+  await change(true);
+  await change(false);
+  assert.match(text(), /230 cp/);
+  assert.equal(calls.filter(action => action === "start").length, 1);
+});
+
+test("Study invalidation fences a late status without overlapping deliveries or restarting analysis", async t => {
+  const listeners = new Set();
+  const original = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") listeners.add(this); }
+    close() { listeners.delete(this); }
+  };
+  t.after(() => { globalThis.BroadcastChannel = original; });
+  const signal = () => act(async () => { for (const listener of listeners) listener.onmessage?.({data:null}); });
+  let held;
+  const calls = [];
+  const {tap, text} = await submitPreview(t, {}, jobServer((action, _, job, options) => {
+    calls.push(action);
+    if (calls.length === 2) return new Promise(resolve => {
+      held = { signal:options.signal, release:() => resolve(Response.json(job)) };
+    });
+    if (calls.length === 3) return Response.json({...job, withheld:true, records:undefined, boundary:undefined});
+  }));
+  await tap("White");
+  assert.match(text(), /Repertoire miss/);
+  await signal();
+  assert.doesNotMatch(text(), /Repertoire miss/);
+  await signal();
+  assert.equal(held.signal.aborted, true);
+  assert.deepEqual(calls, ["start","status"]);
+  await act(async () => held.release());
+  assert.match(text(), /Finish.*Study/);
+  await signal();
+  assert.match(text(), /Repertoire miss/);
+  assert.deepEqual(calls, ["start","status","status","status"]);
+  await tap("Back to Games");
+  assert.equal(listeners.size, 0);
+});
