@@ -24,17 +24,14 @@ pub(crate) struct Input {
     color: String,
     fen: String,
     moves: Vec<String>,
-    practice: Option<Practice>,
+    response: Option<ResponseAt>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Practice {
+struct ResponseAt {
     revision: String,
     ply: usize,
-    // Explicit null means reveal. A missing field is never a reveal.
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    movement: Option<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -215,7 +212,7 @@ pub(crate) async fn departure(
             color,
             fen,
             moves,
-            practice: None,
+            response: None,
         },
         start,
         |_| Instant::now(),
@@ -396,24 +393,18 @@ fn compare(
         }
         Ok(())
     })?;
-    match input.practice {
+    match input.response {
         None => result.answers.clear(),
-        Some(practice)
-            if practice.revision != result.revision
-                || practice.ply != result.ply
+        Some(response)
+            if response.revision != result.revision
+                || response.ply != result.ply
                 || result.kind != Kind::Miss =>
         {
             result.kind = Kind::Unavailable;
             result.answers.clear();
             result.ply = 0;
         }
-        Some(practice) => {
-            if let Some(attempt) = practice.movement
-                && !result.answers.contains(&attempt)
-            {
-                result.answers.clear();
-            }
-        }
+        Some(_) => {}
     }
     Ok(result)
 }

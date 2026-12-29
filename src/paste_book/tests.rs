@@ -9,17 +9,11 @@ fn input(db: &Connection, color: &str, pgn: &str) -> Result<Input> {
         color: color.into(),
         fen: route.fen,
         moves: route.moves,
-        practice: None,
+        response: None,
     })
 }
 
-fn save(
-    db: &Connection,
-    color: &str,
-    name: &str,
-    pgn: &str,
-    book: Option<&str>,
-) -> Result<String> {
+fn save(db: &Connection, color: &str, name: &str, pgn: &str, book: Option<&str>) -> Result<String> {
     catalog::save_opening(
         db,
         &catalog::OpeningInput {
@@ -94,10 +88,9 @@ fn indexed_first_departure_never_grades_or_hydrates_unrelated_content() -> Resul
     assert!(!opening_edges::support(&db, &setup, "white", &root, Some("e2e4"), 1)?.is_empty());
     assert_eq!(lookup("1. c4", &[], false)?.kind, Kind::Miss);
     let mut game = input(&db, "white", "1. c4")?;
-    game.practice = Some(Practice {
+    game.response = Some(ResponseAt {
         revision: lookup("1. c4", &[], false)?.revision,
         ply: 0,
-        movement: None,
     });
     let shown = compare(&db, game, 1, &Branches::default(), &[], &|| false)?;
     assert_eq!(shown.answers, ["d2d4"]);
@@ -169,8 +162,7 @@ fn cold_rejoin_uses_position_edges_without_named_witnesses() -> Result<()> {
     );
     let reader = restricted()?;
     let game = input(&db, "white", "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bg2")?;
-    let Lookup::Cold(basis, game) = snapshot(&reader, path.clone(), game, None, &|| false)?
-    else {
+    let Lookup::Cold(basis, game) = snapshot(&reader, path.clone(), game, None, &|| false)? else {
         panic!("expected cold preparation")
     };
     let ready = prepare(&reader, basis, &|| false)?;
@@ -201,12 +193,12 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
         None,
     )?;
     save(&setup_db, "white", "Independent", "1. d4", None)?;
-    let preview = |pgn: &str, practice: Option<Practice>| {
+    let preview = |pgn: &str, response: Option<ResponseAt>| {
         let game = input(&setup_db, "white", pgn);
         let path = setup_path.clone();
         async move {
             let mut game = game?;
-            game.practice = practice;
+            game.response = response;
             let response = read(path, game, Instant::now())
                 .await
                 .map_err(|err| err.0)?;
@@ -230,24 +222,16 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
         }
         let miss = preview("1. c4", None).await?;
         assert_eq!(miss["kind"], "miss");
-        for movement in [None, Some("e2e4")] {
+        {
             let shown = preview(
                 "1. c4",
-                Some(Practice {
+                Some(ResponseAt {
                     revision: miss["revision"].as_str().unwrap().into(),
                     ply: 0,
-                    movement: movement.map(str::to_owned),
                 }),
             )
             .await?;
-            assert_eq!(
-                shown["answers"],
-                if movement.is_none() {
-                    json!(["d2d4"])
-                } else {
-                    json!([])
-                }
-            );
+            assert_eq!(shown["answers"], json!(["d2d4"]));
         }
         if linked {
             // Negative control: treating the setup edge as a reply
@@ -256,10 +240,9 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
             let root = chess::position_id(&chess::position("")?);
             bad.replies.entry(root).or_default().insert("e2e4".into());
             let mut probe = input(&setup_db, "white", "1. c4")?;
-            probe.practice = Some(Practice {
+            probe.response = Some(ResponseAt {
                 revision: miss["revision"].as_str().unwrap().into(),
                 ply: 0,
-                movement: Some("e2e4".into()),
             });
             let leaked = compare(
                 &setup_db,
@@ -280,12 +263,12 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     let path = dir.path().join("linked.sqlite");
     let db = Database::init(&path)?;
     let base = save(&db, "black", "Sicilian", "1. e4 c5", None)?;
-    let request = |pgn: &str, practice: Option<Practice>| {
+    let request = |pgn: &str, response: Option<ResponseAt>| {
         let path = path.clone();
         let game = input(&db, "black", pgn);
         async move {
             let mut game = game?;
-            game.practice = practice;
+            game.response = response;
             let response = read(path, game, Instant::now())
                 .await
                 .map_err(|error| error.0)?;
@@ -299,7 +282,10 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     drop(held);
     assert_eq!(first["answers"], json!([]));
     assert_eq!(first["kind"], "miss");
-    db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",[&base])?;
+    db.execute(
+        "INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",
+        [&base],
+    )?;
     opening_variants::insert_line(
         &db,
         "linked",
@@ -315,32 +301,26 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     let _busy = Reader::PasteBranches.slot().try_acquire()?;
     let alternatives = lookup("1. e4 c6").await?;
     assert_eq!(alternatives["answers"], json!([]));
-    let practice = |basis: &Value, ply: usize, movement: Option<&str>| {
+    let response = |basis: &Value, ply: usize| {
         request(
             "1. e4 c6",
-            Some(Practice {
+            Some(ResponseAt {
                 revision: basis["revision"].as_str().unwrap().into(),
                 ply,
-                movement: movement.map(str::to_owned),
             }),
         )
     };
-    let wrong = practice(&alternatives, 1, Some("c7c6")).await?;
-    assert_eq!(wrong["kind"], "miss");
-    assert_eq!(wrong["answers"], json!([]));
-    for movement in [Some("e7e5"), Some("c7c5"), None] {
-        let shown = practice(&alternatives, 1, movement).await?;
-        assert_eq!(shown["answers"], json!(["c7c5", "e7e5"]));
-    }
+    let shown = response(&alternatives, 1).await?;
+    assert_eq!(shown["answers"], json!(["c7c5", "e7e5"]));
     for (basis, ply) in [(&first, 1), (&alternatives, 0)] {
-        let stale = practice(basis, ply, None).await?;
+        let stale = response(basis, ply).await?;
         assert_eq!(stale["kind"], "unavailable");
         assert_eq!(stale["answers"], json!([]));
     }
-    assert!(serde_json::from_value::<Practice>(json!({"revision":"1","ply":1})).is_err());
+    assert!(serde_json::from_value::<ResponseAt>(json!({"revision":"1"})).is_err());
     assert!(
-        serde_json::from_value::<Practice>(json!({"revision":"1","ply":1,"movement":null}))
-            .is_ok()
+        serde_json::from_value::<ResponseAt>(json!({"revision":"1","ply":1,"movement":null}))
+            .is_err()
     );
     let gap = lookup("1. e4 c5 2. Nf3").await?;
     assert_eq!(gap["kind"], "gap");
