@@ -1524,6 +1524,17 @@ async fn contrast_practice(
 ) -> ApiResult {
     api.apply(input, true).await
 }
+
+async fn contrast_practice_view(
+    State(api): State<application::ContrastPracticeView>,
+    Json(input): Json<Value>,
+) -> impl IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        api.read(input).await.into_response(),
+    )
+}
+
 #[derive(Deserialize)]
 struct NextBody {
     #[serde(flatten)]
@@ -2484,6 +2495,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/study/contrast", post(contrast_command).layer(axum::extract::DefaultBodyLimit::max(1024)))
         .route("/api/study/contrast/practice", post(contrast_practice).layer(axum::extract::DefaultBodyLimit::max(8192)))
+        .route("/api/study/contrast/practice/view", post(contrast_practice_view).layer(axum::extract::DefaultBodyLimit::max(8192)))
         .route("/api/study/next", post(next_review))
         .route("/api/study/answer", post(answer))
         .route("/api/study/opening-line", post(opening_line_command))

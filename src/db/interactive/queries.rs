@@ -300,6 +300,13 @@ impl ApplicationContextQuery {
         ).await
     }
 }
+query!(contrast_practice_view, Value, Value, ContrastPracticeView, |db, input| {
+    let snapshot = db.transaction()?;
+    crate::contrast::practice_view(&snapshot, input, || {
+        crate::study_disclosure::withheld_opening_positions(&snapshot)
+    })
+});
+
 query!(capture_context, (), Value, CaptureContext, dataset_view);
 query!(
     pack_index,

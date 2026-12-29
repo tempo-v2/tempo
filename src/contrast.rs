@@ -316,6 +316,27 @@ pub(crate) fn practice(
     input: Value,
     withheld: Result<Vec<String>>,
 ) -> Result<Practice> {
+    lookup_practice(db, input, || withheld)
+}
+
+/// A view can only resume the exact retained request. Resolve blind positions
+/// in the same snapshot, and only if this reply would disclose answers.
+pub(crate) fn practice_view(
+    db: &Connection,
+    input: Value,
+    withheld: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Value> {
+    match lookup_practice(db, input, withheld)? {
+        Practice::Resume(view) => Ok(view),
+        Practice::Start(_) => Err(Conflict.into()),
+    }
+}
+
+fn lookup_practice(
+    db: &Connection,
+    input: Value,
+    withheld: impl FnOnce() -> Result<Vec<String>>,
+) -> Result<Practice> {
     let input: Start = serde_json::from_value(input).map_err(|_| Conflict)?;
     db::check_dataset(db, &input.dataset)?;
     ensure!(
@@ -344,7 +365,7 @@ pub(crate) fn practice(
         } else {
             let attempt = read(db, id)?;
             if attempt.graded() {
-                check_disclosure(&attempt.positions(), withheld)?;
+                check_disclosure(&attempt.positions(), withheld())?;
             }
             attempt.view()?
         }

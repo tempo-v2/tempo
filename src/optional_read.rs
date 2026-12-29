@@ -61,6 +61,7 @@ pub enum Reader {
     OpeningLabel,
     OpeningReceipt,
     OpeningHandoff,
+    ContrastPracticeView,
     RepertoireSimilarity,
     RepertoireChoice,
     FeedbackRepertoires,
