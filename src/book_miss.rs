@@ -249,6 +249,47 @@ fn verdict_free(result: &str) -> bool {
     matches!(result, "outside_window" | "unknown_date" | "indeterminate_activation_day" | "no_book")
 }
 
+// These are the persisted report fields. Never forward an arbitrary object
+// just because its outer verdict is safe. Older items may omit provenance.
+fn valid_origin(origin: &Value) -> bool {
+    let Some(fields) = origin.as_object() else { return false };
+    matches!(origin["origin"].as_str(), Some("archive_display" | "pgn_date" | "pgn_utc_date"))
+        && fields.iter().all(|(name, value)| match name.as_str() {
+            "origin" => true,
+            "source_url" | "source_date" | "source_time" => value.is_null() || value.is_string(),
+            "precision" => value.is_null() || matches!(value.as_str(), Some("date" | "second")),
+            _ => false,
+        })
+}
+
+fn valid_miss_fields(result: &str, fields: &serde_json::Map<String, Value>) -> bool {
+    fields.iter().all(|(name, value)| match name.as_str() {
+        // Validated separately against the recorded position and prefix.
+        "origin" | "ply" | "target" => true,
+        "played_uci" => value.is_string(),
+        "planned_effect" => matches!(value.as_str(), Some("again" | "introduction_priority")),
+        "conflict" => result == "needs_review" && value.is_string(),
+        "receipt_request" | "priority" => {
+            if !matches!(result, "again" | "already_processed" | "introduction_priority") {
+                return false;
+            }
+            if name == "receipt_request" {
+                return value.is_string();
+            }
+            value.as_object().is_some_and(|priority| {
+                value["goal_id"].is_i64()
+                    && matches!(value["intent"].as_str(), Some("recorded" | "joined_existing"))
+                    && priority.iter().all(|(key, field)| match key.as_str() {
+                        "goal_id" | "intent" => true,
+                        "mode" => field == "game_study",
+                        _ => false,
+                    })
+            })
+        }
+        _ => false,
+    })
+}
+
 fn item_visible(
     tx: &rusqlite::Transaction<'_>,
     game: &str,
@@ -261,7 +302,7 @@ fn item_visible(
     let Some(fields) = detail.as_object() else {
         return false;
     };
-    if fields.get("origin").is_some_and(|origin| !origin.is_object()) {
+    if fields.get("origin").is_some_and(|origin| !valid_origin(origin)) {
         return false;
     }
     let plies = match result {
@@ -298,7 +339,10 @@ fn item_visible(
                     let Ok(target) = crate::catalog::MissTarget::deserialize(&detail["target"]) else {
                         return false;
                     };
-                    if target.position_id.is_empty() || withheld.contains(&target.position_id) {
+                    if !valid_miss_fields(result, fields)
+                        || target.position_id.is_empty()
+                        || withheld.contains(&target.position_id)
+                    {
                         return false;
                     }
                 }
