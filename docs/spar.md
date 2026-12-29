@@ -105,7 +105,10 @@ move. Later unassessed positions do not block access. Application composition ch
 Study disclosure facts in the same read snapshot. A matching position
 withholds the report with HTTP 409 and `opening_answer_withheld`, including
 when a no-departure verdict would confirm a move. Fresh publication checks
-the same positions again inside the addressed writer transaction. A saved
+the same positions again inside the addressed writer transaction. When a
+competing report wins publication, the caller makes one fresh read of the
+winner under the original deadline and checks its own compared positions.
+A missing winner or exhausted deadline yields unavailable. A saved
 report survives withholding and reads resume after settlement without a
 write. Replay, named-line departure, separate engine review and games
 without a matching position remain available.

@@ -557,7 +557,7 @@ impl CommandStore {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct ReportRequest {
     dataset: String,
     game: String,
@@ -731,52 +731,56 @@ pub(crate) async fn prepare_report(
     let reader = crate::optional_read::Reader::SparReport;
     let deadline = reader.deadline();
     let dataset = input.dataset.clone();
-    let saved = crate::optional_read::project_before(
-        reader,
-        path,
-        deadline,
-        crate::optional_read::VM_BUDGET,
-        move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped, authorize)),
-        |value, _, _| Ok(value),
-    )
-    .await
-    .map_err(crate::http_result::ApiError)?;
-    let (saved, positions) = match saved {
+    let load = || {
+        let input = input.clone();
+        crate::optional_read::project_before(
+            reader,
+            path.clone(),
+            deadline,
+            crate::optional_read::VM_BUDGET,
+            move |db, stopped| {
+                db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped, authorize))
+            },
+            |value, _, _| Ok(value),
+        )
+    };
+    let (saved, positions) = match load().await.map_err(crate::http_result::ApiError)? {
         Report::Saved(value) => return Ok(axum::Json(value)),
         Report::Fresh(value, positions) => (value, positions),
     };
     let payload = serde_json::to_string(&saved)
         .map_err(|error| crate::http_result::ApiError(error.into()))?;
     let (_owner, caller) = tokio::sync::watch::channel(());
-    let result = writer
+    let game_id = input.game.clone();
+    let revision = saved["revision"].as_i64();
+    let inserted = writer
         .optional_transaction_for_caller(deadline, Some(caller), move |tx| {
             ensure!(db::dataset(tx)? == dataset, "Stale dataset");
-            authorize(tx, &positions)?;
-            let current = game(tx, saved["game"].as_str().unwrap_or_default())?;
+            let current = game(tx, &game_id)?;
             ensure!(
-                current.result.is_some() && Some(current.revision) == saved["revision"].as_i64(),
+                current.result.is_some() && Some(current.revision) == revision,
                 "Stale report"
             );
-            tx.execute(
-                "INSERT OR IGNORE INTO spar_reports VALUES (?1,?2,?3)",
-                (
-                    saved["game"].as_str().unwrap_or_default(),
-                    saved["revision"].as_i64().unwrap_or_default(),
-                    payload,
-                ),
-            )?;
-            let persisted: String = tx.query_row(
-                "SELECT payload FROM spar_reports WHERE game=?1",
-                [saved["game"].as_str().unwrap_or_default()],
-                |row| row.get(0),
-            )?;
-            Ok(persisted)
+            let inserted = tx.execute(
+                "INSERT INTO spar_reports VALUES (?1,?2,?3) ON CONFLICT(game) DO NOTHING",
+                (&game_id, current.revision, payload),
+            )? == 1;
+            if inserted {
+                authorize(tx, &positions)?;
+            }
+            Ok(inserted)
         })
         .await
         .map_err(crate::http_result::ApiError)?;
-    let report = serde_json::from_str(&result)
-        .map_err(|error| crate::http_result::ApiError(error.into()))?;
-    Ok(axum::Json(report))
+    if inserted {
+        return Ok(axum::Json(saved));
+    }
+    // A competing snapshot may have compared a different prefix. Only
+    // authorize the actual winner, once, within the original deadline.
+    match load().await.map_err(crate::http_result::ApiError)? {
+        Report::Saved(value) => Ok(axum::Json(value)),
+        Report::Fresh(..) => Err(crate::http_result::ApiError(crate::optional_read::Unavailable.into())),
+    }
 }
 
 #[derive(Deserialize)]
