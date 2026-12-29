@@ -260,10 +260,10 @@ impl Reader {
         #[cfg(test)]
         let _ = READ_BUDGET.try_with(|probe| probe.borrow_mut().0 = Some((self, now)));
         now + if self.is_interactive() {
-                REQUIRED_DEADLINE
-            } else {
-                DEADLINE
-            }
+            REQUIRED_DEADLINE
+        } else {
+            DEADLINE
+        }
     }
 
     pub(super) fn slot(self) -> &'static Semaphore {
