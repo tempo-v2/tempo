@@ -461,11 +461,16 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
     let row = &page["rows"][1];
     let start = json!({"dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
         "practice":true,"request":"01234567-0123-4567-89ab-0123456789ab"});
+    let held = crate::optional_read::Reader::TacticReceipt.slot().acquire().await?;
+    let accepted_start = send("/api/tactics/game-puzzles/start".into(), Some(start.clone())).await?;
+    drop(held);
     let first = send(
         "/api/tactics/game-puzzles/start".into(),
         Some(start.clone()),
     )
     .await?;
+    assert_eq!(accepted_start, json!({"dataset":dataset,"accepted":true,
+        "code":"view_unavailable","request":start["request"],"play":first["play"]}));
     assert!(first["solution"].is_null());
     assert_eq!(first["mode"], "practice");
     assert_eq!(

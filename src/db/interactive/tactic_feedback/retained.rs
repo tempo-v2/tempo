@@ -147,10 +147,32 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         Ok(())
     };
     let attempt = issue("root").await?;
+    let changes = async || writer.foreground(|db| Ok(db.total_changes())).await;
+    let before = changes().await?;
+    let commands = [
+        json!({"attempt":first}),
+        json!({"activity":first,"step":0}),
+        json!({"play":play,"step":0}),
+        json!({"request":request,"play":play}),
+    ];
+    let check_accepted = async |code: &str| -> Result<()> {
+        for ((path, body), address) in cases.iter().zip(&commands) {
+            let mut held = json!({"dataset":dataset,"accepted":true,"code":code});
+            held.as_object_mut().unwrap().extend(address.as_object().unwrap().clone());
+            assert_eq!(call(path, body).await?, (200, held), "{path}");
+        }
+        assert_eq!(changes().await?, before);
+        Ok(())
+    };
+    check_accepted("opening_answer_withheld").await?;
+    {
+        let _held = crate::optional_read::Reader::TacticReceipt.slot().acquire().await?;
+        check_accepted("view_unavailable").await?;
+    }
     let mut failures = vec![];
     let miss = json!({"dataset":dataset,"play":pending,"step":0,"played":null});
     for (path, body) in cases
-        .iter()
+        .iter().skip(commands.len())
         .chain([&("tactics/plays/move".into(), miss.clone())])
     {
         let (status, reply) = call(path, body).await?;
