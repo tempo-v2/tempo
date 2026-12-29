@@ -1233,6 +1233,13 @@ impl TacticalTrends {
     }
 }
 
+store_capability!(TacticalImpact, Query<games::trends::impact::Query, serde_json::Value>, queries::tactical_impact, database);
+impl TacticalImpact {
+    pub(super) async fn read(&self, query: games::trends::impact::Query) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(TacticalOpportunities, Query<games::trends::Page, serde_json::Value>, queries::tactical_opportunities, database);
 impl TacticalOpportunities {
     pub(super) async fn read(&self, query: games::trends::Page) -> ViewResult {

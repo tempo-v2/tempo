@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { decodeTrends, summarize } from "./src/tactical_trends.js";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { compareMetric, dashboardRows, decodeImpact, decodeTrends, practiceSet, shuffledAddresses, summarize } from "./src/tactical_trends.js";
 
 const reply = { dataset: "profile", revision: 8, start: "2026-03-08", end: "2026-03-15",
   earliest: "2026-03-02", pending: 1, undated: 3, coverage: [
@@ -71,4 +77,154 @@ test("All history accepts 1,095 visible days and the preceding 179 days only", (
   assert.equal(decodeTrends(page, "profile"), page);
   assert.throws(() => decodeTrends({ ...page, start: "2023-12-28" }, "profile"), /incomplete/);
   assert.throws(() => decodeTrends({ ...page, days: [{ ...page.days[0], day: "2023-07-02" }] }, "profile"), /incomplete/);
+});
+
+test("Overlay ranks unrounded percentage point gaps, breaks ties by sample and keeps unknown comparisons last", () => {
+  const rows = dashboardRows(reply, false);
+  const [total] = rows;
+  assert.equal(total.gap, 25 - 100 * 3 / 7);
+  assert.equal(total.windows[7].points.length, total.windows[30].points.length);
+  const ranked = rows.slice(1).sort(compareMetric(row => row.gap, false));
+  assert.deepEqual(ranked.map(row => row.motif), ["Fork", "Mate", "Pin"]);
+  assert.equal(ranked[0].gap, -20);
+  assert.equal(ranked[2].gap, null);
+  const sample = (motif, gap, found) => ({ motif, gap, recent: { found, missed: 0 } });
+  const ties = [sample("Same", 0, 2), sample("Bigger", 0, 10), sample("First", 0, 2),
+    sample("Unknown", null, 0), sample("Small", -0.01, 1)];
+  assert.deepEqual([...ties].sort(compareMetric(row => row.gap, false)).map(row => row.motif),
+    ["Small", "Bigger", "First", "Same", "Unknown"]);
+  const descending = compareMetric(row => row.gap, true);
+  assert.deepEqual([...ties].sort((a, b) => -descending(a, b)).map(row => row.motif),
+    ["Bigger", "First", "Same", "Small", "Unknown"]);
+});
+
+function candidate(id, motif, swing, result = "loss") {
+  return { dataset: reply.dataset, puzzle: "p" + id, revision: "version", game: "g" + id, ply: 2,
+    motif, played_day: reply.end, swing, major: swing >= 20, result };
+}
+
+test("Mixed practice balances severe misses, unscored non-wins and diversity without leaking ranking into Start", () => {
+  const pool = [
+    ...Array.from({ length: 36 }, (_, i) => candidate(i, ["Fork", "Pin", "Skewer"][i % 3], 90 - i)),
+    candidate(36, "Mate", null, "win"), candidate(37, "Mate", null, "draw"), candidate(38, "Mate", null),
+    candidate(39, "Mate", null), candidate(40, "Mate", null),
+    { ...candidate(41, "Mate", 85), game: "g0" }, { ...candidate(42, "Mate", 86), puzzle: "p1" },
+  ];
+  const first = practiceSet(pool, "", []);
+  assert.deepEqual(first.map(c => c.puzzle), ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p38", "p39"]);
+  const second = practiceSet(pool, "", first.map(c => c.puzzle));
+  assert.equal(second.length, 10);
+  assert.ok(second.every(row => !first.some(used => used.puzzle === row.puzzle)));
+  assert.equal(new Set(second.map(row => row.game)).size, 10);
+  assert.ok(["Fork", "Pin", "Mate", "Skewer"].every(m => second.filter(row => row.motif === m).length <= 3));
+  assert.deepEqual(practiceSet(pool.slice(0, 2), "", ["p0"]).map(c => c.puzzle), ["p1", "p0"]);
+  assert.equal(practiceSet(pool, "Fork", []).length, 10);
+  assert.equal(practiceSet(pool.filter(c => c.motif === "Fork"), "", []).length, 3);
+  const start = shuffledAddresses(first);
+  assert.deepEqual(new Set(start.map(s => s.puzzle)), new Set(first.map(s => s.puzzle)));
+  assert.ok(start.every(s => !("swing" in s) && !("result" in s)));
+});
+
+const stats = { scored: 0, major: 0, wins: 0, draws: 0, losses: 0, unknown: 0, average_swing: null };
+const scored = { ...stats, scored: 2, major: 1, losses: 1, average_swing: 30 };
+const impact = { dataset: reply.dataset, revision: reply.revision, start: "2026-02-14", end: reply.end,
+  games: 3, complete: 2, rows: [
+    { motif: "", found: 3, missed: 4, equivalent: 8, ...scored },
+    { motif: "Fork", found: 1, missed: 4, equivalent: 0, ...scored },
+    { motif: "Mate", found: 2, missed: 0, equivalent: 0, ...stats },
+    { motif: "Pin", found: 0, missed: 0, equivalent: 8, ...stats },
+  ], candidates: [candidate(1, "Fork", 60), candidate(2, "Fork", null)] };
+
+test("Stale or malformed impact data cannot authorize practice or imply zero impact", () => {
+  assert.equal(decodeImpact(impact, reply), impact);
+  for (const patch of [{ dataset: "other" }, { revision: 1 }, { start: reply.end }, { end: reply.start },
+    { rows: [] }, { rows: [{ ...impact.rows[0], scored: 0 }] }, { rows: [{ ...impact.rows[0], draws: 1 }] },
+    { candidates: [{ ...impact.candidates[0], dataset: "other" }] }, { candidates: [candidate(3, "Fork", -20)] },
+    { candidates: [candidate(3, "Unknown", null)] }]) {
+    assert.throws(() => decodeImpact({ ...impact, ...patch }, reply), /incomplete/);
+  }
+});
+
+test("Mounted dashboard offers both windows and graded practice while impact failures leave accuracy usable", async t => {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/tactical_trends.jsx"],
+    bundle: true, platform: "node", format: "cjs", external: ["react"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [], starts = [];
+  let mode = "ok", held;
+  const trendsURL = "/api/games/tactical-trends?dataset=profile&range=90";
+  const impactURL = "/api/games/tactical-impact?dataset=profile&revision=8&end=2026-03-15";
+  t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+    calls.push(path);
+    if (path === trendsURL) return Response.json(reply);
+    if (path === impactURL) {
+      if (mode === "down") return Response.json({ error: "Offline" }, { status: 502 });
+      if (mode === "hold") {
+        held = signal;
+        await new Promise(resolve => signal.addEventListener("abort", resolve));
+      }
+      return Response.json(impact);
+    }
+    return Response.json({}, { status: 404 });
+  });
+  const click = async text => {
+    const button = [...document.querySelectorAll("button")].find(node => node.textContent === text);
+    assert.ok(button, text);
+    await act(async () => button.click());
+  };
+  const fire = async () => act(async () => t.mock.timers.tick(15000));
+  await act(async () => root.render(createElement(module.exports.TacticalTrends, {
+    dataset: reply.dataset, onPracticeSet: set => starts.push(set),
+  })));
+  assert.deepEqual(calls, [trendsURL, impactURL]);
+  assert.equal(document.querySelectorAll(".trend-plot .trend-line").length, 2);
+  assert.equal(document.querySelectorAll(".trend-mini .trend-line").length, 6);
+  assert.deepEqual([...document.querySelectorAll('th[scope="row"] button')].map(b => b.textContent), ["Fork", "Mate", "Pin"]);
+  assert.match(document.querySelector(".trend-summary").textContent, /25.0%.*42.9%.*-17.9 pp/);
+  assert.match(document.body.textContent, /Small sample/);
+  const slider = document.querySelector("input");
+  await act(async () => {
+    slider.value = "0";
+    slider.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  assert.match(document.querySelector(".trend-readout").textContent, /7 days · 66.7%.*2026-03-08.*30 days · 66.7%/);
+  await click("Fork");
+  await click("90d");
+  assert.equal(document.querySelectorAll(".trend-plot .trend-line").length, 1);
+  await click("7d + 30d");
+  await click("Impact");
+  assert.match(document.querySelector('[aria-label="Impact by motif"]').textContent, /33.3.*0–0–1.*30.0 pp.*2 \/ 4/);
+  assert.equal(starts.length, 0);
+  await click("Practise this motif");
+  assert.equal(starts[0].length, 2);
+  await click("Accuracy");
+  assert.equal(calls.length, 2, "filter, sort, windows and handoff remain local");
+  await click("Major / 100 ↕");
+  mode = "down";
+  await fire();
+  assert.match(document.body.textContent, /Impact unavailable/);
+  assert.equal(document.querySelector(".trend-practice"), null);
+  assert.equal(document.querySelectorAll(".trend-plot .trend-line").length, 2);
+  mode = "hold";
+  await click("Retry impact");
+  assert.equal(held.aborted, false);
+  await act(async () => {
+    document.hidden = true;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  assert.equal(held.aborted, true);
+  await fire();
+  assert.deepEqual(calls, [trendsURL, impactURL, trendsURL, impactURL, impactURL]);
 });

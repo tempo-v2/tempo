@@ -833,6 +833,12 @@ case "${1:-develop}" in
     check_boundary paste_engine::tests::every_root_and_side_are_required_before_comparing
     check_boundary paste_engine::tests::long_legal_history_reaches_the_exact_turn
     check_boundary opening_engine::tests::move_analysis_and_paste_review_run_independently
+    check_boundary db::impact_upgrade_keeps_review_and_trend_history
+    check_boundary games::trends::impact::tests::counts_games_once_and_denies_unrelated_reads
+    check_boundary games::trends::impact::tests::retries_and_supersession_fence_late_analysis
+    check_boundary tactical_impact_worker::tests::impact_requires_current_turn_and_complete_evidence
+    check_boundary tactical_impact_worker::tests::retirement_during_search_discards_result
+    check_boundary tests::impact_slot_is_independent_of_game_review -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary db::paste_review_upgrade_preserves_schema_119
     check_boundary paste_review::tests::repeated_contention_restart_and_stale_completion
     check_boundary paste_review::tests::accepted_without_worker_reopens_and_replays

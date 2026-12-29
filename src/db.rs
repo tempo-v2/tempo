@@ -60,7 +60,23 @@ pub(crate) const CONTRAST_SCHEMA: i32 = 116;
 const CAPTURE_GRANT_SCHEMA: i32 = 117;
 const DAILY_ENCOUNTER_SCHEMA: i32 = 118;
 const TREND_SCHEMA: i32 = 119;
-pub(crate) const SCHEMA: i32 = 120;
+const REVIEW_SCHEMA: i32 = 120;
+pub(crate) const SCHEMA: i32 = 121;
+
+const IMPACT_LAYOUT: &str = include_str!("games/trends/impact.sql");
+
+fn check_impact_layout(db: &Connection) -> Result<()> {
+    let schema:String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='trend_impact'", [], |r|r.get(0))?;
+    ensure!(schema == IMPACT_LAYOUT.trim().trim_end_matches(';'), "Unexpected tactical impact layout");
+    Ok(())
+}
+
+fn install_impact_layout(db: &Connection) -> Result<()> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='trend_impact')", [], |r|r.get::<_,bool>(0))? {
+        db.execute_batch(IMPACT_LAYOUT)?;
+    }
+    check_impact_layout(db)
+}
 
 const REVIEW_LAYOUT: &str = include_str!("paste_review.sql");
 
@@ -400,6 +416,7 @@ impl Database {
             check_daily_encounter(&db)?;
             trend_upgrade::check(&db)?;
             check_review_layout(&db)?;
+            check_impact_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -1204,7 +1221,8 @@ impl Database {
         if version >= CONTRAST_SCHEMA { install_contrast(&db)?; }
         if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
-        if version >= SCHEMA { install_review_layout(&db)?; }
+        if version >= REVIEW_SCHEMA { install_review_layout(&db)?; }
+        if version >= SCHEMA { install_impact_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
@@ -1320,14 +1338,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -3920,5 +3938,26 @@ fn paste_review_upgrade_preserves_schema_119() -> Result<()> {
     assert!(Database::migrate_games(&path).is_err());
     assert!(Database::migrate_tactic_storage(&path, &dir.path().join("unused")).is_err());
     assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn impact_upgrade_keeps_review_and_trend_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("previous.db");
+    let prior = Database::create(&path, REVIEW_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    prior.execute("INSERT INTO paste_reviews VALUES('browser',?,'review','command','digest',1,'paused',1,0,1,'{}')", [&identity])?;
+    prior.execute("INSERT INTO trend_daily VALUES('2026-12-25','Fork',12,2,1)", [])?;
+    drop(prior);
+    Database::migrate_empty_or_current(&path)?;
+    Database::migrate_games(&path)?;
+    let current = Database::init(&path)?;
+    assert_eq!(dataset(&current)?, identity);
+    assert_eq!(Database::version(&current)?, SCHEMA);
+    assert_eq!(current.query_row("SELECT count(*) FROM trend_impact", [], |r| r.get::<_,i64>(0))?, 0);
+    assert_eq!(current.query_row("SELECT found FROM trend_daily", [], |r|r.get::<_,i64>(0))?,12);
+    assert_eq!(current.query_row("SELECT state FROM paste_reviews", [], |r|r.get::<_,String>(0))?,"paused");
     Ok(())
 }

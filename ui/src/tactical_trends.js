@@ -78,3 +78,89 @@ export function summarize(reply, windowDays) {
   return series.sort((a, b) => Number(Boolean(a.motif)) - Number(Boolean(b.motif)) ||
     b.period.opportunities - a.period.opportunities || a.motif.localeCompare(b.motif));
 }
+
+// Join by family, never by a ranking that can change between windows.
+export function dashboardRows(data, includeQuarter) {
+  const months = new Map(summarize(data, 30).map(row => [row.motif, row]));
+  const quarters = includeQuarter && new Map(summarize(data, 90).map(row => [row.motif, row]));
+  return summarize(data, 7).map(week => {
+    const { motif, period } = week;
+    const month = months.get(motif);
+    const recent = week.points.at(-1), baseline = month.points.at(-1);
+    const gap = recent.accuracy == null || baseline.accuracy == null ? null : recent.accuracy - baseline.accuracy;
+    return { motif, period, recent, baseline, gap, windows: { 7: week, 30: month, 90: quarters && quarters.get(motif) } };
+  }).filter(row => !row.motif || row.period.opportunities || row.baseline.opportunities);
+}
+
+// TempoDataTable applies direction to the returned value. Keep missing facts
+// last and prefer larger weekly samples in ties in either direction.
+export function compareMetric(metric, descending) {
+  const stable = descending ? -1 : 1;
+  return (a, b) => {
+    const left = metric(a), right = metric(b);
+    if (left != null && right != null && left !== right) return left - right;
+    return stable * (Number(left == null) - Number(right == null) ||
+      (b.recent.found + b.recent.missed) - (a.recent.found + a.recent.missed) || a.motif.localeCompare(b.motif));
+  };
+}
+
+export function decodeImpact(reply, basis) {
+  const motifs = new Set();
+  const text = s => typeof s === "string" && s.length > 0;
+  const swing = n => Number.isFinite(n) && n >= 0 && n <= 100;
+  if (reply?.dataset !== basis.dataset || reply.revision !== basis.revision || reply.end !== basis.end ||
+      reply.start !== iso(stamp(basis.end) - 29) || !count(reply.games) || !count(reply.complete) || reply.complete > reply.games ||
+      !Array.isArray(reply.rows) || reply.rows.length > 33 || !reply.rows.every(row =>
+        typeof row.motif === "string" && !motifs.has(row.motif) && motifs.add(row.motif) &&
+        [row.found, row.missed, row.equivalent, row.scored, row.major, row.wins, row.draws, row.losses, row.unknown].every(count) &&
+        row.scored <= row.missed && row.major <= Math.min(row.scored, reply.games) &&
+        row.wins + row.draws + row.losses + row.unknown === row.major &&
+        (row.scored ? swing(row.average_swing) : row.average_swing === null)) || !motifs.has("") ||
+      !Array.isArray(reply.candidates) || reply.candidates.length > 360 || !reply.candidates.every(row =>
+        row.dataset === reply.dataset && [row.puzzle, row.revision, row.game, row.motif].every(text) &&
+        motifs.has(row.motif) && count(row.ply) && row.ply < 1024 && validDay(row.played_day) &&
+        row.played_day >= reply.start && row.played_day <= reply.end &&
+        typeof row.major === "boolean" && (row.swing === null ? !row.major : swing(row.swing)) && ["win", "loss", "draw", "unknown"].includes(row.result))) {
+    throw new Error("The tactical impact reply was incomplete.");
+  }
+  return reply;
+}
+
+export function practiceSet(candidates, motif, previous) {
+  const recent = new Set(previous);
+  const selected = [], games = new Set(), puzzles = new Set(), counts = new Map();
+  const resultOrder = { loss: 0, draw: 1, win: 2, unknown: 3 };
+  const eligible = candidates.filter(row => !motif || row.motif === motif).sort((a, b) =>
+    (b.swing ?? -1) - (a.swing ?? -1) || resultOrder[a.result] - resultOrder[b.result] ||
+    b.played_day.localeCompare(a.played_day) || a.game.localeCompare(b.game) || a.ply - b.ply);
+  function take(pool, limit) {
+    for (const row of pool) {
+      if (selected.length >= limit) break;
+      const used = counts.get(row.motif) ?? 0;
+      if ((!motif && used >= 3) || games.has(row.game) || puzzles.has(row.puzzle)) continue;
+      selected.push(row);
+      games.add(row.game);
+      puzzles.add(row.puzzle);
+      counts.set(row.motif, used + 1);
+    }
+  }
+  // Exhaust the unseen pool first. With sparse evidence, use other real
+  // misses rather than inferring a swing or relaxing the diversity limits.
+  for (const repeat of [false, true]) {
+    const pool = eligible.filter(row => recent.has(row.puzzle) === repeat);
+    take(pool.filter(row => row.major), 8);
+    take(pool.filter(row => row.swing === null && ["loss", "draw"].includes(row.result)), Math.min(10, selected.length + 2));
+    take(pool, 10);
+  }
+  return selected;
+}
+
+export function shuffledAddresses(set) {
+  const entries = set.map(({ dataset, puzzle, revision, game, ply, motif, played_day }) =>
+    ({ dataset, puzzle, revision, game, ply, motif, played_day }));
+  for (let i = entries.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [entries[i], entries[j]] = [entries[j], entries[i]];
+  }
+  return entries;
+}

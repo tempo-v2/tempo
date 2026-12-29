@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -120,6 +120,7 @@ impl Database {
             super::check_daily_encounter(&db)?;
             super::trend_upgrade::check(&db)?;
             super::check_review_layout(&db)?;
+            super::check_impact_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -142,14 +143,19 @@ impl Database {
         // Resume interrupted conversions before requiring a complete database.
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
-        if Self::version(&db)? == super::TREND_SCHEMA {
+        if matches!(Self::version(&db)?, super::TREND_SCHEMA | super::REVIEW_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            ensure!(Self::version(&tx)? == super::TREND_SCHEMA);
+            ensure!(matches!(Self::version(&tx)?, super::TREND_SCHEMA | super::REVIEW_SCHEMA));
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
             super::trend_upgrade::check(&tx)?;
-            super::install_review_layout(&tx)?;
+            if Self::version(&tx)? == super::REVIEW_SCHEMA {
+                super::check_review_layout(&tx)?;
+            } else {
+                super::install_review_layout(&tx)?;
+            }
+            super::install_impact_layout(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -168,6 +174,7 @@ impl Database {
             super::check_daily_encounter(&db)?;
             super::trend_upgrade::check(&db)?;
             super::check_review_layout(&db)?;
+            super::check_impact_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(

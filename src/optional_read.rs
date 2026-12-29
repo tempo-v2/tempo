@@ -109,6 +109,8 @@ pub enum Reader {
     MissedTactics,
     TacticalTrends,
     TacticalOpportunities,
+    TacticalImpact,
+    ImpactDispatch,
     TacticScanStatus,
     GamePuzzleCollection,
     GamePuzzleArchive,

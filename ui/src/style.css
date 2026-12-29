@@ -1156,31 +1156,64 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .tactical-trends :where(p, details, .trend-axis, .trend-key) { color: var(--muted); font-size: .9rem; }
 .tactical-trends p { margin-block: .6rem; }
 .tactical-trends details { margin-block: .4rem .9rem; }
-.tactical-trends .page-heading { margin-bottom: .4rem; }
-.trend-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); gap: .4rem; margin: 0; }
-.trend-summary div, .trend-chart, .trend-results {
+.trend-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.3rem), 1fr)); gap: .4rem; margin: 0; }
+.trend-summary div, .trend-chart, .trend-results, .trend-practice {
   background: var(--surface); border: 1px solid var(--divider); border-radius: .65rem; padding: .65rem .85rem;
 }
 .trend-summary div:first-child { color: var(--accent); background: var(--selected); }
 .trend-summary dt { font-size: .875rem; }
-.trend-summary dd { margin: 0; font-size: 1.4rem; font-weight: 650; }
+.trend-summary dd { margin: .1rem 0 0; font-size: clamp(1.12rem, 2vw, 1.4rem); font-weight: 650; letter-spacing: -.025em; }
+.tactical-trends .page-heading > .controls { margin: 0; }
+.tactical-trends .page-heading { margin-block: .5rem; }
+.tactical-trends small { display: block; font-size: .775rem; color: var(--muted); }
+.trend-practice { margin-block: 1rem; border-inline-start: .22rem solid var(--accent); }
+.trend-practice .page-heading, .trend-practice h3 { margin: 0; }
+.trend-practice details { margin: 0; }
+.trend-practice summary { width: fit-content; color: var(--accent); cursor: pointer; }
+.trend-practice .trend-launch { background: var(--primary); color: white; font-weight: 600; }
+.trend-down { color: var(--danger); }
+.trend-up { color: var(--positive); }
+.trend-7, .trend-90 { color: var(--accent); }
+.trend-30 { color: #395ba3; }
+:root[data-appearance="dark"] .trend-30 { color: var(--focus); }
+.trend-legend { display: flex; gap: .5rem 1rem; align-items: center; flex-wrap: wrap; font-size: .875rem; }
+.trend-legend > span { display: inline-flex; align-items: center; }
+.trend-legend > :not(.trend-key)::before {
+  content: ""; width: 1.6rem; border-top: 3px solid; margin-right: .3rem;
+}
+.trend-legend > .trend-30::before { border-top-style: dashed; }
+.trend-readout { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1rem; }
+.trend-readout > div { display: grid; gap: .15rem; font-size: .875rem; border-top: 1px solid var(--divider); padding-top: .6rem; }
+.trend-readout strong { font-size: 1rem; }
+.trend-readout button { margin-top: .25rem; justify-self: start; align-self: end; }
 .trend-chart, .trend-results { margin-block: .75rem; }
 .trend-chart h3 { margin: 0; }
 .trend-key::before { display: inline-block; content: ""; width: .8rem; height: .8rem; background: var(--warning); opacity: .35; margin-right: .3rem; }
 .trend-plot { position: relative; margin: 1.4rem .5rem .8rem 3rem; }
 .trend-plot svg { display: block; overflow: visible; width: 100%; height: 10rem; cursor: crosshair; }
 .trend-plot span { white-space: nowrap; position: absolute; right: calc(100% + .5rem); color: var(--muted); font-size: .8rem; transform: translateY(-50%); }
-.trend-plot i { position: absolute; width: .65rem; height: .65rem; transform: translate(-50%,-50%); border-radius: 50%; background: var(--accent); pointer-events: none; }
-.trend-line { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+.trend-plot i { position: absolute; width: .65rem; height: .65rem; transform: translate(-50%,-50%); border-radius: 50%; background: currentColor; pointer-events: none; }
+.trend-line.trend-30 { stroke-dasharray: 7 5; }
+.trend-line { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
 .trend-axis { display: flex; justify-content: space-between; margin: 0 0 .75rem 2.5rem; font-size: .8rem; }
 .trend-chart input[type=range] { width: calc(100% - 2.5rem); padding: 0; margin: 0 0 0 2.5rem; accent-color: var(--accent); }
+.trend-mini .trend-line { stroke-width: 1.5; }
+.trend-mini .trend-30 { stroke-dasharray: 3 3; }
 .trend-mini { width: 6rem; height: 1.7rem; overflow: visible; }
 .tactical-trends select { width: auto; max-width: 100%; }
 .tactical-trends table { min-width: 46rem; }
 .tactical-trends .tempo-data-table :is(td, th[scope="col"]) { white-space: nowrap; }
 .tactical-trends .tempo-data-table th[scope="row"] { min-width: 8rem; }
 @media (max-width: 42rem) {
-  .trend-summary div:first-child { grid-column: 1 / -1; }
+  .trend-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trend-summary div { padding: .5rem; }
+  .trend-summary dt { font-size: .8rem; }
+  .trend-readout { grid-template-columns: 1fr; gap: .55rem; }
+  .trend-readout button { width: 100%; }
+  .trend-plot svg { height: 8.5rem; }
+  .trend-plot { margin-inline-start: 2.7rem; }
+  .tactical-trends .tempo-data-table th[scope="row"] button { max-width: 7rem; }
+  .tactical-trends .tempo-data-table th[scope="row"] { min-width: 0; }
   .tactical-trends .tempo-data-table th:first-child { position: sticky; left: 0; }
   .tactical-trends .tempo-data-table th[scope="row"] { background: var(--surface); }
 }

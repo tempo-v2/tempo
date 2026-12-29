@@ -460,6 +460,8 @@ test("mounted Opening study settles the original start before starting a differe
               revision: 1, status: "playing", fen: position.fen(), last_move: "e7e5", legal_moves: ["g1f3"],
               playback: { before: route.fen, moves: ["e2e4", "e7e5"], reset: false } });
           }
+          case "/api/games/tactical-trends":
+            return Response.json({ code: "view_unavailable" }, { status: 503 });
           case "/api/tactics/packs": return Response.json({ dataset, revision: null, themes: [] });
           case "/api/drill/restart":
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
@@ -875,7 +877,7 @@ test("mounted Opening study settles the original start before starting a differe
           await foreground();
           assert.equal(playbackReads.length, 4, "leaving Drill stops its focus reads");
           await click("Tactics");
-          assert.equal(playbackReads.length, 4, "the pack browser leaves pause lookup inactive");
+          assert.equal(playbackReads.length, 4, "the tactical dashboard leaves pause lookup inactive");
           await click("Captured");
           assert.equal(playbackReads.length, 5, "the mounted backlog Study reads on entry");
           await foreground();

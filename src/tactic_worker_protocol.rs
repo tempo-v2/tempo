@@ -240,6 +240,10 @@ pub fn review_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("review")
 }
 
+pub fn impact_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("impact")
+}
+
 pub fn verification_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("verify")
 }
