@@ -124,7 +124,8 @@ test("Repertoire consistency opens a fresh addressed editor for the selected pos
     calls.push({ path, body });
     if (path === "/api/context") return reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
-    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 2, matches: 1, pairs: [pair] });
     if (path === "/api/openings/consistency/routes") return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
     if (path === "/api/openings/consistency/reply") assert.fail("A standalone comparison must use its exact pair address");
     if (path === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "b8c6"] }, variations: [{ fen: otherFen, moves: ["g1f3", "d7d6"] }] });
@@ -219,7 +220,8 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
     calls.push({ path, body });
     if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
-    if (path === "/api/openings/consistency/scan") return reply({ positions: 4, matches: 2, pairs: [pair, secondPair] });
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 4, matches: 2, pairs: [pair, secondPair] });
     if (path === "/api/openings/consistency/routes") {
       if (returning) return new Promise(resolve => { verification = resolve; });
       initialRoutes++;
@@ -478,7 +480,8 @@ test("Repertoire consistency refuses authoring when the displayed pair revision 
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/context") return reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
-    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 2, matches: 1, pairs: [pair] });
     if (path === "/api/openings/consistency/routes") {
       assert.deepEqual(JSON.parse(request.body), address);
       if (++routes === 1) return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
@@ -529,7 +532,8 @@ for (const failure of ["context", "pair"]) test(`Standalone consistency editor r
       return reply({ dataset: "profile" });
     }
     if (url.pathname === "/api/openings/repertoires") return reply([other]);
-    if (url.pathname === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (url.pathname === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
+    if (url.pathname === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 2, matches: 1, pairs: [pair] });
     if (url.pathname === "/api/openings/consistency/routes") {
       assert.deepEqual(body, address);
       if (returning && failure === "pair" && failureRemaining) { failureRemaining = false; return Response.json({ error: "Pair check unavailable" }, { status: 503 }); }
@@ -751,4 +755,85 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   });
   assert.equal(screen.button("Save opening").disabled, changed);
   assert.equal(calls.includes("/api/openings"), false);
+});
+
+for (const practice of [false, true]) test(`Visible ${practice ? "graded practice" : "similar positions"} follows Study disclosure through missed and overlapping hints`, async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const c of [...channels]) c.onmessage(); });
+  const dataset = "profile";
+  const address = { basis: { selection: { dataset, repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const start = { dataset, request: "exact", address };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4" }, { fen: otherFen, san: "Nf3" }] };
+  const unrelated = { ...pair, address: { ...address, positions: ["x", "y"] }, replies: [{ fen, san: "Qh5" }, pair.replies[1]] };
+  const graded = { dataset, contrast: { id: 1, practice: true, revision: 2, phase: "complete", passed: true, color: "white",
+    boards: [fen, otherFen].map((fen, i) => {
+      const answer = i ? "g1f3" : "f1c4";
+      return { fen, answer, played: answer, correct: true, corrected: false };
+    }) } };
+  if (practice) screen.storage.set("tempo.contrast.start." + dataset, JSON.stringify(start));
+  let blocked = false, delayed, starts = 0, reads = 0, scans = 0;
+  const basis = () => blocked ? "blocked" : "open";
+  const check = practice ? "/api/study/contrast/practice/view" : "/api/openings/consistency/disclosure";
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    if (path === "/api/context") return reply({ dataset });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") {
+      scans++;
+      const pairs = blocked ? [unrelated] : [pair, unrelated];
+      return reply({ disclosure_basis: basis(), positions: 4, matches: pairs.length, pairs });
+    }
+    if (path === "/api/openings/consistency/routes") return reply({ lines: ["A", "B"], targets: [leftTarget, rightTarget] });
+    if (path === "/api/study/contrast/practice") { starts++; return reply(graded); }
+    if (path === check) {
+      reads++;
+      if (practice) assert.deepEqual(JSON.parse(options.body), start);
+      if (delayed) { delayed.signal = options.signal; return delayed.promise; }
+      if (!practice) return reply({ dataset, disclosure_basis: basis() });
+      return blocked ? Response.json({ code: "opening_answer_withheld", error: "Withheld" }, { status: 409 }) : reply(graded);
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  if (!practice) {
+    const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire");
+    await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+    await screen.click("Scan repertoire");
+  }
+  const exposed = () => /Bc4/.test(screen.document.body.textContent);
+  await screen.until(exposed, "initial answers");
+  delayed = Promise.withResolvers();
+  await hint();
+  assert.equal(exposed(), false, "hint immediately hides old answers");
+  const old = delayed;
+  delayed = null;
+  blocked = true;
+  await hint();
+  assert.ok(old.signal.aborted);
+  await act(async () => old.resolve(reply(practice ? graded : { dataset, disclosure_basis: "open" })));
+  assert.equal(exposed(), false, "obsolete success cannot reveal a blocked pair");
+  if (!practice) assert.match(screen.document.body.textContent, /Qh5/);
+  blocked = false;
+  // No signal. The next visible check must restore the selected pair.
+  for (let i = 0; i < 65 && !exposed(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+  assert.ok(exposed(), "missed settlement hint");
+  assert.equal(starts, Number(practice));
+  assert.equal(scans, practice ? 0 : 3);
+  await screen.visibility(true);
+  assert.equal(exposed(), false);
+  const before = reads;
+  await hint();
+  assert.equal(reads, before);
+  blocked = true;
+  await screen.visibility(false);
+  assert.equal(exposed(), false);
+  await act(async () => screen.render("Review", { key: "replacement" }));
+  if (!practice) assert.equal(channels.size, 0);
 });
