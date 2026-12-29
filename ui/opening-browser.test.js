@@ -1157,7 +1157,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
           if (expected !== dataset || staleFeedbackRead === "comparison read") return staleFeedback();
         }
         return Response.json({ game: "pattern-game", repertoire: "saved", learner_color: "white",
-          state: "not_compared", current: false, revision: 7, generation: 4 });
+          state: "not_compared", current: false, revision: 7, generation: 4, legacy_only: true });
       }
       case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
       case "/api/games/jobs": return Response.json([]);
@@ -1422,6 +1422,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     ]);
     assert.match(document.body.textContent, /Opponent played an uncovered reply/);
     await openComparison();
+    assert.match(document.body.textContent, /No saved comparison/);
+    assert.doesNotMatch(document.body.textContent, /Earlier mismatch/);
     assert.deepEqual(feedbackRequests.at(-1), { operation: "comparison read", dataset: "A" });
     assert.equal(feedbackRequests.length, 3);
     dataset = "B";

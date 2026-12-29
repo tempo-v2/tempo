@@ -1,3 +1,5 @@
+mod legacy;
+
 use super::*;
 
 fn request(db: &mut Connection, pair: Pair, input: Request) -> Result<Status> {
@@ -443,7 +445,9 @@ fn conflicted_unusable_and_legacy_observations_have_no_denominator() -> Result<(
         (&pair.game, &pair.repertoire),
     )?;
     let legacy = get(&mut db, &pair)?;
-    assert!(legacy.status.legacy_only && legacy.report.is_none());
+    assert_eq!(legacy.status.state, State::NotCompared);
+    assert!(legacy.report.is_none());
+    assert!(serde_json::to_value(&legacy)?.get("legacy_only").is_none());
     let report = complete(&mut db, &pair)?.report.unwrap();
     assert_eq!(
         (report.followed, report.differed, report.unassessed),

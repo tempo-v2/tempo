@@ -330,8 +330,7 @@ function FeedbackResult({ game, repertoire, ply, onPly, onDatasetChanged }) {
 
   return <>
     {!status && !error && <p>Loading comparison…</p>}
-    {status?.state === "not_compared" && <p>{status.legacy_only ?
-      "Earlier mismatch findings are incomplete." : "No saved comparison."}</p>}
+    {status?.state === "not_compared" && <p>No saved comparison.</p>}
     {Object.hasOwn(stateLabels, status?.state) && <p role="status">{stateLabels[status.state]}</p>}
     {status?.state === "failed" && status.error && <p className="error">{status.error}</p>}
     {error && <p className="error" role="alert">{error}</p>}

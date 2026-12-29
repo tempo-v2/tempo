@@ -105,7 +105,6 @@ pub struct Status {
     error: Option<String>,
     completed: Option<CompletedBasis>,
     current: bool,
-    legacy_only: bool,
 }
 
 struct Work {
@@ -179,25 +178,17 @@ fn work(db: &Connection, pair: &Pair) -> Result<Option<Work>> {
 }
 
 fn status(
-    db: &Connection,
     pair: Pair,
     color: String,
     revision: i64,
     work: Option<Work>,
-) -> Result<Status> {
+) -> Status {
     let current = work.as_ref().is_some_and(|work| work.current(revision));
     let (generation, state, error, completed) = work
         .map_or((None, State::NotCompared, None, None), |w| {
             (Some(w.generation), w.state, w.error, w.completed)
         });
-    let legacy_only = completed.is_none()
-        && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mismatches
-         WHERE game_id=?1 AND repertoire_id=?2 AND detector_version=1)",
-            (&pair.game, &pair.repertoire),
-            |row| row.get(0),
-        )?;
-    Ok(Status {
+    Status {
         pair,
         learner_color: color,
         revision,
@@ -206,8 +197,7 @@ fn status(
         error,
         completed,
         current,
-        legacy_only,
-    })
+    }
 }
 
 fn scope(db: &Connection, pair: &Pair) -> Result<(String, i64)> {
@@ -247,7 +237,7 @@ pub fn request(
         enqueue(&tx, &pair, saved.as_ref())?.context(QueueFull)?;
         saved = work(&tx, &pair)?;
     }
-    let view = status(&tx, pair, color, revision, saved)?;
+    let view = status(pair, color, revision, saved);
     tx.commit()?;
     Ok(view)
 }
@@ -357,7 +347,7 @@ pub fn read(
     db::check_dataset(snapshot, &input.dataset)?;
     let (color, revision) = scope(snapshot, &pair)?;
     let saved = work(snapshot, &pair)?;
-    let status = status(snapshot, pair, color, revision, saved)?;
+    let status = status(pair, color, revision, saved);
     let known = status.completed.as_ref().is_some_and(|basis| input.known_result == Some(basis.generation));
     let report = status
         .completed
