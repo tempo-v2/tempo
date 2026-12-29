@@ -663,3 +663,71 @@ the writer with at most 25 ms and a 100 ms minimum remaining submission
 budget. An unavailable proof supplies no new credit. No teaching decision
 requires this proof. If a separate exchange variation is unavailable,
 keep the other scores and request only that move in the paced worker.
+
+## Tactical dashboard and impact (schema 122)
+
+Tactics opens Dashboard unless a saved puzzle or game puzzle was explicitly
+requested. Games and Tactics mount the same trend report. The initial 90-day
+plot overlays 7 and 30 calendar days. Rank families by the unrounded difference
+in accuracy (7 minus 30 percentage points), then the larger 7-day scored sample
+and name, with undefined comparisons last. Mark samples below ten. Each window
+also compares with its preceding disjoint interval. Historical pages use their
+own end date. Selecting an opportunity carries the original dataset, game,
+ply, played move and solution to the checked Games replay.
+
+GET /api/games/tactical-impact takes dataset, trend revision and end date.
+Games reads one snapshot covering the trailing 30 days. The existing recovery
+and revision fences apply. Seek at most 4,096 first misses plus one lookahead,
+30 coverage rows and 30 days of family counts. More misses return unavailable,
+never a truncated estimate. For each miss use only its archived game result
+and learner color, exact Games review comparison or supplemental evaluation
+and optional published exercise link. The report has its own optional read
+slot, 250 ms including admission, 2 million VM steps and 2 MiB response limit.
+It issues no writes, searches or background commands. Refresh each visible
+report independently every 15 seconds, cancel obsolete requests and recheck
+context on profile changes. An impact failure leaves the accuracy plot usable.
+
+For a matching detector revision and move pair, compare the verified tactic
+with the move played using the saved learner-relative centipawn scores.
+Otherwise accept only a version-matched supplemental comparison. The shared
+engine scale uses 100 / (1 + exp(−0.00368208 × cp)) with cp clamped to ±1000,
+and 100 or 0 for a forced mate. Average nonnegative drops across scored misses.
+For drops of 20 points or more count the strongest per game and family, and
+one per game overall. Report actual W/D/L and unknown results for those games.
+Rates use all dated games in the window. Keep missing scores distinct from
+zero, and show both evaluation and analysis coverage. These estimates describe
+positions, not personal win probabilities or losses caused by a tactic.
+
+Migration to schema 122 atomically installs an empty, rebuildable comparison
+table and preserves the Coverage settings saved in schema 121, accepted
+facts and grading history. The optional runner takes one
+turn every 15 seconds, walking first misses since 2026-09-01 newest first in
+indexed pages of at most 128. It retains a seek cursor between turns, restarting
+at the newest after exhaustion or restart. Skip verified comparisons and saved
+retry delays. Tactics eligibility fences excluded and permanently retired
+material at dispatch and apply. Read one compact mainline, validate its turn,
+played move and legal solution. Release the snapshot before evaluation.
+The companion's isolated impact socket admits one history search at depth 12
+with a 12 KiB request, 64 KiB reply and 10 second total read and evaluation
+deadline. Close on shutdown. The companion holds admission through physical
+cleanup. The optional writer has 250 ms for one addressed upsert. Recheck
+dataset, calendar date, first miss, revision, move pair and repair state.
+Incomplete comparisons retry with exponential backoff. The impact table
+carries no authority over trend counts, qualification, publication or Study.
+
+Return at most 40 linked candidates per family, keeping room for unevaluated
+losses and draws. Tactics chooses up to eight major swings and two unevaluated
+misses from losses or draws, fills gaps from other misses and shuffles the set.
+Within the returned pool prefer a full set, then fewer repeats from the
+previous set in this tab, then the eight plus two mix, then larger swings.
+After sorting at most 360 candidates, seed with unevaluated places and try
+alternative combinations for at most 40,000 candidate checks at depth ten.
+On exhaustion use the best valid set found. Use one occurrence
+per game and puzzle, at most three per family unless targeting one family.
+Only an explicit start issues an exercise. Hide themes until feedback. Keep
+the set order and exact request identities in the tab, scoped by dataset.
+The ordinary Game Puzzles journal, issued version, correction and grade
+receipts remain authoritative. Retry the same Start after interruption. Allow
+explicit skip of a withdrawn target. A miss or reveal follows normal Daily
+Study review, including the one-grade-per-card-per-day rule and holds.
+No recommendation or chart read enrolls a card or changes Queue order.

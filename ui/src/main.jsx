@@ -339,7 +339,9 @@ function App({ privateAccess }) {
     setPage("Openings");
     setOpeningTab("Opening Patterns");
   }
-  function openGame(id, ply, dataset) { setGamePuzzleJump(null); setGame({ id, ply, dataset }); setPage("Games"); }
+  function showGame(selection) { setGamePuzzleJump(null); setGame(selection); setPage("Games"); }
+  function openGame(id, ply, dataset) { showGame({ id, ply, dataset }); }
+  function openOpportunity(selection) { showGame({ ...selection, source: "tactical-trends" }); }
   function practiceGameTactic(address) { setGamePuzzleJump(address); setPage("Tactics"); }
   function openCapture(event) {
     setNavigationOpen(false);
@@ -493,7 +495,7 @@ function App({ privateAccess }) {
         onBrowserReplacementSettled={browserReplacementSettled}
         continuationSettlement={continuationSettlement} onContinuationSaveSettled={continuationSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics onCapture={openCapture} sounds={sounds} overlayOpen={Boolean(captureOpener)}
-        openGame={openGame} captured={captured}
+        openGame={openGame} openOpportunity={openOpportunity} captured={captured}
         gamePuzzleJump={gamePuzzleJump} onGamePuzzleJump={setGamePuzzleJump}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
         onBacklogStudy={setBacklogStudySource} onAuthor={authorSavedAnalysis}

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore }
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
+import { TacticalTrends } from "./tactical_trends.jsx";
 
 const scope = "game-puzzles";
 const base = "tactics/game-puzzles";
@@ -61,7 +62,7 @@ function decodePage(value, dataset) {
   return value;
 }
 
-export function GamePuzzleCollection(props) {
+export function GamePuzzles({ dashboard = false, ...props }) {
   const [dataset, setDataset] = useState(null);
   const [issue, setIssue] = useState(null);
   const [reload, setReload] = useState(0);
@@ -80,8 +81,71 @@ export function GamePuzzleCollection(props) {
     }
   }), [reload]);
   if (issue) return <p role="alert">{issue} <button onClick={refreshDataset}>Retry</button></p>;
-  if (!dataset) return <p role="status">Loading game puzzles…</p>;
-  return <Collection key={dataset} {...props} dataset={dataset} onDatasetChanged={refreshDataset} />;
+  if (!dataset) return <p role="status">{dashboard ? "Loading dashboard…" : "Loading game puzzles…"}</p>;
+  const Page = dashboard ? Dashboard : Collection;
+  return <Page key={dataset} {...props} dataset={dataset} onDatasetChanged={refreshDataset} />;
+}
+
+// A set remembers the chosen order, exact Start identities and displayed
+// results. Only the normal puzzle journal and server receipts settle plays.
+function readSet(key, dataset) {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key));
+    if (Array.isArray(value?.entries) && value.entries.length && value.entries.length <= 10 &&
+        value.entries.every(entry => entry.dataset === dataset && typeof entry.puzzle === "string" &&
+          typeof entry.revision === "string" && typeof entry.game === "string" &&
+          typeof entry.motif === "string" && Number.isSafeInteger(entry.ply) &&
+          /^[a-f0-9-]{36}$/i.test(entry.practiceRequest)) &&
+        Array.isArray(value.results) && value.results.length <= value.entries.length &&
+        value.results.every(result => ["Again", "Good", "Skipped"].includes(result))) return value;
+  } catch { /* Browsing still works if session storage is unavailable. */ }
+  return null;
+}
+
+function Dashboard({ dataset, openOpportunity, ...props }) {
+  const key = "tempo.tactical-practice." + dataset;
+  const [session, setSession] = useState(() => readSet(key, dataset));
+  const [active, setActive] = useState(false);
+  const [temporary, setTemporary] = useState(false);
+  const current = session?.entries[session.results.length];
+  function show(next) {
+    try {
+      sessionStorage.setItem(key, JSON.stringify(next));
+      setTemporary(false);
+    } catch { setTemporary(true); }
+    setSession(next);
+    setActive(true);
+  }
+  function begin(entries) {
+    show({ entries: entries.map(entry => ({ ...entry, practiceRequest: crypto.randomUUID() })), results: [] });
+  }
+  if (!active) return <>
+    {session && <div className="controls">
+      <button onClick={() => setActive(true)}>{current ? "Resume practice set" : "View last set"}</button>
+      <span>{session.results.length} of {session.entries.length} finished</span>
+    </div>}
+    <TacticalTrends dataset={dataset} onDatasetChanged={props.onDatasetChanged} open={openOpportunity}
+      onPracticeSet={current ? undefined : begin} />
+  </>;
+  const { entries, results } = session;
+  const pause = () => setActive(false);
+  return <section aria-label="Focused practice">
+    {temporary && <p role="status">This tab could not save your set. Individual puzzle commands still use normal recovery.</p>}
+    {current ? <Collection {...props} key={current.practiceRequest} dataset={dataset} startAt={current}
+      focus={{ number: results.length + 1, total: entries.length, pause,
+        advance: result => show({ entries, results: [...results, result] }) }} />
+      : <>
+        <div className="page-heading">
+          <h2>Practice set complete</h2>
+          <button onClick={pause}>Back to dashboard</button>
+        </div>
+        <p role="status">{results.filter(result => result === "Good").length} solved · {results.filter(result => result === "Again").length} missed · {results.filter(result => result === "Skipped").length} skipped</p>
+        <ol>{entries.map((entry, i) => <li key={entry.practiceRequest}>
+          {entry.motif} · {results[i] === "Again" ? "Missed" : results[i] === "Good" ? "Solved" : "Skipped"}{" "}
+          <button onClick={() => props.openGame(entry.game, entry.ply, dataset)}>View game · {entry.played_day}</button>
+        </li>)}</ol>
+      </>}
+  </section>;
 }
 
 function ArchiveStatus({ dataset, onDatasetChanged }) {
@@ -191,7 +255,7 @@ function themeOf(entry) {
   return entry.motif.trim() || "Unclassified";
 }
 
-function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt, onJumpSettled }) {
+function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt, onJumpSettled, focus }) {
   const [theme, setTheme] = useState("");
   const [piece, setPiece] = useState("");
   const [from, setFrom] = useState("");
@@ -288,7 +352,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   useEffect(() => {
-    if (play || invalidRange) return;
+    if (focus || play || invalidRange) return;
     return visibleRead(async signal => {
       try {
         const page = decodePage(await readViewWithRetry(base + "?" + viewIdentity, signal), dataset);
@@ -307,7 +371,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }, [viewIdentity, listRetry, Boolean(play), Boolean(invalidRange)]);
 
   async function loadPlay(id, entry, signal, generation = selection.current) {
-    const addressed = { dataset, play: id };
+    const addressed = { dataset, play: id, puzzle: entry.puzzle };
     const read = async () => decodePuzzle(await readViewWithRetry("tactics/plays/" + id, signal), scope, addressed);
     let view = await read();
     const item = await nextPuzzleCommand(scope, undefined, dataset, { play: id });
@@ -316,8 +380,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       await deliverPuzzleCommand(scope, item.command);
       view = await read();
     }
-    if (mounted.current && !signal?.aborted && selection.current === generation && view.puzzle === entry.puzzle) {
-      remember(view, entry);
+    if (mounted.current && !signal?.aborted && selection.current === generation) {
+      // A preceding game puzzle is only shown when it needs correction.
+      if (!focus || entry.practiceRequest === startAt.practiceRequest || view.correction?.guide) remember(view, entry);
       return view;
     }
   }
@@ -325,9 +390,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   async function start(entry, prior, jump) {
     const command = prior ?? {
       kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
-        practice: true, request: crypto.randomUUID() },
+        practice: true, request: focus ? entry.practiceRequest : crypto.randomUUID() },
     };
-    if (!admitStartDelivery("foreground", command.intent)) return;
+    if (!admitStartDelivery("foreground", command.intent)) {
+      if (focus) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
+      return;
+    }
     const generation = ++selection.current;
     hasSelection.current = true;
     const superseding = foregroundRequest.current && foregroundRequest.current !== command.intent.request;
@@ -346,7 +414,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       if (!current()) return;
       foregroundRequest.current = null;
       if (!view) {
-        setStartState({ issue: "This puzzle changed. Choose it again from the refreshed list." });
+        setStartState({ issue: focus ? "This puzzle is no longer available." : "This puzzle changed. Choose it again from the refreshed list.", stale: true });
         setListRetry(value => value + 1);
       } else {
         setStartState(null);
@@ -418,7 +486,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         if (step.done) { complete = step.value; break; }
         if (step.value.kind === "progress") startCursor.current = step.value.key;
         else if (step.value.kind === "candidate") {
-          if (step.value.command.intent.request !== foregroundRequest.current &&
+          if (step.value.command.intent.request !== startAt?.practiceRequest &&
+              step.value.command.intent.request !== foregroundRequest.current &&
               !activeStarts.has(startKey(step.value.command.intent))) decision = "deliver";
         } else if (step.value.kind === "failure") startFailure.current ??= step.value.error;
         else if (step.value.kind === "deliver") {
@@ -494,15 +563,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   useEffect(() => () => { jumpRead.current?.abort(); jumpRead.current = null; }, [startAt, dataset]);
   useEffect(() => {
     if (!startAt || startAt.dataset !== dataset || deliveryState.foreground >= 2 || openedAddress.current === startAt) return;
+    if (focus && activeStarts.has(startKey({ dataset, request: startAt.practiceRequest }))) return;
     openedAddress.current = startAt;
     async function openRequested() {
       if (play?.view.correction?.guide) return;
       let saved;
       try { saved = JSON.parse(sessionStorage.getItem(storageKey)); } catch {}
+      const resumingSet = focus && saved?.entry?.practiceRequest === startAt.practiceRequest;
       let checkCorrection = false;
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         try {
-          checkCorrection = saved.checkCorrection === true || saved.pendingCorrection === true ||
+          checkCorrection = resumingSet || saved.checkCorrection === true || saved.pendingCorrection === true ||
             Boolean(await nextPuzzleCommand(scope, undefined, dataset, {play:saved.play}));
         } catch (error) {
           if (mounted.current) setRestoreIssue({message:error.message,saved});
@@ -516,7 +587,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         try {
           const previous = await loadPlay(saved.play, saved.entry, controller.signal, selection.current);
           if (controller.signal.aborted) return;
-          if (previous?.correction?.guide) return;
+          if (previous?.correction?.guide || resumingSet) return;
         } catch (error) {
           if (mounted.current && !controller.signal.aborted) setRestoreIssue({ message: error.message, saved });
           return;
@@ -527,11 +598,20 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       if (mounted.current && requested.current === startAt) await start(startAt, undefined, startAt);
     }
     void openRequested().finally(() => onJumpSettled?.(startAt));
-  }, [startAt, dataset, startSlots]);
+  }, [startAt, dataset, startSlots, deliveries.recovery, restoreRetry]);
 
   const rows = visible?.page?.rows ?? [];
   const motifs = snapshot?.page?.motifs ?? [];
   const themeOptions = theme && !motifs.includes(theme) ? [...motifs, theme] : motifs;
+
+  const focusedPlay = focus && play?.entry.practiceRequest === startAt.practiceRequest;
+  const setControls = focus && <>
+    <div className="page-heading">
+      <h2>{play && !focusedPlay ? "Previous puzzle" : `Practice · ${focus.number} of ${focus.total}`}</h2>
+      <button onClick={focus.pause}>Pause set</button>
+    </div>
+    {startState?.stale && <button onClick={() => focus.advance("Skipped")}>Skip unavailable puzzle</button>}
+  </>;
 
   if (play) {
     const { view, entry } = play;
@@ -541,8 +621,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
-        <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
-        <h2>Game puzzle</h2>
+        {setControls || <>
+          <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
+          <h2>Game puzzle</h2>
+        </>}
         {startState?.pending && <span role="status">Opening puzzle…</span>}
         {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
         {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
@@ -552,7 +634,16 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         <GameStudyFeedback result={view.result} />
         <p>{entry.motif}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
-        {(following || nextPage) && <button disabled={startSlots >= 2 || startState?.pending} onClick={() => {
+        {focus && !startState && (focusedPlay ?
+          <button onClick={() => {
+            focus.advance(view.result.rating);
+            // The completed board is no longer the collection's resume target.
+            try {
+              if (JSON.parse(sessionStorage.getItem(storageKey))?.play === view.play) sessionStorage.removeItem(storageKey);
+            } catch { /* An unavailable browser cache cannot undo acceptance. */ }
+          }}>{focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>
+          : <button disabled={startSlots >= 2} onClick={() => start(startAt)}>Continue practice set</button>)}
+        {!focus && (following || nextPage) && <button disabled={startSlots >= 2 || startState?.pending} onClick={() => {
           if (following) void start(following);
           else {
             leave();
@@ -563,6 +654,18 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       </>} />;
   }
 
+  if (focus) return <>
+    {setControls}
+    {restoreIssue ? <p role="alert">{restoreIssue.message} <button
+      onClick={() => {
+        openedAddress.current = null;
+        setRestoreIssue(null);
+        setRestoreRetry({});
+      }}>Retry saved play</button></p>
+      : startState?.issue ? <p role="alert">{startState.issue} {startState.command &&
+        <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</p>
+      : <p role="status">Opening puzzle…</p>}
+  </>;
   return <section aria-label="Game puzzle collection">
     <h2>Practice from your games</h2>
     <p>Practise tactics you missed in your games. Only the first missed mate from each game is included.</p>

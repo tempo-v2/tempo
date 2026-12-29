@@ -87,7 +87,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
-  const [mode, setMode] = useState("games");
+  const trendJump = jump?.source === "tactical-trends";
+  const [mode, setMode] = useState(trendJump ? "trends" : "games");
   const [archive, setArchive] = useState(emptyArchive);
   const archiveReader = useRef(null);
   useEffect(() => {
@@ -237,10 +238,6 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     };
   }, [viewingAnalysis, review]);
   useEffect(() => {
-    if (jump) openReplay(jump);
-    return () => cancelReplay.current?.();
-  }, [jump]);
-  useEffect(() => {
     if ((!review && mode === "games") || viewingAnalysis) return;
     return visibleRead(async signal => {
       try {
@@ -255,6 +252,20 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   useEffect(() => {
     if (mode !== "games") clearReplay();
   }, [dataset]);
+  // A dashboard selection carries its played move and proof. Wait for Games'
+  // own profile check before replay, after clearing the last profile's board.
+  const opened = useRef(null);
+  const replayDataset = trendJump ? dataset : null;
+  useEffect(() => {
+    if (!jump || opened.current === jump || (trendJump && !replayDataset)) return;
+    opened.current = jump;
+    if (trendJump && jump.dataset !== replayDataset) {
+      setError("The Tempo profile changed. Choose the opportunity again.");
+      return;
+    }
+    openReplay(jump);
+  }, [jump, replayDataset]);
+  useEffect(() => () => cancelReplay.current?.(), []);
   function reviewPosition(target) {
     setReplayPosition({ ply: target, variation: null });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });

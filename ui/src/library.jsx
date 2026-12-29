@@ -7,7 +7,7 @@ import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, useWorkspacePgnIm
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
-import { GamePuzzleCollection } from "./game_puzzles.jsx";
+import { GamePuzzles } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -1444,9 +1444,9 @@ const tacticBacklogs = [
   { source: "games", label: "From your games" },
 ];
 
-export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
+export function Tactics({ onCapture, openGame, openOpportunity, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
   playbackDelayMs, onBacklogStudy, onAuthor, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
-  const [page, setPage] = useState(gamePuzzleJump ? "games" : "packs");
+  const [page, setPage] = useState(gamePuzzleJump ? "games" : "dashboard");
   const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
   const openingCapture = Boolean(libraryJump && captured?.id === libraryJump.id);
@@ -1466,11 +1466,14 @@ export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, li
   return <section aria-label="Tactics">
     <h1>Tactics</h1>
     <nav className="section-nav" aria-label="Tactics">
+      <button aria-pressed={visiblePage === "dashboard"} onClick={() => setPage("dashboard")}>Dashboard</button>
       <button aria-pressed={visiblePage === "packs"} onClick={() => setPage("packs")}>Packs</button>
       {tacticBacklogs.map(({ source, label }) =>
         <button key={source} aria-pressed={visiblePage === source} onClick={() => setPage(source)}>{label}</button>)}
       <button ref={libraryButton} aria-pressed={visiblePage === "library"} onClick={() => setPage("library")}>Puzzle library</button>
     </nav>
+    {visiblePage === "dashboard" && <GamePuzzles dashboard sounds={sounds} openGame={openGame}
+      openOpportunity={openOpportunity} overlayOpen={overlayOpen} />}
     {visiblePage === "packs" && <TacticPacks onCapture={onCapture} sounds={sounds} overlayOpen={overlayOpen} />}
     {visiblePage === "library" && <>
       <p>Preview puzzles here. To solve a puzzle you saved, choose Captured.</p>
@@ -1482,7 +1485,7 @@ export function Tactics({ onCapture, openGame, sounds, captured, overlayOpen, li
         <button aria-pressed={gameTab === "study"} onClick={() => setGameTab("study")}>Scheduled Study</button>
       </div>
       <p>Puzzles lets you practise now. Scheduled Study follows your review dates.</p>
-      {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
+      {gameTab === "puzzles" && <GamePuzzles sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
         startAt={gamePuzzleJump} onJumpSettled={settled => onGamePuzzleJump?.(current => current === settled ? null : current)} />}
     </>}
     {backlog && <Study onCapture={onCapture} key={backlog.source} onAuthor={onAuthor} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}

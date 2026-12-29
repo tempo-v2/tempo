@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) mod impact;
+
 pub(crate) const INSTALL: &str = include_str!("trends.sql");
 const HISTORY_PAGE_DAYS: u64 = 1095;
 
