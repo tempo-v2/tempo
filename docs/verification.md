@@ -396,3 +396,27 @@ rejects incomplete layout definitions, replays failed scan projections and
 fails provider construction during local and remote Games work. Use disposable
 predecessor databases. Keep the original failures and restored passes with
 the exact candidate evidence.
+
+### Visible report admission
+
+Within one browser document, each operation below admits one physical
+delivery through fetch and JSON decoding. Changing a period, page, route or
+selection, leaving the screen and returning, or aborting the client wait
+does not free that slot. The visible caller discards obsolete results and
+coalesces refreshes. Other operations keep their own admission. An idle slot
+retains no payload. The server independently enforces its worker limits.
+
+| Area | Separate operations |
+|---|---|
+| Openings | Pattern totals, examples and preparation each have a slot. Consistency disclosure is shared with workspace observation. Manual and automatic consistency scans share a second slot. Browse uses one slot per dataset across prefixes. |
+| Library | Each selected repertoire endpoint and the personal puzzle list use one slot across pages. Selected puzzle lookup is separate. Card detail, analysis, puzzle edit and removal preview use the full addressed query across screens. |
+| Games | Opening review, feedback, Forks, Missed tactics, Better captures (including its context read) and Tactical opportunities each have a slot. Pasted comparison and Reveal share one preview slot. Review status has its own slot. |
+| Study and Practice | Card notes, tactic feedback, comparison practice view, play resume and demonstration each have a slot. Explanation reads share a slot per lesson kind. |
+| Spar | Route, departure, review status, catalog and report each have a slot. |
+
+Admission counts against the same client attempt deadline as delivery.
+The default is one second. Spar route allows two seconds, Spar review and
+report and consistency scans three seconds, pasted Reveal and status six
+seconds. Pasted comparison uses the remaining lookup budget. A status wait
+can release the browser journal on cancellation. Journaled commands retain
+their original acceptance and recovery rules.
