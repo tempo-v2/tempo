@@ -1399,12 +1399,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     } else if (view === undefined || view === settledOpeningLeave) {
       await refreshOpening(studyDecision(active));
     } else {
-      // The receipt is exact and addresses the same run. Keep its displayed name
-      // from the mounted view even when the optional label read is unavailable.
-      const { repertoire_label } = active.opening;
-      await adoptView(repertoire_label
-        ? { ...view, opening: { ...view.opening, repertoire_label } }
-        : view);
+      await adoptView(view);
     }
   }
 

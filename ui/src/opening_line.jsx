@@ -310,26 +310,22 @@ function useGameDeparture(card, visible) {
 
 const repertoireName = value => typeof value === "string" ? value.trim() : "";
 
-function useOpeningLabel(dataset, run, overlay, issuedValue) {
-  const issued = repertoireName(issuedValue);
-  const [fallback, setFallback] = useState(null);
+function useOpeningLabel(dataset, run, overlay) {
+  const [name, setName] = useState(null);
   useEffect(() => {
-    if (issued) {
-      setFallback(null);
-      return;
-    }
-    if (overlay || fallback !== null) return;
+    if (overlay) return;
     const query = new URLSearchParams({ dataset, run });
     return visibleRead(async signal => {
+      let label = null;
       try {
-        const value = await readView("study/opening-label?" + query, signal);
-        if (!signal.aborted) setFallback(repertoireName(value));
+        label = repertoireName(await readView("study/opening-label?" + query, signal));
       } catch {
-        // The issued board and color are sufficient to practise the line.
+        // The board and color are sufficient to practise the line.
       }
-    });
-  }, [dataset, run, overlay, issued, fallback]);
-  return issued || fallback;
+      if (!signal.aborted) setName({ dataset, run, label });
+    }, undefined, { refreshOnReturn: true });
+  }, [dataset, run, overlay]);
+  return name?.dataset === dataset && name.run === run ? name.label : null;
 }
 
 export function OpeningLineBoard({
@@ -362,7 +358,7 @@ export function OpeningLineBoard({
     },
   });
   const { held, moving, animating } = motion;
-  const label = useOpeningLabel(card.dataset, line.run, overlay, line.repertoire_label);
+  const label = useOpeningLabel(card.dataset, line.run, overlay);
   const locked = held || blocked || moving || !interactive || motion.previewed;
 
   useLayoutEffect(() => {
