@@ -11,7 +11,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import { GamePuzzles } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, readWorkspaceView, retryView, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -27,6 +27,11 @@ import {
 const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
 const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null, disclosureBasis: null };
+
+function readListPage(endpoint, query, signal) {
+  const suffix = query.size ? (endpoint.includes("?") ? "&" : "?") + query : "";
+  return retryView(() => readWorkspaceView(endpoint + suffix, signal, { key: endpoint }), signal);
+}
 
 function useList(endpoint, dataset, onDisclosure) {
   const conceal = useEffectEvent(() => onDisclosure?.());
@@ -76,8 +81,7 @@ function useList(endpoint, dataset, onDisclosure) {
         const query = new URLSearchParams();
         if (appendPage) query.set("after", tail);
         if (dataset) query.set("disclosure_basis", appendPage ? basis : "");
-        const suffix = query.size ? (endpoint.includes("?") ? "&" : "?") + query : "";
-        const reply = await readViewWithRetry(endpoint + suffix, current.signal);
+        const reply = await readListPage(endpoint, query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         const page = dataset ? reply?.rows : reply;
         if (dataset && (reply?.kind !== "page" || !Array.isArray(page) ||
@@ -869,8 +873,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     if (after) query.set("after", after);
     return visibleRead(async signal => {
       try {
-        const page = await readViewWithRetry(repertoireLinesPath({ id: line.repertoire_id, color: line.color }, line.dataset)
-          + "&" + query, signal);
+        const endpoint = repertoireLinesPath({ id: line.repertoire_id, color: line.color }, line.dataset);
+        const page = await readListPage(endpoint, query, signal);
         if (signal.aborted || document.hidden) return;
         admit(page?.kind === "page" && page.disclosure_basis && (!after || page.disclosure_basis === basis) ? page.rows : null);
       } catch (failure) {

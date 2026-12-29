@@ -1,7 +1,7 @@
 import { MAX_PLIES, mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
-import { disposableAttempt, readViewWithRetry, retryView, subscribeOpeningDisclosure, visibleRead } from "./api.js";
+import { readWorkspaceView, readViewWithRetry, retryView, subscribeOpeningDisclosure, visibleRead } from "./api.js";
 import { MistakeNote, MistakeSaveJournal } from "./mistake_note.jsx";
 import { RepertoireNotes } from "./repertoire_notes.jsx";
 import { play, position } from "./board.jsx";
@@ -109,7 +109,9 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
           dataset, moves, book: address(selected), ...(selected && { projection: "position" }), ...page,
           ...(append && { disclosure_basis: basis }),
         };
-        const reply = await retryView(() => disposableAttempt("openings/browse", addressPage, delivery), delivery);
+        const reply = await retryView(() => readWorkspaceView("openings/browse", delivery, {
+          key: "openings/browse:" + dataset, data: addressPage,
+        }), delivery);
         if (signal.aborted || controller.signal.aborted) return;
         if (reply.kind === "changed" || (append && reply.kind === "page" && reply.disclosure_basis !== basis)) {
           invalidatePages();

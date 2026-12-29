@@ -118,16 +118,19 @@ export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);
 }
 
-// Workspace disclosure and retained details can outlive their last reader.
+// A workspace read can outlive its last reader. Pages and changing prefixes
+// share their operation's key. Admission and delivery use one attempt budget.
 // Keep only the physical delivery slot, never an old authorization or result.
 // Each mounted waiter leaves immediately on cancellation, even during a burst.
 const workspaceReads = new Map();
-export async function readWorkspaceView(path, signal) {
+export async function readWorkspaceView(path, signal, { key = path, data, timeoutMs = 1000 } = {}) {
   signal.throwIfAborted();
-  const deadline = performance.now() + 1000;
-  let remaining = 1000;
-  while (workspaceReads.has(path)) {
-    const waiting = workspaceReads.get(path);
+  const deadline = performance.now() + timeoutMs;
+  // The monotonic clock may pause during system sleep.
+  const wallDeadline = Date.now() + timeoutMs;
+  let remaining = timeoutMs;
+  while (workspaceReads.has(key)) {
+    const waiting = workspaceReads.get(key);
     await new Promise(resolve => {
       const timer = setTimeout(wake, Math.ceil(remaining));
       function wake() {
@@ -140,14 +143,14 @@ export async function readWorkspaceView(path, signal) {
       signal.addEventListener("abort", wake, { once: true });
     });
     signal.throwIfAborted();
-    remaining = deadline - performance.now();
+    remaining = Math.min(deadline - performance.now(), wallDeadline - Date.now());
     if (remaining <= 0) throw new DOMException("The request timed out. Try again.", "TimeoutError");
   }
   const waiting = new Set();
-  workspaceReads.set(path, waiting);
+  workspaceReads.set(key, waiting);
   // The UI timeout may win the race before fetch or JSON decoding settles.
-  return deliverView(path, undefined, signal, remaining, () => {
-    workspaceReads.delete(path);
+  return deliverView(path, data, signal, remaining, () => {
+    workspaceReads.delete(key);
     for (const wake of waiting) wake();
   });
 }

@@ -654,9 +654,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             studyActive = true;
             await act(async () => { await selectionAttempt("study/next", {}); });
             assert.equal(stale.signal.aborted, true);
-            await waitForBook(3);
+            await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+            assert.equal(bookReads.length, 2, "the aborted refresh still holds its slot");
+            assert.deepEqual(options(), []);
             await act(async () => stale.resolve(Response.json({ kind: "page", disclosure_basis: "old",
               books: [{ repertoire: savedBook, next: ["g1f3"], matched: 2, in_book: true }] })));
+            await waitForBook(3);
             assert.deepEqual(options(), []);
             assert.match(document.body.textContent, /Saved replies are hidden/);
             assert.deepEqual(played(), san);
@@ -1059,7 +1062,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const after = url.searchParams.get("after");
         const basis = url.searchParams.get("disclosure_basis");
         savedLineReads.push({ expected, after, basis });
-        if (heldList) { heldList.signal = request.signal; return heldList.promise; }
+        if (heldList && (!heldList.after || heldList.after === after)) { heldList.signal = request.signal; return heldList.promise; }
         if (expected !== dataset) return staleFeedback();
         if (foreignSavedLinePage) return Response.json({ kind: "page", disclosure_basis: savedLineBasis,
           rows: [{ dataset: "B", id: "foreign", name: "Foreign saved line" }] });
@@ -1725,11 +1728,13 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     heldList = Promise.withResolvers();
     await click("Load more");
     const oldList = heldList;
+    const pendingPageCount = savedLineReads.length;
     heldList = null;
     withheldSavedLinePage = true;
     await act(async () => { await selectionAttempt("study/next", {}); });
     assert.equal(Boolean(button("Analyze position")), false, "visible Library closes the saved replay");
     assert.equal(oldList.signal.aborted, true);
+    assert.equal(savedLineReads.length, pendingPageCount, "refresh waits for the aborted append");
     await act(async () => oldList.resolve(Response.json({ kind: "page", disclosure_basis: savedLineBasis,
       rows: [{ dataset, id: "stale", name: "Stale saved line" }] })));
     assert.doesNotMatch(document.body.textContent, /A saved line 0|Stale saved line/);
@@ -1927,9 +1932,20 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await act(async () => document.querySelector(".analysis-pgn a").click());
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const obsolete = heldList = Promise.withResolvers();
+    obsolete.after = "line-99";
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(obsolete.signal);
+    heldList = null;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(obsolete.signal.aborted);
     const laterReadStart = savedLineReads.length;
     libraryHidden = false;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(savedLineReads.length, laterReadStart, "retained analysis and list refresh share one slot");
+    await act(async () => obsolete.resolve(Response.json({ kind: "changed" })));
     assert.ok(document.querySelector(".analysis-pgn textarea"), "later-page analysis is restored from its exact bounded page");
     assert.deepEqual(savedLineReads.slice(laterReadStart), [
       { expected: "A", after: null, basis: "" },

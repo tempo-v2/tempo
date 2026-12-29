@@ -1,4 +1,4 @@
-import { installBoardGeometry } from "./board-fixture.js";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 import { Chess } from "chess.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -14,7 +14,7 @@ async function mountFixture() {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: {
-      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx"; export { PuzzleBoard } from "./src/puzzle_play.jsx"; export { Tactics } from "./src/library.jsx";',
+      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx"; export { PuzzleBoard } from "./src/puzzle_play.jsx"; export { OpeningBrowser } from "./src/opening_browser.jsx"; export { Tactics } from "./src/library.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)),
     },
     bundle: true,
@@ -204,6 +204,85 @@ test("contrast and puzzle changes invalidate reports without interpreting attemp
   }
 });
 
+for (const stage of ["fetch", "decode"]) for (const browse of [false, true]) {
+  test(`${browse ? "Opening Browser" : "Puzzle library"} holds one physical page across hints and remount during ${stage}`, async t => {
+    const { Tactics, OpeningBrowser, document, window, root, cleanup } = await mountFixture();
+    window.matchMedia = () => Object.assign(new EventTarget(), { matches: true });
+    t.after(installBoardGeometry(window));
+    const listeners = new Set();
+    const globals = {
+      requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+      HTMLElement: window.HTMLElement, ResizeObserver: class { observe() {} disconnect() {} },
+      BroadcastChannel: class {
+        constructor() { listeners.add(this); }
+        close() { listeners.delete(this); }
+      },
+    };
+    const original = Object.getOwnPropertyDescriptors(globalThis);
+    t.after(async () => {
+      await cleanup();
+      for (const key of Object.keys(globals)) {
+        if (original[key]) Object.defineProperty(globalThis, key, original[key]);
+        else delete globalThis[key];
+      }
+      assert.equal(listeners.size, 0);
+    });
+    Object.assign(globalThis, globals);
+    const first = Array.from({ length: 100 }, (_, i) => ({ id: String(i), name: "Puzzle " + i }));
+    const reads = [];
+    const held = Promise.withResolvers();
+    const page = browse ? { kind: "page", disclosure_basis: "fresh", books: [] } : [{ id: "new", name: "Current puzzle" }];
+    t.mock.method(globalThis, "fetch", async (path, { signal, body }) => {
+      if (path === "/api/context") return Response.json({ dataset: "profile" });
+      if (!(browse ? path === "/api/openings/browse" : path.startsWith("/api/tactics"))) {
+        return Response.json({ status: "unavailable" });
+      }
+      reads.push({ path, signal, moves: body && JSON.parse(body).moves });
+      if (!browse && reads.length === 1) return Response.json(first);
+      if (reads.length === (browse ? 1 : 2)) {
+        return stage === "fetch" ? held.promise : { ok: true, json: () => held.promise };
+      }
+      return Response.json(page);
+    });
+    const mount = () => act(async () => root.render(createElement(browse ? OpeningBrowser : Tactics, {
+      sounds: { cancel() {}, play() {} }, libraryJump: { tab: "library" }, onLibraryJump() {},
+    })));
+    const debounce = async () => {
+      if (browse) await act(() => new Promise(resolve => setTimeout(resolve, 100)));
+    };
+    await mount();
+    await debounce();
+    if (!browse) {
+      await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent === "Load more").click());
+      assert.equal(reads.at(-1).path, "/api/tactics?after=99");
+    }
+    const count = browse ? 1 : 2;
+    assert.equal(reads.length, count);
+    for (let i = 0; i < 6; i++) {
+      await act(async () => { for (const channel of [...listeners]) channel.onmessage?.({}); });
+      await debounce();
+    }
+    assert.ok(reads[count - 1].signal.aborted);
+    assert.equal(reads.length, count);
+    await act(async () => root.render(null));
+    await mount();
+    await debounce();
+    if (browse) {
+      await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "a2a3"));
+      await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+      await debounce();
+    }
+    assert.equal(reads.length, count);
+    await act(async () => held.resolve(stage === "fetch" ? Response.json(page) : page));
+    assert.equal(reads.length, count + 1);
+    if (browse) assert.deepEqual(reads.at(-1).moves, ["a2a3"]);
+    else {
+      assert.equal(reads.at(-1).path, "/api/tactics");
+      assert.match(document.body.textContent, /Current puzzle/);
+    }
+  });
+}
+
 test("Saved puzzle preview drops a captured answer and restores only the reauthorized selection", async t => {
   const { Tactics, document, window, root, cleanup } = await mountFixture();
   window.matchMedia = () => Object.assign(new EventTarget(), { matches: true });
@@ -310,4 +389,41 @@ test("waiting for an obsolete workspace delivery consumes the read deadline", as
     release(Response.json({}));
     await waiting;
   }
+});
+
+test("a short Browse admission deadline leaves another profile free to read", async t => {
+  const { readWorkspaceView } = await import("./src/api.js");
+  const held = Promise.withResolvers();
+  const starts = [];
+  t.mock.method(globalThis, "fetch", async (path, { body }) => {
+    starts.push(JSON.parse(body));
+    return starts.length === 1 ? held.promise : Response.json({ kind: "page" });
+  });
+  const read = (dataset, moves, timeoutMs) => readWorkspaceView("openings/browse", new AbortController().signal, {
+    key: "openings/browse:" + dataset, data: { dataset, moves }, timeoutMs,
+  });
+  const first = read("old", [], 1000);
+  try {
+    const expired = assert.rejects(read("old", ["e2e4"], 25), { name: "TimeoutError" });
+    assert.deepEqual(await read("new", [], 1000), { kind: "page" });
+    await expired;
+    assert.deepEqual(starts, [{ dataset: "old", moves: [] }, { dataset: "new", moves: [] }]);
+  } finally {
+    held.resolve(Response.json({ kind: "page" }));
+    await first;
+  }
+});
+
+test("a suspended admission cannot send a request after the wall deadline", async t => {
+  const { readWorkspaceView } = await import("./src/api.js");
+  const held = Promise.withResolvers();
+  const transport = t.mock.method(globalThis, "fetch", () => held.promise);
+  const now = Date.now();
+  const first = readWorkspaceView("openings/browse", new AbortController().signal);
+  const second = readWorkspaceView("openings/browse", new AbortController().signal);
+  t.mock.method(Date, "now", () => now + 2000);
+  held.resolve(Response.json({}));
+  await first;
+  await assert.rejects(second, { name: "TimeoutError" });
+  assert.equal(transport.mock.callCount(), 1);
 });
