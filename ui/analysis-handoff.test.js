@@ -876,6 +876,7 @@ for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]
 
   t.mock.timers.enable({ apis: ["Date"] });
   let basis = "initial", scans = 0;
+  const optional = Promise.withResolvers();
   const routes = [];
   t.mock.method(globalThis, "fetch", (path, options) => {
     if (path === "/api/context") return reply({ dataset });
@@ -892,6 +893,7 @@ for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]
     if (path === "/api/openings/consistency/routes") {
       const [first] = JSON.parse(options.body).positions;
       routes.push(first);
+      if (basis === "protected" && first === "x") return optional.promise;
       if (basis === "protected" && first === "left") {
         return Response.json({ code: "repertoire_reply_withheld", error: "Lead-in withheld" }, { status: 409 });
       }
@@ -912,7 +914,10 @@ for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]
     assert.doesNotMatch(screen.document.body.textContent, /Route left|Saved reply Bc4/);
     assert.deepEqual(routes, ["left", "left"]);
     await screen.click("Qh5 and Nf3");
-    await screen.until(() => screen.document.body.textContent.includes("Route x"), "unrelated route");
+    assert.ok(screen.button("Keep both replies"), "unrelated actions do not wait for the route");
+    await act(async () => optional.resolve(Response.json({}, { status: 503 })));
+    assert.ok(screen.button("Keep both replies"));
+    assert.ok(screen.button("Retry saved routes"));
     assert.equal(scans, 2);
     await screen.click("Bc4 and Nf3");
     await screen.until(() => screen.button("Retry saved pair"), "withheld again");
