@@ -197,7 +197,7 @@ fn check_queue_reseed(predecessor: i32) -> Result<()> {
 
     assert_eq!(opening_book::revision(&db)?, epoch);
     assert_eq!(latest(&db, &card, &position, &version)?.unwrap().movement, "d2d4");
-    let status = || book_miss::status(&db, book_miss::StatusQuery { dataset: dataset.clone(), after: 0 });
+    let status = || book_miss::status(&db.unchecked_transaction()?, book_miss::StatusQuery { dataset: dataset.clone(), after: 0 }, &[]);
     assert_eq!(status()?["state"], "preparing");
 
     opening_catalog::retire_reply(&db, &card)?;

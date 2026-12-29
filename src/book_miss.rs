@@ -254,8 +254,7 @@ fn header(db: &Connection) -> Result<Value> {
         "outside_window":run.outside_window,"automatic_enabled":enabled(db)?,"counts":counts}))
 }
 
-pub fn status(db: &Connection, input: StatusQuery) -> Result<Value> {
-    let tx = db.unchecked_transaction()?;
+pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String]) -> Result<Value> {
     check_dataset(&tx, &input.dataset)?;
     let mut reply = header(&tx)?;
     let Some(id) = reply["run"].as_str() else {
@@ -269,11 +268,20 @@ pub fn status(db: &Connection, input: StatusQuery) -> Result<Value> {
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         let detail: String = row.get(6)?;
+        let mut detail: Value = serde_json::from_str(&detail)?;
+        if !withheld.is_empty() && let Some(target) = detail.get("target") {
+            // Old and current rows retain the original target, even after edits.
+            if target.get("position_id").and_then(Value::as_str)
+                .is_none_or(|id| withheld.iter().any(|position| position == id))
+            {
+                detail = Value::Null;
+            }
+        }
         items.push(
             json!({"ordinal":row.get::<_,i64>(0)?,"game_id":row.get::<_,String>(1)?,
             "cohort":row.get::<_,String>(2)?,"day":row.get::<_,String>(3)?,
             "played_at":row.get::<_,Option<i64>>(4)?,"result":row.get::<_,String>(5)?,
-            "detail":serde_json::from_str::<Value>(&detail)?}),
+            "detail":detail}),
         );
     }
     let more = items.len() > 32;

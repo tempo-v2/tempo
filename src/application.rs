@@ -626,6 +626,7 @@ impl PreviewOpeningMiss {
 
 pub(super) struct AcceptOpeningMiss {
     save: Command<Box<opening_miss::Apply>, Value>,
+    receipt: Query<(String, String), Value>,
     preparation: commands::OpeningMissPreparation,
     content_preparation: Arc<Semaphore>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -635,6 +636,7 @@ impl FromRef<App> for AcceptOpeningMiss {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::apply_opening_miss(app.writer.clone()),
+            receipt: queries::opening_miss_receipt(app.database.clone()),
             preparation: commands::OpeningMissPreparation::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
             shutdown: app.shutdown.subscribe(),
@@ -654,12 +656,26 @@ impl AcceptOpeningMiss {
             move |stopped| preparation.execute(command, stopped),
         )
         .await?;
-        match prepared {
-            opening_miss::Prepared::Replay(value) => Ok(Json(value)),
+        let mut delivery = match prepared {
+            opening_miss::Prepared::Replay(value) => value,
             opening_miss::Prepared::Apply(apply) => {
-                command_json(self.save.execute_before(apply, deadline).await.map_err(ApiError)?)
+                self.save.execute_before(apply, deadline).await.map_err(ApiError)?
             }
+        };
+        // Acceptance is settled. Reauthorize the immutable receipt separately,
+        // including replays and aliases of an already processed event.
+        let dataset = delivery["receipt"]["dataset"].as_str().unwrap_or_default().to_owned();
+        let request = delivery["request_id"].as_str().unwrap_or_default().to_owned();
+        if let Err(error) = self.receipt.execute((dataset.clone(), request)).await {
+            delivery["receipt"] = Value::Null;
+            delivery["dataset"] = Value::String(dataset);
+            delivery["code"] = Value::String(if error.is::<crate::opening_disclosure::OpeningAnswerWithheld>() {
+                "opening_answer_withheld"
+            } else {
+                "view_unavailable"
+            }.into());
         }
+        Ok(Json(delivery))
     }
 }
 

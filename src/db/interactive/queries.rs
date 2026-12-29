@@ -173,14 +173,22 @@ query!(
     opening_miss::Preview,
     Value,
     OpeningMissPreview,
-    opening_miss::preview
+    |db, input| {
+        let tx = db.transaction()?;
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        opening_miss::preview_in(&tx, input, &withheld)
+    }
 );
 query!(
     opening_miss_receipt,
     (String, String),
     Value,
     OpeningMissReceipt,
-    |db, (dataset, request)| opening_miss::receipt(db, &dataset, &request)
+    |db, (dataset, request)| {
+        let tx = db.transaction()?;
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        opening_miss::disclosed_receipt(&tx, &dataset, &request, &withheld)
+    }
 );
 query!(
     opening_priority_status,
@@ -291,7 +299,11 @@ query!(
     book_miss::StatusQuery,
     Value,
     BookMissStatus,
-    |db, input| book_miss::status(db, input)
+    |db, input| {
+        let tx = db.transaction()?;
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        book_miss::status(&tx, input, &withheld)
+    }
 );
 query!(book_miss_settings, (), Value, BookMissSettings, |db, ()| {
     book_miss::settings(db)
