@@ -1664,3 +1664,77 @@ pub(crate) fn analysis_decision(
         repertoire: Some(exercise.repertoire),
     })
 }
+
+/// Inspect only the moves actually disclosed by this saved reply. A final
+/// position alone is safe. The receipt and the issued run are immutable.
+pub(crate) fn receipt_overlaps(
+    db: &Connection,
+    run: i64,
+    reply: &Value,
+    hidden: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if hidden.is_empty() {
+        return Ok(false);
+    }
+    let check = || {
+        ensure!(!stopped(), ContextUnavailable);
+        Ok(())
+    };
+    let protected = |fen: &Value| -> Result<bool> {
+        check()?;
+        let board = chess::position(fen.as_str().ok_or(ContextUnavailable)?)?;
+        Ok(hidden.contains(&chess::position_id(&board)))
+    };
+    let view = &reply["view"];
+    let line = &view["opening"];
+    ensure!(line.is_object(), ContextUnavailable);
+    let feedback = &line["feedback"];
+    if !feedback.is_null() {
+        // Includes Reveal, review_move and submitted Play, even when the
+        // correction has no playback. Check the opponent reply separately.
+        if protected(&feedback["before"])? {
+            return Ok(true);
+        }
+        let moves: Vec<String> = serde_json::from_value(feedback["moves"].clone())?;
+        ensure!(moves.len() <= 2, ContextUnavailable);
+        let route = chess::Route {
+            fen: feedback["before"].as_str().ok_or(ContextUnavailable)?.to_owned(),
+            moves,
+        };
+        if chess::route_crosses_positions(&route, hidden, &check)? {
+            return Ok(true);
+        }
+    }
+    if (!line["guide"].is_null() || feedback.is_null() && !reply["action"]["movement"].is_null())
+        && protected(&view["fen"])?
+    {
+        return Ok(true);
+    }
+    // Predecessor arrival used a single movement instead of a one-ply route.
+    if !line["arrival"].is_null() && protected(&line["arrival"]["fen"])? {
+        return Ok(true);
+    }
+    if !line["last_move"].is_null() {
+        // Only the UCI arrow was saved on the reply. Recover its source
+        // board from the addressed issued step, never from today's catalog.
+        check()?;
+        let index = line["index"].as_u64().ok_or(ContextUnavailable)?;
+        let (fen, first): (String, Option<String>) = db.query_row(
+            "SELECT CASE WHEN ?2=0 THEN json_extract(exercise,'$.analysis_arrival.fen')
+                         ELSE json_extract(exercise,'$.steps[' || (?2-1) || '].fen') END,
+                    CASE WHEN ?2>0 THEN json_extract(exercise,'$.steps[' || (?2-1) || '].movement') END
+             FROM opening_session_run WHERE id=?1",
+            (run, index),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut board = chess::position(&fen)?;
+        if let Some(first) = first {
+            check()?;
+            let movement = chess::parse_move(&board, &first)?;
+            board.play_unchecked(movement);
+        }
+        return Ok(hidden.contains(&chess::position_id(&board)));
+    }
+    Ok(false)
+}

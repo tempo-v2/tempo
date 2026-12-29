@@ -130,6 +130,10 @@ export function decodeOpeningLine(body, dataset) {
 function openingReceipt(body, { version, intent, issued }) {
   const invalid = () => new Error("The opening exercise receipt was incomplete. Retry.");
   const { dataset, run, revision, action } = intent;
+  if (body?.accepted === true && action.kind !== "leave" &&
+      ["opening_answer_withheld", "view_unavailable"].includes(body.code) &&
+      body.dataset === dataset && body.run === run && body.revision === revision &&
+      !Object.hasOwn(body, "view") && !Object.hasOwn(body, "action")) return undefined;
   if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
       body.action?.kind !== action.kind || body.action.movement !== action.movement ||
       body.action.repertoire_retry !== action.repertoire_retry ||
@@ -223,6 +227,8 @@ async function settleOpeningAction(entry, key, recovering) {
   try {
     await resolveOpeningAction(intent);
   } catch (cause) {
+    // Keep the acknowledgement, never a previously authorized board.
+    resolvedOpeningActions.set(key, undefined);
     throw new Error("Tempo received the opening response. Retry to finish saving it.", { cause });
   }
   resolvedOpeningActions.delete(key);

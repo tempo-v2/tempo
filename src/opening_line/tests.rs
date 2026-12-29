@@ -1704,7 +1704,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
          UPDATE study SET active=last_insert_rowid();",
     )?;
     let writer = crate::writer::Writer::start(db::Database::open(&path)?, None)?;
-    let commands = db::interactive::study::opening_line(writer.clone());
+    let commands = db::interactive::study::opening_line(writer.clone(), path.clone());
     let changes = |writer: crate::writer::Writer| async move {
         writer.study(|db| Ok(db.total_changes())).await
     };

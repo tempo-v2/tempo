@@ -2123,12 +2123,13 @@ impl Answer {
     }
 }
 
-store_capability!(
-    OpeningLineCommand,
-    study_storage::StudyCommand<crate::opening_line::Command, serde_json::Value>,
-    study_storage::opening_line,
-    writer
-);
+pub(super) struct OpeningLineCommand(study_storage::OpeningDelivery);
+
+impl FromRef<App> for OpeningLineCommand {
+    fn from_ref(app: &App) -> Self {
+        Self(study_storage::opening_line(app.writer.clone(), app.database.clone()))
+    }
+}
 
 impl OpeningLineCommand {
     pub(super) async fn opening_line(&self, input: crate::opening_line::Command) -> ApiResult {

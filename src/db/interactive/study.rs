@@ -70,10 +70,45 @@ pub(crate) fn answer(writer: Writer) -> StudyCommand<AnswerIntentV1, AcceptedVie
     }
 }
 
-pub(crate) fn opening_line(writer: Writer) -> StudyCommand<opening_line::Command, Value> {
-    StudyCommand {
-        writer,
-        apply: review::opening_command,
+pub(crate) struct OpeningDelivery {
+    writer: Writer,
+    database: PathBuf,
+}
+
+pub(crate) fn opening_line(writer: Writer, database: PathBuf) -> OpeningDelivery {
+    OpeningDelivery { writer, database }
+}
+
+impl OpeningDelivery {
+    pub(crate) async fn execute(&self, input: opening_line::Command) -> anyhow::Result<Value> {
+        let (dataset, run, revision) = (input.dataset.clone(), input.run, input.revision);
+        let (reply, replayed) = self.writer.study(move |db| {
+            review::accept_opening(db, input, chrono::Utc::now().timestamp())
+        }).await?;
+        if !replayed || reply.get("view").is_some_and(Value::is_null) {
+            return Ok(reply);
+        }
+        let expected = dataset.clone();
+        let result = optional_read::read_value(
+            optional_read::Reader::OpeningReceipt,
+            self.database.clone(),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                crate::db::check_dataset(&tx, &expected)?;
+                let hidden = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                if opening_line::receipt_overlaps(&tx, run, &reply, &hidden, stopped)? {
+                    return Ok(None);
+                }
+                Ok(Some(reply))
+            },
+        ).await;
+        let code = match result {
+            Ok(Some(reply)) => return Ok(reply),
+            Ok(None) => "opening_answer_withheld",
+            Err(_) => "view_unavailable",
+        };
+        Ok(serde_json::json!({"dataset":dataset, "run":run, "revision":revision,
+            "accepted":true, "code":code}))
     }
 }
 

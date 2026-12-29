@@ -59,6 +59,7 @@ pub enum Reader {
     VariantSave,
     CurrentStudy,
     OpeningLabel,
+    OpeningReceipt,
     OpeningHandoff,
     RepertoireSimilarity,
     RepertoireChoice,

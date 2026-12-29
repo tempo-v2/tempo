@@ -409,6 +409,7 @@ fn opening_assessment(
     Ok(repeat)
 }
 
+#[cfg(test)]
 pub fn opening_command(
     db: &mut Connection,
     input: opening_line::Command,
@@ -416,19 +417,30 @@ pub fn opening_command(
     opening_command_at(db, input, Utc::now().timestamp())
 }
 
+#[cfg(test)]
 pub fn opening_command_at(
     db: &mut Connection,
     input: opening_line::Command,
     now: i64,
 ) -> Result<serde_json::Value> {
+    Ok(accept_opening(db, input, now)?.0)
+}
+
+/// The writer authenticates the immutable command before the delivery layer
+/// can ask for an optional historical board.
+pub(crate) fn accept_opening(
+    db: &mut Connection,
+    input: opening_line::Command,
+    now: i64,
+) -> Result<(serde_json::Value, bool)> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
         Some(queue_store::advance_opening_pass(&tx, &card, now)?)
     } else {
         None
     };
-    let reply = match opening_line::apply(&tx, input, now, next_work)? {
-        opening_line::Transition::Replay(reply) => reply,
+    let (reply, replayed) = match opening_line::apply(&tx, input, now, next_work)? {
+        opening_line::Transition::Replay(reply) => (reply, true),
         opening_line::Transition::Pending(pending) => {
             let repeat = pending
                 .assessment
@@ -439,11 +451,11 @@ pub fn opening_command_at(
             if let Some((work, completed)) = applied.finished {
                 queue_store::finish(&tx, work, completed, now)?;
             }
-            applied.reply
+            (applied.reply, false)
         }
     };
     tx.commit()?;
-    Ok(reply)
+    Ok((reply, replayed))
 }
 
 pub(crate) fn contrast_command(
