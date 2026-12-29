@@ -1656,3 +1656,29 @@ fn mistake_note_is_hidden_for_blind_prompts_and_changed_publication() -> Result<
     assert_eq!(f.assessments()?,1);
     Ok(())
 }
+
+#[test]
+fn study_is_independent_of_inline_label_columns() -> Result<()> {
+    for deny_fresh in [true, false] {
+        let mut fixture = Fixture::new()?;
+        let cards = fixture.route(&["e2e4"])?;
+        fixture.db.flush_prepared_statement_cache();
+        fixture.db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "current_opening_catalog_reply", column_name: "study_label" }
+                if deny_fresh && ctx.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "opening_session_run", column_name: "issued_repertoire_label" }
+                => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let issued = fixture.start(&cards[0])?;
+        let current = serde_json::to_value(current_at(&fixture.db, fixture.now)?.unwrap())?;
+        assert_eq!(current, issued);
+        assert!(current["opening"].get("repertoire_label").is_none());
+        let accepted = fixture.play(&issued, "e2e4")?;
+        assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        let before = fixture.db.total_changes();
+        assert_eq!(fixture.play(&issued, "e2e4")?, accepted);
+        assert_eq!(fixture.db.total_changes(), before);
+    }
+    Ok(())
+}

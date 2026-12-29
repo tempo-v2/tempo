@@ -122,7 +122,7 @@ fn finish_batches(
     }
 }
 
-fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
+pub(crate) fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
     let job = start(db, pair)?;
     let file = format!("fixture-{job}");
     let bytes = seal(db, pair, job, &file)?;

@@ -1,3 +1,4 @@
+mod disclosure;
 use super::*;
 
 fn save_main_line(db: &Connection) -> Result<String> {

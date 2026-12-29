@@ -1043,11 +1043,12 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     dataset, attempt: run, color: "white", fen: position.fen(), legal: [],
     opening: {
       run, revision: 4, index: 0, prompts: 2, phase: "accepted", role: null,
-      assessment: null, repertoire_label: "Italian repertoire",
+      assessment: null, repertoire_label: "Stale inline name",
       feedback: { before, moves: ["e2e4"], shown: null, correct: true, rating: null },
     },
   };
   const requests = [];
+  const names = [];
   const commands = [];
   const glyphs = () => Response.json({ move: ["only_move"], played: ["white_better"] });
   const deferred = Promise.withResolvers();
@@ -1057,6 +1058,10 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   let poisonedNote;
   t.mock.method(globalThis, "fetch", async (path, { signal }) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname === "/api/study/opening-label") {
+      names.push(url.search);
+      return Response.json("Italian repertoire");
+    }
     requests.push(url.pathname + url.search);
     if (url.pathname === "/api/study/mistake") {
       if (poisonedNote) return Response.json(poisonedNote);
@@ -1090,6 +1095,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
           card, send: command => commands.push(command), playbackDelayMs: 0,
           sounds: { cancel() {}, play() {}, activation() {} },
         })));
+        assert.equal(document.querySelector(".opening-repertoire-heading").textContent, "Italian repertoire");
+        assert.deepEqual(names.splice(0), [`?dataset=${dataset}&run=${run}`]);
         if (!settled) {
           assert.deepEqual(requests, []);
           assert.equal(document.querySelector('[alt="Only move"]'), null);

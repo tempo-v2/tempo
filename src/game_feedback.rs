@@ -624,7 +624,7 @@ pub(crate) fn fail_damaged_checkpoint(tx: &Transaction<'_>, job: i64, generation
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Completed comparison identity and the exact learner scope for external assessment.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
