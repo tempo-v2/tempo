@@ -286,6 +286,21 @@ fn backfill_disclosure_bounds_matched_depth_and_lookahead() -> Result<()> {
     let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 *")?.main;
     let after = chess::position_id(&chess::board_at(&route, 6)?);
     let read = db::Database::read(&path)?;
+    let visits = std::cell::Cell::new(0);
+    let cancelled = status(
+        &read.unchecked_transaction()?,
+        StatusQuery { dataset: dataset.clone(), after: 0 },
+        std::slice::from_ref(&after),
+        &|| {
+            visits.set(visits.get() + 1);
+            anyhow::ensure!(visits.get() < 4, crate::optional_read::Unavailable);
+            Ok(())
+        },
+    );
+    assert!(cancelled.is_err_and(|error| error.is::<crate::optional_read::Unavailable>()),
+        "backfill must interrupt prefix replay before returning any page");
+    assert_eq!(visits.get(), 4);
+    let read = db::Database::read(&path)?;
     read.authorizer(Some(|event: AuthContext<'_>| match event.action {
         AuthAction::Read {
             table_name: "games",
