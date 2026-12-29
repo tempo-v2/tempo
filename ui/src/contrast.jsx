@@ -1,7 +1,7 @@
 import { usePracticeLook } from "./practice_look.js";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess, SQUARES } from "chess.js";
-import { commandAttempt } from "./api.js";
+import { commandAttempt, disposableAttempt, visibleOpeningReport } from "./api.js";
 import { arrowBrush } from "./arrow_presentation.js";
 import { ChessBoard, moveSquares, play } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
@@ -79,7 +79,7 @@ function Position({ look, pair, side, held, locked, submit, highlights }) {
 
 // One immutable, unresolved decision per activity in this tab. On reload,
 // Current (or practice replay) settles revisions that already advanced.
-export function ContrastExercise({ analysisControls, view, held = false, onView, onFinish, onRefresh, onLeave }) {
+export function ContrastExercise({ analysisControls, view, held = false, concealed = false, onView, onFinish, onRefresh, onLeave }) {
   const { dataset, contrast: pair } = view;
   const look = usePracticeLook(["comparison", dataset, pair.practice, pair.id]);
   const key = "tempo.contrast." + dataset + (pair.practice ? ".practice" : ".study");
@@ -127,6 +127,8 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
   function submit(action) {
     if (!failure && !pending) void send({ dataset, id: pair.id, practice: pair.practice, revision: pair.revision, ...action });
   }
+  if (concealed) return <button disabled={pending || Boolean(failure && !failure.error.code)}
+    onClick={onLeave}>Back to comparison</button>;
   const blind = pair.phase === "prompt";
   const highlights = blind ? [] : differences(pair.boards);
   if (failure?.error.code === "opening_answer_withheld") {
@@ -170,6 +172,31 @@ export function PracticePair({ start, onClose }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(0);
+  const [confirmed, setConfirmed] = useState(null);
+  const [pause, setPause] = useState("");
+  // A durable response can predate a Study change. Only the addressed,
+  // read-only replay can authorize displaying that graded revision.
+  const requiresCheck = view ? view.contrast.phase !== "prompt" : error?.code === "opening_answer_withheld";
+  const concealed = requiresCheck && (!view || confirmed !== view);
+  useLayoutEffect(() => {
+    if (!requiresCheck) return;
+    function hide() { setConfirmed(null); setPause(""); }
+    return visibleOpeningReport(async signal => {
+      try {
+        const result = await disposableAttempt("study/contrast/practice/view", start, signal);
+        if (signal.aborted || document.hidden) return;
+        if (result?.dataset === start.dataset && result.contrast === null) return leave();
+        const current = decodeContrast(result, start.dataset, true);
+        if (view && (current.contrast.id !== view.contrast.id ||
+            current.contrast.revision < view.contrast.revision)) throw new Error(incomplete);
+        if (!view || current.contrast.revision !== view.contrast.revision) setView(current);
+        setConfirmed(view && current.contrast.revision === view.contrast.revision ? view : current);
+        setPause("");
+      } catch (failure) {
+        if (!signal.aborted) { setConfirmed(null); setPause(failure.message); }
+      }
+    }, 5000, hide).stop;
+  }, [start, view, requiresCheck]);
   function leave() {
     try { sessionStorage.removeItem(practiceKey(start.dataset)); } catch { /* Already unavailable. */ }
     onClose();
@@ -198,9 +225,11 @@ export function PracticePair({ start, onClose }) {
   return <section aria-label="Practise this pair">
     <h1>Contrast training</h1>
     <p>Practice only · Your review schedule stays the same.</p>
-    {view ? <ContrastExercise view={view} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
-      error ? <p role="alert">{error.message} <button onClick={refresh}>Retry practice</button></p>
+    {concealed && <p role="status">{pause || "Rechecking comparison…"}{" "}
+      {!view && <button onClick={leave}>Back to comparison</button>}</p>}
+    {view ? <ContrastExercise view={view} held={concealed} concealed={concealed} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
+      concealed ? null : error ? <p role="alert">{error.message} <button onClick={refresh}>Retry practice</button></p>
       : <p role="status">Opening comparison…</p>}
-    {error && <button onClick={leave}>Back to comparison</button>}
+    {error && !view && !concealed && <button onClick={leave}>Back to comparison</button>}
   </section>;
 }

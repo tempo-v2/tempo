@@ -1,6 +1,6 @@
 import { PracticePair, savedPractice } from "./contrast.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, commandAttempt, readView, visibleRead } from "./api.js";
+import { api, commandAttempt, readView, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { PositionAnalysis } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -165,7 +165,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     try {
       const result = await api(endpoint + "preview", { address: pair.address, keep },
         timed(request.signal, 3000), { requireJson: true });
-      setPreview(result);
+      if (!request.signal.aborted && !document.hidden) setPreview(result);
     } catch (error) {
       if (!request.signal.aborted) setPreviewError(error.message);
     } finally {
@@ -175,7 +175,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
   }
 
   useLayoutEffect(() => {
-    if (!authorized) { reviewing.current?.abort(); authoring.current?.abort(); setPreview(null); setPreviewError(""); setAuthoringError(""); }
+    if (!authorized) { reviewing.current?.abort(); authoring.current?.abort(); setRoutes(null); setPreview(null); setPreviewError(""); setAuthoringError(""); }
   }, [authorized]);
   const visibleRoutes = verifiedRoutes ?? routes;
   const preferred = recommendation(evidence);
@@ -351,12 +351,68 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
   const currentCandidate = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
   const current = currentCandidate?.address.basis.selection.dataset === dataset ? currentCandidate : null;
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
-  const authorized = contextFresh && !document.hidden && (!resuming || verified?.pair === current);
+  const [confirmed, setConfirmed] = useState(null);
+  const display = authorEditor ?? report;
+  // One visible disclosure read at a time. Never poll the similarity search,
+  // engine, preview or save. Rebuild the page only on a changed basis.
+  useLayoutEffect(() => {
+    if (!report || practice || !contextFresh || report.selection.dataset !== dataset) return;
+    let checkedBasis = report.disclosure_basis;
+    let failedScanBasis;
+    function hide() {
+      engineRequest.current?.abort();
+      setConfirmed(null);
+      setVerified(null);
+    }
+    const subscription = visibleOpeningReport(async signal => {
+      try {
+        const state = await readView(endpoint + "disclosure", signal);
+        if (signal.aborted || document.hidden) return;
+        if (state?.dataset !== dataset || typeof state.disclosure_basis !== "string" || !state.disclosure_basis) {
+          throw new Error("Saved reply disclosure unavailable.");
+        }
+        if (state.disclosure_basis === checkedBasis) {
+          failedScanBasis = undefined;
+          setConfirmed(display);
+          return;
+        }
+        hide();
+        setEvidence({});
+        // An open editor must keep its draft and verify its original pair.
+        if (authorEditor) {
+          setResuming(true);
+          checkedBasis = state.disclosure_basis;
+          setConfirmed(authorEditor);
+          retryVerification(count => count + 1);
+          return;
+        }
+        if (failedScanBasis === state.disclosure_basis) return;
+        let result;
+        try {
+          result = await api(endpoint + "scan", { selection: report.selection, after: report.after },
+            timed(signal, 3000), { requireJson: true });
+        } catch (failure) {
+          if (!signal.aborted) {
+            failedScanBasis = state.disclosure_basis;
+            setError(failure.message);
+          }
+          return;
+        }
+        if (signal.aborted || document.hidden || result?.disclosure_basis !== state.disclosure_basis) return;
+        setResuming(false);
+        setReport({ ...result, selection: report.selection, after: report.after });
+      } catch {
+        if (!signal.aborted) hide();
+      }
+    }, 5000, hide);
+    return subscription.stop;
+  }, [report, dataset, contextFresh, practice, authorEditor, display]);
+  const authorized = contextFresh && !document.hidden && confirmed === display && (!resuming || verified?.pair === current);
   const offers = usePracticeOffers(authorized && !practice && !authorEditor &&
     report?.selection.dataset === dataset ? report : null);
   useEffect(() => {
-    if (practice || !resuming || !contextFresh || document.hidden) return;
-    if (!current) { clearReport(); return; }
+    if (practice || !resuming || !contextFresh || document.hidden || confirmed !== display) return;
+    if (!current) { setResuming(false); return; }
     const request = new AbortController();
     const cancel = () => { if (document.hidden) request.abort(); };
     document.addEventListener("visibilitychange", cancel);
@@ -367,19 +423,19 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
         if (request.signal.aborted || document.hidden) return;
         if (!Array.isArray(routes.lines) || routes.lines.length !== 2 || !Array.isArray(routes.targets) ||
             routes.targets.length !== 2 || !routes.targets.every(validTarget)) throw new Error("Saved pair authorization is unavailable.");
-        setReport(prior => prior && { ...prior, pairs: [current], matches: 1, positions: 2, next: null });
         setVerified({ pair: current, routes });
       } catch (failure) {
         if (!request.signal.aborted) setVerificationError(failure.message);
       }
     })();
     return () => { request.abort(); document.removeEventListener("visibilitychange", cancel); };
-  }, [practice, resuming, contextFresh, current, verificationAttempt]);
+  }, [practice, resuming, contextFresh, current, verificationAttempt, confirmed, display]);
 
   function clearReport() {
     setResuming(false); setVerified(null); setVerificationError("");
     setAuthorEditor(null);
     engineRequest.current?.abort();
+    setConfirmed(null);
     setReport(null);
     setSelected("");
     setEvidence({});
@@ -400,7 +456,7 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
         { selection: scope, after },
         timed(request.signal, 3000), { requireJson: true });
       if (request.signal.aborted || document.hidden) return;
-      setReport({ ...result, selection: scope });
+      setReport({ ...result, selection: scope, after });
       setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");
     } catch (failure) {
       if (!request.signal.aborted) {
@@ -476,6 +532,7 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
 
   function practise(address) {
     engineRequest.current?.abort();
+    setConfirmed(null);
     setPractice({ dataset, request: crypto.randomUUID(), address });
   }
 
