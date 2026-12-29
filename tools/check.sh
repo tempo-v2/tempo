@@ -794,6 +794,7 @@ case "${1:-develop}" in
     check_boundary db::opening_edge_upgrade::tests::upgrade_indexes_existing_publications
     check_boundary db::opening_edge_upgrade::tests::contrast_install_preserves_released_and_fresh_edges
     check_boundary drill::tests::blind_positions_fence_live_and_replayed_recall
+    check_boundary drill::storage::prepared_duplicate_after_stop_recovers_committed_miss
     check_boundary drill::tests::position_ingress_does_not_block_recall
     check_boundary drill::position::tests::exact_review_plays_terminal_opponent_moves_for_both_colors
     check_boundary drill::position::tests::protected_candidates_do_not_gate_other_position_choices

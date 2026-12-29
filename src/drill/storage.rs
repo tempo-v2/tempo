@@ -115,17 +115,23 @@ impl Writer {
             let Miss { next, cursor, answer } = miss;
             // A stop, reset or competing answer can win while waiting for
             // the writer. Reacquire the registered incarnation and revision.
-            let slots = registry.sessions.try_lock().map_err(|_| optional_read::Unavailable)?;
-            let slot = slots.get(&cursor.session_id).ok_or(Conflict::Expired)?.state.clone();
-            let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+            // Keep acquisition failures provisional until the writer checks
+            // the receipt. Stop may already have removed a committed slot.
+            let slots = registry.sessions.try_lock();
+            let slot = slots.as_ref().ok()
+                .and_then(|slots| slots.get(&cursor.session_id))
+                .map(|slot| slot.state.clone());
+            let state = slot.as_ref().and_then(|slot| slot.try_lock().ok());
+            let busy = slots.is_err() || (slot.is_some() && state.is_none());
             drop(slots);
-            let saved = state.as_ref().ok_or(Conflict::Expired)?;
             let command = command(&cursor, next.last_action.as_ref().ok_or(Conflict::Revision)?)
                 .ok_or(Conflict::Revision)?;
             crate::writer::bounded_transaction(db, deadline, |tx| {
                 if command.accepted(tx)? {
                     return Err(Conflict::MissAccepted.into());
                 }
+                ensure!(!busy, optional_read::Unavailable);
+                let saved = state.as_deref().and_then(Option::as_ref).ok_or(Conflict::Expired)?;
                 ensure!(saved.view.incarnation == cursor.incarnation, Conflict::Expired);
                 ensure!(saved.view.revision == cursor.revision, Conflict::Revision);
                 if let Some(expected) = &saved.source.dataset {
@@ -141,7 +147,7 @@ impl Writer {
             })?;
             // Even when delivery was interrupted, publish the committed
             // correction before allowing any other session operation.
-            *state = Some(next);
+            *state.expect("accepted Drill miss held its session") = Some(next);
             Ok(())
         }).await
     }
@@ -369,4 +375,52 @@ impl Stop {
         slots.remove(&cursor.session_id);
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn prepared_duplicate_after_stop_recovers_committed_miss() -> Result<()> {
+    use super::{HTTP_TEST, Scope};
+    use std::time::Duration;
+    let _drill = HTTP_TEST.lock().await;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("duplicate-stop.sqlite3");
+    let db = crate::db::Database::init(&path)?;
+    let book = crate::catalog::save_opening(&db, &serde_json::from_value(serde_json::json!({
+        "name":"Recall", "color":"white", "route":{"fen":"", "moves":["e2e4"]}
+    }))?, None)?;
+    db.execute("INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'", [])?;
+    let id = "a".repeat(32);
+    let start = Start {
+        session_id: id.clone(), scope: Scope::new(vec![book.clone()])?,
+        color: "white".into(), line: Some(book), dataset: Some(crate::db::dataset(&db)?),
+    };
+    let service = Service::with_misses(path.clone(), Writer::new(crate::writer::Writer::start(db, None)?));
+    let db = crate::db::Database::read(&path)?;
+    let read = Read { draw: rand::random, db: &db };
+    let issued = Session::new(&read, start, id.clone())?;
+    *service.registry.slot(&id, true)?.lock().unwrap() = Some(issued.clone());
+    let prepare = || -> Result<Miss> {
+        let mut next = issued.clone();
+        let cursor = Cursor {
+            session_id: id.clone(), incarnation: issued.view.incarnation.clone(),
+            revision: issued.view.revision,
+        };
+        let answer = next.execute(&read, cursor.revision, Action::Move("d2d4".into()))?
+            .expect("blind miss");
+        Ok(Miss { next, cursor, answer })
+    };
+    // Both readers finished before the first writer could publish.
+    let first = prepare()?;
+    let duplicate = prepare()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    service.misses.clone().accept(service.registry.clone(), first, deadline).await?;
+    let stop = Stop::from_ref(&service);
+    let cursor = stop.cursor(Resume { session_id: id.clone(), incarnation: None }, deadline)?;
+    stop.remove(&cursor, deadline)?;
+    assert!(!service.registry.sessions.lock().unwrap().contains_key(&id));
+    let error = service.misses.accept(service.registry, duplicate, deadline).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<Conflict>().map(Conflict::code), Some("drill_miss_accepted"));
+    assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?, 1);
+    assert_eq!(db.query_row("SELECT count(*) FROM drill_miss_receipt", [], |row| row.get::<_, i64>(0))?, 1);
+    Ok(())
 }
