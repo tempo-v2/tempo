@@ -251,6 +251,8 @@ struct Row {
 }
 impl Row {
     fn response(self, positions: Option<Vec<String>>) -> Result<Response> {
+        #[cfg(test)]
+        tests::assert_projection_slot(&self.command);
         if self.state == "cleared" {
             return Ok(Json(json!({"state":"cleared","command":self.command})).into_response());
         }

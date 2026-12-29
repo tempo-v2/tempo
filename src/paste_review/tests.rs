@@ -410,3 +410,44 @@ async fn retained_report_respects_current_blind_positions() -> Result<()> {
     writer.close();
     Ok(())
 }
+
+const PROJECTION_COMMAND: &str = "1c6efd74-e13a-445e-bf43-1660ddc20950";
+
+pub(super) fn assert_projection_slot(command: &str) {
+    if command == PROJECTION_COMMAND {
+        assert_eq!(Reader::PasteReview.slot().available_permits(), 0, "report outside reader slot");
+        assert!(PROJECTION_READER.replace(false), "projection left disclosure worker");
+    }
+}
+
+thread_local! {
+    static PROJECTION_READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[tokio::test]
+async fn paste_delivery_keeps_reader_through_projection() -> Result<()> {
+    fn disclose(_: &Connection) -> Result<Vec<String>> {
+        PROJECTION_READER.set(true);
+        Ok(vec!["unrelated".into()])
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("projection.sqlite");
+    let db = Database::init(&path)?;
+    let mut input = request(&db)?;
+    input.command = PROJECTION_COMMAND.into();
+    let body = serde_json::to_value(&input)?;
+    let writer = Writer::start(db, None)?;
+    for _ in 0..2 {
+        let response = super::command(
+            path.clone(), writer.clone(), "start".into(),
+            serde_json::from_value(body.clone())?, Instant::now(), disclose,
+        ).await.map_err(|e| e.0)?;
+        let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
+        assert!(serde_json::from_slice::<Value>(&bytes)?["records"].is_array());
+    }
+    let response = super::status(path, input.address, disclose).await.map_err(|e| e.0)?;
+    let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
+    assert!(serde_json::from_slice::<Value>(&bytes)?["records"].is_array());
+    writer.close();
+    Ok(())
+}
