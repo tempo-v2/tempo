@@ -257,7 +257,9 @@ impl PersonalTactics {
                 } else {
                     serde_json::to_value(puzzle)?
                 };
-                row["disclosure_basis"] = json!(basis);
+                if !hidden.is_empty() {
+                    row["disclosure_basis"] = json!(basis);
+                }
                 page.push(row);
             }
             Ok(page)

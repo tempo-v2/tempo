@@ -92,7 +92,7 @@ function useList(endpoint, dataset, onDisclosure) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
         }
         // Recheck the disclosure without replacing an unchanged paginated view.
-        const nextBasis = puzzles ? page[0]?.disclosure_basis : reply.disclosure_basis;
+        const nextBasis = puzzles ? (page[0]?.disclosure_basis ?? "clear") : reply.disclosure_basis;
         if (polling && nextBasis === basis && (basis || !tail)) return;
         if (puzzles && appendPage && page.length && nextBasis !== basis) {
           tail = basis = undefined;
@@ -1536,7 +1536,7 @@ function TacticLibrary({ sounds, captured }) {
   const listed = list.rows.find(row => row.id === selected);
   const lookup = selected && !listed && list.disclosureBasis && list.more ? selected : null;
   const detail = listed ?? (lookup && extra?.id === lookup &&
-    extra.disclosure_basis === list.disclosureBasis ? extra : null);
+    (extra.disclosure_basis ?? "clear") === list.disclosureBasis ? extra : null);
   const problem = detail && !detail.withheld ? detail : null;
   useEffect(() => {
     setExtra(null);
