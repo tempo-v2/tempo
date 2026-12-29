@@ -58,7 +58,8 @@ function read(dataset) {
     if (!raw) return null;
     if (raw.length > limit) throw Error();
     const entry = JSON.parse(raw);
-    if (!entry.browser || !entry.review || (entry.pending && !["start","clear","resume","pause"].includes(entry.pending.action))) throw Error();
+    if (!entry.browser || !entry.review || (entry.dataset !== undefined && entry.dataset !== dataset) ||
+        (entry.pending && !["start","clear","resume","pause"].includes(entry.pending.action))) throw Error();
     return entry;
   } catch { throw unavailable(); }
 }
@@ -68,7 +69,8 @@ export const concernsReview = (event, dataset) => !event.key || event.key === jo
 export function loadReview(dataset, position, cleanup = false) {
   try {
     const current = read(dataset);
-    return current?.cleared ? null : current ?? loadLegacy(dataset, position, cleanup);
+    if (!current) return loadLegacy(dataset, position, cleanup);
+    return current.cleared ? null : identity(dataset, current);
   }
   catch { return null; }
 }
@@ -88,9 +90,27 @@ function identity(dataset, entry) {
   return { dataset, browser: entry.browser, review: entry.review };
 }
 
+// Entries in one dataset journal still belong to distinct browser slots.
+function matches(entry, browser, review) {
+  return entry && entry.browser === browser && entry.review === review;
+}
+
+function checkDelivery(dataset, entry) {
+  // A late receipt or rejection may settle only the command that was sent.
+  const latest = currentReview(dataset, identity(dataset, entry));
+  if (latest.command !== entry.command || JSON.stringify(latest.pending) !== JSON.stringify(entry.pending)) throw stale();
+}
+
 async function deliver(dataset, entry, signal) {
-  const { action, body } = entry.pending ?? { action: "status", body: identity(dataset, entry) };
-  if (body.dataset !== dataset || body.browser !== entry.browser || body.review !== entry.review) throw stale();
+  const { action, body, prior } = entry.pending ?? { action: "status", body: identity(dataset, entry) };
+  if (body?.dataset !== dataset || !matches(body, entry.browser, entry.review)) throw stale();
+  if (entry.pending) {
+    const previous = action === "start" ? body.previous : body.review;
+    if (prior) {
+      if (!matches(prior, body.browser, previous) || prior.pending ||
+          (prior.dataset !== undefined && prior.dataset !== dataset)) throw stale();
+    } else if (previous != null) throw stale();
+  }
   let result;
   try {
     // Hiding the tab cancels disposable status only. Already journaled
@@ -103,6 +123,7 @@ async function deliver(dataset, entry, signal) {
     // A different library or predecessor server cannot settle this journal.
     const owned = { 404: "review_absent", 409: "review_conflict", 410: "review_expired", 422: "review_invalid" };
     if (!Object.hasOwn(owned, error.status) || error.code !== owned[error.status]) throw error;
+    checkDelivery(dataset, entry);
     // Completion or another controller may win before a pause or resume.
     // Initial delivery and replay both resolve the exact addressed job.
     if ((action === "pause" || action === "resume") && (error.status === 409 || error.status === 410)) {
@@ -124,6 +145,7 @@ async function deliver(dataset, entry, signal) {
     throw error;
   }
   if (entry.pending && result.command !== body.command) throw Error("Unconfirmed review command");
+  checkDelivery(dataset, entry);
   if (result.state === "cleared") {
     // Keep the opaque tombstone address so a subsequent start reuses this browser slot.
     write(dataset, { browser: entry.browser, review: entry.review, cleared: true });
@@ -147,7 +169,7 @@ async function locked(dataset, signal, task) {
 
 function currentReview(dataset, saved) {
   const latest = read(dataset);
-  if (!latest || latest.cleared || latest.browser !== saved.browser || latest.review !== saved.review) throw stale();
+  if (saved.dataset !== dataset || !matches(latest, saved.browser, saved.review) || latest.cleared) throw stale();
   return latest;
 }
 
@@ -161,6 +183,7 @@ export function openReview(dataset, entry, signal) {
 }
 
 export async function clearReview(dataset, saved, signal) {
+  if (saved.dataset !== dataset) throw stale();
   if (!saved.review) return forgetReview(dataset, saved);
   return locked(dataset, signal, async () => {
     let latest = currentReview(dataset, saved);
@@ -186,37 +209,46 @@ function send(dataset, prior, action, input, signal, onJournaled) {
 
 export function reviewSession(dataset, saved, route, color) {
   // Resume already selected its predecessor. A legacy checkpoint observed no v2 review.
-  const session = { dataset, saved, route, color, previous: saved?.review, review: crypto.randomUUID() };
-  if (!saved) {
-    try { session.previous = read(dataset)?.review; }
-    catch (error) { session.error = error; }
-  }
+  const session = { dataset, saved, route, color, review: crypto.randomUUID() };
+  try {
+    if (saved && saved.dataset !== dataset) throw stale();
+    const prior = saved ?? read(dataset);
+    session.browser = prior?.browser ?? crypto.randomUUID();
+    session.previous = prior?.review;
+  } catch (error) { session.error = error; }
   return session;
+}
+
+export function selectedReview(session) {
+  return session.sent ? identity(session.dataset, session) : session.saved;
 }
 
 export function syncReview(session, book, plan, history, signal, action, onJournaled) {
   if (session.error) return Promise.reject(session.error);
-  const { dataset, route, color, previous, saved } = session;
+  const { dataset, browser, route, color, previous, saved } = session;
   return locked(dataset, signal, async () => {
     let latest = read(dataset);
     const basis = { kind: book.kind, ply: book.ply, revision: book.revision };
     const reuse = saved?.review && boundary(book) === boundary(saved.boundary);
     const target = reuse ? saved.review : session.review;
-    if (latest?.review !== target && (session.sent || action || latest?.review !== previous || reuse)) throw stale();
+    const atTarget = matches(latest, browser, target);
+    const atPrior = latest ? matches(latest, browser, previous) : previous === undefined;
+    if (!atTarget && (session.sent || action || !atPrior || reuse)) throw stale();
     if (latest?.pending) {
       const result = await deliver(dataset, latest, signal);
-      if (target === latest.review) {
+      if (atTarget) {
         if (result.state === "cleared") throw stale();
         return result;
       }
       latest = read(dataset);
+      if (latest && !matches(latest, browser, previous)) throw stale();
     }
-    if (latest?.review === target) {
+    if (atTarget) {
       if (latest.cleared) throw stale();
       if (!action || session.command !== latest.command) return deliver(dataset, latest, signal);
       return send(dataset, latest, action, { ...identity(dataset, latest), expected: latest.command }, signal, onJournaled);
     }
-    if (saved?.review && (latest?.review !== saved.review || latest.cleared)) throw stale();
+    if (saved?.review && (!latest || latest.cleared)) throw stale();
     const migrating = saved && !saved.review;
     if (migrating) {
       let raw;
@@ -225,7 +257,7 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
       if (saved.dataset !== dataset || raw !== saved.raw) throw stale();
     }
     const records = migrating ? restoreRecords(saved, route, color, book, plan, history) : [];
-    const input = { dataset, browser: latest?.browser ?? crypto.randomUUID(), review: target,
+    const input = { dataset, browser, review: target,
       previous: latest?.review ?? null, fen: route.fen, moves: route.moves, color, boundary: basis, records,
       ...(saved?.review && { revalidate: true }),
       ...(migrating && { migrated_expires: saved.expires }) };

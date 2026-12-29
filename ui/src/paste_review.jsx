@@ -4,7 +4,7 @@ import { position } from "./board.jsx";
 import { moveLabel } from "./opening_workspace.jsx";
 import { playerColor, scanPlan, scanState } from "./paste_review.js";
 import { ReviewBoard } from "./paste_board.jsx";
-import { reviewSession, openReview, concernsReview, syncReview, clearReview, loadReview } from "./paste_checkpoint.js";
+import { reviewSession, selectedReview, openReview, concernsReview, syncReview, clearReview, loadReview } from "./paste_checkpoint.js";
 
 export function PasteReview({ dataset, sounds, close }) {
   const [saved, setSaved] = useState(() => loadReview(dataset, position));
@@ -58,7 +58,7 @@ export function PasteReview({ dataset, sounds, close }) {
         controller.signal.throwIfAborted();
         const route = { fen: result.fen, moves: result.moves };
         position(route);
-        current = { review: current.review, route, color: result.color, boundary: result.boundary, expires: result.expires };
+        current = { ...current, route, color: result.color, boundary: result.boundary, expires: result.expires };
       }
       setBusy(false);
       setSource({ route: current.route });
@@ -72,14 +72,10 @@ export function PasteReview({ dataset, sounds, close }) {
     }
   }
   function pick(side) {
-    if (side === source.previousSide) {
-      const latest = loadReview(dataset, position, true);
-      if (latest?.review && (latest.review === writer?.review || latest.review === writer?.saved?.review)) {
-        void reopen(latest);
-        return;
-      }
-    }
-    choose(side);
+    if (side !== source.previousSide) return choose(side);
+    const current = selectedReview(writer);
+    if (current) void reopen(current);
+    else setColor(side);
   }
   async function parse() {
     if (busy || !pgn.trim()) return;

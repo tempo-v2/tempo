@@ -79,7 +79,8 @@ for (const state of ["confirmed","pending","cleared"]) {
   });
 }
 
-test("revalidating a retained review never delivers another review's pending Clear", async t => {
+for (const changed of ["review","browser"])
+test("revalidating a retained review never delivers another " + changed + "'s pending Clear", async t => {
   const calls = [], serve = jobServer();
   let revision = "v1";
   const {tap,window,storage,text} = await submitPreview(t,{},(path,options)=>{
@@ -89,8 +90,8 @@ test("revalidating a retained review never delivers another review's pending Cle
   },undefined,()=>Response.json({kind:"miss",ply:0,revision,answers:[]}));
   await tap("White");
   await tap("New game");
-  const {browser} = JSON.parse(storage.get(journal));
-  const newer = competingReview("pending",{browser,review:crypto.randomUUID()});
+  const address = JSON.parse(storage.get(journal));
+  const newer = competingReview("pending",{...address,[changed]:crypto.randomUUID()});
   revision = "v2";
   const writes = observeWrites(t,window);
   t.mock.method(navigator.locks,"request",async (name,options,task)=>{
@@ -102,6 +103,75 @@ test("revalidating a retained review never delivers another review's pending Cle
   assert.deepEqual({calls,writes:writes()},{calls:["start","status"],writes:0});
   assert.equal(storage.get(journal),newer);
   assert.match(text(),/latest review changed/);
+});
+
+for (const phase of ["active refresh","same side","fresh predecessor"]) {
+  test(phase + " cannot use the same review ID in another browser", async t => {
+    const calls = [], serve = jobServer();
+    const {tap,window,storage,text} = await submitPreview(t,{},(path,options)=>{
+      calls.push(path.split("/").pop());
+      if (path.endsWith("/clear")) return Response.json({state:"cleared",command:JSON.parse(options.body).command});
+      return serve(path,options);
+    });
+    await tap("White");
+    const {review} = JSON.parse(storage.get(journal));
+    const newer = competingReview("pending",{browser:crypto.randomUUID(),review});
+    const writes = observeWrites(t,window);
+    if (phase !== "active refresh") await tap("Playing as white · Change side");
+    if (phase === "fresh predecessor") {
+      t.mock.method(navigator.locks,"request",async (name,options,task)=>{
+        storage.set(journal,newer);
+        return task();
+      });
+      await tap("Black");
+    } else {
+      storage.set(journal,newer);
+      if (phase === "same side") await tap("White");
+      else await act(async()=>window.dispatchEvent(new window.Event("storage")));
+    }
+    assert.deepEqual({calls,writes:writes()},{calls:["start"],writes:0});
+    assert.equal(storage.get(journal),newer);
+    assert.match(text(),/latest review changed/);
+  });
+}
+
+for (const field of ["body.dataset","body.browser","body.review","prior.dataset","prior.browser","prior.review"]) {
+  test("a changed pending " + field + " cannot authorize delivery or rollback", async t => {
+    const calls = [];
+    const {tap,window,storage} = await submitPreview(t,{},path=>{
+      calls.push(path);
+      return Response.json({code:"review_conflict"},{status:409});
+    });
+    const entry = JSON.parse(competingReview("pending"));
+    storage.set(journal,JSON.stringify(entry.pending.prior));
+    await tap("New game");
+    const [part,key] = field.split(".");
+    entry.pending[part][key] = crypto.randomUUID();
+    const raw = JSON.stringify(entry), writes = observeWrites(t,window);
+    storage.set(journal,raw);
+    await tap("Resume review");
+    assert.deepEqual({calls,writes:writes()},{calls:[],writes:0});
+    assert.equal(storage.get(journal),raw);
+  });
+}
+
+for (const status of [200,409]) test("a late Clear " + status + " preserves another browser's handle", async t => {
+  const entry = JSON.parse(competingReview("pending"));
+  const newer = competingReview("confirmed",{browser:crypto.randomUUID(),review:entry.review});
+  const calls = [];
+  const {tap,window,storage} = await submitPreview(t,{},(path,options)=>{
+    calls.push(JSON.parse(options.body));
+    storage.set(journal,newer);
+    return status === 200 ? Response.json({state:"cleared",command:entry.pending.body.command})
+      : Response.json({code:"review_conflict"},{status});
+  });
+  storage.set(journal,JSON.stringify(entry));
+  await tap("New game");
+  const writes = observeWrites(t,window);
+  await tap("Clear review");
+  assert.deepEqual(calls,[entry.pending.body]);
+  assert.equal(writes(),0);
+  assert.equal(storage.get(journal),newer);
 });
 
 for (const label of ["Resume review","Clear review","legacy Clear"]) {
