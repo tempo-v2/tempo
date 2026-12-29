@@ -276,6 +276,43 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
     let path = dir.path().join("db");
     let mut db = Database::init(&path)?;
     let dataset = db::dataset(&db)?;
+    let mut plays = Vec::new();
+    for (name, fen, answer) in [
+        ("matching", "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1", "a1a8"),
+        ("other", "6k1/5ppp/8/8/8/8/8/1R2R1K1 w - - 0 1", "b1b8"),
+    ] {
+        let route = chess::Route {
+            fen: fen.into(),
+            moves: vec![answer.into()],
+        };
+        let exercise = PublishedExercise::from_source("game", name, "v".into(), route)?;
+        let tx = db.transaction()?;
+        full_line_store::publish(&tx, &exercise)?;
+        let play = full_line_store::start_practice(
+            &tx,
+            &format!("{:032}", plays.len()),
+            exercise.key(),
+            "v",
+            "v",
+        )?
+        .play;
+        tx.commit()?;
+        review::move_full_line(
+            &mut db,
+            full_line::Move {
+                dataset: dataset.clone(),
+                play,
+                step: 0,
+                played: None,
+            },
+            review::FullLineSurface::Tactics {
+                first_card: |_| panic!("unexpected enrollment"),
+            },
+        )?;
+        plays.push(format!(
+            "/api/tactics/explanations/tactics-play/{play}?dataset={dataset}&miss_ply=0"
+        ));
+    }
     let attempt = issue(&db)?;
     let writer = crate::writer::Writer::start(Database::init(&path)?, None)?;
     let routes = crate::router(
@@ -286,6 +323,18 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
     let url = |id: &str| {
         format!("/api/tactics/explanations/study-answer/{attempt}?dataset={id}&miss_ply=0")
     };
+    {
+        let _slot = optional_read::optional_read_fixture().await?;
+        let writes = db.total_changes();
+        let (status, hidden) = get(routes.clone(), plays[0].clone()).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(hidden["code"], "opening_answer_withheld");
+        assert!(!hidden.to_string().contains("a1a8"));
+        let (status, other) = get(routes.clone(), plays[1].clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(other["lesson"]["moves"][0], "b1b8");
+        assert_eq!(writes, db.total_changes());
+    }
     let held = optional_read::hold_optional_projections(&path).await?;
     review::answer(
         &mut db,
@@ -306,6 +355,9 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
         get(routes.clone(), url("old")).await?.0,
         StatusCode::CONFLICT
     );
+    let (status, restored) = get(routes.clone(), plays[0].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["lesson"]["moves"][0], "a1a8");
     let (status, value) = get(routes, url(&dataset)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["lesson"]["pattern"]["kind"], "mate");
