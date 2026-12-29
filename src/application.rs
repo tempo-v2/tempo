@@ -280,10 +280,9 @@ async fn spar_report(
     writer: writer::Writer,
     input: crate::spar::ReportRequest,
 ) -> ViewResult {
-    crate::spar::prepare_report(database, writer, input, |db, positions| {
-        let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
-        crate::study_disclosure::check_opening_positions(positions, &withheld)
-    }).await.map(crate::json_view::json_view)
+    crate::spar::prepare_report(database, writer, input, opening_reads::authorize_spar_report)
+        .await
+        .map(crate::json_view::json_view)
 }
 owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
 pub(super) struct SparCommand {

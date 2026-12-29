@@ -7,6 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn authorize_spar_report(
+    db: &rusqlite::Connection,
+    positions: &[String],
+) -> Result<()> {
+    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    crate::study_disclosure::check_opening_positions(positions, &withheld)
+}
+
 pub(crate) fn authorize_spar_prefix(
     db: &rusqlite::Connection,
     repertoire: &str,
