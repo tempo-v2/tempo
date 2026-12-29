@@ -71,7 +71,8 @@ fn check_exchange_layout(db: &Connection) -> Result<()> {
     for statement in EXCHANGE_LAYOUT.trim().split("\n\n") {
         let name = statement.split_whitespace().nth(2).unwrap();
         let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name=?1", [name], |r|r.get(0))?;
-        ensure!(sql == statement.trim_end_matches(';'), "Unexpected exchange layout for {name}");
+        ensure!(layout_tokens(&sql) == layout_tokens(statement.trim_end_matches(';')),
+            "Unexpected exchange layout for {name}");
     }
     Ok(())
 }
