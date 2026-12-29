@@ -57,6 +57,8 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::trend_tests::unavailable_alternate_variation_retries_only_the_played_exchange
     check_boundary capture_publication::simplest::trend_tests::predecessor_reviews_preserve_the_near_best_short_circuit
     check_boundary jobs::reads::trend_tests::runner_uses_only_games_refresh_signal
+    check_boundary coverage_defaults::tests::migrate_and_edit
+    check_boundary coverage_defaults::tests::desktop_and_phone_share_defaults
     check_boundary db::trend_upgrade::tests::retained_and_fresh_scans_share_coverage_authority
     check_boundary games::trends::recovery_tests::accepted_mate_replays_before_reporting_resumes
     check_boundary games::trends::recovery_tests::failed_negative_coalesces_and_never_replaces_newer_results
@@ -834,6 +836,7 @@ case "${1:-develop}" in
     check_boundary paste_engine::tests::long_legal_history_reaches_the_exact_turn
     check_boundary opening_engine::tests::move_analysis_and_paste_review_run_independently
     check_boundary db::impact_upgrade_keeps_review_and_trend_history
+    check_boundary db::impact_upgrade_preserves_defaults_and_rejects_incomplete_predecessors
     check_boundary games::trends::impact::tests::counts_games_once_and_denies_unrelated_reads
     check_boundary games::trends::impact::tests::reserves_distinct_unscored_losses_and_draws_after_collisions
     check_boundary games::trends::impact::tests::retries_and_supersession_fence_late_analysis

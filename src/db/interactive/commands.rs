@@ -1,7 +1,7 @@
 use super::{Command, Writer};
 use crate::{
     book_miss, catalog, db, full_line, game_feedback, job_store, jobs, lichess_play, opening_miss,
-    opening_playback, queue, queue_store, review, tactic_capture, tactic_import, uploads,
+    coverage_defaults, opening_playback, queue, queue_store, review, tactic_capture, tactic_import, uploads,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -88,6 +88,13 @@ command!(
     job_store::GameSyncSettings,
     |db, settings| job_store::save_game_sync_settings(db, settings)
 );
+command!(
+    save_coverage_defaults_settings,
+    coverage_defaults::Change,
+    coverage_defaults::Settings,
+    |db, settings| coverage_defaults::save(db, settings)
+);
+
 command!(
     save_opening_playback_settings,
     opening_playback::Settings,

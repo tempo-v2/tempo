@@ -1,3 +1,4 @@
+import { DefaultShortcut, suggestedDestination, useCoverageDefaults } from "./coverage_defaults.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { Gaps } from "./gaps.jsx";
@@ -57,6 +58,19 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
   const [view, setView] = useState(null);
   const [active, setActive] = useState(null);
   const [owner, setOwner] = useState("");
+  const [reason, setReason] = useState("");
+  const defaults = useCoverageDefaults(dataset);
+  const rules = useRef([]);
+  rules.current = defaults.saved?.rules ?? [];
+  function suggest(board) {
+    const choice = suggestedDestination(board.row, board.owners, rules.current);
+    setOwner(choice.id);
+    setReason(choice.reason);
+  }
+  // A late settings response may only fill an empty picker.
+  useEffect(() => {
+    if (active && !owner && defaults.saved) suggest(active);
+  }, [active, owner, defaults.saved]);
   const [closed, setClosed] = useState(null);
   const [continuation, setContinuation] = useState(null);
   const [error, setError] = useState("");
@@ -198,7 +212,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
               latest.current?.disclosure_basis !== board.snapshot.disclosure_basis || !visibleRow(page, board.index)) return;
           open(page, board.index);
           const restored = activeBoard.current;
-          if (restored?.index === board.index && restored.owners.some(target => target.id === owner)) setOwner(owner);
+          if (restored?.index === board.index && restored.owners.some(target => target.id === owner)) { setOwner(owner); setReason(""); }
         };
         if (board.index < next.gaps.length) restore(next);
         else void more(next, Math.floor(board.index / pageSize) * pageSize).then(restore);
@@ -267,8 +281,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     const board = { snapshot: { generation, disclosure_basis }, index, row, owners, targets };
     activeBoard.current = board;
     setActive(board);
-    setOwner(owners.find(option => option.id === row.destination)?.id
-      ?? (owners.length === 1 ? owners[0].id : ""));
+    suggest(board);
   }
 
   function matchingRank(snapshot, skip) {
@@ -584,11 +597,14 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
         <button type="button" disabled={!canNavigate || saveBusy || appending || Boolean(continuation)} onClick={() => next(active)}>Skip</button>
         {currentTargets.length > 0 && <label className="priority-gap-destination">Save to:
           <select aria-label="Save to repertoire" value={owner} title={selectedTarget?.name}
-            disabled={saveDisabled} onChange={event => { cancelMarkAdvance(); setOwner(event.target.value); }}>
+            disabled={saveDisabled} onChange={event => { cancelMarkAdvance(); setReason(""); setOwner(event.target.value); }}>
             {!owner && <option value="">Choose repertoire</option>}
             {currentTargets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </label>}
+        {reason && <small className="priority-gap-progress">{reason}</small>}
+        <DefaultShortcut key={JSON.stringify([active.snapshot.generation, active.index, owner])}
+          defaults={defaults} row={active.row} target={selectedTarget} disabled={saveDisabled} />
       </nav>
       {continuation && <p role="status">Opening the next gap…</p>}
       {!currentTargets.length && <p>{markTargets.length ? "No repertoire can receive this route. Restore an outside move or choose another gap." : "Create a repertoire for " + active.row.color + " to save a reply."}</p>}

@@ -79,6 +79,7 @@ mod move_glyphs;
 mod evaluation;
 mod tactical_impact_worker;
 mod opening_miss;
+mod coverage_defaults;
 mod opening_playback;
 mod opening_priority;
 mod opening_rank;
@@ -1295,6 +1296,24 @@ async fn save_new_opening_settings(
     Json(input): Json<queue::UpdateNewOpeningSettings>,
 ) -> ApiResult {
     api.save_new_opening_settings(input).await
+}
+
+async fn coverage_defaults_settings(
+    State(api): State<application::CoverageDefaultsSettings>,
+) -> ViewResult {
+    let mut response = api.read().await?;
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn save_coverage_defaults_settings(
+    State(api): State<application::SaveCoverageDefaultsSettings>,
+    Json(settings): Json<coverage_defaults::Change>,
+) -> ApiResult {
+    api.save(settings).await
 }
 
 async fn opening_playback_settings(
@@ -2674,6 +2693,12 @@ fn browser_routes(app: &App) -> Router<App> {
         .route(
             "/api/settings/new-openings",
             get(new_opening_settings).post(save_new_opening_settings),
+        )
+        .route(
+            "/api/settings/coverage-defaults",
+            get(coverage_defaults_settings)
+                .post(save_coverage_defaults_settings)
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/settings/opening-playback",

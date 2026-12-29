@@ -61,7 +61,8 @@ const CAPTURE_GRANT_SCHEMA: i32 = 117;
 const DAILY_ENCOUNTER_SCHEMA: i32 = 118;
 const TREND_SCHEMA: i32 = 119;
 const REVIEW_SCHEMA: i32 = 120;
-pub(crate) const SCHEMA: i32 = 121;
+const DEFAULTS_SCHEMA: i32 = 121;
+pub(crate) const SCHEMA: i32 = 122;
 
 const IMPACT_LAYOUT: &str = include_str!("games/trends/impact.sql");
 
@@ -76,6 +77,21 @@ fn install_impact_layout(db: &Connection) -> Result<()> {
         db.execute_batch(IMPACT_LAYOUT)?;
     }
     check_impact_layout(db)
+}
+
+const DEFAULTS_LAYOUT: &str = include_str!("coverage_defaults.sql");
+
+fn check_defaults_layout(db: &Connection) -> Result<()> {
+    let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name='coverage_defaults' AND type='table'", [], |r| r.get(0))?;
+    ensure!(Some(sql.as_str()) == DEFAULTS_LAYOUT.split(';').next(), "Unexpected coverage defaults layout");
+    Ok(())
+}
+
+fn install_defaults_layout(db: &Connection) -> Result<()> {
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='coverage_defaults')", [], |r| r.get::<_,bool>(0))? {
+        db.execute_batch(DEFAULTS_LAYOUT)?;
+    }
+    check_defaults_layout(db)
 }
 
 const REVIEW_LAYOUT: &str = include_str!("paste_review.sql");
@@ -416,6 +432,7 @@ impl Database {
             check_daily_encounter(&db)?;
             trend_upgrade::check(&db)?;
             check_review_layout(&db)?;
+            check_defaults_layout(&db)?;
             check_impact_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
@@ -1222,6 +1239,7 @@ impl Database {
         if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
         if version >= REVIEW_SCHEMA { install_review_layout(&db)?; }
+        if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
         if version >= SCHEMA { install_impact_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
@@ -1338,14 +1356,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -3959,5 +3977,37 @@ fn impact_upgrade_keeps_review_and_trend_history() -> Result<()> {
     assert_eq!(current.query_row("SELECT count(*) FROM trend_impact", [], |r| r.get::<_,i64>(0))?, 0);
     assert_eq!(current.query_row("SELECT found FROM trend_daily", [], |r|r.get::<_,i64>(0))?,12);
     assert_eq!(current.query_row("SELECT state FROM paste_reviews", [], |r|r.get::<_,String>(0))?,"paused");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn impact_upgrade_preserves_defaults_and_rejects_incomplete_predecessors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("defaults.db");
+    let prior = Database::create(&path, DEFAULTS_SCHEMA)?;
+    prior.execute("UPDATE coverage_defaults SET revision=7", [])?;
+    prior.execute_batch("ALTER TABLE coverage_defaults RENAME TO interrupted_defaults")?;
+    drop(prior);
+    assert!(Database::migrate_games(&path).is_err());
+    let interrupted = Connection::open(&path)?;
+    assert_eq!(Database::version(&interrupted)?, DEFAULTS_SCHEMA);
+    assert!(interrupted.prepare("SELECT * FROM trend_impact").is_err());
+    drop(interrupted);
+    let path = dir.path().join("retained.db");
+    let prior = Database::create(&path, DEFAULTS_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    prior.execute("UPDATE coverage_defaults SET revision=7", [])?;
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    Database::migrate_empty_or_current(&path)?;
+    let current = Database::init(&path)?;
+    assert_eq!(dataset(&current)?, identity);
+    assert_eq!(current.query_row("SELECT revision FROM coverage_defaults", [], |r| r.get::<_, i64>(0))?, 7);
+    assert_eq!(current.query_row("SELECT count(*) FROM trend_impact", [], |r| r.get::<_, i64>(0))?, 0);
+    current.execute_batch("ALTER TABLE trend_impact ADD COLUMN wrong TEXT")?;
+    drop(current);
+    assert!(Database::migrate_games(&path).is_err());
+    assert!(Database::init(&path).is_err());
     Ok(())
 }

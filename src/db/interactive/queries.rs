@@ -1,7 +1,7 @@
 use super::Query;
 use crate::{
     book_miss, catalog, db, full_line_store, game_feedback, games, job_store, jobs,
-    lichess_catalog, opening_edit, opening_miss, opening_playback,
+    lichess_catalog, opening_edit, opening_miss, coverage_defaults, opening_playback,
     optional_read::{self, Reader},
     queue, queue_store,
 };
@@ -387,6 +387,14 @@ query!(
     GameSyncSettings,
     |db, ()| job_store::game_sync_settings(db)
 );
+query!(
+    coverage_defaults_settings,
+    (),
+    coverage_defaults::Settings,
+    CoverageDefaultsSettings,
+    |db, ()| coverage_defaults::read(db)
+);
+
 query!(
     opening_playback_settings,
     (),
