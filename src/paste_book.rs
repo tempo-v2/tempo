@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) type Disclosure = fn(&Connection) -> Result<Vec<String>>;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Input {
@@ -49,6 +51,8 @@ enum Kind {
 
 #[derive(Serialize, Debug)]
 struct Preview {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    withheld: bool,
     kind: Kind,
     ply: usize,
     answers: Vec<String>,
@@ -119,6 +123,7 @@ fn snapshot(
     path: PathBuf,
     input: Input,
     prepared: Option<Ready>,
+    disclosure: Disclosure,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Lookup> {
     ensure!(
@@ -132,6 +137,7 @@ fn snapshot(
     // opening_edges indexes only canonical standard-start routes.
     if chess::fen(&chess::position(&input.fen)?) != chess::fen(&chess::position("")?) {
         return Ok(Lookup::Complete(Preview {
+            withheld: false,
             kind: Kind::Unsupported,
             ply: 0,
             answers: Vec::new(),
@@ -171,7 +177,7 @@ fn snapshot(
         }
         &empty
     };
-    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    let withheld = disclosure(db)?;
     Ok(Lookup::Complete(compare(
         db, input, revision, branches, &withheld, stopped,
     )?))
@@ -182,17 +188,23 @@ thread_local! {
     pub(super) static DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-pub(crate) async fn read(path: PathBuf, input: Input, received_at: Instant) -> ViewResult {
-    read_with_clock(path, input, received_at, |_| Instant::now()).await
+pub(crate) async fn read(
+    path: PathBuf,
+    input: Input,
+    received_at: Instant,
+    disclosure: Disclosure,
+) -> ViewResult {
+    read_with_clock(path, input, received_at, disclosure, |_| Instant::now()).await
 }
 
 async fn read_with_clock(
     path: PathBuf,
     input: Input,
     received_at: Instant,
+    disclosure: Disclosure,
     delivered_at: impl Fn(Reader) -> Instant,
 ) -> ViewResult {
-    let (view, until) = resolve(path, input, received_at, delivered_at).await?;
+    let (view, until) = resolve(path, input, received_at, disclosure, delivered_at).await?;
     let response = Json(view).into_response();
     if Instant::now() >= until {
         return Err(ApiError(Unavailable.into()));
@@ -207,6 +219,7 @@ pub(crate) async fn departure(
     fen: String,
     moves: Vec<String>,
     start: Instant,
+    disclosure: Disclosure,
 ) -> Result<(String, usize, String), ApiError> {
     let (view, _) = resolve(
         path,
@@ -218,6 +231,7 @@ pub(crate) async fn departure(
             practice: None,
         },
         start,
+        disclosure,
         |_| Instant::now(),
     )
     .await?;
@@ -234,6 +248,7 @@ async fn resolve(
     path: PathBuf,
     mut input: Input,
     received_at: Instant,
+    disclosure: Disclosure,
     delivered_at: impl Fn(Reader) -> Instant,
 ) -> Result<(Preview, Instant), ApiError> {
     #[cfg(test)]
@@ -255,7 +270,7 @@ async fn resolve(
             optional_read::VM_BUDGET,
             move |db, stopped| {
                 let tx = db.transaction()?;
-                snapshot(&tx, database, input, prepared, stopped)
+                snapshot(&tx, database, input, prepared, disclosure, stopped)
             },
             |view, _, _| Ok(view),
         )
@@ -322,6 +337,7 @@ fn compare(
     let books = catalog::repertoire_ids_for_color(db, color)?;
     ensure!(books.len() <= catalog::REPERTOIRE_PAGE, Unavailable);
     let mut result = Preview {
+        withheld: false,
         kind: Kind::Covered,
         ply: route.moves.len(),
         answers: vec![],
@@ -338,6 +354,7 @@ fn compare(
         }
         let position = chess::position_id(board);
         if withheld.contains(&position) {
+            result.withheld = true;
             result.kind = Kind::Unavailable;
             result.ply = 0;
             return Ok(());

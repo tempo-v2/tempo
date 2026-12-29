@@ -6,7 +6,7 @@ use crate::{
     opening_book,
     opening_engine::ReviewEndpoint,
     optional_read::{self, Reader},
-    paste_book,
+    paste_book::{self, Disclosure},
     paste_engine::{StageError, evaluate_stage},
     tactic_worker_protocol as wire,
     writer::Writer,
@@ -171,6 +171,29 @@ impl Job {
             backoff: 0,
         })
     }
+    // Book comparison gives evidence through the first departure. Beyond
+    // that, only evaluated turns disclose a recommendation or assessment.
+    // Hits contain a single root move and scores, never a continuation.
+    fn overlaps(&self, positions: &[String]) -> Result<bool> {
+        if positions.is_empty() {
+            return Ok(false);
+        }
+        let route = chess::Route {
+            fen: self.fen.clone(),
+            moves: self.moves.clone(),
+        };
+        let mut hidden = false;
+        chess::visit_route(&route, |ply, board, _| {
+            if (ply <= self.boundary.ply || self.turns.binary_search(&ply).is_ok())
+                && positions.contains(&chess::position_id(board))
+            {
+                hidden = true;
+            }
+            Ok(())
+        })?;
+        Ok(hidden)
+    }
+
     fn next(&self) -> Option<usize> {
         self.records
             .iter()
@@ -227,11 +250,18 @@ struct Row {
     payload: String,
 }
 impl Row {
-    fn response(self) -> Result<Response> {
+    fn response(self, positions: Option<Vec<String>>) -> Result<Response> {
         if self.state == "cleared" {
             return Ok(Json(json!({"state":"cleared","command":self.command})).into_response());
         }
         let job: Job = serde_json::from_str(&self.payload)?;
+        if positions.is_none_or(|hidden| job.overlaps(&hidden).unwrap_or(true)) {
+            return Ok(Json(
+                json!({"state":self.state,"expires":self.expires,"command":self.command,
+                "fen":job.fen,"moves":job.moves,"color":job.color,"withheld":true}),
+            )
+            .into_response());
+        }
         let records: Vec<_> = job
             .records
             .iter()
@@ -263,22 +293,42 @@ fn rejection(status: Code) -> Response {
     };
     (status, Json(json!({"code":code}))).into_response()
 }
-async fn lookup(path: PathBuf, a: Address) -> Result<Decision> {
+async fn lookup(
+    path: PathBuf,
+    a: Address,
+    command: Option<String>,
+    disclosure: Disclosure,
+) -> Result<Result<(Row, Option<Vec<String>>), Code>> {
     optional_read::read_value(Reader::PasteReview, path, move |db, _| {
         let tx = db.transaction()?;
         if db::dataset(&tx)? != a.dataset {
             return Ok(Err(Code::PRECONDITION_FAILED));
         }
-        Ok(get(&tx, &a)?.ok_or(Code::NOT_FOUND))
+        Ok(get(&tx, &a)?
+            .map(|row| {
+                let positions = if row.review == a.review
+                    && row.state != "cleared"
+                    && command.is_none_or(|id| id == row.command)
+                {
+                    disclosure(&tx).ok()
+                } else {
+                    None
+                };
+                (row, positions)
+            })
+            .ok_or(Code::NOT_FOUND))
     })
     .await
 }
-pub(crate) async fn status(path: PathBuf, a: Address) -> ViewResult {
+pub(crate) async fn status(path: PathBuf, a: Address, disclosure: Disclosure) -> ViewResult {
     if !a.valid() {
         return Ok(Code::UNPROCESSABLE_ENTITY.into_response());
     }
-    match lookup(path, a.clone()).await.map_err(ApiError)? {
-        Ok(row) if row.review == a.review => row.response().map_err(ApiError),
+    match lookup(path, a.clone(), None, disclosure)
+        .await
+        .map_err(ApiError)?
+    {
+        Ok((row, positions)) if row.review == a.review => row.response(positions).map_err(ApiError),
         Ok(_) => Ok(rejection(Code::CONFLICT)),
         Err(code) => Ok(rejection(code)),
     }
@@ -400,6 +450,7 @@ pub(crate) async fn command(
     action: String,
     mut input: Input,
     start: Instant,
+    disclosure: Disclosure,
 ) -> ViewResult {
     #[cfg(test)]
     DISPATCHES.set(DISPATCHES.get() + 1);
@@ -413,19 +464,24 @@ pub(crate) async fn command(
         blake3::hash(&serde_json::to_vec(&(&action, &input)).map_err(|e| ApiError(e.into()))?)
             .to_hex()
             .to_string();
-    let prior = lookup(path.clone(), input.address.clone())
-        .await
-        .map_err(ApiError)?;
+    let prior = lookup(
+        path.clone(),
+        input.address.clone(),
+        Some(input.command.clone()),
+        disclosure,
+    )
+    .await
+    .map_err(ApiError)?;
     if matches!(prior, Err(Code::PRECONDITION_FAILED)) {
         return Ok(rejection(Code::PRECONDITION_FAILED));
     }
-    if let Ok(row) = prior
+    if let Ok((row, positions)) = prior
         && row.command == input.command
     {
         if row.digest != digest {
             return Ok(rejection(Code::CONFLICT));
         }
-        return row.response().map_err(ApiError);
+        return row.response(positions).map_err(ApiError);
     }
     let at = now();
     if !(at - DAY..=at + 300000).contains(&input.issued)
@@ -438,12 +494,13 @@ pub(crate) async fn command(
             return Ok(rejection(Code::UNPROCESSABLE_ENTITY));
         };
         let (kind, ply, revision) = paste_book::departure(
-            path,
+            path.clone(),
             input.address.dataset.clone(),
             job.color.clone(),
             job.fen.clone(),
             job.moves.clone(),
             start,
+            disclosure,
         )
         .await?;
         if job.boundary
@@ -460,6 +517,7 @@ pub(crate) async fn command(
         None
     };
     let deadline = start + Duration::from_secs(5);
+    let dataset = input.address.dataset.clone();
     let result = writer
         .foreground_until(deadline, move |db| {
             crate::writer::bounded_transaction(db, deadline, |tx| {
@@ -469,7 +527,29 @@ pub(crate) async fn command(
         .await
         .map_err(ApiError)?;
     match result {
-        Ok(row) => row.response().map_err(ApiError),
+        Ok(row) => {
+            // A writer may itself return an accepted replay. Refresh disclosure
+            // after commit, outside the writer. Even timeout preserves the receipt.
+            let positions = if row.state == "cleared" || Instant::now() >= deadline {
+                None
+            } else {
+                optional_read::project_before(
+                    Reader::PasteReview,
+                    path,
+                    deadline.min(Reader::PasteReview.deadline()),
+                    optional_read::VM_BUDGET,
+                    move |db, _| {
+                        let tx = db.transaction()?;
+                        ensure!(db::dataset(&tx)? == dataset);
+                        disclosure(&tx)
+                    },
+                    |positions, _, _| Ok(positions),
+                )
+                .await
+                .ok()
+            };
+            row.response(positions).map_err(ApiError)
+        }
         Err(code) => Ok(rejection(code)),
     }
 }

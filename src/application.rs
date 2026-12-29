@@ -268,9 +268,21 @@ macro_rules! store_capability {
 }
 
 owned_operation!(SparReviewStart { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> }, crate::spar::review::start, (input: crate::spar::review::Start) -> ApiResult);
-owned_operation!(PastePreview { database: PathBuf }, crate::paste_book::read, (input: crate::paste_book::Input, received_at: std::time::Instant) -> ViewResult);
-owned_operation!(ReviewCommand { database: PathBuf, writer: writer::Writer }, crate::paste_review::command, (action: String, input: crate::paste_review::Input, start: Instant) -> ViewResult);
-owned_operation!(ReviewStatus { database: PathBuf }, crate::paste_review::status, (input: crate::paste_review::Address) -> ViewResult);
+pub(super) async fn paste_preview(path: PathBuf, input: crate::paste_book::Input, received_at: Instant) -> ViewResult {
+    crate::paste_book::read(path, input, received_at, crate::study_disclosure::withheld_opening_positions).await
+}
+
+pub(super) async fn review_command(path: PathBuf, writer: writer::Writer, action: String, input: crate::paste_review::Input, start: Instant) -> ViewResult {
+    crate::paste_review::command(path, writer, action, input, start, crate::study_disclosure::withheld_opening_positions).await
+}
+
+pub(super) async fn review_status(path: PathBuf, input: crate::paste_review::Address) -> ViewResult {
+    crate::paste_review::status(path, input, crate::study_disclosure::withheld_opening_positions).await
+}
+
+owned_operation!(PastePreview { database: PathBuf }, paste_preview, (input: crate::paste_book::Input, received_at: std::time::Instant) -> ViewResult);
+owned_operation!(ReviewCommand { database: PathBuf, writer: writer::Writer }, review_command, (action: String, input: crate::paste_review::Input, start: Instant) -> ViewResult);
+owned_operation!(ReviewStatus { database: PathBuf }, review_status, (input: crate::paste_review::Address) -> ViewResult);
 owned_operation!(SparReviewStatus { database: PathBuf }, spar_review_status, (input: crate::spar::review::Address) -> ViewResult);
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
 owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, spar_report, (input: crate::spar::ReportRequest) -> ViewResult);

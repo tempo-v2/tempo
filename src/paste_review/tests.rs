@@ -1,4 +1,8 @@
 use super::*;
+use crate::{
+    application::{review_command as command, review_status as status},
+    study_disclosure::withheld_opening_positions,
+};
 use db::Database;
 fn request(db: &Connection) -> Result<Input> {
     let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main;
@@ -100,7 +104,15 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
     };
     assert_eq!(invoke(input).await.map_err(|e| e.0)?.status(), Code::OK);
     assert!(step(path.clone(), &writer).await?);
-    let before = lookup(path.clone(), address.clone()).await?.unwrap();
+    let before = lookup(
+        path.clone(),
+        address.clone(),
+        None,
+        withheld_opening_positions,
+    )
+    .await?
+    .unwrap()
+    .0;
     assert_eq!(before.state, "waiting");
     let observer = Database::read(&path)?;
     let version = || observer.query_row("pragma data_version", [], |r| r.get::<_, i64>(0));
@@ -140,11 +152,47 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
         Code::OK
     );
     assert_eq!(version()?, baseline);
-    let after = lookup(path, address).await?.unwrap();
+    let after = lookup(
+        path.clone(),
+        address.clone(),
+        None,
+        withheld_opening_positions,
+    )
+    .await?
+    .unwrap()
+    .0;
     assert_eq!(
         (after.generation, after.expires),
         (before.generation, before.expires)
     );
+
+    // A failed disclosure projection cannot veto Pause or its receipt.
+    let mut pause = request(&observer)?;
+    pause.expected = Some(before.command);
+    pause.command = "105d8f82-5410-4572-9d60-13589aa55915".into();
+    let packet = serde_json::to_value(&pause)?;
+    for _ in 0..2 {
+        let reply = super::command(
+            path.clone(),
+            writer.clone(),
+            "pause".into(),
+            serde_json::from_value(packet.clone())?,
+            Instant::now(),
+            |_| anyhow::bail!("disclosure unavailable"),
+        )
+        .await
+        .map_err(|e| e.0)?;
+        let bytes = axum::body::to_bytes(reply.into_body(), 16384).await?;
+        let receipt: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(receipt["command"], pause.command);
+        assert_eq!(receipt["state"], "paused");
+        assert_eq!(receipt["withheld"], true);
+        assert!(receipt.get("records").is_none());
+        assert_eq!(
+            get(&observer, &address)?.unwrap().generation,
+            before.generation + 1
+        );
+    }
     Ok(())
 }
 
