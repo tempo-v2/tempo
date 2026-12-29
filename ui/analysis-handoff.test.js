@@ -25,7 +25,7 @@ async function mount(t, entry, transform = text => text) {
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "", display: "block" }),
     ResizeObserver: class { observe() {} disconnect() {} }, localStorage,
-    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } };
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) } };
   const before = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   new Function("require", "module", "exports", transform(bundle.text))(createRequire(import.meta.url), module, module.exports);
@@ -54,6 +54,7 @@ async function mount(t, entry, transform = text => text) {
     await act(async () => { textarea.value = text; textarea.dispatchEvent(new window.Event("input", { bubbles: true })); });
   };
   return { document, window, storage, until, button, click, paste,
+    clear: () => act(async () => root.render(null)),
     render: (name, props = {}) => act(async () => root.render(createElement(module.exports[name], props))),
     visibility: value => act(async () => { hidden = value; document.dispatchEvent(new window.Event("visibilitychange")); }) };
 }
@@ -779,6 +780,8 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
       return { fen, answer, played: answer, correct: true, corrected: false };
     }) } };
   if (practice) screen.storage.set("tempo.contrast.start." + dataset, JSON.stringify(start));
+  const finish = Promise.withResolvers();
+  let finishSignal;
   let blocked = false, delayed, starts = 0, reads = 0, scans = 0;
   const basis = () => blocked ? "blocked" : "open";
   const check = practice ? "/api/study/contrast/practice/view" : "/api/openings/consistency/disclosure";
@@ -792,6 +795,10 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
     }
     if (path === "/api/openings/consistency/routes") return reply({ lines: ["A", "B"], targets: [leftTarget, rightTarget] });
     if (path === "/api/study/contrast/practice") { starts++; return reply(graded); }
+    if (path === "/api/study/contrast") {
+      finishSignal = options.signal;
+      return finish.promise;
+    }
     if (path === check) {
       reads++;
       if (practice) assert.deepEqual(JSON.parse(options.body), start);
@@ -834,6 +841,18 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
   blocked = true;
   await screen.visibility(false);
   assert.equal(exposed(), false);
-  await act(async () => screen.render("Review", { key: "replacement" }));
-  if (!practice) assert.equal(channels.size, 0);
+  if (practice) {
+    blocked = false;
+    await hint();
+    await screen.click("Continue");
+    blocked = true;
+    await hint();
+    assert.equal(exposed(), false);
+    assert.equal(finishSignal.aborted, false);
+    assert.equal(JSON.parse(screen.storage.get("tempo.contrast.profile.practice")).finish, true);
+    await act(async () => finish.resolve(reply({ dataset, contrast: null })));
+    assert.equal(screen.storage.has("tempo.contrast.profile.practice"), false);
+  }
+  await screen.clear();
+  assert.equal(channels.size, 0);
 });
