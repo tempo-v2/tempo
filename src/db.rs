@@ -4350,3 +4350,47 @@ fn motif_drill_upgrade_keeps_ordinary_practice() -> Result<()> {
     assert_eq!(current.query_row("SELECT count(*) FROM game_puzzle_drills", [], |r| r.get::<_, i64>(0))?, 0);
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn integrity_drill_layout_effects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drill-layout.sqlite");
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE game_puzzle_drills")?;
+    db.execute_batch(&DRILL_LAYOUT.replace("PRIMARY KEY", "primary   key"))?;
+    drop(db);
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE game_puzzle_drills")?;
+    db.execute_batch(&DRILL_LAYOUT.replace(" REFERENCES lichess_plays(id)", ""))?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_drill_predecessor_preserves_play() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drill-124.sqlite");
+    let mut prior = Database::create(&path, 124)?;
+    let tx = prior.transaction()?;
+    let exercise = crate::full_line::PublishedExercise::from_source(
+        "game-puzzle", "prior-drill", "v1".into(),
+        crate::chess::Route { fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1".into(), moves: vec!["f7e8".into()] },
+    )?;
+    crate::full_line_store::publish(&tx, &exercise)?;
+    let request = "01234567-0123-4567-89ab-0123456789ab";
+    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?.play;
+    tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
+    tx.commit()?;
+    let identity = dataset(&prior)?;
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    let current = Database::init(&path)?;
+    assert_eq!(Database::version(&current)?, 125);
+    assert_eq!(dataset(&current)?, identity);
+    assert!(crate::full_line_store::is_game_drill(&current, play)?);
+    trend_upgrade::check(&current)?;
+    Ok(())
+}
