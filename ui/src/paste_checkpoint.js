@@ -1,21 +1,23 @@
 import { api } from "./api.js";
-import { Chess } from "chess.js";
-import { candidate, scanRules } from "./paste_review.js";
+import { scanRules } from "./paste_review.js";
+import { decodeLegacyRecords, decodeLegacyReview } from "./paste_legacy.js";
 
-// Finite import of the previous browser-only checkpoint. Preserve its original
-// expiry and verify side, departure, legal continuations and analysis rules.
 const key = dataset => "tempo.paste.v1." + dataset;
-const lifetime = 86400000;
 const limit = 524288;
-const uci = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
+
+// Caller holds the dataset lock. Only the exact checkpoint may be retired.
+function removeLegacy(dataset, saved) {
+  try {
+    if (window.localStorage.getItem(key(dataset)) !== saved.raw) return false;
+    window.localStorage.removeItem(key(dataset));
+    return true;
+  } catch { return false; }
+}
 
 async function forgetReview(dataset, saved) {
   try {
-    return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) }, () => {
-      if (window.localStorage.getItem(key(dataset)) !== saved.raw) return false;
-      window.localStorage.removeItem(key(dataset));
-      return true;
-    });
+    return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) },
+      () => !read(dataset) && removeLegacy(dataset, saved));
   } catch { return false; }
 }
 
@@ -25,16 +27,9 @@ function loadLegacy(dataset, position, cleanup = false) {
     raw = window.localStorage.getItem(key(dataset));
     if (!raw) return null;
     if (raw.length > limit) throw Error();
-    const saved = JSON.parse(raw);
-    const { route, color, expires, records } = saved;
-    if (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + lifetime ||
-        !["white", "black"].includes(color) || typeof route.fen !== "string" || route.fen.length > 128 ||
-        !Array.isArray(route.moves) || !route.moves.length || route.moves.length > 1024 ||
-        !route.moves.every(move => typeof move === "string" && uci.test(move)) ||
-        !Array.isArray(records) || records.length > route.moves.length) throw Error();
-    const clean = { fen: route.fen, moves: route.moves };
-    position(clean);
-    return { route: clean, color, expires, records, boundary: saved.boundary, raw, dataset };
+    const saved = decodeLegacyReview(JSON.parse(raw), Date.now());
+    position(saved.route);
+    return { ...saved, raw, dataset };
   } catch {
     if (cleanup && raw) void forgetReview(dataset, { raw });
     return null;
@@ -45,47 +40,11 @@ function boundary(book) {
   return JSON.stringify([book.kind, book.ply, book.revision, scanRules]);
 }
 
-function score(value) {
-  if (value?.kind === "centipawns" && Number.isInteger(value.white) &&
-      value.white >= -2147483648 && value.white <= 2147483647)
-    return { kind: value.kind, white: value.white };
-  if (value?.kind === "mate" && ["white", "black"].includes(value.winner) &&
-      Number.isInteger(value.moves) && value.moves > 0 && value.moves <= 4294967295)
-    return { kind: value.kind, winner: value.winner, moves: value.moves };
-  throw Error();
-}
-
-function restoreHit(hit, move) {
-  const { best, loss, mate } = hit;
-  if (!candidate(hit) || typeof best !== "string" || !uci.test(best) || best === move.lan ||
-      !(mate === null ? Number.isInteger(loss) : loss === null && ["allowed", "missed"].includes(mate)))
-    throw Error();
-  const board = new Chess(move.before);
-  const played = board.move({ from: best.slice(0, 2), to: best.slice(2, 4), promotion: best[4] });
-  if (played.lan !== best) throw Error();
-  return { best, loss, mate, bestScore: score(hit.bestScore), playedScore: score(hit.playedScore),
-    secondScore: score(hit.secondScore) };
-}
-
 export function restoreRecords(saved, route, color, book, plan, history) {
-  if (!saved || saved.expires <= Date.now() || saved.route !== route ||
+  if (!saved || saved.route !== route ||
       saved.color !== color || saved.boundary !== boundary(book) ||
       saved.records.length > plan.turns.length) return [];
-  try {
-    if (window.localStorage.getItem(key(saved.dataset)) !== saved.raw) return [];
-  } catch { return []; }
-  return saved.records.map((entry, index) => {
-    if (entry && (entry.confirm === true || entry.failures !== undefined)) {
-      if (Object.keys(entry).some(name => name !== "confirm" && name !== "failures") ||
-          ("confirm" in entry && entry.confirm !== true) ||
-          ("failures" in entry && (!Number.isSafeInteger(entry.failures) || entry.failures < 1))) return null;
-      return entry.confirm ? { confirm:true } : null;
-    }
-    if (entry?.done !== true || Object.keys(entry).some(name => name !== "hit" && name !== "done")) return null;
-    if (entry.hit == null) return { done: true };
-    try { return { done: true, hit: restoreHit(entry.hit, history[plan.turns[index].ply]) }; }
-    catch { return null; }
-  });
+  return decodeLegacyRecords(saved.records, plan, history);
 }
 
 // Only opaque handles survive a confirmed command. The Mac owns progress and
@@ -99,7 +58,8 @@ function read(dataset) {
     if (!raw) return null;
     if (raw.length > limit) throw Error();
     const entry = JSON.parse(raw);
-    if (!entry.browser || !entry.review || (entry.pending && !["start","clear","resume","pause"].includes(entry.pending.action))) throw Error();
+    if (!entry.browser || !entry.review || (entry.dataset !== undefined && entry.dataset !== dataset) ||
+        (entry.pending && !["start","clear","resume","pause"].includes(entry.pending.action))) throw Error();
     return entry;
   } catch { throw unavailable(); }
 }
@@ -109,7 +69,8 @@ export const concernsReview = (event, dataset) => !event.key || event.key === jo
 export function loadReview(dataset, position, cleanup = false) {
   try {
     const current = read(dataset);
-    return current?.cleared ? null : current ?? loadLegacy(dataset, position, cleanup);
+    if (!current) return loadLegacy(dataset, position, cleanup);
+    return current.cleared ? null : identity(dataset, current);
   }
   catch { return null; }
 }
@@ -129,9 +90,27 @@ function identity(dataset, entry) {
   return { dataset, browser: entry.browser, review: entry.review };
 }
 
+// Entries in one dataset journal still belong to distinct browser slots.
+function matches(entry, browser, review) {
+  return entry && entry.browser === browser && entry.review === review;
+}
+
+function checkDelivery(dataset, entry) {
+  // A late receipt or rejection may settle only the command that was sent.
+  const latest = currentReview(dataset, identity(dataset, entry));
+  if (latest.command !== entry.command || JSON.stringify(latest.pending) !== JSON.stringify(entry.pending)) throw stale();
+}
+
 async function deliver(dataset, entry, signal) {
-  const { action, body } = entry.pending ?? { action: "status", body: identity(dataset, entry) };
-  if (body.dataset !== dataset || body.browser !== entry.browser || body.review !== entry.review) throw stale();
+  const { action, body, prior } = entry.pending ?? { action: "status", body: identity(dataset, entry) };
+  if (body?.dataset !== dataset || !matches(body, entry.browser, entry.review)) throw stale();
+  if (entry.pending) {
+    const previous = action === "start" ? body.previous : body.review;
+    if (prior) {
+      if (!matches(prior, body.browser, previous) || prior.pending ||
+          (prior.dataset !== undefined && prior.dataset !== dataset)) throw stale();
+    } else if (previous != null) throw stale();
+  }
   let result;
   try {
     // Hiding the tab cancels disposable status only. Already journaled
@@ -144,6 +123,7 @@ async function deliver(dataset, entry, signal) {
     // A different library or predecessor server cannot settle this journal.
     const owned = { 404: "review_absent", 409: "review_conflict", 410: "review_expired", 422: "review_invalid" };
     if (!Object.hasOwn(owned, error.status) || error.code !== owned[error.status]) throw error;
+    checkDelivery(dataset, entry);
     // Completion or another controller may win before a pause or resume.
     // Initial delivery and replay both resolve the exact addressed job.
     if ((action === "pause" || action === "resume") && (error.status === 409 || error.status === 410)) {
@@ -165,6 +145,7 @@ async function deliver(dataset, entry, signal) {
     throw error;
   }
   if (entry.pending && result.command !== body.command) throw Error("Unconfirmed review command");
+  checkDelivery(dataset, entry);
   if (result.state === "cleared") {
     // Keep the opaque tombstone address so a subsequent start reuses this browser slot.
     write(dataset, { browser: entry.browser, review: entry.review, cleared: true });
@@ -174,7 +155,6 @@ async function deliver(dataset, entry, signal) {
       !Array.isArray(result.records) || !result.command) throw Error("Invalid review receipt");
   const confirmed = { browser: entry.browser, review: entry.review, command: result.command };
   if (entry.pending || entry.command !== result.command) write(dataset, confirmed);
-  if (action === "start") window.localStorage.removeItem(key(dataset));
   return result;
 }
 
@@ -187,10 +167,15 @@ async function locked(dataset, signal, task) {
   }, task);
 }
 
+function currentReview(dataset, saved) {
+  const latest = read(dataset);
+  if (saved.dataset !== dataset || !matches(latest, saved.browser, saved.review) || latest.cleared) throw stale();
+  return latest;
+}
+
 export function openReview(dataset, entry, signal) {
   return locked(dataset, signal, async () => {
-    const latest = read(dataset);
-    if (!latest || latest.review !== entry.review) throw stale();
+    const latest = currentReview(dataset, entry);
     const result = await deliver(dataset, latest, signal);
     if (result.state === "cleared") throw stale();
     return result;
@@ -198,13 +183,13 @@ export function openReview(dataset, entry, signal) {
 }
 
 export async function clearReview(dataset, saved, signal) {
+  if (saved.dataset !== dataset) throw stale();
   if (!saved.review) return forgetReview(dataset, saved);
   return locked(dataset, signal, async () => {
-    let latest = read(dataset);
-    if (latest?.review !== saved.review) throw stale();
+    let latest = currentReview(dataset, saved);
     if (latest.pending) {
       if ((await deliver(dataset, latest, signal)).state === "cleared") return true;
-      latest = read(dataset);
+      latest = currentReview(dataset, saved);
     }
     await send(dataset, latest, "clear", identity(dataset, latest), signal);
     return true;
@@ -214,6 +199,8 @@ export async function clearReview(dataset, saved, signal) {
 function send(dataset, prior, action, input, signal, onJournaled) {
   signal.throwIfAborted();
   const body = { ...input, command: crypto.randomUUID(), issued: Date.now() };
+  // Use the actual issue time for admission. Pending replay bypasses this check.
+  if (body.migrated_expires !== undefined && body.migrated_expires <= body.issued) throw stale();
   const entry = { browser: body.browser, review: body.review, pending: { action, body, prior } };
   write(dataset, entry);
   onJournaled?.();
@@ -221,42 +208,62 @@ function send(dataset, prior, action, input, signal, onJournaled) {
 }
 
 export function reviewSession(dataset, saved, route, color) {
-  let previous;
-  try { previous = read(dataset)?.review; } catch { /* surfaced in syncReview */ }
-  return { dataset, saved, route, color, previous, review: crypto.randomUUID() };
+  // Resume already selected its predecessor. A legacy checkpoint observed no v2 review.
+  const session = { dataset, saved, route, color, review: crypto.randomUUID() };
+  try {
+    if (saved && saved.dataset !== dataset) throw stale();
+    const prior = saved ?? read(dataset);
+    session.browser = prior?.browser ?? crypto.randomUUID();
+    session.previous = prior?.review;
+  } catch (error) { session.error = error; }
+  return session;
+}
+
+export function selectedReview(session) {
+  return session.sent ? identity(session.dataset, session) : session.saved;
 }
 
 export function syncReview(session, book, plan, history, signal, action, onJournaled) {
-  const { dataset, route, color, previous, saved } = session;
+  if (session.error) return Promise.reject(session.error);
+  const { dataset, browser, route, color, previous, saved } = session;
   return locked(dataset, signal, async () => {
     let latest = read(dataset);
     const basis = { kind: book.kind, ply: book.ply, revision: book.revision };
     const reuse = saved?.review && boundary(book) === boundary(saved.boundary);
     const target = reuse ? saved.review : session.review;
-    if (latest?.review !== target && (session.sent || action || latest?.review !== previous || reuse)) throw stale();
+    const atTarget = matches(latest, browser, target);
+    const atPrior = latest ? matches(latest, browser, previous) : previous === undefined;
+    if (!atTarget && (session.sent || action || !atPrior || reuse)) throw stale();
     if (latest?.pending) {
       const result = await deliver(dataset, latest, signal);
-      if (target === latest.review) {
+      if (atTarget) {
         if (result.state === "cleared") throw stale();
         return result;
       }
       latest = read(dataset);
+      if (latest && !matches(latest, browser, previous)) throw stale();
     }
-    if (latest?.review === target) {
+    if (atTarget) {
       if (latest.cleared) throw stale();
       if (!action || session.command !== latest.command) return deliver(dataset, latest, signal);
       return send(dataset, latest, action, { ...identity(dataset, latest), expected: latest.command }, signal, onJournaled);
     }
-    if (saved?.review && (latest?.review !== saved.review || latest.cleared)) throw stale();
+    if (saved?.review && (!latest || latest.cleared)) throw stale();
     const migrating = saved && !saved.review;
-    if (migrating && (saved.expires <= Date.now() || window.localStorage.getItem(key(dataset)) !== saved.raw)) throw stale();
+    if (migrating) {
+      let raw;
+      try { raw = window.localStorage.getItem(key(dataset)); }
+      catch { throw unavailable(); }
+      if (saved.dataset !== dataset || raw !== saved.raw) throw stale();
+    }
     const records = migrating ? restoreRecords(saved, route, color, book, plan, history) : [];
-    const input = { dataset, browser: latest?.browser ?? crypto.randomUUID(), review: target,
+    const input = { dataset, browser, review: target,
       previous: latest?.review ?? null, fen: route.fen, moves: route.moves, color, boundary: basis, records,
       ...(saved?.review && { revalidate: true }),
       ...(migrating && { migrated_expires: saved.expires }) };
-    signal.throwIfAborted();
-    session.sent = true;
-    return send(dataset, latest, "start", input, signal);
+    const result = await send(dataset, latest, "start", input, signal, () => { session.sent = true; });
+    // Only explicit migration knows the original bytes. Its receipt is already settled.
+    if (migrating) removeLegacy(dataset, saved);
+    return result;
   });
 }
