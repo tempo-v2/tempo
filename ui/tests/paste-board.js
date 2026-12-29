@@ -34,11 +34,15 @@ test("present confirmed first mistakes and endgame independently, retaining gaps
 test("mounted paste review allows free branches and discards a late evaluation", async t => {
   const {Component, root, document, window, storage} = await mountGames(t);
   const calls = [];
-  const lookups = [];
+  const lookups = [], analysis = [];
   let release, repeated, withheld = false;
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/context") return Response.json({dataset:"demo"});
+    if (String(path).startsWith("/api/openings/") || String(path).startsWith("https://explorer.lichess.org/masters")) {
+      analysis.push([String(path).split("?")[0], options.body && JSON.parse(options.body)]);
+      return Response.json({status:"empty",kind:"empty",moves:[]});
+    }
     calls.push(path);
     if(path==="/api/settings") return Response.json({lichess:"learner"});
     if (repeated) {
@@ -91,12 +95,27 @@ test("mounted paste review allows free branches and discards a late evaluation",
   await tap("Show repertoire moves");
   assert.match(document.body.textContent, /unavailable/i);
   assert.doesNotMatch(document.body.textContent, /In book e4/);
+  // The original repertoire is unavailable. Free analysis follows the displayed branch.
+  await move("g1f3");
   await tap("Analyze");
-  assert.doesNotMatch(document.body.textContent, /In book e4|Hide analysis/);
+  assert.match(document.body.textContent, /Hide analysis/);
+  await act(() => new Promise(resolve => setTimeout(resolve, 180)));
+  const branch = new Chess();
+  branch.move("Nf3");
+  assert.deepEqual(analysis.map(([path])=>path).sort(), [
+    "/api/openings/engine-moves","/api/openings/explorer","/api/openings/maia","https://explorer.lichess.org/masters"
+  ]);
+  assert.equal(analysis.find(([path])=>path.endsWith("engine-moves"))[1].fen, branch.fen());
+  assert.deepEqual(analysis.find(([path])=>path.endsWith("maia"))[1].moves, ["g1f3"]);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  await tap("Return to position");
+  await tap("Analyze");
+  assert.match(document.body.textContent, /Hide analysis/);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release());
-  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(3).fill("/api/games/preview")]);
-  assert.deepEqual(lookups, Array(3).fill({revision:"v1",ply:0}));
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(2).fill("/api/games/preview")]);
+  assert.deepEqual(lookups, Array(2).fill({revision:"v1",ply:0}));
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
   // Two knight cycles leave a claimable draw, but White continued with e4.

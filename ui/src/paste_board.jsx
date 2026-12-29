@@ -46,7 +46,7 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
     };
   }, [miss, route, start]);
 
-  async function loadResponse(openAnalysis = false) {
+  async function loadResponse() {
     if (document.hidden || checking.current) return;
     const controller = new AbortController();
     checking.current = controller;
@@ -62,7 +62,6 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
       if (!result.answers.length) throw new Error("Unavailable");
       reveal(result.answers);
       say("");
-      analyze(openAnalysis);
     } catch {
       if (!controller.signal.aborted) say("Answer unavailable. Check the current repertoire or finish any blind exercise.");
     } finally {
@@ -114,7 +113,7 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
       {miss && !show && <button onClick={() => loadResponse()}>Show repertoire moves</button>}
       {gap && !terminal && <button disabled={!line.length} onClick={() => setSave("gap")}>Add to repertoire</button>}
       {hit && <button onClick={() => setSave("card")}>Create card</button>}
-      <button onClick={() => miss && !show ? loadResponse(true) : analyze(!analysisOpen)}>
+      <button onClick={() => analyze(!analysisOpen)}>
         {active ? "Hide analysis" : "Analyze"}
       </button>
     </div>
