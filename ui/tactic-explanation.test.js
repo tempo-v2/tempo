@@ -9,9 +9,9 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
-async function loadExport(path) {
+async function loadExport(path, plugins = []) {
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    plugins, absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: { contents: 'export * from "./' + path + '"; export { Notifications } from "./src/notifications.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) }, bundle: true, platform: "node", format: "cjs",
     external: ["react", "react-dom"], write: false, loader: { ".svg": "dataurl" },
@@ -203,24 +203,110 @@ test("material lessons identify the actual targets and withhold future attack ra
     ["8/q7/8/8/8/3k4/N7/R1K5 w - - 0 1","a2b4",
       {kind:"discovered_attack",slider:"a1",through:"a2",target:"a7"},"uncover_line",/clears a2.*rook on a1.*queen on a7/,["a1","a7"]],
     ["k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1","a2b4",
-      {kind:"discovered_check",slider:"a1",through:"a2",target:"a8"},"uncover_line",/king on a8.*take the queen/,["a1","a8"]],
+      {kind:"discovered_check",material:[],slider:"a1",through:"a2",target:"a8"},"uncover_line",/king on a8.*take the queen/,["a1","a8"]],
+    ["k7/8/8/3n4/8/8/N7/R6K w - - 0 1","a2b4",
+      {kind:"discovered_check",material:["d5"],slider:"a1",through:"a2",target:"a8"},"uncover_line",/answer the check.*knight on d5/,["a1","a8"]],
+    ["7k/8/8/3pP3/8/p7/8/7K w - d6 0 40","e5d6",
+      {kind:"winning_exchange",target:"d6",victim:"d5",sequence:["e5d6"],gain:1},"count_trades",/pawn on d5 en passant.*gains 1 point/],
     ["8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1","b5d4",
       {kind:"fork",targets:["f3","f5"]},"find_double_attack",/king on f3.*rook on f5/,["d4","f3"]],
     ["6k1/p7/8/3r4/5N2/8/8/6K1 w - - 0 1","f4d5",
       {kind:"hanging_piece",target:"d5"},"test_defender",/rook on d5.*can’t recapture/],
     ["6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1","f4d5",
-      {kind:"winning_exchange",target:"d5",sequence:["f4d5","e6d5"],gain:2},"count_trades",/Nxd5 exd5 gains 2 points/],
+      {kind:"winning_exchange",target:"d5",victim:"d5",sequence:["f4d5","e6d5"],gain:2},"count_trades",/Nxd5 exd5 gains 2 points/],
   ]){
     const lesson={pattern,recognition,frames:frames(start,[root]),moves:[root],contrast:null};
     const decoded=decodeLesson({...evidence("study-play"),lesson},
       JSON.stringify([dataset,"study-play",17,0,start,[root]]));
     assert.match(decoded.text,text);
     assert.equal(decoded.contrast,null);
+    if(root==="e5d6"){
+      assert.equal(decoded.initial[0].orig,"d5");
+      assert.equal(decoded.shapes[0].orig,"d6");
+    }
     if(ray){
       const showsRay=ply=>presentLessonFrame(decoded,ply,lesson.frames[ply].fen,false)
         .shapes.some(s=>s.orig===ray[0] && s.dest===ray[1]);
       assert.equal(showsRay(0),false);
       assert.equal(showsRay(1),true);
     }
+  }
+});
+
+test("uncertain Answer replays its move and lost Next retries only Next across title changes",
+  {timeout:30000}, async t => {
+  const {root,window,button,board,panel}=mount(t);
+  // The separate Study journal suite exercises IndexedDB transaction recovery.
+  // Keep actual intent serialization, delivery, correction and retry controllers here.
+  const {Study,Notifications}=await loadExport("src/study.jsx",[{
+    name:"in-memory-acknowledgement",
+    setup(plugin){
+      plugin.onResolve({filter:/^\.\/(answer|puzzle)-journal\.js$/},args=>({path:args.path,namespace:"fixture"}));
+      plugin.onLoad({filter:/journal\.js$/,namespace:"fixture"},args=>({
+        resolveDir:fileURLToPath(new URL(".",import.meta.url)),
+        contents:args.path.includes("answer") ? `export * from "./src/answer-journal.js";
+          export const pendingCardAction = async () => null;
+          export const nextSavedAnswer = async () => null;
+          export const nextOpeningAction = async () => null;
+          export const savedOpeningLeave = async () => null;
+          export const importPredecessorAnswer = async () => {};
+          export const saveAnswer = async intent => intent;
+          export const resolveAnswer = async () => {};`
+          : `export * from "./src/puzzle-journal.js";
+          export const nextPuzzleCommand = async () => null;
+          export const importPuzzleCommand = async () => {};`,
+      }));
+    },
+  }]);
+  const prompt={dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"white",
+    fen,legal:["c5a5","c5d5"],result:null};
+  const after=frames(fen,[moves[0]])[1].fen;
+  const answer={dataset,attempt:17,played:"c5a5"};
+  const next={dataset,after:17};
+  let title, replies, nextAttempts, trace, reads;
+  t.mock.method(globalThis,"fetch",async (path,options)=>{
+    const url=new URL(path,"http://tempo.test");
+    if(options?.body) trace.push([path,JSON.parse(options.body)]);
+    switch(url.pathname){
+      case "/api/study":return Response.json(prompt);
+      case "/api/context":return Response.json({dataset});
+      case "/api/study/answer":
+        if(!replies++) throw new TypeError("Lost Answer");
+        return Response.json({rating:"Again",answers:[moves[0]],display_move:moves[0],feedback_title:title,
+          correction:{step:0,fen,guide:moves[0]}});
+      case "/api/study/answer-correction":
+        return Response.json({step:1,fen:after,guide:null,last_move:moves[0],playback:{before:fen,moves:[moves[0]]}});
+      case "/api/study/next":
+        if(!nextAttempts++) throw new TypeError("Lost Next");
+        return Response.json({...prompt,attempt:18});
+      case "/api/tactics/explanations/study-answer/17":
+        reads++;
+        return Response.json(evidence("study-answer"));
+      default:return Response.json(null);
+    }
+  });
+  for(const [index,name] of ["Mate in two","Changed title",undefined].entries()){
+    title=name;
+    trace=[];
+    reads=replies=nextAttempts=0;
+    await act(async()=>root.render(createElement(Notifications,null,createElement(Study,{key:index,sounds}))));
+    await until(()=>board()?.getAttribute("aria-disabled")==="false");
+    await act(async()=>playBoardMove(window,board(),"c5a5"));
+    await until(()=>button("Retry"));
+    assert.equal(reads,0);
+    await act(async()=>button("Retry").click());
+    await until(panel);
+    assert.match(panel().textContent,/only to c8 and e8/);
+    await until(()=>board().getAttribute("aria-disabled")==="false");
+    await act(async()=>playBoardMove(window,board(),"c5d5"));
+    await until(()=>button("Next card"));
+    await act(async()=>button("Next card").click());
+    await until(()=>nextAttempts===2 && !panel());
+    assert.equal(reads,1);
+    assert.deepEqual(trace,[
+      ["/api/study/answer",answer],["/api/study/answer",answer],
+      ["/api/study/answer-correction",{dataset,activity:17,step:0,played:"c5d5"}],
+      ["/api/study/next",next],["/api/study/next",next],
+    ]);
   }
 });

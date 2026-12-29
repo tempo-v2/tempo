@@ -45,6 +45,7 @@ case "${1:-develop}" in
       exit 1
     fi
     python3 -B tools/check_tactic_explanation.py
+    python3 -B -m unittest discover -s tools -p test_tactic_explanation_guard.py
     check_boundary chess::evidence::tests::legal_witnesses_and_issued_defenses
     check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
     check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
@@ -460,7 +461,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::line_qualification::tests::qualification_publishes_discovered_check_that_denies_interposition
     check_boundary tactic_worker_socket::tests::duplicate_game_line_verdict_settles_without_queue_reads
     check_boundary chess::line_tactics::tests::discovered_check_denies_interposition_on_the_movers_threat_ray
-    check_boundary game_tactic_feedback::tests::saves_only_attacks_from_the_specified_origin
+    check_boundary game_tactic_feedback::tests::archived_markup_cannot_gate_comparisons
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
     check_boundary capture_publication::tests::material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores

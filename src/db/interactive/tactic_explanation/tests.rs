@@ -11,6 +11,10 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 fn limited(path: &Path) -> Result<Connection> {
     let reader = Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    Ok(restrict(reader))
+}
+
+fn restrict(reader: Connection) -> Connection {
     reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
         AuthAction::Read {
             table_name,
@@ -35,7 +39,7 @@ fn limited(path: &Path) -> Result<Connection> {
         }
         _ => Authorization::Allow,
     }));
-    Ok(reader)
+    reader
 }
 
 fn issue(db: &Connection) -> Result<i64> {
@@ -47,6 +51,33 @@ fn issue(db: &Connection) -> Result<i64> {
 
 #[test]
 fn only_disclosed_decisions_read_immutable_corrections() -> Result<()> {
+    let retained = tempfile::tempdir()?;
+    let path = retained.path().join("retained");
+    let prior = Database::predecessor(&path, 108)?;
+    let attempt = issue(&prior)?;
+    let address = Address {
+        dataset: db::dataset(&prior)?,
+        miss_ply: 0,
+    };
+    let receipt = r#"{"rating":"Again","answers":["a1a8"]}"#;
+    prior.execute(
+        "UPDATE attempts SET result=?1,submission=?2 WHERE id=?3",
+        (receipt, r#""a1a2""#, attempt),
+    )?;
+    drop(prior);
+    Database::migrate_games(&path)?;
+    let mut migrated = limited(&path)?;
+    let original = capture(&mut migrated, Kind::StudyAnswer, attempt, &address)?.unwrap();
+    assert_eq!(original.attempted.as_deref(), Some("a1a2"));
+    assert_eq!(original.route.moves, ["a1a8"]);
+    assert_eq!(
+        migrated.query_row("SELECT result FROM attempts WHERE id=?1", [attempt], |r| {
+            r.get::<_, String>(0)
+        })?,
+        receipt
+    );
+    assert_eq!(migrated.total_changes(), 0);
+
     for played in [Some("a1a8"), Some("a1a2"), None] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
@@ -88,18 +119,22 @@ fn only_disclosed_decisions_read_immutable_corrections() -> Result<()> {
         assert!(miss.route.fen.starts_with("6k1/"));
         review::complete_test_correction(&mut db, &address.dataset, attempt)?;
         assert_eq!(get(&mut reader)?.unwrap().route.fen, miss.route.fen);
-        // Make the same consumer cross an undeclared Catalog edge through a
-        // view with identical values. A count-only assertion would miss it.
-        db.execute_batch(
-            "ALTER TABLE tactic_correction RENAME TO original_correction;
-            CREATE VIEW tactic_correction AS SELECT o.* FROM original_correction o
-            WHERE EXISTS (SELECT 1 FROM cards WHERE id='t');",
+        assert_eq!(reader.total_changes(), 0);
+        // A view can return identical values while adding a forbidden
+        // Catalog query. Only the temporary reader sees this view.
+        let probe = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+        probe.execute_batch(
+            "CREATE TEMP VIEW tactic_correction AS
+            SELECT kind,activity,fen,moves,total FROM main.tactic_correction
+            WHERE EXISTS (SELECT 1 FROM main.cards WHERE id='t');",
         )?;
-        assert!(get(&mut reader).is_err());
-        db.execute_batch(
-            "DROP VIEW tactic_correction;
-            ALTER TABLE original_correction RENAME TO tactic_correction;",
-        )?;
+        let error = get(&mut restrict(probe))
+            .err()
+            .expect("undeclared read must fail");
+        assert!(
+            error.to_string().contains("cards") && error.to_string().contains("prohibited"),
+            "{error}"
+        );
         assert_eq!(get(&mut reader)?.unwrap().route.fen, miss.route.fen);
         db.execute("UPDATE study SET active=NULL", [])?;
         assert!(get(&mut reader)?.is_none());

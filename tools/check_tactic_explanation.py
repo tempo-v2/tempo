@@ -11,18 +11,26 @@ def require(actual, allowed, site):
         raise SystemExit(f"{site} changed its dependencies, review {actual ^ allowed}")
 
 
+# These two tiny modules have closed import lists. Match the complete
+# statements, then reject every remaining import and re-export form.
 for name, imports in {
-    "tactic_lesson.js": {"chess.js", "./arrow_presentation.js"},
-    "tactic_explanation.jsx": {"react", "./api.js", "./tactic_lesson.js"},
+    "tactic_lesson.js": [
+        'import { Chess } from "chess.js";',
+        'import { arrowBrush } from "./arrow_presentation.js";',
+    ],
+    "tactic_explanation.jsx": [
+        'import React, { useEffect, useState } from "react";',
+        'import { readViewWithRetry, visibleRead } from "./api.js";',
+        'import { decodeLesson, presentLessonFrame } from "./tactic_lesson.js";',
+    ],
 }.items():
     source = Path("ui/src", name).read_text()
-    require(set(re.findall(r'(?m)^import .*?(?:from|import)\s+["\']([^"\']+)', source)), imports, name)
-    if re.search(r'\b(fetch|XMLHttpRequest|localStorage|sessionStorage|document|window|require|import\s*\()', source):
-        raise SystemExit(f"{name} acquired an ambient capability")
-    if name.endswith("jsx"):
-        bridge = re.findall(r'import\s*{([^{}]+)}\s*from "./api.js"', source)
-        require({item.strip() for block in bridge for item in block.split(",")},
-                {"visibleRead", "readViewWithRetry"}, name)
+    for statement in imports:
+        if source.count(statement) != 1:
+            raise SystemExit(f"{name} changed its dependencies, review {statement}")
+        source = source.replace(statement, "")
+    if re.search(r'\b(import|require|fetch|XMLHttpRequest|localStorage|sessionStorage|document|window|globalThis)\b|\bexport\s+(?!function\s)', source):
+        raise SystemExit(f"{name} changed its dependencies or acquired an ambient capability")
 
 
 for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.rs",
@@ -34,6 +42,18 @@ for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.r
     if file == "src/tactic_lesson.rs":
         allowed = {"crate", "serde"}
         source = source.replace("use crate::chess::evidence::{Contrast, Evidence, Frame, Pattern};", "")
+    # Strip the exact permitted standard library paths first. This covers
+    # nested imports (including groups and aliases) and fully qualified uses.
+    source = source.replace("std::time::Instant", "").replace("std::iter::once", "")
+    source = source.replace("std::result::Result", "").replace("std::cmp::Reverse", "")
+    if file == "src/chess/limit.rs":
+        source = source.replace("""use std::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};""", "")
+    if re.search(r'\bstd\b|\buse\s*\{|\bextern\s+crate', source):
+        raise SystemExit(f"{file} acquired a standard library or grouped capability")
     if roots - allowed or re.search(r'\b(crate|rusqlite|tokio|reqwest|axum|fs|process|net|thread)::|super::super', source):
         raise SystemExit(f"{file} must remain a pure value consumer")
 

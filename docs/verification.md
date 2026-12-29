@@ -39,6 +39,12 @@ each named Rust case to execute and pass:
   branch, replay and correction during saturation. The mounted
   `tactic-explanation.test.js` cases check disclosure, delayed delivery,
   exact command identity, review, stale frames and title independence.
+  Repeat a lost Answer and lost Next separately. Preserve the original Study
+  command sequence with a changed or missing title. Migrate a schema-108
+  active legacy receipt and compare it byte for byte. Poison unused game
+  markup and deny reads of its columns during the actual score projection.
+  Inject a view that consults the forbidden column, require the read to fail
+  and restore the original table before proving successful delivery again.
 - Optional writes must yield to queued Study. Exercise Current, Next and
   Answer with competing optional work, including interrupted SQL, an exact
   Answer replay and a lost Next delivery. Check the shared 25 ms transaction

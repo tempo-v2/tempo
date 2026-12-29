@@ -7,7 +7,7 @@ use super::{
     mates, parse_move, strict_position, uci,
 };
 use anyhow::{Context, Result, ensure};
-use pgn_reader::shakmaty::{Chess, Move, Position, Role, attacks};
+use pgn_reader::shakmaty::{Chess, Move, Position, Role, Square, attacks};
 use serde::Serialize;
 
 #[derive(Serialize, Debug)]
@@ -29,6 +29,7 @@ pub(crate) enum Pattern {
         rear: String,
     },
     DiscoveredCheck {
+        material: Vec<String>,
         slider: String,
         through: String,
         target: String,
@@ -45,6 +46,7 @@ pub(crate) enum Pattern {
         target: String,
     },
     WinningExchange {
+        victim: String,
         target: String,
         gain: i16,
         sequence: Vec<String>,
@@ -159,7 +161,7 @@ fn line(
             movement: uci(root),
             kind,
         };
-        let Some((geometry, payoff)) = line_tactics::witness(board, &key, limit)? else {
+        let Some((geometry, payoff, targets)) = line_tactics::witness(board, &key, limit)? else {
             continue;
         };
         let pattern = match geometry {
@@ -206,7 +208,14 @@ fn line(
                 };
                 let [slider, through, target] = [slider, gap, target].map(|s| s.to_string());
                 if kind == Kind::DiscoveredCheck {
+                    // Every defense concedes a capture from this set. Never
+                    // turn the proof's representative variation into a guide.
+                    let material = (targets & after.board().by_color(after.turn()))
+                        .into_iter()
+                        .map(|at| at.to_string())
+                        .collect();
                     Pattern::DiscoveredCheck {
+                        material,
                         slider,
                         through,
                         target,
@@ -268,9 +277,13 @@ fn identify(
         && let exchanges::Result::Settled { gain, moves } =
             exchanges::evaluate(board, root, exchange)
         && gain > 0
-        && moves.len() > 1
     {
+        let victim = match root {
+            Move::EnPassant { from, to } => Square::from_coords(to.file(), from.rank()),
+            _ => root.to(),
+        };
         return Ok(Some(Pattern::WinningExchange {
+            victim: victim.to_string(),
             target: root.to().to_string(),
             gain,
             sequence: moves,

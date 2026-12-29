@@ -141,7 +141,10 @@ attack, then a proved fork, clean hanging piece or positive on-square exchange.
 Use the exact geometry that passed the detector's payoff checks. Identify
 the slider, front and rear pieces, a pinned recapturer, the vacated square,
 both fork targets or the actual exchange sequence as appropriate. Describe
-the material result of the exchange only. A trial may also demonstrate
+the material result of the exchange only. A positive settled exchange may
+end at the first capture. For en passant mark the captured pawn before the
+move and the landing square afterwards. A discovered check can identify
+material targets only when the payoff proof establishes them. A trial may also demonstrate
 stalemate, immediate mate against the learner, a legal recapture or a smaller
 settled exchange on the same square. Withhold a comparison for Reveal, an
 unverified trial or an equally successful mating alternative. Do not infer

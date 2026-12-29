@@ -749,6 +749,7 @@ fn qualified_exchange_enrolls_without_a_matching_games_projection() -> Result<()
         tx.commit()?;
         let pending = occurrence(&db, id)?.context("Paced exchange lesson")?.work;
         let lesson = Prepared::Shared(Some(SharedLesson {
+            comparison: ComparisonAddress::Capture,
             theme: PuzzleTheme::WinningExchange,
             branches: [root, alternative].into_iter().map(|answer| crate::full_line::Branch {
                 moves: vec![answer.into()], endings: vec![], checkmate_finish: false,
@@ -757,7 +758,6 @@ fn qualified_exchange_enrolls_without_a_matching_games_projection() -> Result<()
                 game_tactic_feedback::Demonstration { moves: proof.clone(), gain: 5 },
                 game_tactic_feedback::Demonstration { moves: vec![alternative.into(), "e6d5".into(), root.into()], gain: 5 },
             ],
-            markup: None,
             evidence: Evidence::Evaluated { depth: DEPTH, engine: "fixture".into(), lines: frame.clone() },
         }), false);
         if deny_projection {

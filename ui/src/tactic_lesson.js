@@ -124,11 +124,22 @@ function describe(pattern, before, after, move) {
     }
     case "discovered_check":
     case "discovered_attack": {
-      const check = kind === "discovered_check";
-      title = check ? "Discovered check" : "Discovered attack";
+      const checking = kind === "discovered_check";
+      title = checking ? "Discovered check" : "Discovered attack";
       text = san + " clears " + pattern.through + ", opening the line from your " +
         piece(after, slider) + " to the " + piece(after, target) + ".";
-      if (check) text += " The opponent must answer the check.";
+      if (checking) {
+        text += " The opponent must answer the check.";
+        check(Array.isArray(pattern.material));
+        if (pattern.material.length === 1) {
+          const at = pattern.material[0];
+          text += " That leaves the " + piece(after, at) + " available to take.";
+          ring(at);
+        } else if (pattern.material.length > 1) {
+          text += " Depending on the reply, you can win material on " + list(pattern.material) + ".";
+          for (const at of pattern.material) ring(at);
+        }
+      }
       if (move.captured) text += " You also take the " + pieces[move.captured] + " on " + to + ".";
       ring(pattern.through, teaching);
       ring(target);
@@ -156,9 +167,16 @@ function describe(pattern, before, after, move) {
     case "winning_exchange":
       check(target === to && Number.isInteger(pattern.gain) && pattern.gain > 0 && pattern.sequence[0] === move.lan);
       title = "Winning exchange";
-      text = "In the exchange on " + target + ", " + variation(before.fen(), pattern.sequence) +
-        " gains " + pattern.gain + (pattern.gain === 1 ? " point" : " points") + " of material.";
-      ring(target, teaching);
+      if (pattern.sequence.length === 1) {
+        const victim = move.isEnPassant() ? to[0] + move.from[1] : to;
+        check(pattern.victim === victim);
+        text = san + " takes the " + piece(before, victim) + (move.isEnPassant() ? " en passant" : "") + ". ";
+        text += "The capture gains ";
+      } else {
+        text = "In the exchange on " + target + ", " + variation(before.fen(), pattern.sequence) + " gains ";
+      }
+      text += pattern.gain + (pattern.gain === 1 ? " point" : " points") + " of material.";
+      ring(pattern.victim, teaching);
       break;
     default: throw new Error("Unknown motif");
   }
@@ -167,6 +185,9 @@ function describe(pattern, before, after, move) {
   const initial = shapes.filter(s => !s.dest ||
     (before.get(s.orig) && before.get(s.orig)?.type === after.get(s.orig)?.type &&
       before.get(s.orig)?.color === after.get(s.orig)?.color && before.attackers(s.dest, move.color).includes(s.orig)));
+  if (kind === "winning_exchange" && pattern.victim !== target) {
+    shapes.splice(0, shapes.length, { orig: target, brush: teaching });
+  }
   return { title, text, shapes, initial, extra, details, king: pattern.net?.king };
 }
 

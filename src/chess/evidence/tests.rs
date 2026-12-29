@@ -58,6 +58,15 @@ fn legal_witnesses_and_issued_defenses() -> Result<()> {
         }
         assert!(facts.contrast.is_none());
     }
+    let ep = proof("7k/8/8/3pP3/8/p7/8/7K w - d6 0 40", "e5d6", None)?;
+    assert!(
+        matches!(ep.pattern, Pattern::WinningExchange { victim, target, gain:1, sequence }
+        if victim == "d5" && target == "d6" && sequence == ["e5d6"])
+    );
+    let discovered = proof("k7/8/8/3n4/8/8/N7/R6K w - - 0 1", "a2b4", None)?;
+    assert!(
+        matches!(discovered.pattern, Pattern::DiscoveredCheck { material, .. } if material == ["d5"])
+    );
     // The same geometry becomes a draw without the spare pawn.
     for (fen, root) in [
         ("8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", "b5d4"),

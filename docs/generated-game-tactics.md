@@ -308,24 +308,25 @@ retained record leaves the repair failed at its last checkpoint for Retry.
 
 ## Review a missed tactic in Study
 
-The publisher saves one addressed immutable feedback record with the catalog
-publication. It contains the legal root scores from the accepted depth-14
-evaluation, or recorded depth-10 predecessor evidence, plus the played move
-and the verified targets or arrows. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. A rescan that confirms the same capture address keeps its first accepted comparison. The new qualification uses its own scores until settlement. An issued full-line version identifies the fork solution and targets.
+At publication the Catalog retains the legal root scores from depth 14
+or the recorded depth-10 predecessor evaluation, together with the played
+game move. The issued position, preferred move and version identify the
+comparison. A capture rescan at the same address preserves the first accepted
+comparison. New publications leave the required legacy targets column empty.
+Previously saved targets and arrows stay archived in place. Score delivery
+never reads or reconstructs that markup.
 
-The browser may request `GET /api/study/tactic-feedback/{attempt}?dataset=…`
-for a visible, settled `Again` at the first decision. It keys the result by
-dataset, attempt and the revealed board and move, cancels obsolete requests,
-and does not poll. Study authorizes disclosure only for an accepted incorrect
-move at that decision and uses its issued answer. Reveal without a move shares
-the settled `Again` result and receives an empty feedback response. A successful
-answer and a miss at a later ply have no automatic feedback. The response
-contains only the best score, the original
-game move and score, a distinct Study move and score, and at most two targets.
-The optional read takes one physical slot under the 250 ms and 2 million
-SQLite-step limits. It performs no writes and reads no game archive, detector,
-job, Queue or Learning state. Loss of the read leaves the saved result and
-ordinary correction usable.
+A visible settled Study tactic can request
+`GET /api/study/tactic-feedback/{attempt}?dataset=…`. Success, Reveal and a
+later miss can show the original game comparison. Only a submitted miss at
+the first decision can add a tried score. The lookup uses the issued root,
+returns saved scores and glyphs, and reads no game archive, detector, job,
+Queue or Learning state. It performs no writes, uses one optional slot with
+a 250 ms deadline and a two-million-step SQL limit, and never blocks Study.
+
+[Missed-tactic explanations](study-feedback.md#explain-a-missed-tactic)
+use the actual missed decision and its issued correction. They work without
+any stored game comparison, including on pack and captured puzzles.
 
 Schema 62 uses saved evaluations to qualify retained game tactics and
 publishes a new full-line version for each qualifying fork. An active card
