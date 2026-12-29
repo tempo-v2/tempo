@@ -1,4 +1,5 @@
 import { installBoardGeometry } from "./board-fixture.js";
+import { Chess } from "chess.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -13,7 +14,7 @@ async function mountFixture() {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: {
-      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx"; export { Tactics } from "./src/library.jsx";',
+      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx"; export { PuzzleBoard } from "./src/puzzle_play.jsx"; export { Tactics } from "./src/library.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)),
     },
     bundle: true,
@@ -216,4 +217,47 @@ test("Saved puzzle preview drops a captured answer and restores only the reautho
   await signal();
   assert.doesNotMatch(document.body.textContent, /Queen capture/);
   assert.match(document.body.textContent, /Other puzzle/);
+});
+
+test("an unfinished Practice prefix clears on Study invalidation and returns by addressed GET only", async t => {
+  const { PuzzleBoard, document, window, root, cleanup } = await mountFixture();
+  window.matchMedia = () => Object.assign(new EventTarget(), { matches: true });
+  t.after(installBoardGeometry(window));
+  globalThis.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  t.after(cleanup);
+  const listeners = new Set();
+  const original = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") listeners.add(this); }
+    close() { listeners.delete(this); }
+  };
+  t.after(() => { globalThis.BroadcastChannel = original; });
+  const signal = () => act(async () => {
+    for (const channel of [...listeners]) channel.onmessage?.({ data: "changed" });
+  });
+  const board = new Chess();
+  board.move("e4");
+  board.move("e5");
+  const view = { dataset: "test", mode: "practice", play: 24, puzzle: "a", color: "white",
+    fen: board.fen(), last_move: "e7e5", legal: board.moves({ verbose: true }).map(move => move.lan),
+    step: 2, result: null, solution: null };
+  let blind = true;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    requests.push([path, options?.method ?? "GET"]);
+    return blind ? Response.json({ code: "opening_answer_withheld", error: "Finish Study" }, { status: 409 })
+      : Response.json(view);
+  });
+  await act(async () => root.render(createElement(PuzzleBoard, {
+    scope: "game-puzzles", view, sounds: { play() {}, cancel() {} }, onView() {},
+  })));
+  assert.ok(document.querySelector(".board-shell"));
+  await signal();
+  assert.equal(!!document.querySelector(".board-shell"), false);
+  assert.match(document.body.textContent, /Finish the active Study exercise/);
+  blind = false;
+  await signal();
+  assert.ok(document.querySelector(".board-shell"));
+  assert.deepEqual(requests, Array(2).fill(["/api/tactics/plays/24", "GET"]));
 });
