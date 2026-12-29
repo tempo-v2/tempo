@@ -930,6 +930,7 @@ impl SavePgnCapture {
         command: tactic_capture::Command<tactic_import::Input>,
         started: Instant,
     ) -> ViewResult {
+        let dataset = command.dataset.clone();
         let delivery_deadline = started + tactic_import::DELIVERY_TIME;
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
         let receipts = self.receipts.clone();
@@ -945,7 +946,7 @@ impl SavePgnCapture {
         .await?;
         let (key, parsed) = match pending {
             Ok(pending) => pending,
-            Err(reply) => return Ok(json_view(self.delivery.deliver(reply, delivery_deadline).await)),
+            Err(reply) => return Ok(json_view(self.delivery.deliver(dataset, reply, delivery_deadline).await)),
         };
         let decision = parsed
             .check(self.engine.as_ref(), deadline)
@@ -964,7 +965,7 @@ impl SavePgnCapture {
         })
         .await?;
         let reply = self.save.execute_before(capture, delivery_deadline).await.map_err(ApiError)?;
-        Ok(json_view(self.delivery.deliver(reply, delivery_deadline).await))
+        Ok(json_view(self.delivery.deliver(dataset, reply, delivery_deadline).await))
     }
 }
 
@@ -1060,6 +1061,7 @@ impl SaveLichessCapture {
         &self,
         command: tactic_capture::Command<tactic_capture::LichessInput>,
     ) -> ViewResult {
+        let dataset = command.dataset.clone();
         let permit = LICHESS_CAPTURE
             .try_acquire()
             .map_err(|_| ApiError(writer::Unavailable.into()))?;
@@ -1079,7 +1081,7 @@ impl SaveLichessCapture {
         .await?;
         if let Some(reply) = reply {
             drop(permit);
-            return Ok(json_view(self.delivery.deliver(reply, deadline).await));
+            return Ok(json_view(self.delivery.deliver(dataset, reply, deadline).await));
         }
         let puzzle = tokio::time::timeout_at(
             deadline.into(),
@@ -1100,7 +1102,7 @@ impl SaveLichessCapture {
             permit: Some(permit),
         };
         let reply = self.save.execute_before(capture, deadline).await.map_err(ApiError)?;
-        Ok(json_view(self.delivery.deliver(reply, deadline).await))
+        Ok(json_view(self.delivery.deliver(dataset, reply, deadline).await))
     }
 }
 

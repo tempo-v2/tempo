@@ -6786,6 +6786,12 @@ mod preview_tests {
             .await?;
         assert_eq!(capture["id"], id);
         assert_eq!(capture["puzzle"]["route"]["fen"], FEN);
+        // The projection may reopen a different database after acceptance.
+        let crossed = db::interactive::queries::capture_receipt(database.clone())
+            .deliver("different-library".into(), capture.clone(), Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(serde_json::from_slice::<Value>(&crossed)?,
+            json!({"request":capture["request"],"id":capture["id"],"withheld":true}));
         let decision: String = read.query_row(
             "SELECT decision FROM tactic_import_provenance WHERE json_extract(decision, '$.capture_request')=?1",
             [command["request"].as_str().unwrap()],
