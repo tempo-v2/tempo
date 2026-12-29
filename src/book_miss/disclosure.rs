@@ -70,15 +70,23 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
         };
         let mut negative: Value = serde_json::from_str(&original)?;
         negative["priority"] = json!({"goal_id":-1,"intent":"recorded"});
+        let missing = |key: &str| {
+            let mut row: Value = serde_json::from_str(&original).unwrap();
+            row.as_object_mut().unwrap().remove(key).unwrap();
+            row.to_string()
+        };
         let invalid = [
-            ("again", change("/target/color", json!("purple"))),
-            ("again", change("/target/card_id", json!(""))),
-            ("again", change("/target/position_id", json!("bad"))),
-            ("again", change("/target/answer_version", json!("x".repeat(129)))),
-            ("again", change("/target/expected_uci", json!("a1a1"))),
-            ("again", change("/played_uci", json!("not a move"))),
+            ("selected_introduction", missing("played_uci")),
+            ("selected_introduction", missing("planned_effect")),
+            ("selected_introduction", missing("origin")),
+            ("selected_introduction", change("/target/color", json!("purple"))),
+            ("selected_introduction", change("/target/card_id", json!(""))),
+            ("selected_introduction", change("/target/position_id", json!("bad"))),
+            ("selected_introduction", change("/target/answer_version", json!("x".repeat(129)))),
+            ("selected_introduction", change("/target/expected_uci", json!("a1a1"))),
+            ("selected_introduction", change("/played_uci", json!("not a move"))),
             ("again", negative.to_string()),
-            ("again", change("/origin/source_date", json!("2026-02-31"))),
+            ("selected_introduction", change("/origin/source_date", json!("2026-02-31"))),
             ("no_book", r#"{"origin":{"source_date":["unexpected"]}}"#.into()),
             ("no_book", r#"{"origin":{"origin":"archive","other":1}}"#.into()),
             ("selected_introduction", extra.to_string()),
@@ -95,15 +103,18 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
             ("again", r#"{"target":null,"ply":1}"#.into()),
             ("no_book", r#"{"target":{"expected_uci":"e2e4"}}"#.into()),
         ];
-        let at_limit = format!("{:<32768}", "{}");
-        for ordinal in 6..=46 {
+        let valid: String = db.query_row(
+            "SELECT detail FROM book_miss_item WHERE ordinal=5", [], |row| row.get(0),
+        )?;
+        let at_limit = format!("{valid:<32768}");
+        for ordinal in 6..=49 {
             let (result, detail) = invalid.get(ordinal - 6).map_or(
                 (
                     "no_book",
-                    if ordinal == 29 {
+                    if ordinal == 32 {
                         at_limit.as_str()
                     } else {
-                        "{}"
+                        valid.as_str()
                     },
                 ),
                 |(result, detail)| (*result, detail.as_str()),
@@ -158,13 +169,13 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
         assert_eq!(page["next_after"], 32);
         assert_eq!(page["counts_withheld"], true);
         assert_eq!(page["counts"]["future"], json!({"no_book":22}));
-        for ordinal in 6..=28 {
+        for ordinal in 6..=31 {
             assert_eq!(
                 page["items"][ordinal - 1],
                 json!({"ordinal":ordinal,"withheld":true})
             );
         }
-        for i in [4, 28, 31] {
+        for i in [4, 31] {
             assert_eq!(page["items"][i]["result"], "no_book");
         }
     };
@@ -309,7 +320,7 @@ fn backfill_disclosure_bounds_matched_depth_and_lookahead() -> Result<()> {
                 ordinal,
                 &item.game_id,
                 if ordinal == 33 {
-                    "{}".to_string()
+                    json!({"origin":item.detail["origin"], "ply":null}).to_string()
                 } else {
                     item.detail.to_string()
                 },

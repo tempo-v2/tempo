@@ -61,7 +61,10 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         db.execute(
             "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,detail)
             VALUES('prior','backfill',1,?1,'2026-12-03','again',?2)",
-            (&game, json!({"target": command["target"], "ply": if deep { 4 } else { 0 }}).to_string()),
+            (&game, json!({"target": command["target"], "ply": if deep { 4 } else { 0 },
+                "origin":crate::games::miss_origin(&db,&game)?,
+                "played_uci":if deep {"f1b5"} else {"d2d4"}, "planned_effect":"again",
+                "receipt_request":request, "priority":accepted_miss["receipt"]["priority"]}).to_string()),
         )?;
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?1 FROM cards WHERE answers=json_array(?2)",
