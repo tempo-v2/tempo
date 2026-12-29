@@ -125,6 +125,19 @@ test("Mixed practice balances severe misses, unscored non-wins and diversity wit
   assert.ok(start.every(s => !("swing" in s) && !("result" in s)));
 });
 
+test("Unscored places survive a full family of stronger swings when eight majors still fit", () => {
+  const majors = ["Fork", "Fork", "Fork", "Pin", "Pin", "Pin", "Skewer", "Skewer", "Skewer", "Mate", "Mate"]
+    .map((motif, index) => candidate(index, motif, 90 - index));
+  const pool = [...majors, candidate(11, "Fork", null), candidate(12, "Fork", null)];
+  const mixed = practiceSet(pool, "", []);
+  assert.deepEqual(mixed.map(row => row.puzzle), ["p0", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p11", "p12"]);
+  // When more than one reserve pair fits, preserve the strongest major moves.
+  const alternatives = [...pool, candidate(13, "Mate", null, "draw"), candidate(14, "Mate", null, "draw")];
+  assert.deepEqual(practiceSet(alternatives, "", []).map(row => row.puzzle),
+    ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p13", "p14"]);
+  assert.ok(practiceSet(pool, "", ["p11", "p12"]).every(row => row.major));
+});
+
 const stats = { scored: 0, major: 0, wins: 0, draws: 0, losses: 0, unknown: 0, average_swing: null };
 const scored = { ...stats, scored: 2, major: 1, losses: 1, average_swing: 30 };
 const impact = { dataset: reply.dataset, revision: reply.revision, start: "2026-02-14", end: reply.end,
@@ -193,15 +206,24 @@ test("Mounted dashboard offers both windows and graded practice while impact fai
   assert.equal(document.querySelectorAll(".trend-mini .trend-line").length, 6);
   assert.deepEqual([...document.querySelectorAll('th[scope="row"] button')].map(b => b.textContent), ["Fork", "Mate", "Pin"]);
   assert.match(document.querySelector(".trend-summary").textContent, /25.0%.*42.9%.*-17.9 pp/);
-  assert.match(document.body.textContent, /Small sample/);
+  const readouts = () => [...document.querySelectorAll(".trend-readout > div")].map(node => node.textContent);
+  const sampleLabels = selector => [...document.querySelectorAll(selector)].map(node => node.textContent);
+  assert.deepEqual(sampleLabels(".trend-summary small"), ["Small sample", "Small sample"]);
+  assert.deepEqual(sampleLabels("tbody tr:first-child small").slice(0, 2), ["3 scored · Small sample", "5 scored · Small sample"]);
+  assert.ok(readouts().every(text => text.includes("Small sample")));
   const slider = document.querySelector("input");
   await act(async () => {
     slider.value = "0";
     slider.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
   assert.match(document.querySelector(".trend-readout").textContent, /7 days · 66.7%.*2026-03-08.*30 days · 66.7%/);
+  assert.ok(readouts().every(text => text.includes("Small sample")), "both historical windows are sparse");
+  await click("Pin");
+  assert.ok(readouts().every(text => text.includes("No scored opportunities") && !text.includes("Small sample")));
+  assert.deepEqual(sampleLabels(".trend-summary small"), ["No scored opportunities", "No scored opportunities"]);
   await click("Fork");
   await click("90d");
+  assert.match(readouts()[0], /Small sample/);
   assert.equal(document.querySelectorAll(".trend-plot .trend-line").length, 1);
   await click("7d + 30d");
   await click("Impact");

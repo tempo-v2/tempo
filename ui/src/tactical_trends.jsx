@@ -123,6 +123,12 @@ export function TacticalTrends({ dataset, onDatasetChanged, ...replay }) {
 const pp = value => value == null ? "—" : (value > 0 ? "+" : "") + value.toFixed(1) + " pp";
 const per100 = (value, games) => !games || value == null ? "—" : (value * 100 / games).toFixed(1);
 const attempts = row => row.found + row.missed;
+function Sample({ point, showCount = false }) {
+  const scored = attempts(point);
+  if (!scored) return <small>No scored opportunities</small>;
+  if (!showCount) return scored < 10 && <small>Small sample</small>;
+  return <small>{number(scored)} scored{scored < 10 && " · Small sample"}</small>;
+}
 const major = row => row.impact?.scored ? row.impact.major : null;
 const direction = gap => gap == null || !gap ? undefined : gap < 0 ? "trend-down" : "trend-up";
 
@@ -184,9 +190,10 @@ function Chart({ row, widths, index, choose, show }) {
         <strong className={"trend-" + width}>{width} days · {pct(value.accuracy)}</strong>
         <span>{value.start} – {value.end}{value.partial && " · Partial"}</span>
         <span>{number(value.found)} found · {number(value.missed)} missed · {number(value.equivalent)} equivalent</span>
-        {value.accuracy == null && <span>No scored opportunities</span>}
+        <Sample point={value} />
         {index === points.length - 1 && series.delta != null &&
-          <span>{pp(series.delta)} vs previous {width} days{series.partialComparison && " (partial)"}</span>}
+          <span>{pp(series.delta)} vs previous {width} days{series.partialComparison && " (partial)"}
+            {attempts(series.previous) < 10 && " · Small sample in previous window"}</span>}
         <button disabled={!value.opportunities} onClick={() => show(value)}>View this {width}-day window</button>
       </div>;
     })}</div>
@@ -207,9 +214,9 @@ function Breakdown({ rows, widths, motif, select, impactView, active, games }) {
         <button aria-pressed={motif === row.motif} onClick={() => select(row.motif)}>{row.motif}</button> },
       gap: score("7d − 30d", row => row.gap, row => <strong className={direction(row.gap)}>{pp(row.gap)}</strong>),
       week: score("7 days", row => row.recent.accuracy, row => <>{pct(row.recent.accuracy)}
-        <small>{number(attempts(row.recent))} scored{attempts(row.recent) < 10 && " · Small sample"}</small></>),
+        <Sample point={row.recent} showCount /></>),
       month: score("30 days", row => row.baseline.accuracy, row => <>{pct(row.baseline.accuracy)}
-        <small>{number(attempts(row.baseline))} scored</small></>),
+        <Sample point={row.baseline} showCount /></>),
       trend: { label: "Trend", render: row => <svg className="trend-mini" aria-hidden="true"
         viewBox="0 0 1000 100" preserveAspectRatio="none"><Strokes row={row} widths={widths} /></svg> },
       frequency: score(impactView ? "Chances / 100" : "Chances", row => row.baseline.opportunities,
@@ -329,15 +336,14 @@ function Dashboard({ data, latest, impactView, showImpact, refresh, width, setWi
     {!period.games && <p>No dated games in this period.</p>}
     {filter && !motif && <p>{filter} has no recent history. Showing all motifs. <button onClick={() => select("")}>Clear motif</button></p>}
     <dl className="trend-summary">
-      <div><dt>7-day accuracy</dt><dd>{pct(recent.accuracy)}</dd></div>
-      <div><dt>30-day accuracy</dt><dd>{pct(baseline.accuracy)}</dd></div>
+      <div><dt>7-day accuracy<Sample point={recent} /></dt><dd>{pct(recent.accuracy)}</dd></div>
+      <div><dt>30-day accuracy<Sample point={baseline} /></dt><dd>{pct(baseline.accuracy)}</dd></div>
       <div><dt>7d − 30d</dt><dd className={direction(gap)}>{pp(gap)}</dd></div>
       <div><dt>Scored · 30d</dt><dd>{number(attempts(baseline))}</dd></div>
       <div><dt>Missed · 30d</dt><dd>{number(baseline.missed)}</dd></div>
       <div><dt>Analyzed · 30d</dt><dd>{number(baseline.complete)} / {number(baseline.games)}</dd></div>
     </dl>
-    <p>{attempts(recent) < 10 && <strong>Small sample · {number(attempts(recent))} scored in 7 days. </strong>}
-      {number(period.complete)} of {number(period.games)} games fully analyzed in this period
+    <p>{number(period.complete)} of {number(period.games)} games fully analyzed in this period
       {data.pending > 0 && <strong> · Partial coverage · {number(data.pending)} incomplete</strong>}
       {data.undated > 0 && <> · {number(data.undated)} undated games excluded</>}</p>
     <div className="page-heading">

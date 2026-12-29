@@ -73,7 +73,7 @@ export function summarize(reply, windowDays) {
     const previous = measure(prior);
     const current = points.at(-1);
     const delta = previous.accuracy == null || current.accuracy == null ? null : current.accuracy - previous.accuracy;
-    series.push({ motif, points, period: measure(period), delta, partialComparison: previous.partial || current.partial });
+    series.push({ motif, points, period: measure(period), previous, delta, partialComparison: previous.partial || current.partial });
   }
   return series.sort((a, b) => Number(Boolean(a.motif)) - Number(Boolean(b.motif)) ||
     b.period.opportunities - a.period.opportunities || a.motif.localeCompare(b.motif));
@@ -133,24 +133,55 @@ export function practiceSet(candidates, motif, previous) {
   const eligible = candidates.filter(row => !motif || row.motif === motif).sort((a, b) =>
     (b.swing ?? -1) - (a.swing ?? -1) || resultOrder[a.result] - resultOrder[b.result] ||
     b.played_day.localeCompare(a.played_day) || a.game.localeCompare(b.game) || a.ply - b.ply);
-  function take(pool, limit) {
-    for (const row of pool) {
-      if (selected.length >= limit) break;
-      const used = counts.get(row.motif) ?? 0;
-      if ((!motif && used >= 3) || games.has(row.game) || puzzles.has(row.puzzle)) continue;
-      selected.push(row);
-      games.add(row.game);
-      puzzles.add(row.puzzle);
-      counts.set(row.motif, used + 1);
+  const unscored = row => row.swing === null && ["loss", "draw"].includes(row.result);
+  const distinct = (a, b) => a.game !== b.game && a.puzzle !== b.puzzle;
+  function fits(row, extra, first) {
+    const used = (counts.get(row.motif) ?? 0) + Number(extra?.motif === row.motif) + Number(first?.motif === row.motif);
+    return (motif || used < 3) && !games.has(row.game) && !puzzles.has(row.puzzle) &&
+      (!extra || distinct(row, extra)) && (!first || distinct(row, first));
+  }
+  // Preserve one compatible pair before spending the last places in a
+  // family. Only reconsider the pair when a higher-ranked major needs it.
+  function reserve(pool, limit, extra) {
+    if (!limit) return [];
+    const options = pool.filter(row => fits(row, extra));
+    if (limit === 2) {
+      for (let i = 0; i < options.length; i++) {
+        const first = options[i];
+        const second = options.find((row, j) => j > i && fits(row, extra, first));
+        if (second) return [first, second];
+      }
     }
+    return options.slice(0, 1);
+  }
+  function add(row) {
+    selected.push(row);
+    games.add(row.game);
+    puzzles.add(row.puzzle);
+    counts.set(row.motif, (counts.get(row.motif) ?? 0) + 1);
   }
   // Exhaust the unseen pool first. With sparse evidence, use other real
   // misses rather than inferring a swing or relaxing the diversity limits.
   for (const repeat of [false, true]) {
     const pool = eligible.filter(row => recent.has(row.puzzle) === repeat);
-    take(pool.filter(row => row.major), 8);
-    take(pool.filter(row => row.swing === null && ["loss", "draw"].includes(row.result)), Math.min(10, selected.length + 2));
-    take(pool, 10);
+    const pending = pool.filter(unscored);
+    const slots = Math.min(10 - selected.length, Math.max(0, 2 - selected.filter(unscored).length));
+    let reserved = reserve(pending, slots);
+    for (const row of pool) {
+      if (selected.length >= 10 - reserved.length || selected.filter(item => item.major).length >= 8) break;
+      if (!row.major || !fits(row)) continue;
+      if (reserved.some(item => item.motif === row.motif || !distinct(item, row))) {
+        const replacement = reserve(pending, reserved.length, row);
+        if (replacement.length < reserved.length) continue;
+        reserved = replacement;
+      }
+      add(row);
+    }
+    reserved.forEach(add);
+    for (const row of pool) {
+      if (selected.length >= 10) break;
+      if (fits(row)) add(row);
+    }
   }
   return selected;
 }
