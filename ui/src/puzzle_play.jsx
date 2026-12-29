@@ -118,9 +118,11 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
     const url = command.kind === "start" ? start : endpoint[scope];
     const body = await commandAttempt(url, command.intent);
     const { dataset, play, step } = command.intent;
-    if (scope !== "study" && command.kind === "move" && body?.accepted === true &&
-        ["opening_answer_withheld", "view_unavailable"].includes(body.code) &&
-        body.dataset === dataset && body.play === play && body.step === step) {
+    if (command.kind === "move" && body?.accepted === true) {
+      if (!["opening_answer_withheld", "view_unavailable"].includes(body.code) ||
+          body.dataset !== dataset || body.play !== play || body.step !== step) {
+        throw new Error("The puzzle reply was incomplete. Retry.");
+      }
       await resolvePuzzleCommand(scope, command).catch(() => {});
       return body;
     }
@@ -332,7 +334,7 @@ function usePracticeReport(view, scope, onView) {
 
 export function PuzzleBoard({
   tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
-  onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
+  onStaleDataset, onAcceptedWithoutView, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
   allowDemonstration = false, analysisControls,
 }) {
   const report = usePracticeReport(view, scope, onView);
@@ -397,7 +399,7 @@ export function PuzzleBoard({
       const next = deliver ? await deliver(saved) :
         await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
-      if (next?.accepted === true) return report.withhold();
+      if (next?.accepted === true) return scope === "study" ? onAcceptedWithoutView() : report.withhold();
       if (next) {
         if (next.result?.rating === "Again") {
           const corrected = new Chess(next.fen);
@@ -426,7 +428,7 @@ export function PuzzleBoard({
     onStep: step => { if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
       step.move.color === view.color[0] ? "move-self" : "move-opponent")); } });
   const correctionMove = useCorrectionMove({ dataset: view.dataset, activity: view.play, correction,
-    onWithheld: scope !== "study" ? report.withhold : undefined,
+    onWithheld: scope === "study" ? onAcceptedWithoutView : report.withhold,
     endpoint: scope === "study" ? "study/puzzle-correction" : "tactics/plays/correction",
     onView: next => onView({...view, correction: next}) });
   const outcome = correcting && correction.step === 0 ? "wrong"
