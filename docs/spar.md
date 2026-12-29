@@ -96,6 +96,20 @@ The existing Games publication path can create Study work, so Spar retains
 its own games and evidence. No archive import, Study attempt, Queue
 membership, Learning transition or puzzle publishing is part of Spar.
 
+Before returning a saved repertoire report or publishing a fresh one, Spar
+identifies the compared positions within the first 128 committed plies.
+The learner verdict covers that side through its first departure. An opponent
+membership verdict covers the exact prefix through the last comparison.
+No departure covers all compared moves. An unknown verdict confirms no
+move. Later unassessed positions do not block access. Application composition checks those positions against the current
+Study disclosure facts in the same read snapshot. A matching position
+withholds the report with HTTP 409 and `opening_answer_withheld`, including
+when a no-departure verdict would confirm a move. Fresh publication checks
+the same positions again inside the addressed writer transaction. A saved
+report survives withholding and reads resume after settlement without a
+write. Replay, named-line departure, separate engine review and games
+without a matching position remain available.
+
 ## UI operation scope
 
 The Spar page reads application context, the addressed Spar list and
@@ -123,6 +137,13 @@ or ended early and the user opens a position. No analysis result or source
 panel is present during play. Disposable list/replay/report/model deliveries
 are aborted on scope departure. Physical model admission is retained
 until the subprocess exits.
+
+A visible finished game rechecks its repertoire report by dataset, game and
+revision three seconds after each delivery. A Study change hint or visibility
+loss clears the report and cancels its delivery. Returning to the page or
+receiving a hint while visible requests fresh authorization. There is one
+in-flight delivery and one timer. Leaving the game removes the listener,
+timer and channel. A late response cannot restore a withheld verdict.
 
 
 ## Rich review

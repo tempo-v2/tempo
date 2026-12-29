@@ -557,10 +557,25 @@ pub(crate) struct ReportRequest {
     dataset: String,
     game: String,
 }
-fn report(db: &Connection, input: &ReportRequest, stopped: &dyn Fn() -> bool) -> Result<Value> {
+const REPORT_PLIES: usize = 128;
+type ReportAuthorization = fn(&Connection, &[String]) -> Result<()>;
+
+enum Report {
+    Saved(Value),
+    Fresh(Value, Vec<String>),
+}
+
+fn report(
+    db: &Connection,
+    input: &ReportRequest,
+    stopped: &dyn Fn() -> bool,
+    authorize: ReportAuthorization,
+) -> Result<Report> {
     ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
-    let game = game(db, &input.game)?;
+    let mut game = game(db, &input.game)?;
     ensure!(game.result.is_some(), "Game still active");
+    let truncated = game.route.moves.len() > REPORT_PLIES;
+    game.route.moves.truncate(REPORT_PLIES);
     if let Some(saved) = db
         .query_row(
             "SELECT payload FROM spar_reports WHERE game=?1 AND revision=?2",
@@ -569,8 +584,60 @@ fn report(db: &Connection, input: &ReportRequest, stopped: &dyn Fn() -> bool) ->
         )
         .optional()?
     {
-        return Ok(serde_json::from_str(&saved)?);
+        let value = serde_json::from_str(&saved)?;
+        authorize(db, &comparison_positions(&game, &value, stopped)?)?;
+        return Ok(Report::Saved(value));
     }
+    let value = compare_game(db, &game, truncated, stopped)?;
+    let positions = comparison_positions(&game, &value, stopped)?;
+    authorize(db, &positions)?;
+    Ok(Report::Fresh(value, positions))
+}
+
+// Decode the stored comparison outcomes, including predecessor reports.
+// A successful opponent-prefix lookup also confirms the preceding route.
+fn comparison_positions(game: &Game, value: &Value, stopped: &dyn Fn() -> bool) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    enum Finding {
+        Unknown,
+        NoDeparture,
+        Departure { ply: usize },
+        NoSavedContinuation { ply: usize },
+    }
+    let learner: Finding = serde_json::from_value(value["learner"].clone())?;
+    let opponent: Finding = serde_json::from_value(value["opponent"].clone())?;
+    let mut positions = Vec::new();
+    let mut prefix = 0;
+    let mut route = Vec::new();
+    chess::visit_route(&game.route, |ply, board, _| {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        let own = chess::color_name(board.turn()) == game.line.color;
+        let compared = match if own { &learner } else { &opponent } {
+            Finding::Unknown => false,
+            Finding::NoDeparture => true,
+            Finding::Departure { ply: end } | Finding::NoSavedContinuation { ply: end } => ply <= *end,
+        };
+        route.push(chess::position_id(board));
+        if compared && !own {
+            prefix = ply + 1;
+        }
+        if compared && own {
+            positions.push(ply);
+        }
+        Ok(())
+    })?;
+    Ok(route.into_iter().enumerate().filter_map(|(ply, position)| {
+        (ply < prefix || positions.binary_search(&ply).is_ok()).then_some(position)
+    }).collect())
+}
+
+fn compare_game(
+    db: &Connection,
+    game: &Game,
+    truncated: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Value> {
     let same_basis = game.repertoire_basis.is_some()
         && game.repertoire_basis == crate::opening_book::revision(db).ok();
     let mut learner = json!({"status":"unknown"});
@@ -582,7 +649,7 @@ fn report(db: &Connection, input: &ReportRequest, stopped: &dyn Fn() -> bool) ->
     let mut opponent_complete = same_basis;
     let mut tactic_complete = true;
     chess::visit_route(&game.route, |ply, board, movement| {
-        if stopped() || ply >= 128 {
+        if stopped() {
             learner_complete = false;
             opponent_complete = false;
             tactic_complete = false;
@@ -633,6 +700,11 @@ fn report(db: &Connection, input: &ReportRequest, stopped: &dyn Fn() -> bool) ->
         }
         Ok(())
     })?;
+    if truncated {
+        learner_complete = false;
+        opponent_complete = false;
+        tactic_complete = false;
+    }
     if learner_observed && learner_complete && learner.get("ply").is_none() {
         learner = json!({"status":"no_departure"});
     }
@@ -649,6 +721,7 @@ pub(crate) async fn prepare_report(
     path: PathBuf,
     writer: writer::Writer,
     input: ReportRequest,
+    authorize: ReportAuthorization,
 ) -> crate::http_result::ApiResult {
     let reader = crate::optional_read::Reader::SparReport;
     let deadline = reader.deadline();
@@ -658,17 +731,22 @@ pub(crate) async fn prepare_report(
         path,
         deadline,
         crate::optional_read::VM_BUDGET,
-        move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped)),
+        move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped, authorize)),
         |value, _, _| Ok(value),
     )
     .await
     .map_err(crate::http_result::ApiError)?;
+    let (saved, positions) = match saved {
+        Report::Saved(value) => return Ok(axum::Json(value)),
+        Report::Fresh(value, positions) => (value, positions),
+    };
     let payload = serde_json::to_string(&saved)
         .map_err(|error| crate::http_result::ApiError(error.into()))?;
     let (_owner, caller) = tokio::sync::watch::channel(());
     let result = writer
         .optional_transaction_for_caller(deadline, Some(caller), move |tx| {
             ensure!(db::dataset(tx)? == dataset, "Stale dataset");
+            authorize(tx, &positions)?;
             let current = game(tx, saved["game"].as_str().unwrap_or_default())?;
             ensure!(
                 current.result.is_some() && Some(current.revision) == saved["revision"].as_i64(),
@@ -1480,6 +1558,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spar_report_ignores_positions_after_comparison_ends() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-suffix.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let mut game = game(&db, "game")?;
+        game.route.moves.extend(["d7d5".into(), "c2c4".into()]);
+        persist(&db, &game)?;
+        let writer = writer::Writer::start(db, None)?;
+        for _ in 0..2 {
+            let result = prepare_report(
+                path.clone(),
+                writer.clone(),
+                ReportRequest { dataset: dataset.clone(), game: "game".into() },
+                |_, positions| {
+                    let route = Route { fen: String::new(), moves: vec!["d2d4".into(), "d7d5".into()] };
+                    let suffix = chess::position_id(&chess::board_at(&route, 2)?);
+                    ensure!(!positions.contains(&suffix), "Unassessed suffix was withheld");
+                    ensure!(positions.contains(&chess::position_id(&chess::position("")?)));
+                    Ok(())
+                },
+            ).await.map_err(|error| error.0)?.0;
+            assert_eq!(result["learner"]["status"], "departure");
+            assert_eq!(result["learner"]["ply"], 0);
+            assert_eq!(result["opponent"]["status"], "unknown");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn optional_writer_late_spar_reports_preserve_game() -> Result<()> {
         let _lock = review::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
@@ -1512,6 +1622,7 @@ mod tests {
                 dataset,
                 game: "game".into(),
             },
+            |_, _| Ok(()),
         )
         .await;
         assert_eq!(entered.try_recv()?, "spar_ply_evidence");
@@ -1542,10 +1653,13 @@ mod tests {
             dataset: dataset.clone(),
             game: "game".into(),
         };
-        assert_eq!(
-            report(&db, &request, &|| false)?["learner"]["status"],
-            "departure"
-        );
+        let inspect = || -> Result<Value> {
+            let Report::Fresh(value, _) = report(&db, &request, &|| false, |_, _| Ok(()))? else {
+                anyhow::bail!("unexpected saved report");
+            };
+            Ok(value)
+        };
+        assert_eq!(inspect()?["learner"]["status"], "departure");
         let changed = crate::catalog::OpeningInput {
             name: "Queen pawn".into(),
             color: "white".into(),
@@ -1556,10 +1670,7 @@ mod tests {
             start_at: 0,
         };
         crate::catalog::save_opening(&db, &changed, None)?;
-        assert_eq!(
-            report(&db, &request, &|| false)?["learner"]["status"],
-            "unknown"
-        );
+        assert_eq!(inspect()?["learner"]["status"], "unknown");
         Ok(())
     }
     #[test]

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChessBoard, moveSquares, position, play } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
-import { commandAttempt, readView, disposableAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, disposableAttempt, visibleRead, visibleOpeningReport } from "./api.js";
 import { useRepertoirePages } from "./repertoire_pages.js";
 
 const blank = color => ({ id: crypto.randomUUID(), color, repertoire: "", name: "", moves: [], revision: 0 });
@@ -224,7 +224,9 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
   const [busy, setBusy] = useState(false);
   const [opponentStatus, setOpponentStatus] = useState(null);
   const [error, setError] = useState("");
-  const [report, setReport] = useState(null);
+  const [delivery, setReport] = useState(null);
+  const report = delivery?.game === game?.id && delivery?.revision === game?.revision &&
+    delivery?.dataset === dataset ? delivery.report : null;
   const [reportBusy, setReportBusy] = useState(false);
   const [analysisOpen, setAnalysisOpen] = useState(false);
   const [lineAfter, setLineAfter] = useState("");
@@ -261,7 +263,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     return () => {
       mounted.current = false;
       abort.abort();
-      for (const delivery of [listDelivery, resumeDelivery, reportDelivery, evidenceDelivery]) delivery.current?.abort();
+      for (const delivery of [listDelivery, resumeDelivery, evidenceDelivery]) delivery.current?.abort();
     };
   }, []);
   async function refresh() {
@@ -457,27 +459,34 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     const timing = t && !t.interrupted ? { status:"active", ms:Math.round(performance.now()-t.started) } : {status:t?.interrupted ? "interrupted" : "unknown"};
     void send({kind:"move",game:game.id,revision:game.revision,movement,timing});
   }
-  async function prepareReport() {
-    reportDelivery.current?.abort();
-    const abort = new AbortController();
-    reportDelivery.current = abort;
-    const id = game.id, revision = game.revision;
-    setReportBusy(true);
-    try {
-      const result = await commandAttempt("spar/report",{dataset,game:id},5000,abort.signal);
-      if (result?.game !== id || result.revision !== revision) throw new Error("Report unavailable");
-      if (!abort.signal.aborted && view.current.game === id) setReport(result);
-    } catch {
-      if (!abort.signal.aborted && view.current.game === id) setReport({failed:true});
-    } finally {
-      if (!abort.signal.aborted && view.current.game === id) setReportBusy(false);
-    }
-  }
   useEffect(() => {
-    setReport(null); setAnalysisOpen(false); setReportBusy(false);
-    if (game?.result) void prepareReport();
-    return () => reportDelivery.current?.abort();
-  }, [game?.id, game?.result]);
+    setReport(null);
+    setAnalysisOpen(false);
+    setReportBusy(false);
+    if (!dataset || !game?.result) return;
+    const address = {dataset, game:game.id, revision:game.revision};
+    const subscription = visibleOpeningReport(async signal => {
+      const current = () => !signal.aborted && Object.keys(address).every(key => view.current[key] === address[key]);
+      try {
+        const result = await disposableAttempt("spar/report", {dataset, game:address.game}, signal, 3000);
+        if (result?.game !== address.game || result.revision !== address.revision) throw new Error("Report unavailable");
+        if (current()) setReport({...address, report:result});
+      } catch (error) {
+        if (current()) setReport({...address, report:error.code === "opening_answer_withheld" ? {withheld:true} : {failed:true}});
+      } finally {
+        if (current()) setReportBusy(false);
+      }
+    }, 3000, () => {
+      setReport(null);
+      setReportBusy(!document.hidden);
+    });
+    setReportBusy(!document.hidden);
+    reportDelivery.current = subscription;
+    return () => {
+      subscription.stop();
+      reportDelivery.current = null;
+    };
+  }, [dataset, game?.id, game?.revision, game?.result]);
 
   function finding(label, value) {
     if (!value) return null;
@@ -565,13 +574,14 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
           Played {play(position(game.route, game.departure), game.route.moves[game.departure]).san}, expected {game.line.moves?.[game.departure] ? play(position(game.route, game.departure), game.line.moves[game.departure]).san : "saved reply unavailable"} · Review ply {game.departure+1}
         </button>}</p>
         {reportBusy && <p role="status">Preparing report…</p>}
-        {report?.failed && <><p>Report unavailable.</p><button onClick={prepareReport}>Retry report</button></>}
+        {report?.withheld && <p role="status">Finish the active Study exercise to view the repertoire report.</p>}
+        {report?.failed && <><p>Report unavailable.</p><button onClick={()=>reportDelivery.current?.invalidate()}>Retry report</button></>}
         <GameReview key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}
           onReplay={(ply,continuation)=>{
             setReviewRoute(continuation?{...game.route,moves:[...game.route.moves.slice(0,ply),...continuation]}:null);
             setPly(ply);setAnalysisOpen(true);
           }}/>
-        {report && !report.failed && <>
+        {report && !report.failed && !report.withheld && <>
           {finding("Learner repertoire",report.learner)}
           {finding("Opponent continuation",report.opponent)}
           <p>Mate-in-one check · {report.tactics.status === "complete" ? "Complete" : "Partial"}</p>

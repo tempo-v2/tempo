@@ -27,6 +27,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let loseSecondStatus=true;
   let reportFails = true;
   let withheld = false;
+  let heldReport;
   const channels = new Set();
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
@@ -80,7 +81,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       if (url.pathname === "/api/spar/report") {
         await report.promise;
         if (reportFails) { reportFails = false; throw new Error("Report unavailable"); }
-        if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
+        if (heldReport) {
+          const pending = heldReport;
+          heldReport = null;
+          await pending.promise;
+        } else if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
         return Response.json({game:"saved",revision:2,learner:{status:"no_departure"},opponent:{status:"unknown"},
           tactics:{status:"complete",missed:[]}});
       }
@@ -305,10 +310,15 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       withheld = blind;
       await act(async () => { for (const channel of channels) channel.onmessage?.(); });
     };
+    const stale = heldReport = Promise.withResolvers();
+    await changeStudy(false);
+    assert.equal(heldReport, null, "invalidation reauthorizes the visible game");
     await changeStudy(true);
+    await act(async () => stale.resolve());
     assert.doesNotMatch(document.body.textContent, /No identified departure/);
     assert.match(document.body.textContent, /Finish the active Study exercise/);
     assert.ok(button(note), "game replay remains available");
+    assert.match(document.body.textContent, /Key moments/, "independent engine report remains available");
     await changeStudy(false);
     assert.match(document.body.textContent, /Learner repertoire · No identified departure/);
     assert.ok(document.body.textContent.includes("No eligible moves"));
