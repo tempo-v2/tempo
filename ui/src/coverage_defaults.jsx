@@ -159,6 +159,20 @@ function VisibleDefaults() {
   </>;
 }
 
+function destinationLabel(rule, books, selected, variants) {
+  const target = books.rows.find(b => b.id === rule.target && b.color === rule.color);
+  let label = target?.example_line || rule.target;
+  if (!target) {
+    if (books.busy) label += " (loading repertoires)";
+    else if (books.error) label += " (retry loading repertoires)";
+    else if (books.more) label += " (choose More repertoires)";
+    else if (books.loaded) label = "Repertoire unavailable · " + rule.target;
+  }
+  if (!rule.variant) return label;
+  const name = target && target === selected && variants.rows.find(v => v.id === rule.variant)?.name;
+  return label + " · " + (name || "Variant") + " (" + rule.variant + ")";
+}
+
 function Editor({ defaults }) {
   const { saved, busy } = defaults;
   const [index, setIndex] = useState(null);
@@ -188,9 +202,8 @@ function Editor({ defaults }) {
   }
   return <div className="coverage-defaults">
     {saved.rules.map((rule, i) => {
-      const name = books.rows.find(b => b.id === rule.target && b.color === rule.color)?.example_line;
       return <div className="coverage-default-row" key={i}>
-        <span>{rule.color === "white" ? "White" : "Black"} · {notation(rule.moves)} → {name ?? "Repertoire unavailable"}{rule.variant && " (variant)"}</span>
+        <span>{rule.color === "white" ? "White" : "Black"} · {notation(rule.moves)} → {destinationLabel(rule, books, book, variants)}</span>
         <button type="button" disabled={busy} onClick={() => edit(i)}>Edit</button>
         <button type="button" disabled={busy} onClick={() => defaults.save(i, null)}>Remove</button>
       </div>;
@@ -208,7 +221,9 @@ function Editor({ defaults }) {
       {book && (!!variant || variants.rows.length > 0) && <label>Variant<select value={variant} disabled={busy}
         onChange={event => setVariant(event.target.value)}>
         <option value="">Base repertoire</option>
-        {variant && !variants.rows.some(v => v.id === variant) && <option value={variant} disabled>Variant unavailable</option>}
+        {variant && !variants.rows.some(v => v.id === variant) && <option value={variant} disabled>
+          {variants.confirmed && !variants.error ? "Variant unavailable" : "Variant"} · {variant}
+        </option>}
         {variants.rows.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
       </select></label>}
       {variants.error && <p role="alert">{variants.error} <button type="button" onClick={variants.refresh}>Retry variants</button></p>}
