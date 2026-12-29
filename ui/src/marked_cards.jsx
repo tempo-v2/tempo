@@ -2,6 +2,7 @@ import { arrowBrush } from "./arrow_presentation.js";
 import React, { useEffect, useId, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { AnalysisBoard, ChessBoard, moveSquares, position } from "./board.jsx";
+import { useWorkspaceDisclosure } from "./analysis_source.js";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./line_edit_journal.js";
@@ -65,29 +66,31 @@ export function useCardFeedback(card, available) {
       query = new URLSearchParams({ dataset: card.dataset, attempt: card.attempt }).toString();
     }
   }
+  const disclosure = useWorkspaceDisclosure(Boolean(query));
   const shown = Boolean(card?.puzzle?.result ?? card?.result);
   useEffect(() => {
-    if (!query) return;
+    if (!query || disclosure === null) return;
     return visibleRead(async signal => {
       try {
         const view = await readView("study/card-notes?" + query, signal);
-        if (!signal.aborted) setValue({ query, shown, view });
+        if (!signal.aborted) setValue({ query, shown, view, disclosure });
       } catch {
         // Card controls and grading remain available if annotation loading fails.
       }
     });
-  }, [query, shown]);
-  return value?.query === query && value.shown === shown ? value.view : null;
+  }, [query, shown, disclosure]);
+  return value?.query === query && value.disclosure === disclosure && value.shown === shown ? value.view : null;
 }
 
-function NoteEditor({ detail, submit, disabled }) {
-  const [notes, setNotes] = useState(detail.saved_notes.notes);
-  const [revision, setRevision] = useState(detail.saved_notes.revision);
+function NoteEditor({ detail, submit, disabled, visible }) {
+  const [draft, setDraft] = useState(null);
   const [ply, setPly] = useState(0);
   const [saved, setSaved] = useState(false);
+  if (!visible || !detail.saved_notes) return null;
+  const { notes, revision } = draft ?? detail.saved_notes;
   function update(change) {
     setSaved(false);
-    setNotes(current => ({ ...current, ...change }));
+    setDraft({ notes: { ...notes, ...change }, revision });
   }
   function draw(shapes) {
     const otherPositions = notes.shapes.filter(shape => shape.ply !== ply);
@@ -110,7 +113,7 @@ function NoteEditor({ detail, submit, disabled }) {
       </section>}
       <button className="primary" disabled={disabled} onClick={() => submit(
         { kind: "annotate", target: detail.target, revision, notes },
-        receipt => { setRevision(receipt.revision); setSaved(true); },
+        receipt => { setDraft({ notes, revision: receipt.revision }); setSaved(true); },
       )}>Save notes</button>
       {saved && <span role="status"> Notes saved.</span>}
     </div>
@@ -126,9 +129,12 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
   const [issue, setIssue] = useState(null);
   const [reload, setReload] = useState(0);
   const [pending, setPending] = useState(false);
+  const [reset, setReset] = useState(0);
   const [savedAction, setSavedAction] = useState(null);
   const fault = issue?.error;
-  const detail = detailView?.item;
+  const disclosure = useWorkspaceDisclosure(Boolean(selected?.current && !issue?.removal));
+  const detail = disclosure !== null && detailView?.disclosure === disclosure && detailView.dataset === dataset &&
+    detailView.selected === selected ? detailView.item : null;
   const savedReplacement = savedAction?.action.kind === "replace_tactic";
   const lineEdit = usePendingLineEdit(dataset);
   const savedRemoval = lineEdit.entry?.command.kind === "remove_reply" ? lineEdit.entry : null;
@@ -164,21 +170,24 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     });
   }, [dataset, before, reload, selected]);
   useEffect(() => {
-    if (!selected?.current) return;
+    if (!selected?.current || disclosure === null) return;
     const query = new URLSearchParams({ dataset, mark: selected.id });
     return visibleRead(async signal => {
       const revision = detailReadRevision.current;
       try {
         const item = await readView("study/marked/card?" + query, signal);
-        if (!signal.aborted && revision === detailReadRevision.current) setDetailView({ item, reload });
+        if (!signal.aborted && revision === detailReadRevision.current) {
+          setDetailView({ item, reload, disclosure, dataset, selected, reset });
+          setIssue(current => current?.read ? null : current);
+        }
       } catch (error) {
         if (!signal.aborted && revision === detailReadRevision.current) {
-          if (error.code === "card_answer_hidden") setDetailView(null);
-          setIssue({ error });
+          setDetailView(current => current && { ...current, disclosure: null });
+          setIssue(current => current && !current.read ? current : { error, read: true });
         }
       }
     });
-  }, [dataset, selected, reload]);
+  }, [dataset, selected, reload, disclosure, reset]);
   function run(work, command) {
     if (inFlight.current) return;
     inFlight.current = true;
@@ -247,8 +256,12 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
   const error = fault && fault.code !== "card_answer_hidden" && <p role="alert">
     {fault.message}{" "}
     {retry.current && <button disabled={pending} onClick={retry.current}>Retry saved action</button>}
-    {!retry.current && <button disabled={pending} onClick={() => { setIssue(null); setReload(value => value + 1); }}>
-      {detail?.saved_notes ? "Reload saved notes" : "Reload"}
+    {!retry.current && <button disabled={pending} onClick={() => {
+        if (!issue.read) setReset(value => value + 1);
+        setIssue(null);
+        setReload(value => value + 1);
+      }}>
+      {detailView?.item.saved_notes ? "Reload saved notes" : "Reload"}
     </button>}
   </p>;
   return <section aria-label="Marked cards">
@@ -296,13 +309,12 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     </div>}
     {selected && selected.current && !detail && !issue && <p role="status">Loading card…</p>}
     {selected && !selected.current && <p>This version is no longer in Study.</p>}
-    {detail && <>
-      <h2>{detail.title || "Study card"}</h2>
-      {detail.saved_notes ? <NoteEditor
-        key={JSON.stringify([detail.target.card, detail.target.version, detail.saved_notes.revision])}
-        detail={detail} submit={submit} disabled={pending || detailView.reload !== reload || Boolean(issue && retry.current)} />
-        : <p role="status">Saved notes are unavailable. You can still edit or remove the card.</p>}
-    </>}
+    {detail && <h2>{detail.title || "Study card"}</h2>}
+    {detailView && <NoteEditor
+      key={JSON.stringify([dataset, detailView.item.target.card, detailView.item.target.version, detailView.reset])}
+      visible={Boolean(detail)} detail={detailView.item} submit={submit}
+      disabled={pending || detailView.reload !== reload || Boolean(issue && retry.current)} />}
+    {detail && !detail.saved_notes && <p role="status">Saved notes are unavailable. You can still edit or remove the card.</p>}
     {selected && <div className="controls">
       {detail?.editable && <button disabled={pending} onClick={() => onEdit(detail)}>Edit moves</button>}
       {detail?.kind === "opening" && <button disabled={pending} onClick={() => onDeleteOpening(detail)}>Delete</button>}
