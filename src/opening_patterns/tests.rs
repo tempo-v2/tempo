@@ -1155,3 +1155,41 @@ async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Resul
     })
     .await?
 }
+
+#[tokio::test]
+async fn retained_worker_recaptures_routes_after_edit() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("retained-book.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let game = archive(&db, "Opponent", "1. e4 c5 2. Nc3")?;
+        let editor = db::Database::open(&path)?;
+        let reader = db::Database::read(&path)?;
+        let writer = writer::Writer::start(db, None)?;
+        let (_keep, shutdown) = watch::channel(false);
+        let mut cache = BookCache(None);
+        let mut prepare = || -> Result<(String, String)> {
+            assert!(turn(&reader, &writer, &scope, Source::Games,
+                &mut cache, &shutdown, Instant::now() + TURN)?);
+            let current = basis(&reader, &scope, Source::Games)?;
+            Ok(reader.query_row(
+                "SELECT kind,played FROM opening_pattern_evidence
+                 WHERE reference=?1 AND basis=?2",
+                (&game, current.revision), |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        assert_eq!(prepare()?, ("gap".into(), "c5".into()));
+        catalog::save_opening(&editor, &catalog::OpeningInput {
+            name: "Sicilian".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 c5 2. Nf3 *")?.main,
+            start_at: 0,
+        }, Some(&scope.repertoire))?;
+        assert_eq!(prepare()?, ("miss".into(), "Nc3".into()));
+        Ok(())
+    }).await?
+}
