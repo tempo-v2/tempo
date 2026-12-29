@@ -1339,6 +1339,104 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
 
+    for (const editor of ["MarkedCards", "PersonalTacticEditor", "DeleteOpeningCard"]) {
+      await t.test(editor + " clears retained answers on peer Study, hide and missed hints", async sub => {
+        const channels = new Set();
+        const timers = new Set();
+        const timeout = globalThis.setTimeout;
+        sub.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+          if (ms !== 5000) return timeout(callback, ms, ...args);
+          timers.add(callback);
+          return callback;
+        });
+        const cancel = globalThis.clearTimeout;
+        sub.mock.method(globalThis, "clearTimeout", id => { if (!timers.delete(id)) cancel(id); });
+        const previousChannel = globalThis.BroadcastChannel;
+        globalThis.BroadcastChannel = class {
+          constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+          close() { channels.delete(this); }
+        };
+        const hint = () => act(async () => { for (const channel of [...channels]) channel.onmessage?.({ data: null }); });
+        const visibility = hidden => act(async () => {
+          document.hidden = hidden;
+          document.dispatchEvent(new window.Event("visibilitychange"));
+        });
+        const poll = () => act(async () => {
+          for (const tick of [...timers]) { timers.delete(tick); tick(); }
+        });
+        let blind = false;
+        let reads = 0;
+        let wait;
+        const mark = { id: 3, title: "Marked puzzle", current: true };
+        const paths = { MarkedCards: "/api/study/marked/card", PersonalTacticEditor: "/api/tactics/edit",
+          DeleteOpeningCard: "/api/openings/removal-preview" };
+        const unexpected = [];
+        sub.mock.method(globalThis, "fetch", async (path, options) => {
+          const url = new URL(path, "http://tempo.test");
+          if (url.pathname === "/api/study/marked") return Response.json([mark]);
+          if (url.pathname !== paths[editor] || options.body || url.searchParams.get("dataset") !== target.dataset ||
+              (editor === "MarkedCards" ? url.searchParams.get("mark") !== String(mark.id) :
+                url.searchParams.get("card") !== card.card || url.searchParams.get("version") !== card.version)) {
+            unexpected.push(path);
+          }
+          reads++;
+          if (blind) return denied();
+          await wait;
+          return Response.json({ target: card, kind: "tactic", title: "Private puzzle", route,
+            saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "Private annotation", shapes: [] } },
+            affected: [{ name: "Private line", route, keep: null }], removed_cards: 1, basis: "opening-basis" });
+        });
+        const visible = () => {
+          if (editor === "DeleteOpeningCard") assert.ok(button("Confirm delete from repertoire"));
+          else assert.ok(document.querySelector(".card-annotation-board") && document.querySelector("textarea"));
+        };
+        const withheld = () => {
+          assert.doesNotMatch(document.querySelector("main").textContent, /Private|e4/);
+          assert.ok(!document.querySelector(".card-annotation-board, textarea, input"));
+          assert.ok(!button("Confirm delete from repertoire"));
+        };
+        try {
+          await act(async () => { root.render(createElement(module.exports[editor], { dataset: target.dataset, target })); });
+          if (editor === "MarkedCards") await click(mark.title);
+          visible();
+          if (editor !== "DeleteOpeningCard") await click("Next position");
+          assert.equal(reads, 1);
+          let release;
+          wait = new Promise(resolve => { release = resolve; });
+          await hint();
+          withheld();
+          blind = true;
+          await hint();
+          await act(async () => { release(); });
+          withheld();
+          assert.equal(reads, 3);
+          blind = false;
+          await hint();
+          visible();
+          await visibility(true);
+          withheld();
+          await hint();
+          assert.equal(reads, 4);
+          await visibility(false);
+          visible();
+          blind = true;
+          await poll();
+          withheld();
+          blind = false;
+          await poll();
+          visible();
+          assert.equal(reads, 7);
+          assert.deepEqual(unexpected, []);
+        } finally {
+          await act(async () => { root.render(null); });
+          globalThis.BroadcastChannel = previousChannel;
+          document.hidden = false;
+          assert.equal(channels.size, 0);
+          assert.equal(timers.size, 0);
+        }
+      });
+    }
+
     await t.test("marked removal hides loaded details and recovers without a selected card", async sub => {
       const mark = { id: 3, title: "Supplied tactic", current: true };
       const posts = [];
