@@ -1686,10 +1686,18 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
     while !queue_store::seed_batch(&mut db)? {}
     daily_store::prepare_test_day(&mut db, now)?;
     let dataset = db::dataset(&db)?;
-    let next = study::Next { dataset: Some(dataset.clone()), after: None };
+    let next = study::Next {
+        dataset: Some(dataset.clone()),
+        after: None,
+    };
     let issued = serde_json::to_value(review::next_at(&mut db, next, now)?.unwrap())?;
     let run = issued["opening"]["run"].as_i64().unwrap();
-    let command = |revision, action| Command { dataset: dataset.clone(), run, revision, action };
+    let command = |revision, action| Command {
+        dataset: dataset.clone(),
+        run,
+        revision,
+        action,
+    };
     let play = || command(0, json!({"kind":"play","movement":"e2e4"}));
     let accepted = review::opening_command_at(&mut db, play(), now)?;
     assert_eq!(accepted["view"]["opening"]["feedback"]["moves"][0], "e2e4");
@@ -1708,6 +1716,27 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
     let changes = |writer: crate::writer::Writer| async move {
         writer.study(|db| Ok(db.total_changes())).await
     };
+    // The writer may recover the command, but must never reauthorize its
+    // projection on the physical write slot.
+    writer
+        .study(|db| {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read {
+                    table_name: "cards" | "attempts" | "learning" | "opening_session_current",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            Ok(())
+        })
+        .await?;
+    let unavailable =
+        db::interactive::study::opening_line(writer.clone(), directory.path().join("missing"));
+    assert_eq!(
+        unavailable.execute(play()).await?,
+        json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
+    );
     for archive in [false, true] {
         if archive {
             db.execute_batch(
@@ -1723,6 +1752,29 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         );
         assert_eq!(writes, changes(writer.clone()).await?);
     }
+    // The board reached by e4 does not itself reveal a black reply.
+    db.execute(
+        "UPDATE cards SET color='black',fen=?1,answers=json_array('e7e5') WHERE id='proof'",
+        [accepted["view"]["fen"].as_str().unwrap()],
+    )?;
+    let writes = changes(writer.clone()).await?;
+    assert_eq!(commands.execute(play()).await?, accepted);
+    // A retained two-ply playback from the very same root does disclose it.
+    let mut playback = accepted.clone();
+    playback["view"]["opening"]["feedback"]["moves"] = json!(["e2e4", "e7e5"]);
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        (serde_json::to_string(&playback)?, run),
+    )?;
+    assert_eq!(
+        commands.execute(play()).await?["code"],
+        "opening_answer_withheld"
+    );
+    assert_eq!(writes, changes(writer.clone()).await?);
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        (serde_json::to_string(&accepted)?, run),
+    )?;
     db.execute("UPDATE study SET active=NULL", [])?;
     let writes = changes(writer.clone()).await?;
     assert_eq!(commands.execute(play()).await?, accepted);

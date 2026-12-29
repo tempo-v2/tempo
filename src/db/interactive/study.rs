@@ -82,9 +82,10 @@ pub(crate) fn opening_line(writer: Writer, database: PathBuf) -> OpeningDelivery
 impl OpeningDelivery {
     pub(crate) async fn execute(&self, input: opening_line::Command) -> anyhow::Result<Value> {
         let (dataset, run, revision) = (input.dataset.clone(), input.run, input.revision);
-        let (reply, replayed) = self.writer.study(move |db| {
-            review::accept_opening(db, input, chrono::Utc::now().timestamp())
-        }).await?;
+        let (reply, replayed) = self
+            .writer
+            .study(move |db| review::accept_opening(db, input, chrono::Utc::now().timestamp()))
+            .await?;
         if !replayed || reply.get("view").is_some_and(Value::is_null) {
             return Ok(reply);
         }
@@ -101,14 +102,17 @@ impl OpeningDelivery {
                 }
                 Ok(Some(reply))
             },
-        ).await;
+        )
+        .await;
         let code = match result {
             Ok(Some(reply)) => return Ok(reply),
             Ok(None) => "opening_answer_withheld",
             Err(_) => "view_unavailable",
         };
-        Ok(serde_json::json!({"dataset":dataset, "run":run, "revision":revision,
-            "accepted":true, "code":code}))
+        Ok(
+            serde_json::json!({"dataset":dataset, "run":run, "revision":revision,
+            "accepted":true, "code":code}),
+        )
     }
 }
 

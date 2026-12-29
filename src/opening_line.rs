@@ -1699,7 +1699,10 @@ pub(crate) fn receipt_overlaps(
         let moves: Vec<String> = serde_json::from_value(feedback["moves"].clone())?;
         ensure!(moves.len() <= 2, ContextUnavailable);
         let route = chess::Route {
-            fen: feedback["before"].as_str().ok_or(ContextUnavailable)?.to_owned(),
+            fen: feedback["before"]
+                .as_str()
+                .ok_or(ContextUnavailable)?
+                .to_owned(),
             moves,
         };
         if chess::route_crosses_positions(&route, hidden, &check)? {
