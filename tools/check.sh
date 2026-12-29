@@ -48,6 +48,9 @@ case "${1:-develop}" in
     check_boundary book_miss::disclosure::backfill_disclosure_bounds_matched_depth_and_lookahead
     check_boundary opening_patterns::tests::retained_worker_recaptures_routes_after_edit
     check_boundary opening_patterns::tests::disclosure::retained_book_receipt_protects_earlier_confirmed_moves
+    check_boundary spar::tests::oversized_retained_report_leaves_replay_and_study_available
+    check_boundary spar::tests::oversized_spar_evidence_rejects_before_republication
+    check_boundary spar::review::tests::oversized_review_observation_is_unavailable
     check_boundary spar::tests::spar_publication_authorizes_the_retained_winner
     check_boundary opening_patterns::tests::disclosure::singleton_totals_protect_followed_games_and_correct_plays
     check_boundary opening_patterns::tests::disclosure::scheduled_answers_are_withheld_across_reports_and_cache_hits
