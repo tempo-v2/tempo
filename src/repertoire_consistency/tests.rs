@@ -447,11 +447,15 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     let different = chess::parse_gap_pgn(&second)?.main;
     let different_fen = chess::fen(&chess::board_at(&different, 15)?);
     let dataset = db::dataset(&db)?;
+    let admit = || {
+        let reader = optional_read::Reader::RepertoireSimilarity;
+        optional_read::Admission::new(reader, reader.deadline())
+    };
     let nearby = || async {
         let request = serde_json::from_value(json!({
             "dataset": dataset, "fen": fen, "repertoire_id": book, "color": "black", "nearby": true,
         }))?;
-        let response = crate::application::read_similar_openings(path.clone(), request).await.map_err(|error| error.0)?;
+        let response = crate::application::read_similar_openings(path.clone(), admit()?, request).await.map_err(|error| error.0)?;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
         Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
     };
@@ -555,7 +559,7 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     assert_eq!(filtered["current"], expected["current"]);
     assert!(filtered["nearby"].as_array().unwrap().iter()
         .all(|example| example["example"]["fen"] != hidden_fen));
-    let withheld = crate::application::read_similar_openings(path.clone(), input(hidden_fen)?)
+    let withheld = crate::application::read_similar_openings(path.clone(), admit()?, input(hidden_fen)?)
         .await.map_err(|error| error.0)?;
     let bytes = to_bytes(withheld.into_body(), 1024).await?;
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"status":"withheld"}));

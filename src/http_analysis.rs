@@ -190,18 +190,27 @@ pub(super) async fn analyze_threat(
     }
 }
 
+async fn similarity_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let reader = crate::optional_read::Reader::RepertoireSimilarity;
+    admitted_read_input(request, reader, reader.deadline()).await
+}
+
 pub(super) async fn browse_similar_moves(
-    axum::extract::State(app): axum::extract::State<application::BrowseSimilarMoves>,
-    axum::Json(request): axum::Json<crate::repertoire_similarity::BrowseRequest>,
-) -> crate::http_result::ViewResult {
-    app.call(request).await
+    State(app): State<application::BrowseSimilarMoves>,
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) = similarity_input(request).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn opening_position_reply(
     State(app): State<application::OpeningPositionReply>,
-    Json(input): Json<crate::repertoire_similarity::PositionReplyRequest>,
-) -> ViewResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) = similarity_input(request).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 use crate::repertoire_consistency;
@@ -231,6 +240,14 @@ async fn review_read_input<T: serde::de::DeserializeOwned>(
     reader: crate::optional_read::Reader,
 ) -> Result<(crate::optional_read::Admission, T), Response> {
     let deadline = std::time::Instant::now() + repertoire_consistency::READ_TIME;
+    admitted_read_input(request, reader, deadline).await
+}
+
+async fn admitted_read_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    reader: crate::optional_read::Reader,
+    deadline: std::time::Instant,
+) -> Result<(crate::optional_read::Admission, T), Response> {
     let admission = crate::optional_read::Admission::new(reader, deadline)
         .map_err(|error| ApiError(error).into_response())?;
     Ok((admission, comparison_body(request, deadline.into()).await?))

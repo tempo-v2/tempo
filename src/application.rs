@@ -2399,16 +2399,21 @@ impl FromRef<App> for BrowseSimilarMoves {
 }
 
 impl BrowseSimilarMoves {
-    pub(super) async fn call(self, request: crate::repertoire_similarity::BrowseRequest) -> ViewResult {
-        read_similar_openings(self.0, request).await
+    pub(super) async fn call(
+        self,
+        admission: crate::optional_read::Admission,
+        request: crate::repertoire_similarity::BrowseRequest,
+    ) -> ViewResult {
+        read_similar_openings(self.0, admission, request).await
     }
 }
 
 pub(crate) async fn read_similar_openings(
     database: PathBuf,
+    admission: crate::optional_read::Admission,
     request: crate::repertoire_similarity::BrowseRequest,
 ) -> ViewResult {
-    opening_reads::similar(database, request).await.map(json_view).map_err(ApiError)
+    opening_reads::similar(database, admission, request).await.map(json_view).map_err(ApiError)
 }
 
 
@@ -2421,8 +2426,12 @@ impl FromRef<App> for OpeningPositionReply {
 }
 
 impl OpeningPositionReply {
-    pub(super) async fn call(self, request: crate::repertoire_similarity::PositionReplyRequest) -> ViewResult {
-        opening_reads::position_reply(self.0, request).await.map(json_view).map_err(ApiError)
+    pub(super) async fn call(
+        self,
+        admission: crate::optional_read::Admission,
+        request: crate::repertoire_similarity::PositionReplyRequest,
+    ) -> ViewResult {
+        opening_reads::position_reply(self.0, admission, request).await.map(json_view).map_err(ApiError)
     }
 }
 
