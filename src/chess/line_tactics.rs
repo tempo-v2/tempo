@@ -174,8 +174,8 @@ pub(super) fn witness(
     board: &Chess,
     root: &Root,
     limit: impl Limit,
-) -> Result<Option<(Geometry, forks::Payoff, Bitboard)>> {
-    Ok(select(board, root, limit)?.map(|(geometry, proof)| (geometry, proof.payoff, proof.targets)))
+) -> Result<Option<(Geometry, Bitboard)>> {
+    Ok(select(board, root, limit)?.map(|(geometry, proof)| (geometry, proof.targets)))
 }
 
 pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Option<Proof>> {

@@ -58,6 +58,19 @@ fn legal_witnesses_and_issued_defenses() -> Result<()> {
         }
         assert!(facts.contrast.is_none());
     }
+    // The rook can recapture on b4, but the pinned knight cannot.
+    // Both candidate captures permit the same rook reply and net result.
+    let pinned = proof(
+        "1rk5/8/2n5/8/Rb6/8/8/1RR4K w - - 0 1",
+        "a4b4 b8b4 b1b4",
+        Some("b1b4"),
+    )?;
+    assert!(matches!(
+        pinned.pattern,
+        Pattern::Pin { slider, front, rear, denied_retake: true }
+        if slider == "c1" && front == "c6" && rear == "c8"
+    ));
+    assert!(pinned.contrast.is_none());
     let ep = proof("7k/8/8/3pP3/8/p7/8/7K w - d6 0 40", "e5d6", None)?;
     assert!(
         matches!(ep.pattern, Pattern::WinningExchange { victim, target, gain:1, sequence }

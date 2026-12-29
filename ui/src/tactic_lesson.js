@@ -121,7 +121,7 @@ function describe(pattern, before, after, move) {
         title = absolute ? "Absolute pin" : "Relative pin";
         text = "After " + san + ", your " + attacker + " pins the " + victim + " to the " + behind + ". ";
         if (pattern.denied_retake) {
-          text += "It can’t recapture on " + to + " because that would expose its king.";
+          text += "The " + victim + " can’t recapture on " + to + " because that would expose its king.";
           ring(to);
         } else text += absolute ? "It can’t leave this line without exposing its king."
           : "Moving it off the line leaves the more valuable piece behind it exposed.";

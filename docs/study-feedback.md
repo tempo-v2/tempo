@@ -145,8 +145,9 @@ the material result of the exchange only. A positive settled exchange may
 end at the first capture. For en passant mark the captured pawn before the
 move and the landing square afterwards. A discovered check can identify
 material targets only when the payoff proof establishes them. A trial may also demonstrate
-stalemate, immediate mate against the learner, a legal recapture or a smaller
-settled exchange on the same square. Withhold a comparison for Reveal, an
+stalemate, immediate mate against the learner, a recapture that the solution
+prevents or a smaller settled exchange on the same square. A pin can prevent
+one piece from recapturing even when another piece can legally take back. Withhold a comparison for Reveal, an
 unverified trial or an equally successful mating alternative. Do not infer
 intent or loss from a different move alone.
 

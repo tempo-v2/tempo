@@ -172,7 +172,7 @@ fn line(
             movement: uci(root),
             kind,
         };
-        let Some((geometry, payoff, targets)) = line_tactics::witness(board, &key, limit)? else {
+        let Some((geometry, targets)) = line_tactics::witness(board, &key, limit)? else {
             continue;
         };
         let pattern = match geometry {
@@ -194,21 +194,16 @@ fn line(
                     }
                 }
             }
-            Geometry::PinnedRecapture { pinner, defender } => {
-                if payoff.forced_plies != 1 {
-                    continue;
-                }
-                Pattern::Pin {
-                    slider: pinner.to_string(),
-                    front: defender.to_string(),
-                    rear: after
-                        .board()
-                        .king_of(after.turn())
-                        .context("Missing king")?
-                        .to_string(),
-                    denied_retake: true,
-                }
-            }
+            Geometry::PinnedRecapture { pinner, defender } => Pattern::Pin {
+                slider: pinner.to_string(),
+                front: defender.to_string(),
+                rear: after
+                    .board()
+                    .king_of(after.turn())
+                    .context("Missing king")?
+                    .to_string(),
+                denied_retake: true,
+            },
             Geometry::Discovery { slider, target } => {
                 let vacant = board.board().occupied() & !after.board().occupied();
                 let Some(gap) = (attacks::between(slider, target) & vacant)
@@ -363,6 +358,9 @@ fn difference(
             .legal_moves()
             .into_iter()
             .find(|m| m.is_capture() && m.to() == root.to())
+            // A pinned defender does not rule out another legal recapture.
+            && !board.clone().play(root)?.legal_moves().iter()
+                .any(|m| m.is_capture() && m.to() == root.to())
         {
             return Ok(Some(Contrast::Recapture {
                 tried,
