@@ -101,13 +101,16 @@ answer. Unrelated reports and game replay remain available. The visible
 browser clears denied and obsolete results, rechecks after Study changes and
 reloads the report after settlement. No report read changes the exercise.
 
-
 A backfill verdict such as “followed book” can confirm moves visible in
 replay. During blind Study, the status page replaces an affected verdict
 with its ordinal and a withheld marker. Unrelated entries remain usable.
 Verdict totals are hidden unless the page proves the whole cohort safe.
 The CLI exits with status 3 while totals are withheld. Read status again
 after settlement. Neither prepare nor apply returns verdict counts.
+
+Status reads decode at most 32 KiB per detail. An unreadable, malformed
+or oversized detail stays withheld even after settlement. The stored bytes
+remain intact. The other rows and the next page remain available.
 
 The same prefix check applies to a retained authored-book receipt and to
 a preview that resolves to that event. A withheld receipt leaves the

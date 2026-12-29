@@ -46,6 +46,7 @@ case "${1:-develop}" in
     fi
     check_boundary game_feedback::tests::legacy::blind_feedback_status_ignores_predecessor_verdict
     check_boundary game_feedback::tests::legacy::predecessor_observations_cannot_gate_compare_or_replay
+    check_boundary book_miss::disclosure::backfill_isolates_invalid_retained_rows
     check_boundary book_miss::disclosure::backfill_disclosure_checks_retained_verdicts_and_matched_prefixes
     check_boundary book_miss::disclosure::backfill_disclosure_bounds_matched_depth_and_lookahead
     check_boundary opening_patterns::tests::retained_worker_recaptures_routes_after_edit
