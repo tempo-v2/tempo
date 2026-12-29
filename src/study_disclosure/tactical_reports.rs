@@ -26,6 +26,17 @@ async fn blind_tactic_withholds_only_matching_game_reports() -> Result<()> {
         None,
     )?;
     crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+    let unrelated = chess::parse_gap_pgn("1. e4 *")?.main;
+    catalog::apply_authored_tactic(
+        &tx,
+        &catalog::prepare_tactic(catalog::TacticInput {
+            name: "Other tactic",
+            route: &unrelated,
+            answers: &unrelated.moves,
+            source: None,
+        })?,
+        None,
+    )?;
     for id in ["game", "other"] {
         tx.execute(
             "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
@@ -82,9 +93,19 @@ async fn blind_tactic_withholds_only_matching_game_reports() -> Result<()> {
         );
         initial.push(reply);
     }
+    let library = async || -> Result<Value> {
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/api/tactics"))
+            .send()
+            .await?;
+        Ok(response.error_for_status()?.json().await?)
+    };
+    let before = library().await?;
+    assert!(before.to_string().contains("h5f7"));
     writer
         .foreground(move |db| study_store::issue(db, Some((&puzzle.id, "tactic"))))
         .await?;
+    let during = library().await?;
     let mut hidden = vec![];
     for report in reports {
         let (status, body) = read(report).await?;
@@ -107,11 +128,17 @@ async fn blind_tactic_withholds_only_matching_game_reports() -> Result<()> {
     for (report, expected) in reports.into_iter().zip(initial) {
         assert_eq!(read(report).await?, expected);
     }
+    assert_eq!(library().await?, before);
     server.abort();
     writer.close();
     assert_eq!(
         hidden,
         vec![(409, json!("opening_answer_withheld"), false); reports.len()]
+    );
+    assert!(during.to_string().contains("Other tactic"));
+    assert!(
+        !during.to_string().contains("h5f7") && !during.to_string().contains("Blind mate"),
+        "{during}"
     );
     Ok(())
 }
