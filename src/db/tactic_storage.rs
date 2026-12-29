@@ -123,6 +123,7 @@ impl Database {
             super::check_defaults_layout(&db)?;
             super::check_impact_layout(&db)?;
             super::check_exchange_layout(&db)?;
+            super::check_drill_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -200,6 +201,7 @@ impl Database {
             super::check_defaults_layout(&db)?;
             super::check_impact_layout(&db)?;
             super::check_exchange_layout(&db)?;
+            super::check_drill_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
