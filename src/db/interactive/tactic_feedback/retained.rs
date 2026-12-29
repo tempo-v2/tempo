@@ -71,6 +71,12 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     let long = full_line_store::start_practice(
         &tx, "33333333-3333-3333-3333-333333333333", "fghij", "v", "v",
     )?.play;
+    tx.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+         SELECT 'line',kind,title,color,fen,position_id,answers FROM cards WHERE id='root'",
+        [],
+    )?;
+    tx.execute("INSERT INTO lichess_cards(puzzle,version,card) VALUES('abcde','v','line')", [])?;
     tx.commit()?;
     study_store::issue(&db, Some(("root", "tactic")))?;
     let first = study_store::state(&db)?.unwrap();
@@ -104,7 +110,7 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         Ok((reply.status().as_u16(), reply.json().await?))
     };
     let movement = |play| json!({"dataset":dataset,"play":play,"step":0,"played":"e2e4"});
-    let cases = [
+    let mut cases = vec![
         (
             "study/answer".to_owned(),
             json!({"dataset":dataset,"attempt":first,"played":"f2f3"}),
@@ -146,6 +152,19 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         assert_eq!(reply.1["rating"], "Good", "{reply:?}");
         Ok(())
     };
+    let review = issue("line").await?;
+    let study_play = writer.foreground(move |db| {
+        Ok(full_line_store::for_review(db, review)?.unwrap())
+    }).await?;
+    for (index, (path, body)) in [
+        ("study/puzzle-move", json!({"dataset":dataset,"play":study_play,"step":0,"played":null})),
+        ("study/puzzle-correction", json!({"dataset":dataset,"activity":study_play,"step":0,"played":"e2e4"})),
+    ].into_iter().enumerate() {
+        let reply = call(path, &body).await?;
+        assert_eq!(reply.0, 200, "{path}: {reply:?}");
+        cases.insert(4 + index, (path.into(), body));
+        expected.insert(4 + index, reply);
+    }
     let attempt = issue("root").await?;
     let changes = async || writer.foreground(|db| Ok(db.total_changes())).await;
     let before = changes().await?;
@@ -154,6 +173,8 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         json!({"activity":first,"step":0}),
         json!({"play":play,"step":0}),
         json!({"request":request,"play":play}),
+        json!({"play":study_play,"step":0}),
+        json!({"activity":study_play,"step":0}),
     ];
     let check_accepted = async |code: &str| -> Result<()> {
         for ((path, body), address) in cases.iter().zip(&commands) {
@@ -169,6 +190,18 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         let _held = crate::optional_read::Reader::TacticReceipt.slot().acquire().await?;
         check_accepted("view_unavailable").await?;
     }
+    for (path, body) in cases.iter().take(commands.len()) {
+        let mut changed = body.clone();
+        if path == "tactics/plays" {
+            changed["revision"] = json!("changed");
+        } else {
+            changed["played"] = json!("a2a3");
+        }
+        let (status, reply) = call(path, &changed).await?;
+        assert_eq!(status, 409, "{path}: {reply}");
+        assert_ne!(reply["accepted"], true);
+    }
+    assert_eq!(changes().await?, before);
     let mut failures = vec![];
     let miss = json!({"dataset":dataset,"play":pending,"step":0,"played":null});
     for (path, body) in cases
@@ -220,6 +253,7 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         }
     }
     settle(attempt, "g1f3").await?;
+    let settled = changes().await?;
     for ((path, body), before) in cases.iter().zip(expected) {
         assert_eq!(call(path, body).await?, before, "{path}");
     }
@@ -230,6 +264,7 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     let restored = call("tactics/plays/correction", &correction).await?;
     assert_eq!(restored.0, 200);
     assert_eq!(restored.1["playback"]["moves"], json!(["e2e4"]));
+    assert_eq!(changes().await?, settled);
     let resumed = call(&format!("tactics/plays/{pending}"), &Value::Null).await?;
     assert_eq!(resumed.1["correction"]["step"], 1);
     assert_eq!(resumed.1["solution"]["moves"], json!(["e2e4"]));
