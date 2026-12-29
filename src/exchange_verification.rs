@@ -26,8 +26,8 @@ struct Work {
 
 const PICK: &str = "SELECT c.game,c.ply,c.puzzle,c.version,s.card,x.status
  FROM game_puzzle_collection c
- JOIN game_puzzle_study s ON s.puzzle=c.puzzle AND s.publication_version=c.version
- AND s.bound_puzzle=c.puzzle AND s.bound_version=c.version
+ JOIN game_puzzle_study s ON (s.puzzle=c.puzzle AND s.publication_version=c.version)
+ OR (s.alias_puzzle=c.puzzle AND s.alias_version=c.version)
  JOIN queue_exchange_priority p ON p.card_id=s.card
  JOIN games g ON g.id=c.game
  LEFT JOIN exchange_check x ON x.card=s.card
@@ -35,9 +35,11 @@ const PICK: &str = "SELECT c.game,c.ply,c.puzzle,c.version,s.card,x.status
  AND (x.card IS NULL OR (x.status IN ('pending','disputed') AND x.retry<=?2))
  AND NOT EXISTS(SELECT 1 FROM game_tactic_cutoff_exclusions WHERE game_id=c.game)
  AND NOT EXISTS(SELECT 1 FROM retired_material_game WHERE game_id=c.game)
- ORDER BY CASE WHEN p.urgent THEN 0
- WHEN p.due_at IS NOT NULL AND (p.game_recency_exempt OR p.game_played_day BETWEEN ?3 AND ?4) THEN 1
- WHEN p.game_played_day BETWEEN ?3 AND ?4 THEN 2 ELSE 3 END,
+ ORDER BY CASE WHEN p.held_until>?4 THEN 5 WHEN p.urgent THEN 0
+ WHEN p.due_at<=coalesce((SELECT cutoff FROM daily_day WHERE day=?4),?2)
+ AND (p.game_recency_exempt OR p.game_played_day BETWEEN ?3 AND ?4) THEN 1
+ WHEN p.due_at IS NULL AND p.game_played_day BETWEEN ?3 AND ?4 THEN 2
+ WHEN p.due_at IS NOT NULL THEN 3 ELSE 4 END,
  p.due_at IS NULL,p.due_at,CASE WHEN p.due_at IS NULL AND p.game_played_day BETWEEN ?3 AND ?4 THEN p.introduction_order END,
  CASE WHEN (g.learner_color,g.outcome) IN (('white','0-1'),('black','1-0')) THEN 0
  WHEN g.outcome='1/2-1/2' THEN 1 ELSE 2 END,c.played_day DESC,c.game,c.ply LIMIT 1";
@@ -152,7 +154,21 @@ fn qualify(
             exchanges::Result::Unresolved if m.is_capture() => return None,
             _ => return Some(false),
         };
-        if l.variation.first() != Some(&l.first_move) || l.variation.len() < 2 {
+        if l.variation.first() != Some(&l.first_move) || l.variation.len() < 3 {
+            return None;
+        }
+        // The original proof needs two plies after the last recapture.
+        let mut position = board.clone();
+        let mut captures = 0;
+        for movement in &l.variation {
+            let next = chess::parse_move(&position, movement).ok()?;
+            if !next.is_capture() || next.to() != m.to() {
+                break;
+            }
+            position.play_unchecked(next);
+            captures += 1;
+        }
+        if l.variation.len() < captures + 2 && !position.is_game_over() {
             return None;
         }
         let proof = crate::capture_publication::exchange::demonstration(
@@ -175,11 +191,23 @@ fn apply(db: &Connection, w: &Work, result: Option<bool>, now: i64) -> Result<()
     {
         return Ok(());
     }
-    let current:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_collection c JOIN game_puzzle_study s USING(puzzle)
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection c JOIN game_puzzle_study s ON
+ ((s.puzzle=?3 AND s.publication_version=?4) OR (s.alias_puzzle=?3 AND s.alias_version=?4))
  LEFT JOIN exchange_check x ON x.card=s.card
  WHERE c.game=?1 AND c.ply=?2 AND c.puzzle=?3 AND c.version=?4 AND s.card=?5 AND c.verified_motif=?6
- AND s.publication_version=?4 AND s.bound_puzzle=?3 AND s.bound_version=?4 AND s.publication_current=1 AND s.withdrawn=0 AND x.status IS ?7)",
- params![w.game,w.ply,w.puzzle,w.version,w.card,chess::PuzzleTheme::WinningExchange.label(),w.previous],|r|r.get(0))?;
+ AND s.publication_current=1 AND s.withdrawn=0 AND x.status IS ?7)",
+        params![
+            w.game,
+            w.ply,
+            w.puzzle,
+            w.version,
+            w.card,
+            chess::PuzzleTheme::WinningExchange.label(),
+            w.previous
+        ],
+        |r| r.get(0),
+    )?;
     if !current {
         return Ok(());
     }
@@ -198,7 +226,8 @@ fn apply(db: &Connection, w: &Work, result: Option<bool>, now: i64) -> Result<()
     } else {
         db.execute("DELETE FROM exchange_check WHERE card=?", [&w.card])?;
         db.execute(
-            "INSERT INTO exchange_check VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO exchange_check SELECT ?1,?2,?3,?4,?5,?6,?7,puzzle,publication_version,alias_puzzle,alias_version
+             FROM game_puzzle_study WHERE card=?1",
             params![w.card, w.puzzle, w.version, w.game, w.ply, status, retry],
         )?;
     }
@@ -290,6 +319,11 @@ fn complete_search_requires_payoff_and_exact_answers() -> Result<()> {
     };
     assert_eq!(check(lines()), Some(true));
     assert_eq!(check(vec![]), None);
+    let mut short = lines();
+    for line in &mut short {
+        line.variation.truncate(2);
+    }
+    assert_eq!(check(short), None);
     let mut tied = lines();
     tied.iter_mut()
         .find(|l| l.first_move != "a1a2")

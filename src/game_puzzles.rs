@@ -293,6 +293,11 @@ fn adopt_canonical_study_address(
     let Some((alias, same_binding)) = alias else { return Ok(()) };
     if same_binding && study_binding(tx, puzzle)?.is_none() {
         tx.execute(
+            "UPDATE exchange_check SET alias_puzzle=primary_puzzle,alias_version=primary_version,
+                primary_puzzle=?2,primary_version=?3 WHERE card=?1",
+            (card,puzzle,version),
+        )?;
+        tx.execute(
             "UPDATE game_puzzle_study
              SET alias_puzzle=puzzle,alias_version=publication_version,puzzle=?2,publication_version=?3
              WHERE puzzle=?1",
@@ -675,7 +680,8 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
     }
     let current: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version=?2)
-         AND NOT EXISTS(SELECT 1 FROM exchange_check WHERE puzzle=?1 AND version=?2 AND status<>'verified')",
+         AND NOT EXISTS(SELECT 1 FROM exchange_check WHERE status<>'verified' AND
+           ((primary_puzzle=?1 AND primary_version=?2) OR (alias_puzzle=?1 AND alias_version=?2)))",
         params![input.puzzle, input.revision],
         |row| row.get(0),
     )?;
@@ -854,6 +860,23 @@ fn save_study_enrollment(
     let Some(day) = newest_study_day(tx, puzzle, version, alias.as_ref())? else { return Ok(None) };
     crate::catalog::publish_game_puzzle_day(tx, &card, day.parse().ok())?;
     let (alias_puzzle, alias_version) = alias.as_ref().map_or((None,None), |(puzzle,version)| (Some(puzzle),Some(version)));
+    // Reconcile only a replaced publication. Ordinary grade acceptance must
+    // never prepare a qualification write through an enrollment trigger.
+    let replaced: Option<String> = tx.query_row(
+        "SELECT card FROM game_puzzle_study WHERE puzzle=?1 AND
+         (card,publication_version,bound_puzzle,bound_version) IS NOT (?2,?3,?4,?5)",
+        (puzzle,&card,version,bound.0,bound.1), |r|r.get(0),
+    ).optional()?;
+    if let Some(old) = replaced {
+        tx.execute("DELETE FROM exchange_check WHERE card=?1", [old])?;
+    } else if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_study WHERE puzzle=?1
+          AND (alias_puzzle,alias_version) IS NOT (?2,?3))",
+        (puzzle,alias_puzzle,alias_version), |r|r.get::<_,bool>(0),
+    )? {
+        tx.execute("UPDATE exchange_check SET alias_puzzle=?2,alias_version=?3 WHERE card=?1",
+            (&card,alias_puzzle,alias_version))?;
+    }
     tx.execute(
         "INSERT INTO game_puzzle_study(puzzle,card,owned,bound_puzzle,bound_version,publication_version,alias_puzzle,alias_version)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)

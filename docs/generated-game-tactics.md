@@ -736,8 +736,9 @@ No recommendation or chart read enrolls a card or changes Queue order.
 
 Tactics rechecks an exact current game publication bound to an active Games
 card. Queue supplies the pending flag, schedule, introduction order and
-recency facts. Check pending work first, then eligible reviews by due time,
-then recent introductions in Queue order, then older material. Break equal
+recency facts. Check pending work first, then reviews due by the Daily cutoff,
+then recent introductions in Queue order, future reviews, older material
+and temporarily held cards. Break equal
 priorities by losses, draws, other results and newest occurrence. Skip
 permanent user holds and retired or excluded source games.
 
