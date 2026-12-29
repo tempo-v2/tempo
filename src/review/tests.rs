@@ -1763,6 +1763,11 @@
         use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
         use serde_json::{Value, json};
 
+        async fn dispatch<S>(mut routes: S, request: Request<Body>) -> Result<axum::response::Response>
+        where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
+            Ok(routes.call(request).await?)
+        }
+
         async fn view<S>(mut routes: S, db: &Connection, input: &Value, expected: StatusCode) -> Result<Value>
         where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
             let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
@@ -1801,7 +1806,7 @@
             .header("host", "127.0.0.1:0").header("content-type", "application/json")
             .body(body)?;
         let start = Instant::now();
-        let mut stalled = Box::pin(routes.clone().call(request));
+        let mut stalled = Box::pin(dispatch(routes.clone(), request));
         tokio::select! {
             _ = &mut stalled => panic!("incomplete body resolved before extraction"),
             ready = reading => ready?,
@@ -1819,7 +1824,7 @@
         let oversized = Request::post("/api/study/contrast/practice/view")
             .header("host", "127.0.0.1:0").header("content-type", "application/json")
             .body(Body::from(" ".repeat(8193)))?;
-        let rejected = routes.clone().call(oversized).await?;
+        let rejected = dispatch(routes.clone(), oversized).await?;
         assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(rejected.headers()["cache-control"], "no-store");
         let conflict = StatusCode::CONFLICT;
