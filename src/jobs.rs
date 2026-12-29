@@ -136,6 +136,7 @@ pub fn worker(
     let mut next_cutoff_repair = next_collection_scan;
     let mut next_cutoff_reuse = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
+    let mut next_random_seed = Some(next_collection_scan);
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -172,6 +173,19 @@ pub fn worker(
                     }
                 }
             }
+        }
+        if next_random_seed.is_some_and(|due| Instant::now() >= due) {
+            let deadline = Instant::now() + ARCHIVE_TURN_INTERVAL;
+            next_random_seed = match writer.archive_write(deadline, crate::game_puzzles::random_index::advance) {
+                Ok(true) => None,
+                Ok(false) => Some(Instant::now() + ARCHIVE_TURN_INTERVAL),
+                Err(error) => {
+                    if !turn_can_resume(&error) {
+                        eprintln!("Could not prepare random game puzzles: {error:#}");
+                    }
+                    Some(Instant::now() + COLLECTION_INTAKE_INTERVAL)
+                }
+            };
         }
         if Instant::now() >= next_collection_scan {
             match writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::advance_puzzle_intake) {
@@ -338,6 +352,7 @@ pub fn worker(
                     let wait = wait.unwrap_or(Duration::from_secs(1));
                     let until_archive = next_archive_turn.saturating_duration_since(Instant::now());
                     let wait = if until_archive.is_zero() { wait } else { wait.min(until_archive) };
+                    let wait = next_random_seed.map_or(wait, |due| wait.min(due.saturating_duration_since(Instant::now())));
                     let mut stop = shutdown.clone();
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {

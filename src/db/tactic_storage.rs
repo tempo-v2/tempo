@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -125,6 +125,7 @@ impl Database {
             super::check_exchange_layout(&db)?;
             super::check_drill_layout(&db)?;
             super::check_practice_layout(&db)?;
+            crate::game_puzzles::random_index::check(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -148,7 +149,7 @@ impl Database {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         let prior = Self::version(&db)?;
-        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA) {
+        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(Self::version(&tx)? == prior);
             super::check_capture_grant(&tx)?;
@@ -175,12 +176,17 @@ impl Database {
             } else {
                 super::install_exchange_layout(&tx)?;
             }
-            if prior == super::MOTIF_SCHEMA {
+            if prior >= super::MOTIF_SCHEMA {
                 super::check_drill_layout(&tx)?;
             } else {
                 tx.execute_batch(super::DRILL_LAYOUT)?;
             }
-            super::install_practice_layout(&tx)?;
+            if prior == super::PRACTICE_SCHEMA {
+                super::check_practice_layout(&tx)?;
+            } else {
+                super::install_practice_layout(&tx)?;
+            }
+            crate::game_puzzles::random_index::install(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -204,6 +210,7 @@ impl Database {
             super::check_exchange_layout(&db)?;
             super::check_drill_layout(&db)?;
             super::check_practice_layout(&db)?;
+            crate::game_puzzles::random_index::check(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
