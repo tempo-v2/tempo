@@ -103,11 +103,11 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
         Ok(response.json().await?)
     };
     let hidden = current().await?;
-    assert_eq!(hidden, json!({"dataset":dataset, "disclosure_basis":crate::opening_disclosure::basis(&withheld)}));
+    assert_eq!(hidden, json!({"dataset":dataset, "disclosure_basis":crate::opening_disclosure::basis(&withheld), "legacy_drafts_allowed":false}));
     assert_eq!(serde_json::to_value(filtered)?["disclosure_basis"], hidden["disclosure_basis"]);
     assert_ne!(before["disclosure_basis"], hidden["disclosure_basis"]);
     writer.foreground(|db| crate::study_store::issue(db, None)).await?;
-    assert_eq!(current().await?, json!({"dataset":dataset, "disclosure_basis":before["disclosure_basis"]}));
+    assert_eq!(current().await?, json!({"dataset":dataset, "disclosure_basis":before["disclosure_basis"], "legacy_drafts_allowed":true}));
     server.abort();
     writer.close();
     Ok(())
