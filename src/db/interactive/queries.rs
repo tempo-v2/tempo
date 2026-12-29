@@ -652,6 +652,25 @@ mod tests {
         Ok(routes.call(request).await?)
     }
 
+    #[tokio::test]
+    async fn pack_resume_admits_the_full_interactive_budget() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("resume.sqlite3");
+        let _db = crate::Database::init(&path)?;
+        // Observe deadline construction and admission, before any queue wait.
+        // The addressed play need not exist for admission to run.
+        let (start, admission) = optional_read::READ_BUDGET.scope(Default::default(), async {
+            let _ = PackResume(path).execute(1).await;
+            optional_read::READ_BUDGET.with(|probe| *probe.borrow())
+        }).await;
+        let (Reader::LichessPlays, now) = start.context("PackResume bypassed reader deadline")?
+            else { anyhow::bail!("Wrong deadline owner") };
+        let (Reader::LichessPlays, deadline) = admission.context("Missing admission")?
+            else { anyhow::bail!("Wrong reader") };
+        assert_eq!(deadline - now, std::time::Duration::from_millis(750));
+        Ok(())
+    }
+
     #[test]
     fn trend_rechecks_never_reopen_games_review_or_puzzle_collection() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;

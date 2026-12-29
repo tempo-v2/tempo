@@ -256,8 +256,10 @@ impl Reader {
     }
 
     pub(crate) fn deadline(self) -> Instant {
-        Instant::now()
-            + if self.is_interactive() {
+        let now = Instant::now();
+        #[cfg(test)]
+        let _ = READ_BUDGET.try_with(|probe| probe.borrow_mut().0 = Some((self, now)));
+        now + if self.is_interactive() {
                 REQUIRED_DEADLINE
             } else {
                 DEADLINE
@@ -460,6 +462,11 @@ impl ReadTrace {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static READ_BUDGET: RefCell<(Option<(Reader, Instant)>, Option<(Reader, Instant)>)>;
+}
+
 pub(crate) struct Admission {
     reader: Reader,
     delivery: SemaphorePermit<'static>,
@@ -470,6 +477,8 @@ pub(crate) struct Admission {
 
 impl Admission {
     fn enqueue(reader: Reader, deadline: Instant) -> Result<Self> {
+        #[cfg(test)]
+        let _ = READ_BUDGET.try_with(|probe| probe.borrow_mut().1 = Some((reader, deadline)));
         let trace = ReadTrace::new(reader);
         let permits = if reader.is_interactive() { 1 } else { 2 };
         let delivery = DELIVERIES[reader as usize]
