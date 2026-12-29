@@ -64,6 +64,12 @@ export function useCardRead() {
   }, []);
 }
 
+export function issuedAnalysisPath({ dataset, kind, id, revision }) {
+  const query = new URLSearchParams({ dataset, kind, id });
+  if (kind === "opening") query.set("revision", revision);
+  return "study/card-analysis?" + query;
+}
+
 export function useCardDetail(path, accept, reject, identity) {
   const read = useCardRead();
   useLayoutEffect(() => {

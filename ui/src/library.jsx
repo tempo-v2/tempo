@@ -1,3 +1,4 @@
+import { issuedAnalysisPath, useCardDetail, useWorkspaceDisclosure } from "./analysis_source.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { AnalyzeLine, EditOpening, renderComparisonEditor } from "./edit_opening.jsx";
 import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection, useLineEditStatus, usePendingLineEdit } from "./line_edit_journal.js";
@@ -236,6 +237,23 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
+// The issued decision authorizes the handoff. Local edits can change the
+// moves, so a draft cannot reconstruct that decision from its current route.
+function useStudyDraftAuthorization(ref, dataset) {
+  const path = ref && ref.dataset === dataset ? issuedAnalysisPath(ref) : null;
+  const disclosure = useWorkspaceDisclosure(Boolean(path));
+  const [proof, setProof] = useState(null);
+  const [retry, setRetry] = useState(0);
+  useCardDetail(disclosure === null ? null : path, result => {
+    const allowed = result?.dataset === dataset && !result.withheld && result.boards?.length &&
+      result.boards.every(board => Array.isArray(board?.route?.moves));
+    setProof({ disclosure, path, allowed });
+  }, () => setProof({ disclosure, path, allowed: false }), [disclosure, retry]);
+  const current = path && disclosure !== null && proof?.path === path && proof.disclosure === disclosure;
+  return { authorized: !document.hidden && current && proof.allowed,
+    retry: current && !proof.allowed ? () => setRetry(n => n + 1) : null };
+}
+
 export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor, readParkedDraft,
   continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, onSparLine, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
@@ -268,10 +286,15 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const [draftBranch, setDraftBranch] = useState(fromGame?.source === "library" ? fromGame.draftBranch ?? null : null);
   const [continuation, setContinuation] = useState(() => isContinuationDraft(fromGame) ? {
     source: fromGame.source, dataset: fromGame.dataset, id: fromGame.continuationId,
-    uncoveredReply: fromGame.uncoveredReply,
+    uncoveredReply: fromGame.uncoveredReply, analysisRef: fromGame.analysisRef,
   } : null);
   const gameDraft = continuation?.source === "game";
   const studyDraft = continuation?.source === "study";
+  const analysisRef = continuation?.analysisRef;
+  const studyProof = useStudyDraftAuthorization(analysisRef, continuation?.dataset);
+  // A predecessor Study draft without an address stays parked. Its exact
+  // pending save, if any, remains recoverable independently of the view.
+  const studyConcealed = (studyDraft || Boolean(analysisRef)) && !studyProof.authorized;
   const libraryDraft = continuation?.source === "library" || studyDraft;
   const uncoveredReply = continuation?.uncoveredReply;
   const continuationDataset = continuation?.dataset;
@@ -385,7 +408,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     line.repertoire_id === draftBranch.repertoire && line.color === draftBranch.color &&
     line.route.fen === draft.fen && draft.start_at <= line.route.moves.length &&
     line.route.moves.slice(0, draft.start_at).every((move, ply) => draft.moves[ply] === move)));
-  const drafting = creating && !draftPaused && !opening && savedBranchVisible;
+  const draftOpen = creating && !draftPaused && !opening && savedBranchVisible;
+  const drafting = draftOpen && !studyConcealed;
   const useAnalysisName = drafting && Boolean(browserDataset && saveDestination) && name === null && !saveRequest;
   const defaultName = useMemo(() => useAnalysisName ? analysisLineName(draft) : "", [draft, useAnalysisName]);
   const displayedName = saveRequest?.name ?? name ?? defaultName;
@@ -393,7 +417,12 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   useLayoutEffect(() => {
     draftPresentation.current += 1;
     if (sourceRequest.current) cancelSource();
-  }, [draft, drafting, editing, dataset, destination]);
+  }, [draft, draftOpen, editing, dataset, destination]);
+  // Concealment cancels previews, but an in-progress journal handoff still
+  // belongs to this editor and must retain the original command identity.
+  useLayoutEffect(() => {
+    if (studyConcealed && sourceRequest.current) cancelSource();
+  }, [studyConcealed]);
   function captureDraftPresentation() {
     const origin = draftPresentation.current;
     return () => mounted.current && draftPresentation.current === origin;
@@ -410,7 +439,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     if (!creating || draftPaused || selectedLine || !showDraftAnalysis) setDraftComparing(false);
   }, [creating, draftPaused, selectedLine, showDraftAnalysis]);
   const optionalDraftEnabled = drafting && canUseDraftProfile && draftPly >= draft.start_at && !busy && !holdDraft;
-  const canExtendDraft = draftPly >= draft.start_at && !busy && !holdDraft && !draftComparing;
+  const canExtendDraft = drafting && draftPly >= draft.start_at && !busy && !holdDraft && !draftComparing;
   const draftToolAddress = useMemo(() => ({
     enabled: optionalDraftEnabled && !draftComparing,
     key: JSON.stringify([dataset, continuationId, destination, color, draft.start_at, draft.fen, draft.moves.slice(0, draftPly)]),
@@ -428,7 +457,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   }
 
   const draftAnalysis = useWorkspaceAnalysis({ game: draftGame, route: shownDraft,
-    book: saveDestination, dataset, active: optionalDraftEnabled && showDraftAnalysis && !draftComparing });
+    book: saveDestination, dataset, pauseEngine: studyConcealed, active: optionalDraftEnabled && showDraftAnalysis && !draftComparing });
 
   const pgnImport = useWorkspacePgnImport({ route: shownDraft, color,
     active: optionalDraftEnabled && showDraftAnalysis && !draftComparing,
@@ -589,7 +618,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   }
   function continuationDraft(overrides = {}) {
     return { ...draft, name, color, destination, source: continuation?.source, dataset: continuationDataset,
-      ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
+      ...(analysisRef ? { analysisRef } : {}), ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
       continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
       possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
@@ -1008,7 +1037,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       refreshSavedRepertoire(updated.repertoire, updated.dataset);
       setSavedRevision(value => value + 1);
     }} />{savedAnalysisStatus()}</>;
-  if (editing) return <><EditOpening authorized={savedAnalysisAuthorized} line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
+  const replacementConcealed = editing?.initialMovement && studyConcealed;
+  if (editing) return <><EditOpening authorized={savedAnalysisAuthorized && !replacementConcealed} line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
     onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
@@ -1049,7 +1079,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       refreshSavedRepertoire(updated.repertoire, entry.command.dataset);
       setSavedRevision(revision => revision + 1);
       onSaved();
-    }} />{savedAnalysisStatus()}</>;
+    }} />{replacementConcealed && <p role="status">Study must authorize this replacement.{" "}
+      <button onClick={() => setEditing(null)}>Back to draft</button></p>}{savedAnalysisStatus()}</>;
   const hasBoard = Boolean(opening || drafting);
   const showGameDraft = gameDraft && drafting;
   function browseRepertoire(entry) {
@@ -1300,16 +1331,19 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     {lastSave && lastSave.dataset === dataset && !creating && !opening && onStudyOpening && canUseLibrary &&
       <p>Saved {lastSave.name}. <button type="button" className="primary" onClick={() => onStudyOpening(lastSave)}>Study saved line</button></p>}
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
-    {libraryDraft && !savedBranchVisible && canUseDraftProfile && <section aria-label="Retained library draft">
-      <p role="status">The saved starting position must be available before displaying this draft.</p>
+    {((libraryDraft && !savedBranchVisible) || studyConcealed) && canUseDraftProfile && <section aria-label="Retained library draft">
+      <p role="status">{studyConcealed ? analysisRef ? "Study must authorize this draft before it can be displayed."
+        : "This older Study draft has no issued card address. Reopen the original analysis to start a new draft."
+        : "The saved starting position must be available before displaying this draft."}</p>
+      {studyConcealed && studyProof.retry && <button onClick={studyProof.retry}>Retry Study authorization</button>}
       {saveRequest ? <button type="button" disabled={busy || saveSuperseded} onClick={save}>Retry save</button>
-        : <button type="button" disabled={busy} onClick={async () => {
+        : !browserDataset && <button type="button" disabled={busy} onClick={async () => {
           if (!await detachGameDraft()) return;
           setDraftBranch(null);
           setDraftDataset(null);
           setCreating(false);
         }}>Discard line draft</button>}
-      {draftError && <p role="alert">{draftError}</p>}
+      {!studyConcealed && draftError && <p role="alert">{draftError}</p>}
     </section>}
     {reviewReply && <section aria-label="Replace saved reply">
       <h2>Replace the saved reply</h2>

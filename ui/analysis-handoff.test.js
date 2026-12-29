@@ -739,11 +739,27 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   const board = new Chess();
   board.move("e4");
   const route = { fen: board.fen(), moves: ["c7c5"] };
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const channel of [...channels]) channel.onmessage(); });
+  let basis = "open", poll, parked;
+  const arm = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 5000) { poll = callback; return; }
+    return arm(callback, delay, ...args);
+  });
   const calls = [];
   t.mock.method(globalThis, "fetch", async path => {
     const { pathname } = new URL(path, "https://tempo.test");
     calls.push(pathname);
-    if (pathname === "/api/study/card-analysis") return reply({
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset: "issued", disclosure_basis: basis });
+    if (pathname === "/api/study/card-analysis") return reply(basis === "blind" ? { dataset: "issued", withheld: true } : {
       dataset: "issued", boards: [{ route, color: "black", ply: 0 }],
     });
     if (pathname === "/api/context") return reply({ dataset: changed ? "other" : "issued" });
@@ -758,12 +774,46 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
     sounds, close() {}, onAuthor: author,
   });
   await screen.click("Add analysis line to repertoire");
-  await screen.render("Openings", { fromGame: draft, sounds });
+  const renderDraft = fromGame => screen.render("Openings", { fromGame, sounds,
+    onContinuationDraft: line => { parked = JSON.parse(JSON.stringify(line)); } });
+  await renderDraft(draft);
+  if (!changed) {
+    const concealed = () => {
+      assert.doesNotMatch(screen.document.body.textContent, /c5|New line from Study/);
+      assert.ok(!screen.button("Save opening"));
+    };
+    assert.match(screen.document.body.textContent, /c5/);
+    const name = () => screen.button("Save opening").closest("form").querySelector("input");
+    await act(async () => {
+      name().value = "My Sicilian";
+      name().dispatchEvent(new screen.window.Event("input", { bubbles: true }));
+    });
+    basis = "blind";
+    await hint();
+    concealed();
+    await screen.visibility(true);
+    concealed();
+    await screen.visibility(false);
+    concealed();
+    basis = "settled";
+    await act(async () => poll());
+    assert.match(screen.document.body.textContent, /c5/);
+    assert.equal(name().value, "My Sicilian");
+    assert.deepEqual(parked.analysisRef, { dataset: "issued", kind: "tactic", id: 11 });
+    await screen.clear();
+    basis = "blind";
+    await renderDraft(parked);
+    concealed();
+    basis = "settled";
+    await hint();
+    assert.match(screen.document.body.textContent, /c5/);
+    assert.equal(name().value, "My Sicilian");
+  }
   if (changed) assert.match(screen.document.body.textContent, /belongs to another Tempo profile/);
   assert.match(screen.document.body.textContent, /You’ll practise Black’s moves/);
   assert.match(screen.document.body.textContent, /New line from Study/);
   assert.deepEqual(draft, { ...route, start_at: 0, variations: [], dataset: "issued",
-    color: "black", source: "study", continuationId: "draft" });
+    color: "black", source: "study", analysisRef: { dataset: "issued", kind: "tactic", id: 11 }, continuationId: "draft" });
   const select = screen.button("Save opening").closest("form").querySelector("select");
   assert.equal(select.disabled, changed);
   assert.equal(calls.includes("/api/openings/repertoires"), !changed);
@@ -774,6 +824,48 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   });
   assert.equal(screen.button("Save opening").disabled, changed);
   assert.equal(calls.includes("/api/openings"), false);
+});
+
+test("Library protects addressed opening handoffs and legacy Study saves without gating ordinary authoring", async t => {
+  const screen = await mount(t, `
+    import React from "react";
+    import { Openings } from "./src/library.jsx";
+    import { Notifications } from "./src/notifications.jsx";
+    export const Library = props => React.createElement(Notifications, null, React.createElement(Openings, props));
+  `);
+  const dataset = "issued";
+  const sounds = { play() {}, cancel() {} };
+  const draft = { dataset, continuationId: "draft", source: "browser",
+    fen, moves: ["g1f3"], color: "white", start_at: 0, destination: "new" };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname, searchParams } = new URL(path, "https://tempo.test");
+    calls.push(pathname);
+    if (pathname === "/api/context") return reply({ dataset });
+    if (pathname === "/api/openings/repertoires") return reply([]);
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis: "blind" });
+    if (pathname === "/api/study/card-analysis") {
+      calls.push(Object.fromEntries(searchParams));
+      return reply({ dataset, withheld: true });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Library", { sounds, fromGame: { ...draft, analysisRef: { dataset, kind: "opening", id: 15, revision: 2 } } });
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.deepEqual(calls.find(value => typeof value === "object"), { dataset, kind: "opening", id: "15", revision: "2" });
+  await screen.clear();
+  const saveRequest = { dataset, request: "pending", name: "Nf3", color: draft.color, route: { fen, moves: draft.moves },
+    start_at: 0, destination: { kind: "new" } };
+  await screen.render("Library", { sounds, fromGame: { ...draft, source: "study", saveRequest } });
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.ok(screen.button("Retry save"));
+  assert.ok(!screen.button("Discard line draft"));
+  await screen.clear();
+  await screen.render("Library", { sounds, fromGame: draft });
+  assert.match(screen.document.body.textContent, /Nf3/);
+  assert.equal(calls.filter(path => path === "/api/study/card-analysis").length, 1);
+  assert.equal(calls.filter(path => path === "/api/openings/consistency/disclosure").length, 1);
+  assert.ok(!calls.includes("/api/openings"));
 });
 
 for (const practice of [false, true]) test(`Visible ${practice ? "graded practice" : "similar positions"} follows Study disclosure through missed and overlapping hints`, async t => {
@@ -1027,6 +1119,8 @@ test("Visible Study card analysis conceals issued answers and restores the same 
   hold = null;
   basis = "blind";
   await hint();
+  await screen.visibility(true);
+  await screen.visibility(false);
   assert.equal(reads, 2, "the superseded read retains its slot until it settles");
   await act(async () => stale.resolve(reply(allowed)));
   concealed();

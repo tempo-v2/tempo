@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { readView, visibleRead } from "./api.js";
-import { useWorkspaceDisclosure } from "./analysis_source.js";
+import { visibleRead } from "./api.js";
+import { issuedAnalysisPath, useCardRead, useWorkspaceDisclosure } from "./analysis_source.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { AnalyzeLine } from "./edit_opening.jsx";
@@ -151,18 +151,8 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
   const [saving, setSaving] = useState(false);
   const { dataset, kind, id, revision } = opened.ref;
   const disclosure = useWorkspaceDisclosure(!removal);
-  // Hints retire the visible result immediately. Coalesce behind the bounded
-  // card read because aborting a client delivery does not stop server work.
-  const delivery = useRef(null);
-  useLayoutEffect(() => {
-    const abort = () => delivery.current?.controller.abort();
-    const hide = () => { if (document.hidden) abort(); };
-    document.addEventListener("visibilitychange", hide);
-    return () => {
-      document.removeEventListener("visibilitychange", hide);
-      abort();
-    };
-  }, []);
+  const read = useCardRead();
+  const path = issuedAnalysisPath(opened.ref);
   const [checked, setChecked] = useState(kind !== "tactic");
   // Recovery of a pending removal does not depend on a disclosure observation.
   useEffect(() => {
@@ -179,19 +169,10 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
   }, [checked, opened]);
   useEffect(() => {
     if (!checked || removal || disclosure === null) return;
-    const query = new URLSearchParams({ dataset, kind, id });
-    if (kind === "opening") query.set("revision", revision);
     return visibleRead(async signal => {
       setIssue(null);
       try {
-        while (delivery.current) {
-          await delivery.current.settled;
-          if (signal.aborted || document.hidden) return;
-        }
-        const controller = new AbortController();
-        const request = readView("study/card-analysis?" + query, controller.signal);
-        delivery.current = { controller, settled: request.then(() => {}, () => {}) };
-        const result = await request.finally(() => { delivery.current = null; });
+        const result = await read(path, signal);
         if (signal.aborted || document.hidden) return;
         if (result?.dataset !== dataset || (!result.withheld && (!result.boards?.length || !result.boards.every(board => board?.route?.moves))))
           throw new Error("This exercise is unavailable.");
@@ -211,7 +192,7 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
         if (!signal.aborted && !document.hidden) setIssue(error);
       }
     });
-  }, [checked, dataset, kind, id, revision, retry, removal, disclosure]);
+  }, [checked, dataset, path, read, retry, removal, disclosure]);
   const current = !document.hidden && !removal && view?.disclosure === disclosure ? view : null;
   const position = view?.positions?.[side];
   const board = position?.board;
@@ -274,6 +255,7 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
     start_at: 0,
     name: editor?.title ?? "Study",
   };
+  const author = onAuthor && (route => onAuthor({ ...route, analysisRef: opened.ref }));
   return (
     <section aria-label={authorized ? "Study card analysis" : undefined}>
       {status}
@@ -317,10 +299,10 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
         backLabel="Back to Study"
         onBack={close}
         authored={Boolean(board.repertoire_id)}
-        onAuthor={board.repertoire_id ? onAuthor : onAuthor && (route =>
-          onAuthor({ ...route, dataset, color: board.color, source: "study" }))}
+        onAuthor={board.repertoire_id ? author : author && (route =>
+          author({ ...route, dataset, color: board.color, source: "study" }))}
         allowEndExercise={false}
-        onAuthorComparison={onAuthor}
+        onAuthorComparison={author}
       />
     </section>
   );
