@@ -1915,7 +1915,7 @@ async fn random_draw_uses_recent_misses_and_only_addressed_history() -> Result<(
     assert!(random::draw(&mut db, fresh())?.entry.is_none());
     for (id, theme) in [("a", "Knight fork"), ("b", "Bishop fork"), ("c", "Pin")] {
         db.execute(
-            "INSERT INTO lichess_versions VALUES(?,'1','unreadable','unreadable')",
+            "INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES(?,'1','unreadable','unreadable')",
             [id],
         )?;
         db.execute("INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
