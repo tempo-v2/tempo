@@ -439,10 +439,8 @@
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
-                    // Ordinary answers require only the attempt. Preparing a
-                    // full-line insert would authorize unrelated child tables.
-                    "study_answer_archive" => column_name == "attempt",
-                    "opening_miss_receipts" | "opening_route_miss" => column_name == "assessment",
+                    // Ordinary issue needs neither assessment receipt children
+                    // nor full-line play child keys.
                     "metadata"
                     | "study"
                     | "attempts"
@@ -490,6 +488,7 @@
         for query in [
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
+            "SELECT max(id) FROM main.drill_miss_receipt",
             "SELECT max(after_completion) FROM main.opening_route_miss",
             "SELECT max(after_completion) FROM main.capture_recall",
             "SELECT card_id FROM main.capture_grant_eligible LIMIT 1",
