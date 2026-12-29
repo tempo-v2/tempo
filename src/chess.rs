@@ -260,6 +260,31 @@ pub(crate) fn position_key(fen: &str) -> &str {
     position
 }
 
+pub(crate) fn is_position_id(value: &str) -> bool {
+    blake3::Hash::from_hex(value).is_ok_and(|hash| hash.to_hex().as_str() == value)
+}
+
+// Retained evidence has no board. Validate the canonical coordinate form
+// and possible geometry only. Legal interpretation requires the original board.
+pub(crate) fn is_standard_uci(value: &str) -> bool {
+    let Ok(movement @ UciMove::Normal { from, to, promotion }) = value.parse::<UciMove>() else {
+        return false;
+    };
+    if from == to || movement.to_string() != value {
+        return false;
+    }
+    let files = from.file().distance(to.file());
+    let ranks = from.rank().distance(to.rank());
+    match promotion {
+        None => files == 0 || ranks == 0 || files == ranks || files * ranks == 2,
+        Some(Role::Knight | Role::Bishop | Role::Rook | Role::Queen) => {
+            use pgn_reader::shakmaty::Rank::{First, Second, Seventh, Eighth};
+            files <= 1 && matches!((from.rank(), to.rank()), (Second, First) | (Seventh, Eighth))
+        }
+        _ => false,
+    }
+}
+
 pub fn position_id(board: &Chess) -> String {
     id(&["standard-position-v1", position_key(&fen(board))])
 }

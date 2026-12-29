@@ -666,6 +666,16 @@ fn valid_miss_identity(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_MISS_ID_BYTES && !value.chars().any(char::is_control)
 }
 
+impl MissTarget {
+    pub(crate) fn valid_retained_values(&self) -> bool {
+        [&self.card_id, &self.repertoire_id, &self.answer_version]
+            .into_iter().all(|value| valid_miss_identity(value))
+            && matches!(self.color.as_str(), "white" | "black")
+            && chess::is_position_id(&self.position_id)
+            && chess::is_standard_uci(&self.expected_uci)
+    }
+}
+
 pub fn active_miss_target(db: &Connection, id: &str) -> Result<Option<MissTarget>> {
     // Keep retained facts out of the result row until their byte lengths are checked.
     // A miss uses exactly one canonical reply legal at the addressed Catalog position.

@@ -256,7 +256,9 @@ fn valid_origin(origin: &Value) -> bool {
     matches!(origin["origin"].as_str(), Some("archive_display" | "pgn_date" | "pgn_utc_date"))
         && fields.iter().all(|(name, value)| match name.as_str() {
             "origin" => true,
-            "source_url" | "source_date" | "source_time" => value.is_null() || value.is_string(),
+            "source_url" => value.is_null() || value.as_str().is_some_and(|url| url.len() <= 2048),
+            "source_date" => value.is_null() || value.as_str().is_some_and(|s| s.parse::<NaiveDate>().is_ok()),
+            "source_time" => value.is_null() || value.as_str().is_some_and(|s| s.parse::<NaiveTime>().is_ok()),
             "precision" => value.is_null() || matches!(value.as_str(), Some("date" | "second")),
             _ => false,
         })
@@ -266,7 +268,7 @@ fn valid_miss_fields(result: &str, fields: &serde_json::Map<String, Value>) -> b
     fields.iter().all(|(name, value)| match name.as_str() {
         // Validated separately against the recorded position and prefix.
         "origin" | "ply" | "target" => true,
-        "played_uci" => value.is_string(),
+        "played_uci" => value.as_str().is_some_and(crate::chess::is_standard_uci),
         "planned_effect" => matches!(value.as_str(), Some("again" | "introduction_priority")),
         "conflict" => result == "needs_review" && value.is_string(),
         "receipt_request" | "priority" => {
@@ -274,10 +276,10 @@ fn valid_miss_fields(result: &str, fields: &serde_json::Map<String, Value>) -> b
                 return false;
             }
             if name == "receipt_request" {
-                return value.is_string();
+                return value.as_str().is_some_and(uuid);
             }
             value.as_object().is_some_and(|priority| {
-                value["goal_id"].is_i64()
+                value["goal_id"].as_i64().is_some_and(|id| id > 0)
                     && matches!(value["intent"].as_str(), Some("recorded" | "joined_existing"))
                     && priority.iter().all(|(key, field)| match key.as_str() {
                         "goal_id" | "intent" => true,
@@ -340,7 +342,8 @@ fn item_visible(
                         return false;
                     };
                     if !valid_miss_fields(result, fields)
-                        || target.position_id.is_empty()
+                        || !target.valid_retained_values()
+                        || detail["played_uci"] == target.expected_uci
                         || withheld.contains(&target.position_id)
                     {
                         return false;
