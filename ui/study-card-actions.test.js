@@ -570,6 +570,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       }
       case "/api/study/tactic-title":
         return new Promise(resolve => titles.push({ address: Object.fromEntries(url.searchParams), signal: options.signal, resolve }));
+      case "/api/openings/consistency/disclosure":
+        return Response.json({ dataset: "test-dataset", disclosure_basis: "current" });
       case "/api/study/card-notes":
         return Response.json({ error: "Optional notes unavailable" }, { status: 503 });
       case "/api/study/tactic-feedback/23":
@@ -1162,6 +1164,7 @@ test("marked notes draw and save by position with exact recovery and revision co
   const submissions = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname === "/api/openings/consistency/disclosure") return Response.json({ dataset: "test-dataset", disclosure_basis: "current" });
     if (url.pathname === "/api/study/marked") return Response.json([mark]);
     if (url.pathname === "/api/study/marked/card") {
       if (blind) return Response.json({ code: "card_answer_hidden", error: "Blind exercise",
@@ -1382,6 +1385,9 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
         const unexpected = [];
         sub.mock.method(globalThis, "fetch", async (path, options) => {
           const url = new URL(path, "http://tempo.test");
+          if (url.pathname === "/api/openings/consistency/disclosure") {
+            return Response.json({ dataset: target.dataset, disclosure_basis: blind ? "issued" : "settled" });
+          }
           if (url.pathname === "/api/study/marked") return Response.json([mark]);
           if (url.pathname !== paths[editor] || options.body || url.searchParams.get("dataset") !== target.dataset ||
               (editor === "Feedback" ? url.searchParams.get("attempt") !== "19" :
@@ -1411,7 +1417,8 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
           if (editor === "MarkedCards") await click(mark.title);
           visible();
           if (editor !== "DeleteOpeningCard" && editor !== "Feedback") await click("Next position");
-          assert.equal(reads, 1);
+          await poll();
+          assert.equal(reads, 1, "stable disclosure reuses the addressed reply");
           let release;
           wait = new Promise(resolve => { release = resolve; });
           await hint();
@@ -1454,6 +1461,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
       let authorized = false;
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         const { pathname } = new URL(path, "http://tempo.test");
+        if (pathname === "/api/openings/consistency/disclosure") return Response.json({ dataset: target.dataset, disclosure_basis: "current" });
         if (pathname === "/api/study/marked") return Response.json(authorized ? [] : [mark]);
         if (pathname === "/api/study/marked/card") return Response.json({ target: card, kind: "tactic",
           route, saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "", shapes: [] } } });
@@ -1498,6 +1506,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
       const posts = [];
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         const { pathname } = new URL(path, "http://tempo.test");
+        if (pathname === "/api/openings/consistency/disclosure") return Response.json({ dataset: target.dataset, disclosure_basis: "current" });
         if (pathname === "/api/tactics/edit") return Response.json({ title: "Personal tactic", route });
         const body = JSON.parse(options.body);
         if (pathname === "/api/study/card-action") {
@@ -1533,6 +1542,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
     await t.test("opening removal withholds a retained preview after a denied refresh", async sub => {
       let reads = 0;
       sub.mock.method(globalThis, "fetch", async path => {
+        if (path === "/api/openings/consistency/disclosure") return Response.json({ dataset: target.dataset, disclosure_basis: "current" });
         assert.equal(new URL(path, "http://tempo.test").pathname, "/api/openings/removal-preview");
         return ++reads === 1 ? Response.json({ affected: [{ name: "Private line", route, keep: null }],
           removed_cards: 1, basis: "opening-basis" }) : denied();
