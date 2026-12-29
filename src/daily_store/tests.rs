@@ -6980,7 +6980,7 @@
     }
 
     #[test]
-    fn first_game_tactic_answer_keeps_its_prepared_successor() -> Result<()> {
+    fn first_game_tactic_answer_preserves_good_order_and_rebuilds_after_again() -> Result<()> {
         for action in [AnswerAction::Play("e2e4".into()), AnswerAction::Reveal] {
             check_game_tactic_successor(action)?;
         }
@@ -7014,8 +7014,12 @@
         assert_eq!(serde_json::to_value(review::answer(&mut db, command())?)?, serde_json::to_value(accepted)?);
         assert_eq!(db.total_changes(), before);
         review::complete_test_correction(&mut db, &first.dataset, first.attempt)?;
+        if action == AnswerAction::Reveal {
+            assert!(order::head(&db, &day).unwrap_err().is::<Preparing>());
+            order::prepare_test(&mut db, now)?;
+        }
         let second = review::next_at(&mut db, Next { after: Some(first.attempt), dataset: Some(first.dataset) }, now)?
-            .context("Accepted answer must leave the successor ready")?;
+            .context("Second independent game tactic must issue before the spaced repeat")?;
         assert_eq!(crate::study_store::test_attempt_card(&db, second.attempt)?, "game-second");
         if action == AnswerAction::Reveal {
             assert!(db.query_row(
@@ -7023,7 +7027,6 @@
                 [],
                 |row| row.get::<_, bool>(0),
             )?);
-            assert!(order::head(&db, &day).unwrap_err().is::<Preparing>());
         }
         Ok(())
     }

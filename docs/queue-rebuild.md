@@ -18,3 +18,17 @@ The rebuild writes Queue receipt, staging and projection state. Daily allowances
 The Settings panel reads status on mount and return to visibility and polls while a rebuild is pending. It keeps the addressed start identity for uncertain delivery, never starts on a passive view, and uses the server stage for an accessible indeterminate progress bar.
 
 Schema 93 adds the rebuild receipt table and one staging claim. Migration from schemas 91 and 92 preserves Study data and the existing prepared order.
+
+## Missed tactics during preparation
+
+For a first accepted ordinary tactic miss, Queue uses the addressed card's
+availability, the attempt identity, the acceptance time and its selection
+counter. It saves at most one pending obligation with a 5–20 selection
+offset, preserving an existing obligation and draw. Store invalidates the
+order on pending membership changes in the same transaction as Learning,
+the receipt, the correction and lease settlement. Failure to invalidate
+rolls everything back. Receipt replay across restart has zero new effects.
+
+Answer reads zero prepared entries and never republishes a successor.
+After correction, Next may report preparing until the ordinary worker
+publishes current work. No explicit Settings rebuild is required.

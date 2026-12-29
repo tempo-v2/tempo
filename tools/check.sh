@@ -235,7 +235,10 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
     check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
-    check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
+    check_boundary review::tests::tactic_answer_requires_invalidation_and_recovers_after_restart
+    check_boundary review::tests::tactic_answer_without_successor_reads
+    check_boundary review::tests::tactic_answer_without_successor_rewrite_http
+    check_boundary daily_store::tests::first_game_tactic_answer_preserves_good_order_and_rebuilds_after_again
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary optional_read::tests::cold_setup_is_budgeted_before_opening_patterns
     check_boundary optional_read::tests::setup_checks_cancellation_on_reused_connections
