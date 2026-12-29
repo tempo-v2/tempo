@@ -717,7 +717,11 @@ carries no authority over trend counts, qualification, publication or Study.
 Return at most 40 linked candidates per family, keeping room for unevaluated
 losses and draws. Tactics chooses up to eight major swings and two unevaluated
 misses from losses or draws, fills gaps from other misses and shuffles the set.
-Prefer unused puzzles from the previous set in this tab. Use one occurrence
+Within the returned pool prefer a full set, then fewer repeats from the
+previous set in this tab, then the eight plus two mix, then larger swings.
+After sorting at most 360 candidates, seed with unevaluated places and try
+alternative combinations for at most 40,000 candidate checks at depth ten.
+On exhaustion use the best valid set found. Use one occurrence
 per game and puzzle, at most three per family unless targeting one family.
 Only an explicit start issues an exercise. Hide themes until feedback. Keep
 the set order and exact request identities in the tab, scoped by dataset.
