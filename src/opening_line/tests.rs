@@ -1662,3 +1662,64 @@ fn study_is_independent_of_inline_label_columns() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
+    use crate::{daily_store, queue_store, review};
+    let directory = tempfile::tempdir()?;
+    let mut db = db::Database::init(&directory.path().join("history.sqlite3"))?;
+    let now = chrono::Utc::now().timestamp();
+    catalog::save_opening(
+        &db,
+        &catalog::OpeningInput {
+            name: "Opening".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: String::new(),
+                moves: vec!["e2e4".into()],
+            },
+        },
+        None,
+    )?;
+    while !queue_store::seed_batch(&mut db)? {}
+    daily_store::prepare_test_day(&mut db, now)?;
+    let dataset = db::dataset(&db)?;
+    let next = study::Next { dataset: Some(dataset.clone()), after: None };
+    let issued = serde_json::to_value(review::next_at(&mut db, next, now)?.unwrap())?;
+    let run = issued["opening"]["run"].as_i64().unwrap();
+    let command = |revision, action| Command { dataset: dataset.clone(), run, revision, action };
+    let play = || command(0, json!({"kind":"play","movement":"e2e4"}));
+    let accepted = review::opening_command_at(&mut db, play(), now)?;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["moves"][0], "e2e4");
+    review::opening_command_at(&mut db, command(1, json!({"kind":"leave"})), now)?;
+    db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+         VALUES('proof','tactic','Preview','white',?1,'root',json_array('e2e4'))",
+        [issued["fen"].as_str().unwrap()],
+    )?;
+    db.execute_batch(
+        "INSERT INTO attempts(card_id,issued_answers) VALUES('proof',json_array('e2e4'));
+         UPDATE study SET active=last_insert_rowid();",
+    )?;
+    for archive in [false, true] {
+        if archive {
+            db.execute_batch(
+                "INSERT INTO opening_command_archive SELECT run,revision,action,reply
+                 FROM opening_session_receipt WHERE revision=0;
+                 DELETE FROM opening_session_receipt WHERE revision=0;",
+            )?;
+        }
+        let writes = db.total_changes();
+        assert_eq!(
+            review::opening_command_at(&mut db, play(), now)?,
+            json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"opening_answer_withheld"})
+        );
+        assert_eq!(writes, db.total_changes());
+    }
+    db.execute("UPDATE study SET active=NULL", [])?;
+    let writes = db.total_changes();
+    assert_eq!(review::opening_command_at(&mut db, play(), now)?, accepted);
+    assert_eq!(writes, db.total_changes());
+    Ok(())
+}
