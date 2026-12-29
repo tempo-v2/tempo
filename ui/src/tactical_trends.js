@@ -130,60 +130,108 @@ export function practiceSet(candidates, motif, previous) {
   const recent = new Set(previous);
   const selected = [], games = new Set(), puzzles = new Set(), counts = new Map();
   const resultOrder = { loss: 0, draw: 1, win: 2, unknown: 3 };
+  const unscored = row => row.swing === null && ["loss", "draw"].includes(row.result);
   const eligible = candidates.filter(row => !motif || row.motif === motif).sort((a, b) =>
+    Number(recent.has(a.puzzle)) - Number(recent.has(b.puzzle)) ||
     (b.swing ?? -1) - (a.swing ?? -1) || resultOrder[a.result] - resultOrder[b.result] ||
     b.played_day.localeCompare(a.played_day) || a.game.localeCompare(b.game) || a.ply - b.ply);
-  const unscored = row => row.swing === null && ["loss", "draw"].includes(row.result);
-  const distinct = (a, b) => a.game !== b.game && a.puzzle !== b.puzzle;
-  function fits(row, extra, first) {
-    const used = (counts.get(row.motif) ?? 0) + Number(extra?.motif === row.motif) + Number(first?.motif === row.motif);
-    return (motif || used < 3) && !games.has(row.game) && !puzzles.has(row.puzzle) &&
-      (!extra || distinct(row, extra)) && (!first || distinct(row, first));
+
+  // Prefer a complete set, then fewer repeats, then the 8+2 mix. A tie
+  // retains the first (highest ranked) compatible choices. The last term
+  // protects unscored places when fewer than eight majors fit.
+  function rank(size, fresh, major, pending, limit = size) {
+    const reserved = Math.min(2, pending, size);
+    const filled = Math.min(limit, Math.min(8, major) + reserved);
+    return ((size * 11 + Math.min(size, fresh)) * 11 + filled) * 3 + reserved;
   }
-  // Preserve one compatible pair before spending the last places in a
-  // family. Only reconsider the pair when a higher-ranked major needs it.
-  function reserve(pool, limit, extra) {
-    if (!limit) return [];
-    const options = pool.filter(row => fits(row, extra));
-    if (limit === 2) {
-      for (let i = 0; i < options.length; i++) {
-        const first = options[i];
-        const second = options.find((row, j) => j > i && fits(row, extra, first));
-        if (second) return [first, second];
-      }
-    }
-    return options.slice(0, 1);
-  }
+  const cap = motif ? 10 : 3;
+  const fits = row => (counts.get(row.motif) ?? 0) < cap && !games.has(row.game) && !puzzles.has(row.puzzle);
+  const perfect = rank(10, 10, 8, 2);
   function add(row) {
     selected.push(row);
     games.add(row.game);
     puzzles.add(row.puzzle);
     counts.set(row.motif, (counts.get(row.motif) ?? 0) + 1);
   }
-  // Exhaust the unseen pool first. With sparse evidence, use other real
-  // misses rather than inferring a swing or relaxing the diversity limits.
+  // Up to 360 candidates. Explore at most ten levels and 40,000 candidate
+  // inspections including feasibility scans. On exhaustion keep the best
+  // valid set already found. Never relax a family, game or puzzle limit.
+  let budget = 40000;
+  // Seed the search with a reserved pair before walking the ranked list.
+  // Even when budget runs out in a dense prefix, late unknowns get a turn.
+  let reservedCount = 0;
   for (const repeat of [false, true]) {
-    const pool = eligible.filter(row => recent.has(row.puzzle) === repeat);
-    const pending = pool.filter(unscored);
-    const slots = Math.min(10 - selected.length, Math.max(0, 2 - selected.filter(unscored).length));
-    let reserved = reserve(pending, slots);
-    for (const row of pool) {
-      if (selected.length >= 10 - reserved.length || selected.filter(item => item.major).length >= 8) break;
-      if (!row.major || !fits(row)) continue;
-      if (reserved.some(item => item.motif === row.motif || !distinct(item, row))) {
-        const replacement = reserve(pending, reserved.length, row);
-        if (replacement.length < reserved.length) continue;
-        reserved = replacement;
+    for (const reserve of [true, false]) {
+      for (const row of eligible) {
+        if (--budget < 0 || selected.length === 10) break;
+        if (recent.has(row.puzzle) !== repeat || !fits(row)) continue;
+        if (reserve && (!unscored(row) || reservedCount >= 2)) continue;
+        add(row);
+        if (unscored(row)) reservedCount++;
       }
-      add(row);
-    }
-    reserved.forEach(add);
-    for (const row of pool) {
-      if (selected.length >= 10) break;
-      if (fits(row)) add(row);
     }
   }
-  return selected;
+  let best = selected.splice(0);
+  // A ranked solution with the same score beats this provisional choice.
+  let bestRank = rank(best.length, best.filter(row => !recent.has(row.puzzle)).length,
+    best.filter(row => row.major).length, reservedCount) - 1;
+  games.clear();
+  puzzles.clear();
+  counts.clear();
+
+  function search(start, fresh, major, pending) {
+    const current = rank(selected.length, fresh, major, pending);
+    if (current > bestRank) {
+      bestRank = current;
+      best = selected.slice();
+    }
+    if (selected.length === 10 || bestRank === perfect || budget <= 0) return;
+
+    const free = 10 - selected.length;
+    const quota = Math.min(8, major) + Math.min(2, pending);
+    if (rank(10, fresh + free, 8, pending + free, quota + free) <= bestRank) return;
+
+    // Ignore collisions among remaining candidates to get an upper bound.
+    // Revisit an earlier high swing only if a better mix can still fit.
+    let size = selected.length, unused = fresh, high = major, low = pending;
+    const capacity = new Map(), unscoredCapacity = new Map();
+    for (let i = start; i < eligible.length; i++) {
+      if (--budget < 0) return;
+      const row = eligible[i];
+      if (!fits(row)) continue;
+      const used = capacity.get(row.motif) ?? counts.get(row.motif) ?? 0;
+      if (used < cap) {
+        capacity.set(row.motif, used + 1);
+        size++;
+      }
+      if (!recent.has(row.puzzle)) unused++;
+      if (row.major) high++;
+      if (unscored(row)) {
+        const taken = unscoredCapacity.get(row.motif) ?? counts.get(row.motif) ?? 0;
+        if (taken < cap) {
+          unscoredCapacity.set(row.motif, taken + 1);
+          low++;
+        }
+      }
+    }
+    const room = Math.min(10, size) - selected.length;
+    const ceiling = rank(selected.length + room, Math.min(unused, fresh + room), high,
+      Math.min(low, pending + room), quota + room);
+    for (let i = start; i < eligible.length && bestRank < ceiling; i++) {
+      if (--budget < 0) return;
+      const row = eligible[i];
+      if (!fits(row)) continue;
+      const used = counts.get(row.motif) ?? 0;
+      add(row);
+      search(i + 1, fresh + Number(!recent.has(row.puzzle)), major + Number(row.major), pending + Number(unscored(row)));
+      counts.set(row.motif, used);
+      puzzles.delete(row.puzzle);
+      games.delete(row.game);
+      selected.pop();
+    }
+  }
+  search(0, 0, 0, 0);
+  return best;
 }
 
 export function shuffledAddresses(set) {

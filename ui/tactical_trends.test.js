@@ -138,6 +138,39 @@ test("Unscored places survive a full family of stronger swings when eight majors
   assert.ok(practiceSet(pool, "", ["p11", "p12"]).every(row => row.major));
 });
 
+test("A full mix can displace the highest swing to free a shared game or puzzle", () => {
+  for (const conflict of ["game", "puzzle"]) {
+    const pool = [
+      ...Array.from({ length: 4 }, (_, i) => candidate(i + 1, "Fork", 99 - i)),
+      { ...candidate("Pin", "Pin", 93), [conflict]: conflict === "game" ? "g1" : "p1" },
+      ...Array.from({ length: 3 }, (_, i) => candidate(i + 5, "Skewer", 90 - i)),
+      candidate(8, "Mate", 50), candidate(9, "Hanging piece", null), candidate(10, "Winning exchange", null),
+    ];
+    const mixed = practiceSet(pool, "", []);
+    assert.deepEqual(mixed.map(row => row.motif), [
+      "Fork", "Fork", "Fork", "Pin", "Skewer", "Skewer", "Skewer", "Mate", "Winning exchange", "Hanging piece",
+    ]);
+    assert.deepEqual(mixed.slice(0, 3).map(row => row.puzzle), ["p2", "p3", "p4"]);
+    assert.equal(new Set(mixed.map(row => row.game)).size, 10);
+    assert.equal(new Set(mixed.map(row => row.puzzle)).size, 10);
+    assert.equal(mixed.filter(row => row.major).length, 8);
+  }
+});
+
+test("Dense recommendations keep both pending losses even at the end of a 360-candidate pool", () => {
+  const pool = Array.from({ length: 360 }, (_, i) =>
+    candidate(i, i < 38 || i >= 358 ? "Fork" : "family-" + i % 8, i >= 358 ? null : 95 - i / 10));
+  const mixed = practiceSet(pool, "", []);
+  assert.equal(mixed.length, 10);
+  assert.equal(mixed.filter(row => row.major).length, 8);
+  assert.equal(mixed.filter(row => row.motif === "Fork").length, 3);
+  assert.deepEqual(new Set(mixed.map(row => row.puzzle)),
+    new Set(["p0", "p38", "p39", "p40", "p41", "p42", "p43", "p44", "p358", "p359"]));
+  const next = practiceSet(pool, "", mixed.map(row => row.puzzle));
+  assert.equal(next.length, 10);
+  assert.ok(next.every(row => !mixed.some(prior => prior.puzzle === row.puzzle)));
+});
+
 const stats = { scored: 0, major: 0, wins: 0, draws: 0, losses: 0, unknown: 0, average_swing: null };
 const scored = { ...stats, scored: 2, major: 1, losses: 1, average_swing: 30 };
 const impact = { dataset: reply.dataset, revision: reply.revision, start: "2026-02-14", end: reply.end,
