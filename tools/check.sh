@@ -455,7 +455,13 @@ case "${1:-develop}" in
     check_boundary capture_publication::line_qualification::tests::qualification_publishes_discovered_check_that_denies_interposition
     check_boundary tactic_worker_socket::tests::duplicate_game_line_verdict_settles_without_queue_reads
     check_boundary chess::line_tactics::tests::discovered_check_denies_interposition_on_the_movers_threat_ray
-    check_boundary game_tactic_feedback::tests::saves_only_attacks_from_the_specified_origin
+    python3 -B tools/check_tactic_explanation.py
+    python3 -B -m unittest discover -s tools -p test_tactic_explanation_guard.py
+    check_boundary chess::evidence::tests::legal_witnesses_and_issued_defenses
+    check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
+    check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
+    check_boundary db::interactive::tactic_explanation::tests::optional_delivery_never_gates_answer_or_correction
+    check_boundary game_tactic_feedback::tests::archived_markup_cannot_gate_comparisons
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
     check_boundary capture_publication::tests::material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores
@@ -851,7 +857,7 @@ case "${1:-develop}" in
     check_boundary paste_review::tests::background_completes_after_browser_exits_and_worker_returns
     check_boundary tests::review_slot_is_independent_of_live_analysis -p tempo-stockfish-analysis --bin tempo-tactic-worker
     time npm --prefix ui test -- paste-review.test.js paste-save.test.js
-    time npm --prefix ui test -- contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- tactic-explanation.test.js contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

@@ -678,3 +678,27 @@ pub(crate) fn analysis_decision(db: &Connection, attempt: i64) -> Result<Analysi
         repertoire: None,
     })
 }
+
+/// Authorize only the active, accepted single-answer decision. The caller
+/// verifies that no full-line play owns the attempt. No current Catalog read.
+pub(crate) fn disclosed_answer_miss(db: &Connection, attempt: i64) -> Result<Option<(String, Option<String>)>> {
+    let saved: Option<(String, Option<String>)> = db.query_row(
+        "SELECT a.result, CASE WHEN octet_length(a.submission)<=64 THEN a.submission END
+         FROM study s JOIN attempts a ON a.id=s.active
+         WHERE s.singleton=1 AND s.active=?1 AND a.assessment_kind='review'
+         AND octet_length(a.result) BETWEEN 1 AND 16384",
+        [attempt], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((receipt, original)) = saved else { return Ok(None); };
+    let (answers, tried) = match serde_json::from_str::<AnswerReceipt>(&receipt)? {
+        AnswerReceipt::Versioned { v1 } if matches!(v1.rating, Rating::Again) => {
+            (v1.answers, v1.action.played().map(str::to_owned))
+        }
+        AnswerReceipt::Legacy(result) if result.rating == "Again" => {
+            (result.answers, original.and_then(|s| serde_json::from_str::<Option<String>>(&s).ok().flatten()))
+        }
+        _ => return Ok(None),
+    };
+    let trial = tried.filter(|movement| !answers.contains(movement));
+    Ok(answers.into_iter().next().map(|answer| (answer, trial)))
+}

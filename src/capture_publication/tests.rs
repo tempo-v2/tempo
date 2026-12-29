@@ -2562,7 +2562,7 @@
             )?)?;
             assert_eq!(feedback["best"], best);
             assert_eq!(feedback["game"]["first_move"], played);
-            assert_eq!(feedback["targets"].as_array().unwrap().len(), 2);
+            assert!(feedback.get("targets").is_none() && feedback.get("arrows").is_none());
             assert_eq!(
                 serde_json::to_value(answer(&mut db, old_play, played)?)?,
                 serde_json::to_value(old_result)?
@@ -2593,7 +2593,7 @@
         let position = chess::position_id(&board);
         let card = chess::id(&["game-puzzle-v1", game_id, "0"]);
         let roots = chess::forks::roots(&board, test_deadline())?;
-        let (fork, label, targets) =
+        let (fork, label, _) =
             fork_lesson(&card, &board, &roots, fork_move, test_deadline())?;
         let evidence = |best: &str, score| {
             use crate::tactic_qualification::Root;
@@ -2635,7 +2635,6 @@
             fork.version(),
             played,
             &fork_evidence,
-            &targets,
         )?;
         tx.execute(
             "INSERT INTO missed_captures VALUES (?1,0,?2,?3,json_array(?4),?5,1)",
@@ -2708,7 +2707,7 @@
         );
         assert_eq!(new_feedback["best_score"]["white"], -450);
         assert_eq!(new_feedback["game"]["first_move"], played);
-        assert_eq!(new_feedback["targets"], json!([]));
+        assert!(new_feedback.get("targets").is_none() && new_feedback.get("arrows").is_none());
         Ok(())
     }
 
@@ -2738,7 +2737,7 @@
         assert!(hanging.iter().any(|movement| movement == other));
         let card = chess::id(&["game-puzzle-v1", game_id, "0"]);
         let roots = chess::forks::roots(&board, test_deadline())?;
-        let (fork, label, targets) = fork_lesson(&card, &board, &roots, best, test_deadline())?;
+        let (fork, label, _) = fork_lesson(&card, &board, &roots, best, test_deadline())?;
 
         let qualified = Score::Centipawns { white: 75 };
         let tied = Score::Centipawns { white: 0 };
@@ -2800,7 +2799,6 @@
                 fork.version(),
                 played,
                 &fork_evidence,
-                &targets,
             )?;
             tx.commit()?;
             drop(db);

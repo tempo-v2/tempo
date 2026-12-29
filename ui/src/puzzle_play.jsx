@@ -1,3 +1,4 @@
+import { useTacticExplanation } from "./tactic_explanation.jsx";
 import { usePracticeLook } from "./practice_look.js";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs } from "./game_tactic_feedback.jsx";
@@ -375,13 +376,21 @@ export function PuzzleBoard({
     failed ? presentation.game : new Chess(view.fen);
   const reviewMove = reviewPly > 0 ? play(shownGame, reviewRoute.moves[reviewPly - 1]) : null;
   const shownMove = !reviewing && correction ? motion.boardProps?.lastMove : reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
+  const lesson = useTacticExplanation(failed && correction ? {
+    dataset: view.dataset, activity: view.play, kind: scope === "study" ? "study-play" : "tactics-play",
+    missPly: view.step, fen: view.fen, moves: view.solution.moves.slice(view.step, view.step + 12),
+  } : null, !blocked && !holdContinuation && !pauseContinuation,
+  reviewing ? reviewPly - view.step : correction?.step,
+  !reviewing && (motion.moving || motion.previewed) ? null : shownGame.fen());
+  const guide = correcting && !motion.moving && !motion.previewed ? moveShapes(correction.guide)
+    : !reviewing && !correction ? presentation?.shapes ?? [] : [];
   const board = <AnalysisBoard look={look} game={shownGame} orientation={view.color} learnerColor={view.color}
     threatActive={reviewing} threatScope={reviewing ? decision : flipIdentity}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     feedbackOverlay={cue.overlay} legal={correcting && !motion.moving && !motion.previewed ? [correction.guide] : view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
     timeline={reviewing ? { ply: reviewPly, end: reviewRoute.moves.length, seek } : undefined}
     shortcutsBlocked={blocked || holdContinuation}
-    lastMove={shownMove} shapes={correcting ? !motion.moving && !motion.previewed ? moveShapes(correction.guide) : [] : !reviewing && !correction ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
+    lastMove={shownMove} shapes={[...guide, ...lesson.shapes]}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={correcting ? movement => { if (motion.preview(movement)) correctionMove.move(movement); } : finished ? undefined : move}
     locked={blocked || pending || Boolean(issue) || correctionMove.pending || motion.moving || motion.previewed || correcting && cue.waiting} retainMoveOnLock={pending} />;
@@ -408,6 +417,7 @@ export function PuzzleBoard({
       <span>{reviewMove?.san ?? "Starting position"}</span>
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
+    {lesson.panel}
     {submittedGlyphs.length > 0 &&
       <p className="feedback">Played in puzzle <MoveGlyphs glyphs={submittedGlyphs} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />

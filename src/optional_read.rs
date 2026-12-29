@@ -102,6 +102,7 @@ pub enum Reader {
     StudyCardNotes,
     OpeningRemovalPreview,
     OpeningBranchPreview,
+    TacticExplanation,
     TacticFeedback,
     TacticDemonstration,
     TacticForEdit,
@@ -722,7 +723,7 @@ async fn run_before<T: Send + 'static>(
 }
 
 #[cfg(test)]
-async fn optional_read_fixture() -> Result<tokio::sync::MutexGuard<'static, ()>> {
+pub(crate) async fn optional_read_fixture() -> Result<tokio::sync::MutexGuard<'static, ()>> {
     let guard = crate::db::interactive::study::CURRENT_STUDY_TEST.lock().await;
     // Dropping a fixture signals its workers. Wait for both physical permits
     // before the next fixture makes assertions about immediate admission.
