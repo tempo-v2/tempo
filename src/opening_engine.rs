@@ -692,6 +692,9 @@ async fn forward_admitted<T: serde::de::DeserializeOwned>(
             | wire::EngineMode::QuickRootPair { remaining_ms, .. } => {
                 Some((remaining_ms, wire::QUICK_MAX_MILLIS))
             }
+            wire::EngineMode::CompareReplies { remaining_ms, .. } => {
+                Some((remaining_ms, wire::REPLY_COMPARISON_MAX_MILLIS))
+            }
             wire::EngineMode::ThreatPair { remaining_ms, .. } => {
                 Some((remaining_ms, wire::THREAT_MAX_MILLIS))
             }
