@@ -378,7 +378,7 @@ async fn variant(
     attempted: Option<&str>,
     prefix: &[&str],
     reply: &str,
-    pointer: &str,
+    exposed: Option<(&str, &str)>,
 ) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("variant");
@@ -429,7 +429,11 @@ async fn variant(
     };
     let initial = read().await?;
     let view: Value = serde_json::from_slice(&initial)?;
-    assert_eq!(view.pointer(pointer), Some(&Value::from(reply)), "{view}");
+    if let Some((pointer, expected)) = exposed {
+        assert_eq!(view.pointer(pointer), Some(&Value::from(expected)), "{view}");
+    } else {
+        assert_eq!(view, Value::Null);
+    }
     let branch = chess::Route {
         fen: fen.into(),
         moves: prefix.iter().copied().map(str::to_owned).collect(),
@@ -450,6 +454,10 @@ async fn variant(
     )?;
     study_store::issue(&db, Some(("blind", "tactic")))?;
     let attempt = study_store::state(&db)?.unwrap();
+    if exposed.is_none() {
+        assert_eq!(read().await?, initial);
+        return Ok(());
+    }
     let hidden = read().await.expect_err("variant revealed a blind move");
     assert!(
         hidden.is::<crate::study_disclosure::OpeningAnswerWithheld>(),
@@ -475,7 +483,7 @@ async fn trial_defense_respects_blind_study() -> Result<()> {
         Some("a1a2"),
         &["a1a2"],
         "f7f6",
-        "/lesson/contrast/defense",
+        Some(("/lesson/contrast/defense", "f7f6")),
     )
     .await
 }
@@ -488,7 +496,7 @@ async fn winning_exchange_respects_blind_study() -> Result<()> {
         None,
         &["f4d5"],
         "e6d5",
-        "/lesson/pattern/sequence/1",
+        Some(("/lesson/pattern/sequence/1", "e6d5")),
     )
     .await
 }
@@ -501,7 +509,33 @@ async fn cheaper_exchange_respects_blind_study() -> Result<()> {
         Some("d1d5"),
         &["d1d5", "e6d5"],
         "f4d5",
-        "/lesson/contrast/sequence/2",
+        Some(("/lesson/contrast/sequence/2", "f4d5")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn final_king_flight_respects_blind_study() -> Result<()> {
+    variant(
+        "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1",
+        "c5d5",
+        None,
+        &["c5d5"],
+        "d8c8",
+        Some(("/lesson/frames/1/net/flights/0", "c8")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn empty_lesson_respects_blind_study() -> Result<()> {
+    variant(
+        "6k1/8/8/3r4/5N2/8/8/6K1 w - - 0 1",
+        "f4d5",
+        None,
+        &[],
+        "f4d5",
+        None,
     )
     .await
 }
