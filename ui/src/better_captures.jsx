@@ -1,5 +1,6 @@
-import React, { useEffect, useLayoutEffect, useState } from "react";
-import { readView, visibleRead } from "./api.js";
+import { tacticalReport, useTacticalReport } from "./tactical_report.js";
+import React, { useMemo, useLayoutEffect, useState } from "react";
+import { readView } from "./api.js";
 import { play, position } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -37,30 +38,18 @@ const moveNumber = row => row.number + (row.color === "w" ? "." : "…");
 export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(null);
-  const [view, setView] = useState(null);
-  const [retry, setRetry] = useState(0);
-
-  useEffect(() => {
-    if (!open) return;
-    return visibleRead(async signal => {
-      try {
-        const context = await readView("context", signal);
-        if (!game.dataset || context?.dataset !== game.dataset) {
-          throw new Error("The game archive changed. Reopen this game to review better captures.");
-        }
-        const path = "games/archive/" + encodeURIComponent(game.id) + "/better-captures?";
-        const reply = await readView(path + new URLSearchParams({ dataset: context.dataset }), signal);
-        if (!signal.aborted) setView({ choices: captureChoices(game, reply) });
-      } catch (error) {
-        if (signal.aborted) return;
-        onReset();
-        setSelected(null);
-        setView({ error: error.code === "game_dataset_changed"
-          ? "The game archive changed. Reopen this game to review better captures."
-          : error.message });
-      }
-    }, 5000);
-  }, [game, onReset, open, retry]);
+  const report = useMemo(() => open ? tacticalReport(game.id, async signal => {
+    const context = await readView("context", signal);
+    if (!game.dataset || context?.dataset !== game.dataset) {
+      throw new Error("The game archive changed. Reopen this game to review better captures.");
+    }
+    const path = "games/archive/" + encodeURIComponent(game.id) + "/better-captures?";
+    const reply = await readView(path + new URLSearchParams({ dataset: context.dataset }), signal);
+    return { rows: captureChoices(game, reply) };
+  }) : undefined, [game, open]);
+  const result = useTacticalReport(report);
+  const view = result && { choices: result.data?.rows, error: result.failure?.code === "game_dataset_changed"
+    ? "The game archive changed. Reopen this game to review better captures." : result.error };
 
   const choice = view?.choices?.find(row => row.ply === selected);
   useLayoutEffect(() => {
@@ -73,16 +62,12 @@ export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
     if (!event.currentTarget.open) {
       onReset();
       setSelected(null);
-      setView(null);
     }
   }}>
     <summary>Better captures</summary>
     {open && <section aria-label="Better captures">
       {!view && <p role="status">Loading better captures…</p>}
-      {view?.error && <p role="status">{view.error}{" "}<button onClick={() => {
-        setView(null);
-        setRetry(count => count + 1);
-      }}>Retry better captures</button></p>}
+      {view?.error && <p role="status">{view.error}{" "}<button onClick={report.retry}>Retry better captures</button></p>}
       {view?.choices?.length === 0 && <p>No better captures found in completed fork checks.</p>}
       {view?.choices?.length > 0 && <TempoDataTable label="Better captures" rows={view.choices}
         rowKey={row => row.ply} columnOrder={["move", "played", "better"]} maxRows={20} sortable
@@ -97,7 +82,7 @@ export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
       {choice && <div className="controls">
         <button onClick={() => onReview(choice.ply)}>Before your move</button>
         <button onClick={() => onReview(choice.ply + 1)}>Played continuation · {choice.played}</button>
-        <button aria-pressed={variation?.kind === "capture"} onClick={() => onShow(choice.ply, choice.movement)}>
+        <button aria-pressed={variation?.kind === "capture"} onClick={() => onShow(choice.ply, choice.movement, report)}>
           Better capture · {choice.better}
         </button>
       </div>}
