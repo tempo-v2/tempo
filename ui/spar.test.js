@@ -107,13 +107,15 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
           if(reviewGeneration===1) throw Error("admission response lost");
           return Response.json({status:"pending",generation:reviewGeneration});
         }
+        if(retainedCapped && withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
         if(reviewGeneration===2 && loseSecondStatus){loseSecondStatus=false;throw Error("status delivery failed");}
         return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:retainedCapped?"capped":!reviewGeneration?"not_started":reviewGeneration===1?"partial":"complete",
           processed:game.route.moves.length,total:retainedCapped?128:game.route.moves.length,game_plies:retainedCapped?129:game.route.moves.length,
           evaluation:{status:"complete",checked:0,eligible:0,failures:{}},
           short_mates:{status:"complete",checked:1,eligible:1},
           material_tactics:{status:reviewGeneration===1?"partial":"complete",checked:0,eligible:1,failures:{busy:1}},
-          moments:[]});
+          moments:retainedCapped ? [{ply:0,learner:true,played:"e2e4",
+            mate:{missed:true,distance:1,routes:[["d2d4"]]}}] : []});
       }
       if (url.pathname === "/api/spar/evidence") return Response.json({kind:"complete"});
       assert.equal(url.pathname,"/api/spar");
@@ -350,6 +352,16 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("King pawn · "+game.result);
     assert.ok(document.body.textContent.includes("first 128 of 129 plies reviewed"));
     assert.equal(button("Retry analysis"),undefined);
+    assert.equal(calls.filter(call=>call.path==="/api/spar/review" && call.body).length,beforeCold);
+    assert.match(document.body.textContent, /Qualified alternatives d4/);
+    await click("Review continuation");
+    assert.ok(button("Return to game replay"));
+    await changeStudy(true);
+    assert.doesNotMatch(document.body.textContent, /Qualified alternatives|Missed mate/);
+    assert.equal(button("Return to game replay"), undefined);
+    assert.ok(button(note));
+    await changeStudy(false);
+    assert.match(document.body.textContent, /Qualified alternatives d4/);
     assert.equal(calls.filter(call=>call.path==="/api/spar/review" && call.body).length,beforeCold);
     retainedCapped=false;
     // A detached command may settle after another mount has already recovered

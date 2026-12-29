@@ -1491,6 +1491,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blind_tactic_protects_spar_mates_and_engine_moments() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mate-report.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let mut saved = game(&db, "game")?;
+        saved.route = chess::parse_gap_pgn("1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. d3 *")?.main;
+        saved.repertoire_basis = None;
+        for id in ["cached","cold"] {
+            saved.id = id.into();
+            persist(&db, &saved)?;
+        }
+        let board = chess::board_at(&saved.route, 6)?;
+        let solution = Route { fen: chess::fen(&board), moves: vec!["h5f7".into()] };
+        let tx = db.transaction()?;
+        let puzzle = crate::catalog::apply_authored_tactic(&tx, &crate::catalog::prepare_tactic(
+            crate::catalog::TacticInput { name:"Blind mate", route:&solution,
+                answers:&solution.moves, source:None })?, None)?;
+        crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+        let position = chess::position_id(&board);
+        let observation = json!({"ply":6,"position":position,"played":"d2d3","learner":true,
+            "mate":{"status":"complete","missed":true,"distance":1,"routes":[["h5f7"]]},
+            "evaluation":{"status":"ineligible"},"material":{"status":"mate_precedence"}});
+        tx.execute("INSERT INTO spar_review_observations VALUES ('cached',6,?1,?2,'d2d3',?3,1)",
+            ("spar-review-history-all-roots-v1", &position, observation.to_string()))?;
+        tx.commit()?;
+        let writer = writer::Writer::start(db, None)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = std::sync::Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+        let server = tokio::spawn(axum::serve(listener, crate::router(dir.path(), port, app)).into_future());
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(4)).build()?;
+        let base = format!("http://127.0.0.1:{port}/api/spar");
+        let read = async |which: &str| -> Result<(u16, Value)> {
+            let r = match which {
+                "review" => client.get(format!("{base}/review?dataset={dataset}&game=cached")),
+                "replay" => client.get(format!("{base}?dataset={dataset}&color=white&game=cached")),
+                id => client.post(format!("{base}/report")).json(&json!({"dataset":dataset,"game":id})),
+            }.send().await?;
+            Ok((r.status().as_u16(), r.json().await?))
+        };
+        let prior = read("cached").await?;
+        let moments = read("review").await?;
+        assert_eq!(prior.1["learner"]["status"], "unknown");
+        assert_eq!(prior.1["tactics"]["missed"][0]["solutions"][0], "h5f7");
+        assert_eq!(moments.1["moments"][0]["mate"]["routes"][0][0], "h5f7");
+        writer.foreground(move |db| crate::study_store::issue(db, Some((&puzzle.id,"tactic")))).await?;
+        assert_eq!(crate::study_disclosure::withheld_opening_positions(&db::Database::read(&path)?)?, [position]);
+        let hidden = [read("cached").await?,read("cold").await?,read("review").await?];
+        assert_eq!(read("replay").await?.1["route"]["moves"], json!(saved.route.moves));
+        assert_eq!(read("game").await?.0, 200);
+        writer.foreground(|db| crate::study_store::issue(db, None)).await?;
+        assert_eq!(read("cached").await?, prior);
+        assert_eq!(read("review").await?, moments);
+        assert_eq!(read("cold").await?.1["tactics"], prior.1["tactics"]);
+        server.abort();
+        writer.close();
+        assert_eq!(hidden.map(|(status, body)| (status, body["code"].clone(), body.to_string().contains("h5f7"))),
+            std::array::from_fn(|_| (409, json!("opening_answer_withheld"), false)));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn blind_repertoire_hides_saved_and_fresh_spar_reports_until_settlement() -> Result<()> {
         let _lock = review::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
