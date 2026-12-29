@@ -2427,20 +2427,21 @@ impl OpeningPositionReply {
 }
 
 owned_operation!(RepertoireReviewDisclosure { database: PathBuf }, crate::repertoire_consistency::disclosure, () -> ViewResult);
-owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
-owned_operation!(RepertoireReviewOffers { database: PathBuf }, crate::repertoire_consistency::offers, (request: crate::repertoire_consistency::OffersRequest) -> ViewResult);
-owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (address: crate::repertoire_consistency::Address) -> ViewResult);
-owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (address: crate::repertoire_consistency::Address) -> ViewResult);
-owned_operation!(RepertoireReplyComparison { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, compare_published_replies, (input: crate::repertoire_consistency::CompareTargets) -> ViewResult);
+owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (admission: crate::optional_read::Admission, request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
+owned_operation!(RepertoireReviewOffers { database: PathBuf }, crate::repertoire_consistency::offers, (admission: crate::optional_read::Admission, request: crate::repertoire_consistency::OffersRequest) -> ViewResult);
+owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (admission: crate::optional_read::Admission, address: crate::repertoire_consistency::Address) -> ViewResult);
+owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (admission: crate::repertoire_consistency::ComparisonTurn, address: crate::repertoire_consistency::Address) -> ViewResult);
+owned_operation!(RepertoireReplyComparison { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, compare_published_replies, (admission: crate::repertoire_consistency::ComparisonTurn, input: crate::repertoire_consistency::CompareTargets) -> ViewResult);
 pub(crate) async fn compare_published_replies(
     database: PathBuf,
     engine: Option<crate::opening_engine::Endpoint>,
+    turn: crate::repertoire_consistency::ComparisonTurn,
     input: crate::repertoire_consistency::CompareTargets,
 ) -> ViewResult {
-    crate::repertoire_consistency::compare_published(database, engine, input).await
+    crate::repertoire_consistency::compare_published(database, engine, turn, input).await
 }
 
-owned_operation!(RepertoireReviewPreview { database: PathBuf }, crate::repertoire_consistency::preview, (edit: crate::repertoire_consistency::Edit) -> ViewResult);
+owned_operation!(RepertoireReviewPreview { database: PathBuf }, crate::repertoire_consistency::preview, (admission: crate::optional_read::Admission, edit: crate::repertoire_consistency::Edit) -> ViewResult);
 owned_operation!(RepertoireReviewSave { database: PathBuf, writer: writer::Writer }, crate::repertoire_consistency::save, (input: crate::repertoire_consistency::Confirm) -> ApiResult);
 
 pub(super) struct OpeningPatterns {

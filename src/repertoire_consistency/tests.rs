@@ -2,6 +2,13 @@ use super::*;
 use crate::db::Database;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+// These fixtures deliberately contend for the same process-wide route permits.
+static COMPARISON_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn route_admission() -> Result<optional_read::Admission> {
+    optional_read::Admission::new(optional_read::Reader::RepertoireReviewRoutes, Instant::now() + READ_TIME)
+}
+
 fn opening(db: &Connection, name: &str, pgn: &str, destination: Option<&str>) -> Result<String> {
     let input = catalog::OpeningInput {
         name: name.into(),
@@ -52,6 +59,7 @@ async fn save_and_replay_survive_busy_optional_projections() -> Result<()> {
 
 #[tokio::test]
 async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     let folder = tempfile::tempdir()?;
     let database = folder.path().join("review-disclosure.sqlite");
     let mut db = Database::init(&database)?;
@@ -63,7 +71,7 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     let pair = report.pairs.into_iter().find(|pair| pair.replies.iter().any(|reply| reply.san == "e4")
         && pair.replies.iter().any(|reply| reply.san == "d4")).context("comparison fixture")?;
     let replies = load_pair(&db, &pair.address)?;
-    assert!(routes(database.clone(), pair.address.clone()).await.is_ok());
+    assert!(routes(database.clone(), route_admission()?, pair.address.clone()).await.is_ok());
     let protected_route = chess::Route { fen: replies[0].fen.clone(), moves: vec![replies[0].movement.clone()] };
     let tx = db.transaction()?;
     let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
@@ -78,9 +86,9 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     let input = request(&db, repertoire)?;
     let filtered = scan_repertoire(&mut db, input, &|| false)?;
     assert!(filtered.pairs.iter().all(|pair| !pair.address.positions.contains(protected)));
-    let result = routes(database.clone(), pair.address.clone()).await;
+    let result = routes(database.clone(), route_admission()?, pair.address.clone()).await;
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
-    let result = analyze(database.clone(), None, pair.address).await;
+    let result = analyze(database.clone(), None, ComparisonTurn::reserve().unwrap(), pair.address).await;
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
     let dataset = db::dataset(&db)?;
     let writer = writer::Writer::start(db, None)?;
@@ -107,6 +115,7 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
 
 #[tokio::test]
 async fn engine_comparison_withholds_a_protected_downstream_variation() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, BufReader};
     let folder = tempfile::Builder::new().prefix("tc").tempdir_in("/tmp")?;
@@ -155,7 +164,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
         }
     });
     let endpoint = opening_engine::Endpoint::new(&database, owner);
-    let response = analyze(database.clone(), Some(endpoint.clone()), pair.address.clone()).await.map_err(|error| error.0)?;
+    let response = analyze(database.clone(), Some(endpoint.clone()), ComparisonTurn::reserve().unwrap(), pair.address.clone()).await.map_err(|error| error.0)?;
     let payload: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await?)?;
     assert_eq!(payload["status"], "compared");
     let tx = db.transaction()?;
@@ -166,7 +175,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
     crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
     tx.commit()?;
     assert!(load_pair(&db, &pair.address).is_ok(), "roots stay authorized");
-    let result = analyze(database, Some(endpoint), pair.address).await;
+    let result = analyze(database, Some(endpoint), ComparisonTurn::reserve().unwrap(), pair.address).await;
     server.abort();
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
     Ok(())
@@ -174,6 +183,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
 
 #[tokio::test]
 async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     let folder = tempfile::tempdir()?;
     let database = folder.path().join("review-target-basis.sqlite");
     let mut db = Database::init(&database)?;
@@ -183,7 +193,7 @@ async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> R
     let pair = scan_repertoire(&mut db, input, &|| false)?.pairs.into_iter()
         .find(|pair| pair.replies.iter().any(|reply| reply.san == "e4") && pair.replies.iter().any(|reply| reply.san == "d4"))
         .context("comparison fixture")?;
-    let reply = routes(database.clone(), pair.address.clone()).await.map_err(|e| e.0)?;
+    let reply = routes(database.clone(), route_admission()?, pair.address.clone()).await.map_err(|e| e.0)?;
     let payload: Value = serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 64 * 1024).await?)?;
     let targets: [catalog::OpeningReplyTarget; 2] = serde_json::from_value(payload["targets"].clone())?;
     let replies = load_pair(&db, &pair.address)?;
@@ -193,7 +203,7 @@ async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> R
         assert_eq!(addressed.movement, replies[index].movement);
     }
     opening(&db, "Changed report basis", "1. Nf3 d5 2. g3", Some(&repertoire))?;
-    let denied = routes(database, pair.address).await;
+    let denied = routes(database, route_admission()?, pair.address).await;
     assert!(matches!(denied, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Stale))));
     Ok(())
 }
@@ -415,6 +425,7 @@ fn addressed_pairs_and_cursors_cannot_escape_scan_scope() -> Result<()> {
 
 #[tokio::test]
 async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     use axum::body::to_bytes;
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("fixture.sqlite");
@@ -486,11 +497,11 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     assert_eq!(read.total_changes(), 0);
 
     let compare = |targets| CompareTargets { dataset: dataset.clone(), targets };
-    let stale_response = crate::application::compare_published_replies(path.clone(), None, compare([current.clone(), stale])).await;
+    let stale_response = crate::application::compare_published_replies(path.clone(), None, ComparisonTurn::reserve().unwrap(), compare([current.clone(), stale])).await;
     assert!(stale_response.err().is_some_and(|error| matches!(error.0.downcast_ref(), Some(Rejected::Stale))));
     let target = serde_json::from_value(match_d5["target"].clone())?;
     let without_worker = crate::application::compare_published_replies(
-        path.clone(), None, compare([current.clone(), target]),
+        path.clone(), None, ComparisonTurn::reserve().unwrap(), compare([current.clone(), target]),
     ).await.map_err(|error| error.0)?;
     let bytes = to_bytes(without_worker.into_body(), 1024).await?;
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?["status"], "unavailable");
@@ -549,7 +560,7 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     let bytes = to_bytes(withheld.into_body(), 1024).await?;
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"status":"withheld"}));
     let target = serde_json::from_value(match_d5["target"].clone())?;
-    let hidden = crate::application::compare_published_replies(path, None, compare([current, target])).await;
+    let hidden = crate::application::compare_published_replies(path, None, ComparisonTurn::reserve().unwrap(), compare([current, target])).await;
     assert!(hidden.err().is_some_and(|error| matches!(error.0.downcast_ref(), Some(Rejected::Withheld))));
     assert_eq!(db.total_changes(), changes);
     assert_eq!(crate::study_store::blind_position(&db)?.map(|(_, value)| value),
@@ -818,6 +829,7 @@ async fn same_book_practice_requires_both_selected_introductions() -> Result<()>
 
 #[tokio::test]
 async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     use axum::{body::Body, extract::Request, http::{StatusCode, header}, response::Response};
     use optional_read::Reader::*;
     async fn send<S>(mut router: S, request: Request) -> Result<Response>
