@@ -1152,7 +1152,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       <h2>{selectedBook.example_line} <small>{selectedBook.color === "white" ? "White" : "Black"}</small></h2>
       {renameForm}
       <h3 tabIndex={-1} ref={savedHeading}>Saved lines</h3>
-      {scopedRepertoire?.prefix && <p>Choose a saved line to practise from the selected position. Only lines with the same opening moves offer this action.</p>}
+      {scopedRepertoire?.prefix && <p>Choose a saved line for an ungraded walkthrough from this position. Only lines with the same opening moves offer this action.</p>}
       <TempoDataTable key={choiceKey(selectedBook)} label="Saved repertoire lines" rows={list.rows}
         rowKey={line => line.id} maxRows={20} sortable columnOrder={["name", "moves", "actions"]}
         columns={{
@@ -1166,7 +1166,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
           moves: { label: "Moves", render: line => <LinePreview route={line.route} /> },
           actions: { label: "Actions", render: line => <div className="repertoire-actions">
             {onStudyOpening && practiceStart(line) != null && <button type="button" className="primary"
-              onClick={() => studyLine(line, practiceStart(line))}>Practise from here</button>}
+              onClick={() => studyLine(line, practiceStart(line))}>Guided walkthrough from here</button>}
             {onStudyOpening && <button type="button" disabled={!canUseLibrary}
               aria-label={"Study line " + line.name} className="study-link" onClick={() => studyLine(line)}>Study line</button>}
             {onSparLine && line.route.fen === initial.fen && line.route.moves.length > 0 && line.route.moves.length <= 64 &&

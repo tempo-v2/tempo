@@ -422,10 +422,10 @@ function App({ privateAccess }) {
           <button onClick={() => setPage("Openings")} disabled={openingStudyMode === "starting"}>Back to Openings</button>
           {openingStudyError && <p role="alert">{openingStudyError}</p>}
           {(practiceTape?.route?.moves.length || practiceTape?.moves?.length) > 0 && <div>
-            <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("practice")}>Practise from a chosen move</button>
-            <p>Choose where to start and play to the end without changing reviews.</p>
+            <button disabled={openingStudyMode === "starting"} onClick={() => setOpeningStudyMode("practice")}>Guided walkthrough from a chosen move</button>
+            <p>Play each move as shown. This walkthrough is ungraded.</p>
           </div>}
-          <p>Learn new moves adds them to your reviews. Recall learned moves starts a drill without changing review dates.</p>
+          <p>Choose Learn new moves to add moves to your reviews. Choose {openingStudy.moves ? "Review" : "Recall learned moves"} to start a drill. Drill misses and reveals go to Study as Again. Correct drill moves leave your schedule unchanged.</p>
           <div className="controls">
             {!openingStudy.moves && !openingStudy.line && <button disabled={openingStudyMode === "starting"} onClick={() => {
               setOpeningStudyBook({ id: openingStudy.repertoire, color: openingStudy.color,
