@@ -166,6 +166,11 @@ case "${1:-develop}" in
     check_boundary contrast_discovery::tests::contrast_regression_timeout_still_prepares_existing_pair
     check_boundary contrast_discovery::tests::contrast_regression_graduated_pair_reopens_for_same_day_game
     check_boundary review::tests::contrast_practice_view_http_is_read_only
+    check_boundary db::integrity_exchange_predecessor_retains_projection
+    check_boundary db::integrity_exchange_layout_checks_effects
+    check_boundary repertoire_consistency::tests::comparison_bounds_incomplete_bodies_before_dispatch
+    check_boundary repertoire_consistency::tests::comparison_forwards_remaining_budget
+    check_boundary tests::comparison_worker_obeys_remaining_budget -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary contrast::tests::surrender_preserves_played_side_and_requires_real_correction
     check_boundary study_card_actions::tests::analysis_requires_acceptance_and_preserves_correction
     check_boundary study_card_actions::tests::analysis_uses_the_accepted_solution_for_single_answers
