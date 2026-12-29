@@ -838,6 +838,7 @@ case "${1:-develop}" in
     check_boundary games::trends::impact::tests::retries_and_supersession_fence_late_analysis
     check_boundary tactical_impact_worker::tests::impact_requires_current_turn_and_complete_evidence
     check_boundary tactical_impact_worker::tests::retirement_during_search_discards_result
+    check_boundary tactical_impact_worker::tests::retired_and_malformed_games_do_not_hide_older_misses
     check_boundary tests::impact_slot_is_independent_of_game_review -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary db::paste_review_upgrade_preserves_schema_119
     check_boundary paste_review::tests::repeated_contention_restart_and_stale_completion

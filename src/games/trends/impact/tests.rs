@@ -42,6 +42,10 @@ fn counts_games_once_and_denies_unrelated_reads() -> Result<()> {
             Some(("Mate", "equivalent", "d2d4")),
         )?;
     }
+    tx.execute(
+        "INSERT INTO game_review_exercise VALUES('white',0,'published','v1',NULL)",
+        [],
+    )?;
     tx.commit()?;
     let mut read = db::Database::read(&path)?;
     let req = request(&read)?;
@@ -78,7 +82,31 @@ fn counts_games_once_and_denies_unrelated_reads() -> Result<()> {
             .unwrap_err()
             .is::<RevisionChanged>()
     );
+    let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let measured = steps.clone();
+    use std::sync::atomic::Ordering;
+    read.progress_handler(
+        1,
+        Some(move || {
+            measured.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
     let before = browse(&mut read, req)?;
+    let small = steps.swap(0, Ordering::Relaxed);
+    assert!(small > 0 && small < 10000);
+    assert_eq!(before["candidates"][0]["puzzle"], "published");
+    assert_eq!(before["candidates"][0]["major"], true);
+    db.execute_batch("WITH RECURSIVE noise(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM noise WHERE n<10000)
+        INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome) SELECT 'noise'||n,'w','b','white',zeroblob(8),'[null,null,null]','*' FROM noise;
+        INSERT INTO trend_fact SELECT id,0,2,'e2e4','Fork','missed','d2d4',1,'2025-01-01' FROM games WHERE id LIKE 'noise%'")?;
+    let req = request(&read)?;
+    steps.store(0, Ordering::Relaxed);
+    assert_eq!(browse(&mut read, req)?, before);
+    let large = steps.load(Ordering::Relaxed);
+    assert!(large <= small + 100, "small {small} versus large {large}");
+    eprintln!("Impact VM steps {small} before and {large} after 10,000 unrelated misses");
+    read.progress_handler(0, None::<fn() -> bool>);
     assert_eq!(before["start"], "2026-11-30");
     let all = &before["rows"][0];
     assert_eq!(all["missed"], 12);
