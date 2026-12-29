@@ -15,6 +15,7 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton, ActionMenuSlot } from "./floating_actions.jsx";
 import { moveShapes } from "./exercise_feedback.jsx";
 import { useLearningFeedback } from "./learning_feedback.jsx";
+import { useSuccessContinuation } from "./success_continuation.js";
 import { openingPause } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 
@@ -369,12 +370,15 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
   const accepted = line.phase === "accepted";
-  const automaticAction = complete || changed || accepted && feedback?.correct === false ? "leave"
-    : replay ? "replay" : accepted ? "advance" : null;
+  // A retained correction can also end at the accepted prefix revision.
+  const corrected = (complete || accepted) && feedback?.correct === false;
+  const automaticAction = changed ? "leave" : replay ? "replay" : accepted && !corrected ? "advance" : null;
   const outcome = missed || line.repertoire_nudge ? "wrong" : complete && feedback?.correct ? "correct"
-    : complete && feedback?.correct === false ? "corrected" : null;
-  const resultCue = useLearningFeedback(outcome ? `${card.dataset}/${line.run}/${line.revision}` : null,
-    outcome, blocked || held || moving || actionsOpen || motion.previewed);
+    : corrected ? "corrected" : null;
+  const resultKey = JSON.stringify([card.dataset, line.run, line.revision]);
+  const paused = blocked || held || moving || actionsOpen || motion.previewed;
+  const resultCue = useLearningFeedback(outcome ? resultKey : null, outcome, paused);
+  useSuccessContinuation(outcome === "correct" ? resultKey : null, paused, () => send({ kind: "leave" }));
   useEffect(() => {
     if (!automaticAction || blocked || held || moving || actionsOpen || resultCue.waiting) return;
     const decision = `${line.revision}/${automaticAction}`;
@@ -439,11 +443,14 @@ export function OpeningLineBoard({
           active={!overlay && !actionsOpen && !blocked} />}
         <p role="status">Correct the move: {shownNotation}{missed ? " · Marked for review" : ""}</p>
       </> : line.repertoire_nudge ? <p role="status">That move belongs to another repertoire. You're studying {label || "this repertoire"}. Try again.</p>
-        : complete && resultCue.waiting ? <p role="status">{feedback?.correct ? "Line complete" : "Correction complete"}</p> : null)}
+        : corrected ? <><p role="status">Correction complete</p>
+          <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
+            disabled={paused || resultCue.waiting} onClick={leaveProps.onClick}>Next card</button></>
+        : complete ? <p role="status">Line complete</p> : null)}
     </ExerciseLayout>
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
       onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}
-    {!complete && !changed && !missed && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
+    {!complete && !changed && !missed && !corrected && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
     {!changed && cardActions?.(moving || held || blocked || missed)}
     {actionsOpen && visibleResult && (annotations?.played.length > 0 || !badges && annotations?.move.length > 0) &&
       <ActionMenuSlot group="card">

@@ -8,6 +8,7 @@ import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { useRepertoirePages } from "./repertoire_pages.js";
 import { useLearningFeedback } from "./learning_feedback.jsx";
+import { useSuccessContinuation } from "./success_continuation.js";
 import { openingPause } from "./opening_playback.js";
 
 export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }) {
@@ -326,19 +327,27 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     fen: view.fen, playback: response.playback, restore: view.status === "wrong", instant: true,
     lastMove: view.last_move && [view.last_move.slice(0, 2), view.last_move.slice(2, 4)],
   }, { pauseMs: playbackDelayMs ?? openingPause.min, overlay: overlayOpen, blocked: busy || !!failure });
-  const locked = busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || motion.previewed || !playing;
+  const held = busy || stopping || Boolean(stopFailure || failure) || motion.held || motion.moving || motion.previewed;
+  const locked = held || !playing;
   const outcome = view?.status === "wrong" || view?.revealed_uci ? "wrong"
-    : view?.status === "complete" ? "correct" : null;
-  const cue = useLearningFeedback(outcome ? `${view.session_id}/${view.incarnation}/${view.revision}` : null,
-    outcome, busy || !!failure || motion.held || motion.moving || motion.previewed);
+    : view?.status === "complete" ? (view.had_miss_or_reveal ? "corrected" : "correct") : null;
+  const decision = outcome ? JSON.stringify([view.session_id, view.incarnation, view.revision]) : null;
+  const cue = useLearningFeedback(decision, outcome, held);
+  // A resumed, unchanged completion after an interrupted restart needs an
+  // explicit Next line, never a second automatic delivery.
+  const [attemptedRestart, setAttemptedRestart] = useState(null);
+  const recovered = attemptedRestart === decision && !busy && !failure;
+  const autoNext = !opening?.line && outcome === "correct" && view.had_miss_or_reveal === false && !recovered;
+  useSuccessContinuation(autoNext ? decision : null, held || filterOpen, () => {
+    setAttemptedRestart(decision);
+    command("restart");
+  });
   useEffect(() => {
-    if (opening?.line && view?.status === "complete") return;
-    if (!["complete", "preparing"].includes(view?.status) || busy || stopping || stopFailure || failure || motion.held || motion.moving || cue.waiting) return;
-    const preparing = view.status === "preparing";
+    if (view?.status !== "preparing" || held) return;
     let timer;
     function schedule() {
       clearTimeout(timer);
-      if (!document.hidden) timer = setTimeout(() => command(preparing ? "continue" : "restart"), 0);
+      if (!document.hidden) timer = setTimeout(() => command("continue"), 0);
     }
     schedule();
     document.addEventListener("visibilitychange", schedule);
@@ -346,7 +355,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [view, command, busy, failure, motion.held, motion.moving, opening?.line, cue.waiting, stopping, stopFailure]);
+  }, [view, command, held]);
   function playMove(uci) {
     if (!locked && !cue.waiting && !active.current && motion.preview(uci)) command("move", { uci });
   }
@@ -396,7 +405,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       {onLearn && view?.status === "empty" && !busy && !stopping && !failure &&
         <button onClick={() => onLearn(color)}>{opening ? "Learn new moves" : "Learn a saved opening"}</button>}
       {playing && !view.revealed_uci && <button disabled={locked} onClick={() => command("reveal")}>Show move</button>}
-      {view && view.status !== "preparing" && <button disabled={busy || stopping || Boolean(stopFailure) || !!failure || motion.held || motion.moving || Boolean(view.revealed_uci) || cue.waiting}
+      {view && view.status !== "preparing" && !autoNext && <button disabled={held || Boolean(view.revealed_uci) || cue.waiting}
         onClick={() => command("restart")}>
         {view.status === "complete" ? opening?.line ? "Practice again" : "Next line" : view.status === "empty" ? "Try again" : "Restart line"}
       </button>}

@@ -485,7 +485,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Gaps" && <OpeningGaps start={coverageStart}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })}
         onSettings={openExplorerSettings} onDurableDenial={onCoverageSaveDenied} />}
-      {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency onCreate={() => addOpening(null)} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
+      {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency overlayOpen={Boolean(captureOpener)} onCreate={() => addOpening(null)} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
       {page === "Openings" && openingTab==="Library" && <Openings learnSide={learnSide} onSparLine={prepareSpar} key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinueReply={start => { openBoard(); setAnalysisStart(start); }}

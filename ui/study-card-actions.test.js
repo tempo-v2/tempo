@@ -872,8 +872,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         await new Promise(resolve=>setTimeout(resolve,30));
       });
       assert.deepEqual(corrections,[{dataset,activity:22,step:0,played:"e2e4"}]);
-      await act(()=>new Promise(resolve=>setTimeout(resolve,850)));
-      assert.ok(button("Next card"));
+      await act(()=>new Promise(resolve=>setTimeout(resolve,1600)));
+      assert.ok(button("Next card"), "a completed correction still waits for Next");
       await act(async()=>click("Next card"));
       assert.ok(button("Analyze last card"));
       await act(async()=>click("Analyze last card"));

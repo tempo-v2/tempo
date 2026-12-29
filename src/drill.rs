@@ -190,6 +190,7 @@ struct View {
     last_move: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revealed_uci: Option<String>,
+    had_miss_or_reveal: bool,
     repertoire_ids: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
@@ -345,6 +346,7 @@ impl Session {
                 legal_moves: Vec::new(),
                 last_move: None,
                 revealed_uci: None,
+                had_miss_or_reveal: false,
                 repertoire_ids: source.scope.0.to_vec(),
                 playback: None,
             },
@@ -358,6 +360,7 @@ impl Session {
     }
 
     fn reset(&mut self, read: &Read<'_>, prior: Option<String>, rotate: bool) -> Result<()> {
+        self.view.had_miss_or_reveal = false;
         let after = if rotate {
             prior.as_deref().unwrap_or("")
         } else {
@@ -542,7 +545,10 @@ impl Session {
             let moves = read.moves(root, &self.prefix)?;
             ensure!(!moves.is_empty(), "Drill route unavailable");
             match &action {
-                Action::Reveal => self.view.revealed_uci = Some(moves[0].uci.clone()),
+                Action::Reveal => {
+                    self.view.had_miss_or_reveal = true;
+                    self.view.revealed_uci = Some(moves[0].uci.clone());
+                }
                 Action::Move(m) if self.view.revealed_uci.as_ref().is_none_or(|guide| guide == m) && moves.iter().any(|movement| &movement.uci == m) => {
                     self.view.playback = Some(Playback {
                         before: self.view.fen.clone(),
@@ -555,6 +561,7 @@ impl Session {
                 }
                 Action::Move(_) => {
                     self.view.status = "wrong";
+                    self.view.had_miss_or_reveal = true;
                     if self.view.revealed_uci.is_none() {
                         self.view.revealed_uci = Some(moves[0].uci.clone());
                     }

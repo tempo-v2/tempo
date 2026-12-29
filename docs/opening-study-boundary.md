@@ -74,7 +74,8 @@ No route discovery or compilation occurs during continuation.
 Correct incidental recall changes only Study coverage. An eligible repertoire
 mix-up gets a reminder and leaves the same blind prompt open. Other blind
 misses and Reveal create Again for that contextual decision and end the line
-after the correction plays. Daily Study then opens the next card automatically.
+after the correction plays. Daily Study waits for **Next card** before Leave.
+A correct completed line advances after the shared 1.5-second visible pause.
 A shown unknown prefix is explicitly ungraded and creates neither Learning nor
 recall coverage. The selected target receives its normal assessment. Accepted alternatives retain their grade; if an incidental
 alternative leaves the saved route, the route move is shown before continuing.

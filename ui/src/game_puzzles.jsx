@@ -331,16 +331,28 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     setPages([null]);
   }
 
-  function restoreDrill(entry) {
-    if (typeof entry.drill !== "string") return;
-    const query = new URLSearchParams(entry.drill);
-    if (query.get("dataset") !== dataset || !query.get("motif")) return;
-    setTheme(query.get("motif"));
-    setBlind(false);
+  function restoreCollection(entry) {
+    const address = entry.drill ?? entry.collection;
+    if (typeof address !== "string") return;
+    const query = new URLSearchParams(address);
+    if (query.get("dataset") !== dataset || Boolean(query.get("motif")) !== Boolean(entry.drill)) return;
+    setTheme(query.get("motif") || "");
+    if (entry.drill || query.get("piece")) setBlind(false);
     setPiece(query.get("piece") || "");
     setFrom(query.get("from") || "");
     setThrough(query.get("through") || "");
     setPages([query.get("after")]);
+  }
+
+  function collectionEntry({ puzzle, revision, game, ply, motif }) {
+    const sequence = theme ? { drill: viewIdentity } : { collection: viewIdentity };
+    return { puzzle, revision, game, ply, motif, ...sequence };
+  }
+
+  function forgetCompleted(playId) {
+    try {
+      if (JSON.parse(sessionStorage.getItem(storageKey))?.play === playId) sessionStorage.removeItem(storageKey);
+    } catch { /* An unavailable browser cache cannot undo acceptance. */ }
   }
 
   function remember(view, entry) {
@@ -364,8 +376,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   useEffect(() => {
-    const restoringDrill = play?.entry.drill === viewIdentity && snapshot?.identity !== viewIdentity;
-    if (focus || (play && !restoringDrill) || invalidRange) return;
+    const restoringCollection = (play?.entry.drill ?? play?.entry.collection) === viewIdentity && snapshot?.identity !== viewIdentity;
+    if (focus || (play && !restoringCollection) || invalidRange) return;
     return visibleRead(async signal => {
       try {
         const page = decodePage(await readViewWithRetry(base + "?" + viewIdentity, signal), dataset);
@@ -406,7 +418,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         practice: true, ...(entry.drill ? { misses_only: true } : {}), request: focus ? entry.practiceRequest : crypto.randomUUID() },
     };
     if (!admitStartDelivery("foreground", command.intent)) {
-      if (focus) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
+      if (focus || play?.view.result) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
       return;
     }
     const generation = ++selection.current;
@@ -421,6 +433,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     let failed = false;
     try {
       const saved = await savePuzzleCommand(scope, command);
+      // The journal now owns the successor. Reload must not schedule another
+      // fresh Start from the same solved board while this one is uncertain.
+      if (play?.view.result?.rating === "Good") forgetCompleted(play.view.play);
       const view = await deliverPuzzleCommand(scope, saved, accepted => {
         if (current()) remember(accepted, entry);
       });
@@ -515,7 +530,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             await deliverPuzzleCommand(scope, step.value.command, accepted => {
               if (!signal.aborted && mounted.current && selection.current === generation &&
                   !requested.current && !hasSelection.current) {
-                restoreDrill(step.value.command.entry);
+                restoreCollection(step.value.command.entry);
                 remember(accepted, step.value.command.entry);
                 hasSelection.current = true;
                 selection.current++;
@@ -556,7 +571,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
-        restoreDrill(saved.entry);
+        restoreCollection(saved.entry);
         await loadPlay(saved.play, saved.entry, signal, generation);
         if (!signal.aborted && selection.current === generation) setRestoreIssue(null);
       }
@@ -568,10 +583,16 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }), [dataset, restoreRetry]);
 
   useEffect(() => {
-    if (!nextEntry || !visible?.page) return;
-    setNextEntry(false);
-    if (visible.page.rows.length) void start({ ...visible.page.rows[0], drill: nextEntry.drill ? viewIdentity : undefined });
-  }, [nextEntry, visible]);
+    if (!nextEntry || !visible?.page || visible.error || overlayOpen || startSlots >= 2 || startAt || play) return;
+    function openNext() {
+      if (document.hidden || selection.current !== nextEntry.generation) return;
+      setNextEntry(false);
+      if (visible.page.rows.length) void start(collectionEntry(visible.page.rows[0]));
+    }
+    document.addEventListener("visibilitychange", openNext);
+    openNext();
+    return () => document.removeEventListener("visibilitychange", openNext);
+  }, [nextEntry, visible, overlayOpen, startSlots, startAt, play]);
 
   const openedAddress = useRef(null);
   const jumpRead = useRef(null);
@@ -630,11 +651,27 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   if (play) {
     const { view, entry } = play;
-    const index = entry.drill && entry.drill !== viewIdentity ? -1 : rows.findIndex(item => item.game === entry.game && item.ply === entry.ply);
+    const collection = entry.drill ?? entry.collection;
+    const index = collection !== viewIdentity || visible?.error ? -1 : rows.findIndex(item =>
+      item.game === entry.game && item.ply === entry.ply && item.puzzle === entry.puzzle && item.revision === entry.revision);
     const following = index >= 0 && rows[index + 1];
     const nextPage = index >= 0 && visible?.page?.next;
+    const hasNext = focus ? focusedPlay : Boolean(following || nextPage);
+    function advance() {
+      if (focusedPlay) {
+        focus.advance(view.result.rating);
+        forgetCompleted(view.play);
+      } else if (following) {
+        void start(collectionEntry(following));
+      } else if (nextPage) {
+        leave();
+        setPages(prior => [...prior, nextPage]);
+        setNextEntry({ generation: selection.current });
+      }
+    }
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
+      onSolved={hasNext && !startState && (focusedPlay || !startAt && startSlots < 2) ? advance : undefined}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
         {setControls || <>
           <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
@@ -651,23 +688,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           <p role="status">Solved · Study unchanged</p>}
         <p>{entry.motif}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
-        {focus && !startState && (focusedPlay ?
-          <button onClick={() => {
-            focus.advance(view.result.rating);
-            // The completed board is no longer the collection's resume target.
-            try {
-              if (JSON.parse(sessionStorage.getItem(storageKey))?.play === view.play) sessionStorage.removeItem(storageKey);
-            } catch { /* An unavailable browser cache cannot undo acceptance. */ }
-          }}>{focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>
-          : <button disabled={startSlots >= 2} onClick={() => start(startAt)}>Continue practice set</button>)}
-        {!focus && (following || nextPage) && <button disabled={startSlots >= 2 || startState?.pending} onClick={() => {
-          if (following) void start({ ...following, drill: entry.drill });
-          else {
-            leave();
-            setPages(prior => [...prior, nextPage]);
-            setNextEntry({ drill: entry.drill });
-          }
-        }}>Next puzzle</button>}
+        {focus && !focusedPlay && !startState &&
+          <button disabled={startSlots >= 2} onClick={() => start(startAt)}>Continue practice set</button>}
+        {view.result?.rating === "Again" && hasNext &&
+          <button disabled={!focusedPlay && (startSlots >= 2 || startState?.pending)} onClick={advance}>
+            {focusedPlay && focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>}
       </>} />;
   }
 
@@ -722,7 +747,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     {theme && !invalidRange && <div>
       <p>Misses go to Study as Again. Correct solves leave your schedule unchanged.</p>
       <button disabled={!rows.length || startSlots >= 2 || startState?.pending}
-        onClick={() => start({ ...rows[0], drill: viewIdentity })}>Drill {theme}</button>
+        onClick={() => start(collectionEntry(rows[0]))}>Drill {theme}</button>
     </div>}
     {invalidRange && <p role="alert">The end date must be on or after the start date.</p>}
     {startState?.pending && <p role="status">Opening puzzle…</p>}
@@ -745,7 +770,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
       <ul className="game-puzzle-list">
         {rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
-          <button className="puzzle-row" disabled={startSlots >= 2 || startState?.pending} onClick={() => start(theme ? { ...entry, drill: viewIdentity } : entry)}>
+          <button className="puzzle-row" disabled={startSlots >= 2 || startState?.pending} onClick={() => start(collectionEntry(entry))}>
             <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
             <span>Move {Math.floor(entry.ply / 2) + 1}</span>
             <span>{entry.played_day || "Undated game"}</span>
