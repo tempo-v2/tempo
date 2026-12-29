@@ -56,7 +56,18 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
         item.persist(&db, &saved.id, FUTURE)?;
     }
     if corrupt {
+        let original: String = db.query_row(
+            "SELECT detail FROM book_miss_item WHERE ordinal=3", [], |row| row.get(0),
+        )?;
+        let mut extra: Value = serde_json::from_str(&original)?;
+        extra["unpublished"] = json!({"expected_uci":"e2e4"});
+        let mut bad_priority: Value = serde_json::from_str(&original)?;
+        bad_priority["priority"] = json!({"goal_id":1,"intent":"recorded","other":true});
         let invalid = [
+            ("no_book", r#"{"origin":{"source_date":["unexpected"]}}"#.into()),
+            ("no_book", r#"{"origin":{"origin":"archive","other":1}}"#.into()),
+            ("selected_introduction", extra.to_string()),
+            ("again", bad_priority.to_string()),
             ("followed_book", "{".to_owned()),
             ("followed_book", format!("{:<32769}", r#"{"ply":null}"#)),
             ("followed_book", "null".into()),
@@ -70,11 +81,11 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
             ("no_book", r#"{"target":{"expected_uci":"e2e4"}}"#.into()),
         ];
         let at_limit = format!("{:<32768}", "{}");
-        for ordinal in 6..=36 {
+        for ordinal in 6..=38 {
             let (result, detail) = invalid.get(ordinal - 6).map_or(
                 (
                     "no_book",
-                    if ordinal == 17 {
+                    if ordinal == 21 {
                         at_limit.as_str()
                     } else {
                         "{}"
@@ -132,13 +143,13 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
         assert_eq!(page["next_after"], 32);
         assert_eq!(page["counts_withheld"], true);
         assert_eq!(page["counts"]["future"], json!({"no_book":22}));
-        for ordinal in 6..=16 {
+        for ordinal in 6..=20 {
             assert_eq!(
                 page["items"][ordinal - 1],
                 json!({"ordinal":ordinal,"withheld":true})
             );
         }
-        for i in [4, 16, 31] {
+        for i in [4, 20, 31] {
             assert_eq!(page["items"][i]["result"], "no_book");
         }
     };
