@@ -53,6 +53,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::provider_client_failure_retries_same_window
     check_boundary catalog::tests::opening_label_seeks_only_a_bounded_covering_index
     check_boundary spar::tests::blind_repertoire_hides_saved_and_fresh_spar_reports_until_settlement
+    check_boundary spar::tests::spar_report_ignores_positions_after_comparison_ends
     check_boundary db::integrity_accepts_equivalent_index_layout
     check_boundary db::integrity_rejects_incomplete_trigger
     check_boundary db::integrity_preserves_schema_121_defaults

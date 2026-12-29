@@ -333,3 +333,20 @@ keeps its permit until physical cleanup. No browser request drives dispatch.
 Run the required boundary suite with the worker isolation test. Run
 `cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker native_review_and_live_analysis_overlap -- --ignored`
 with Stockfish installed for concurrent native searches.
+
+## Blind reports and optional work
+
+Run `tools/check.sh boundary` on the combined tree. The scheduled report HTTP
+test issues a root prompt, a deeper prompt and a root prompt with a later
+archived departure. It checks direct and conditional delivery, saved miss
+evidence, exact replay, unrelated filters, archive playback and restoration.
+The mounted tests cover late replies, visibility changes and other tabs.
+Spar compares both saved and newly computed results and checks that positions
+beyond the compared prefix cannot suppress an unrelated result.
+
+The same gate denies display columns during opening issuance and resumption,
+denies successor maintenance during a tactic miss, delays optional commits,
+rejects incomplete layout definitions, replays failed scan projections and
+fails provider construction during local and remote Games work. Use disposable
+predecessor databases. Keep the original failures and restored passes with
+the exact candidate evidence.

@@ -214,8 +214,8 @@ picker owns keyboard input until a piece is chosen or the picker is dismissed.
 ```mermaid
 flowchart TD
     A["Issued exercise and receipt"] --> B["Presentation cursor"]
-    A --> H["Opening heading"]
-    C["Optional addressed Catalog label when absent"] --> H
+    A -->|Run and dataset| H["Opening heading"]
+    C["Optional addressed Catalog label"] --> H
     D["Local learner move"] --> B
     B --> E["Commit one position"]
     E --> F["Wait for visible motion"]
