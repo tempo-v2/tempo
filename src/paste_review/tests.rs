@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    application::{review_command as command, review_status as status},
-    study_disclosure::withheld_opening_positions,
-};
+use crate::application::{review_command as command, review_status as status};
 use db::Database;
 fn request(db: &Connection) -> Result<Input> {
     let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main;
@@ -104,15 +101,8 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
     };
     assert_eq!(invoke(input).await.map_err(|e| e.0)?.status(), Code::OK);
     assert!(step(path.clone(), &writer).await?);
-    let before = lookup(
-        path.clone(),
-        address.clone(),
-        None,
-        withheld_opening_positions,
-    )
-    .await?
-    .unwrap()
-    .0;
+    let before = get(&Database::read(&path)?, &address)?.unwrap();
+
     assert_eq!(before.state, "waiting");
     let observer = Database::read(&path)?;
     let version = || observer.query_row("pragma data_version", [], |r| r.get::<_, i64>(0));
@@ -152,15 +142,8 @@ async fn accepted_without_worker_reopens_and_replays() -> Result<()> {
         Code::OK
     );
     assert_eq!(version()?, baseline);
-    let after = lookup(
-        path.clone(),
-        address.clone(),
-        None,
-        withheld_opening_positions,
-    )
-    .await?
-    .unwrap()
-    .0;
+    let after = get(&Database::read(&path)?, &address)?.unwrap();
+
     assert_eq!(
         (after.generation, after.expires),
         (before.generation, before.expires)
@@ -415,8 +398,15 @@ const PROJECTION_COMMAND: &str = "1c6efd74-e13a-445e-bf43-1660ddc20950";
 
 pub(super) fn assert_projection_slot(command: &str) {
     if command == PROJECTION_COMMAND {
-        assert_eq!(Reader::PasteReview.slot().available_permits(), 0, "report outside reader slot");
-        assert!(PROJECTION_READER.replace(false), "projection left disclosure worker");
+        assert_eq!(
+            Reader::PasteReview.slot().available_permits(),
+            0,
+            "report outside reader slot"
+        );
+        assert!(
+            PROJECTION_READER.replace(false),
+            "projection left disclosure worker"
+        );
     }
 }
 
@@ -439,15 +429,57 @@ async fn paste_delivery_keeps_reader_through_projection() -> Result<()> {
     let writer = Writer::start(db, None)?;
     for _ in 0..2 {
         let response = super::command(
-            path.clone(), writer.clone(), "start".into(),
-            serde_json::from_value(body.clone())?, Instant::now(), disclose,
-        ).await.map_err(|e| e.0)?;
+            path.clone(),
+            writer.clone(),
+            "start".into(),
+            serde_json::from_value(body.clone())?,
+            Instant::now(),
+            disclose,
+        )
+        .await
+        .map_err(|e| e.0)?;
         let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
         assert!(serde_json::from_slice::<Value>(&bytes)?["records"].is_array());
     }
-    let response = super::status(path, input.address, disclose).await.map_err(|e| e.0)?;
+    let response = super::status(path, input.address, disclose)
+        .await
+        .map_err(|e| e.0)?;
     let bytes = axum::body::to_bytes(response.into_body(), 16384).await?;
     assert!(serde_json::from_slice::<Value>(&bytes)?["records"].is_array());
     writer.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn paste_projection_stops_at_ply_and_expired_admission_preserves_acceptance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("expired.sqlite");
+    let db = Database::init(&path)?;
+    let mut input = request(&db)?;
+    let job = Job::prepare(&mut input)?;
+    let calls = std::cell::Cell::new(0);
+    let error = job
+        .overlaps(&["unrelated".into()], &|| {
+            calls.set(calls.get() + 1);
+            calls.get() >= 2
+        })
+        .unwrap_err();
+    assert!(error.is::<optional_read::Unavailable>());
+    assert_eq!(calls.get(), 2);
+
+    let row = decide(&db, "start", &input, "digest".into(), Some(job))?.unwrap();
+    let expected =
+        json!({"state":row.state,"command":row.command,"expires":row.expires,"withheld":true});
+    let response = accepted(
+        path,
+        input.address.dataset.clone(),
+        row,
+        Instant::now(),
+        |_| panic!("expired projection ran"),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(response.into_body(), 512).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
+    assert_eq!(get(&db, &input.address)?.unwrap().command, input.command);
     Ok(())
 }
