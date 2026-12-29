@@ -68,17 +68,21 @@ pub(crate) fn correct_tactic(
         full_line_store::check_surface(&tx, input.activity,
             if study { full_line::Surface::Study } else { full_line::Surface::Tactics })?;
     }
+    let historical = if study {
+        let attempt = if kind == "answer" { input.activity }
+            else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
+        study_store::state(&tx)? != Some(attempt)
+    } else {
+        false
+    };
     if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? {
-        if study {
+        // A correction of the still-active settled attempt is already shown.
+        if historical {
             crate::study_disclosure::check_correction(&tx, kind, input.activity)?;
         }
         return Ok(reply);
     }
-    if study {
-        let attempt = if kind == "answer" { input.activity }
-            else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
-        anyhow::ensure!(study_store::state(&tx)? == Some(attempt), Conflict::Attempt);
-    }
+    anyhow::ensure!(!historical, Conflict::Attempt);
     let reply = crate::tactic_correction::advance(&tx, kind, &input)?;
     tx.commit()?;
     Ok(reply)

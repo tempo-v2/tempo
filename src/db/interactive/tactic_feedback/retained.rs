@@ -120,9 +120,10 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     };
     let attempt = issue("root").await?;
     let mut failures = vec![];
+    let miss = json!({"dataset":dataset,"play":pending,"step":0,"played":null});
     for (path, body) in cases
         .iter()
-        .chain([&("tactics/plays/move".into(), movement(pending))])
+        .chain([&("tactics/plays/move".into(), miss.clone())])
     {
         let (status, reply) = call(path, body).await?;
         if path == "tactics/plays/move" {
@@ -145,6 +146,16 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
             .foreground(move |db| Ok(full_line_store::load(db, pending)?.result.is_some()))
             .await?
     );
+    let correction = json!({"dataset":dataset,"activity":pending,"step":0,"played":"e2e4"});
+    for _ in 0..2 {
+        assert_eq!(
+            call("tactics/plays/correction", &correction).await?,
+            (
+                200,
+                json!({"dataset":dataset,"activity":pending,"step":0,"accepted":true,"code":"opening_answer_withheld"})
+            )
+        );
+    }
     settle(attempt, "e2e4").await?;
     let attempt = issue("later").await?;
     for ((path, body), before) in cases.iter().zip(&expected) {
@@ -163,9 +174,15 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         assert_eq!(call(path, body).await?, before, "{path}");
     }
     assert_eq!(
-        call("tactics/plays/move", &movement(pending)).await?.1["result"]["rating"],
-        "Good"
+        call("tactics/plays/move", &miss).await?.1["result"]["rating"],
+        "Again"
     );
+    let restored = call("tactics/plays/correction", &correction).await?;
+    assert_eq!(restored.0, 200);
+    assert_eq!(restored.1["playback"]["moves"], json!(["e2e4"]));
+    let resumed = call(&format!("tactics/plays/{pending}"), &Value::Null).await?;
+    assert_eq!(resumed.1["correction"]["step"], 1);
+    assert_eq!(resumed.1["solution"]["moves"], json!(["e2e4"]));
     server.abort();
     writer.close();
     Ok(())
