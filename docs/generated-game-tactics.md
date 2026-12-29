@@ -607,7 +607,7 @@ and removes the marker. It uses the same coverage rule as ordinary intake.
 Both lanes must finish, all waits must settle, and any permanent failure must
 remain clear. A failed repair transaction leaves its receipt intact.
 
-Schema 119 through 121 markers lack the lost inputs. Stopped migration
+Schema 119 through 122 markers lack the lost inputs. Stopped migration
 preserves those markers as unknown losses and preserves prior failure flags.
 Replaying completion signals alone cannot certify those games. The September 1,
 2026 cutoff still applies at Games intake. Tactical reads stay unavailable
