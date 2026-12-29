@@ -1527,13 +1527,13 @@ async fn next_review(
 async fn answer(
     State(api): State<application::Answer>,
     Json(input): Json<study::AnswerWire>,
-) -> ApiResult {
+) -> ViewResult {
     api.answer(input).await
 }
 async fn opening_line_command(
     State(api): State<application::OpeningLineCommand>,
     Json(input): Json<opening_line::Command>,
-) -> ApiResult {
+) -> ViewResult {
     api.opening_line(input).await
 }
 async fn pack_index(State(api): State<application::PackIndex>) -> ViewResult {
@@ -1567,7 +1567,7 @@ async fn pack_resume(
 async fn pack_start(
     State(api): State<application::PackStart>,
     Json(input): Json<lichess_play::Start>,
-) -> ApiResult {
+) -> ViewResult {
     api.pack_start(input).await
 }
 async fn game_puzzle_collection(
@@ -1579,7 +1579,7 @@ async fn game_puzzle_collection(
 async fn game_puzzle_start(
     State(api): State<application::GamePuzzleStart>,
     Json(input): Json<game_puzzles::Start>,
-) -> ApiResult {
+) -> ViewResult {
     api.start(input).await
 }
 async fn game_puzzle_archive(
@@ -1597,18 +1597,18 @@ async fn game_puzzle_archive_control(
 async fn pack_move(
     State(api): State<application::PackMove>,
     Json(input): Json<full_line::Move>,
-) -> ApiResult {
+) -> ViewResult {
     api.pack_move(input).await
 }
 async fn study_puzzle_move(
     State(api): State<application::StudyPuzzleMove>,
     Json(input): Json<full_line::Move>,
-) -> ApiResult {
+) -> ViewResult {
     api.study_puzzle_move(input).await
 }
-async fn answer_correction(State(api): State<application::AnswerCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
-async fn study_correction(State(api): State<application::StudyCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
-async fn practice_correction(State(api): State<application::PracticeCorrection>, Json(input): Json<tactic_correction::Command>) -> ApiResult { api.call(input).await }
+async fn answer_correction(State(api): State<application::AnswerCorrection>, Json(input): Json<tactic_correction::Command>) -> ViewResult { api.call(input).await }
+async fn study_correction(State(api): State<application::StudyCorrection>, Json(input): Json<tactic_correction::Command>) -> ViewResult { api.call(input).await }
+async fn practice_correction(State(api): State<application::PracticeCorrection>, Json(input): Json<tactic_correction::Command>) -> ViewResult { api.call(input).await }
 async fn receive_pgn(State(slot): State<Arc<Semaphore>>, request: Request, next: Next) -> Response {
     receive_pgn_with_limit(
         slot,

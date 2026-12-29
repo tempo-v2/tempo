@@ -13,14 +13,14 @@ use serde::Serialize;
 use std::path::PathBuf;
 
 // One addressed read-only snapshot, with no reader admission until the
-// writer has returned. The same deadline bounds SQL and each disclosed ply.
-pub(super) async fn authorize<T: Send + 'static>(
+// writer has returned. The same deadline bounds SQL, each disclosed ply and JSON encoding.
+pub(super) async fn authorize<T: Serialize + Send + 'static>(
     database: PathBuf,
     dataset: String,
     reply: T,
     check: impl FnOnce(&Connection, &T, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
-) -> Result<T> {
-    optional_read::read_value(Reader::TacticReceipt, database, move |db, stopped| {
+) -> Result<Vec<u8>> {
+    optional_read::read_until(Reader::TacticReceipt, database, move |db, stopped| {
         let tx = db.transaction()?;
         db::check_dataset(&tx, &dataset)?;
         check(&tx, &reply, stopped)?;
@@ -29,7 +29,7 @@ pub(super) async fn authorize<T: Send + 'static>(
     .await
 }
 
-pub(super) async fn start(database: PathBuf, view: FullLineView) -> Result<FullLineView> {
+pub(super) async fn start(database: PathBuf, view: FullLineView) -> Result<Vec<u8>> {
     authorize(
         database,
         view.dataset.clone(),
@@ -40,16 +40,12 @@ pub(super) async fn start(database: PathBuf, view: FullLineView) -> Result<FullL
 }
 
 #[derive(Serialize)]
-#[serde(untagged)]
-pub(crate) enum Delivery<T> {
-    Shown(T),
-    Held {
-        dataset: String,
-        #[serde(flatten)]
-        address: Address,
-        accepted: bool,
-        code: &'static str,
-    },
+struct Held {
+    dataset: String,
+    #[serde(flatten)]
+    address: Address,
+    accepted: bool,
+    code: &'static str,
 }
 
 #[derive(Serialize)]
@@ -59,16 +55,16 @@ pub(crate) enum Address {
     Correction { activity: i64, step: usize },
 }
 
-pub(super) async fn deliver<T: Send + 'static>(
+pub(super) async fn deliver<T: Serialize + Send + 'static>(
     database: PathBuf,
     dataset: String,
     address: Address,
     reply: T,
     check: impl FnOnce(&Connection, &T, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
-) -> Delivery<T> {
+) -> Result<Vec<u8>> {
     match authorize(database, dataset.clone(), reply, check).await {
-        Ok(reply) => Delivery::Shown(reply),
-        Err(error) => Delivery::Held {
+        Ok(reply) => Ok(reply),
+        Err(error) => Ok(serde_json::to_vec(&Held {
             dataset,
             address,
             accepted: true,
@@ -77,6 +73,6 @@ pub(super) async fn deliver<T: Send + 'static>(
             } else {
                 "view_unavailable"
             },
-        },
+        })?),
     }
 }

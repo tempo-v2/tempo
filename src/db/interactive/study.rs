@@ -1,7 +1,7 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
 pub(crate) use super::{Command, Query, StudyCommand};
-use crate::study::{AcceptedView, AnswerIntentV1, Review};
+use crate::study::{AnswerIntentV1, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
 use serde_json::Value;
@@ -58,7 +58,7 @@ pub(crate) fn opening_focus_unseen(
 
 pub(crate) async fn answer(
     writer: Writer, database: PathBuf, input: AnswerIntentV1,
-) -> anyhow::Result<AcceptedView> {
+) -> anyhow::Result<Vec<u8>> {
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| review::answer(db, input)).await?;
     if let Some(fen) = reply.replay_fen.clone() {
@@ -66,7 +66,7 @@ pub(crate) async fn answer(
             crate::study_disclosure::check_tactic_root(tx, &fen)
         }).await;
     }
-    Ok(reply)
+    Ok(serde_json::to_vec(&reply)?)
 }
 
 pub(crate) struct OpeningDelivery {
@@ -79,17 +79,17 @@ pub(crate) fn opening_line(writer: Writer, database: PathBuf) -> OpeningDelivery
 }
 
 impl OpeningDelivery {
-    pub(crate) async fn execute(&self, input: opening_line::Command) -> anyhow::Result<Value> {
+    pub(crate) async fn execute(&self, input: opening_line::Command) -> anyhow::Result<Vec<u8>> {
         let (dataset, run, revision) = (input.dataset.clone(), input.run, input.revision);
         let (reply, replayed) = self
             .writer
             .study(move |db| review::accept_opening(db, input, chrono::Utc::now().timestamp()))
             .await?;
         if !replayed || reply.get("view").is_some_and(Value::is_null) {
-            return Ok(reply);
+            return Ok(serde_json::to_vec(&reply)?);
         }
         let expected = dataset.clone();
-        let result = optional_read::read_value(
+        let result = optional_read::read_until(
             optional_read::Reader::OpeningReceipt,
             self.database.clone(),
             move |db, stopped| {
@@ -97,27 +97,28 @@ impl OpeningDelivery {
                 crate::db::check_dataset(&tx, &expected)?;
                 let hidden = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 if opening_line::receipt_overlaps(&tx, run, &reply, &hidden, stopped)? {
-                    return Ok(None);
+                    return Err(crate::study_disclosure::OpeningAnswerWithheld.into());
                 }
-                Ok(Some(reply))
+                Ok(reply)
             },
         )
         .await;
         let code = match result {
-            Ok(Some(reply)) => return Ok(reply),
-            Ok(None) => "opening_answer_withheld",
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if error.is::<crate::study_disclosure::OpeningAnswerWithheld>() => {
+                "opening_answer_withheld"
+            }
             Err(_) => "view_unavailable",
         };
-        Ok(
-            serde_json::json!({"dataset":dataset, "run":run, "revision":revision,
-            "accepted":true, "code":code}),
-        )
+        Ok(serde_json::to_vec(&serde_json::json!({
+            "dataset":dataset, "run":run, "revision":revision, "accepted":true, "code":code
+        }))?)
     }
 }
 
 pub(crate) async fn puzzle_move(
     writer: Writer, database: PathBuf, input: full_line::Move,
-) -> anyhow::Result<full_line::MoveReply> {
+) -> anyhow::Result<Vec<u8>> {
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| {
         review::move_full_line(db, input, review::FullLineSurface::Study)
@@ -127,7 +128,7 @@ pub(crate) async fn puzzle_move(
             crate::study_disclosure::check_play(tx, &reply.view, stopped)
         }).await;
     }
-    Ok(reply)
+    Ok(serde_json::to_vec(&reply)?)
 }
 
 pub(crate) struct AddNew(Writer);
@@ -640,7 +641,7 @@ async fn deliver_correction(
     database: PathBuf,
     input: crate::tactic_correction::Command,
     kind: &'static str,
-) -> anyhow::Result<crate::study::CorrectionView> {
+) -> anyhow::Result<Vec<u8>> {
     let activity = input.activity;
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| review::correct_tactic(db, input, kind, true)).await?;
@@ -649,32 +650,32 @@ async fn deliver_correction(
             crate::study_disclosure::check_correction(tx, kind, activity, stopped)
         }).await;
     }
-    Ok(reply)
+    Ok(serde_json::to_vec(&reply)?)
 }
 
 pub(crate) async fn answer_correction(
     writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
-) -> anyhow::Result<crate::study::CorrectionView> {
+) -> anyhow::Result<Vec<u8>> {
     deliver_correction(writer, database, input, "answer").await
 }
 
 pub(crate) async fn study_correction(
     writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
-) -> anyhow::Result<crate::study::CorrectionView> {
+) -> anyhow::Result<Vec<u8>> {
     deliver_correction(writer, database, input, "puzzle").await
 }
 
 pub(crate) async fn practice_correction(
     writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
-) -> anyhow::Result<super::practice::Delivery<crate::study::CorrectionView>> {
+) -> anyhow::Result<Vec<u8>> {
     use super::practice;
     let activity = input.activity;
     let address = practice::Address::Correction { activity, step: input.step };
     let dataset = input.dataset.clone();
     let reply = writer.foreground(move |db| review::correct_tactic(db, input, "puzzle", false)).await?;
-    Ok(practice::deliver(database, dataset, address, reply, move |tx, _, stopped| {
+    practice::deliver(database, dataset, address, reply, move |tx, _, stopped| {
         crate::study_disclosure::check_correction(tx, "puzzle", activity, stopped)
-    }).await)
+    }).await
 }
 
 #[cfg(test)]

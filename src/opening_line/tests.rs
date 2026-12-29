@@ -1734,7 +1734,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
     let unavailable =
         db::interactive::study::opening_line(writer.clone(), directory.path().join("missing"));
     assert_eq!(
-        unavailable.execute(play()).await?,
+        serde_json::from_slice::<Value>(&unavailable.execute(play()).await?)?,
         json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
     );
     for archive in [false, true] {
@@ -1747,7 +1747,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         }
         let writes = changes(writer.clone()).await?;
         assert_eq!(
-            commands.execute(play()).await?,
+            serde_json::from_slice::<Value>(&commands.execute(play()).await?)?,
             json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"opening_answer_withheld"})
         );
         assert_eq!(writes, changes(writer.clone()).await?);
@@ -1758,7 +1758,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         [accepted["view"]["fen"].as_str().unwrap()],
     )?;
     let writes = changes(writer.clone()).await?;
-    assert_eq!(commands.execute(play()).await?, accepted);
+    assert_eq!(serde_json::from_slice::<Value>(&commands.execute(play()).await?)?, accepted);
     // A retained two-ply playback from the very same root does disclose it.
     let mut playback = accepted.clone();
     playback["view"]["opening"]["feedback"]["moves"] = json!(["e2e4", "e7e5"]);
@@ -1767,7 +1767,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         (serde_json::to_string(&playback)?, run),
     )?;
     assert_eq!(
-        commands.execute(play()).await?["code"],
+        serde_json::from_slice::<Value>(&commands.execute(play()).await?)?["code"],
         "opening_answer_withheld"
     );
     assert_eq!(writes, changes(writer.clone()).await?);
@@ -1799,7 +1799,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
         (serde_json::to_string(&oversized)?, run),
     )?;
-    let held = commands.execute(play()).await?;
+    let held = serde_json::from_slice::<Value>(&commands.execute(play()).await?)?;
     assert_eq!(held["code"], "view_unavailable");
     assert_eq!(held["accepted"], true);
     assert!(held.get("view").is_none());
@@ -1810,7 +1810,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
     )?;
     db.execute("UPDATE study SET active=NULL", [])?;
     let writes = changes(writer.clone()).await?;
-    assert_eq!(commands.execute(play()).await?, accepted);
+    assert_eq!(serde_json::from_slice::<Value>(&commands.execute(play()).await?)?, accepted);
     assert_eq!(writes, changes(writer.clone()).await?);
     Ok(())
 }

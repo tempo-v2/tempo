@@ -45,20 +45,20 @@ command!(
         })
     }
 );
-pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<crate::study::FullLineView> {
+pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<Vec<u8>> {
     let view = writer.foreground(move |db| lichess_play::start(db, input)).await?;
     practice::start(database, view).await
 }
 
-pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<practice::Delivery<full_line::MoveReply>> {
+pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<Vec<u8>> {
     let address = practice::Address::Move { play: input.play, step: input.step };
     let dataset = input.dataset.clone();
     let reply = writer.foreground(move |db| review::move_full_line(
         db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
     )).await?;
-    Ok(practice::deliver(database, dataset, address, reply, |tx, reply, stopped| {
+    practice::deliver(database, dataset, address, reply, |tx, reply, stopped| {
         crate::study_disclosure::check_play(tx, &reply.view, stopped)
-    }).await)
+    }).await
 }
 
 command!(
@@ -341,7 +341,7 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     Ok(json!({"id":id}))
 });
 
-pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<crate::study::FullLineView> {
+pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<Vec<u8>> {
     let view = writer.foreground(move |db| crate::game_puzzles::start(db, input)).await?;
     practice::start(database, view).await
 }

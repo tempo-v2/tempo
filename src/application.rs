@@ -1160,8 +1160,8 @@ impl PackResume {
 
 operation_state!(PackStart { writer: writer::Writer, database: PathBuf });
 impl PackStart {
-    pub(super) async fn pack_start(self, input: lichess_play::Start) -> ApiResult {
-        command_json(commands::pack_start(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn pack_start(self, input: lichess_play::Start) -> ViewResult {
+        commands::pack_start(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -1174,8 +1174,8 @@ impl GamePuzzleCollection {
 
 operation_state!(GamePuzzleStart { writer: writer::Writer, database: PathBuf });
 impl GamePuzzleStart {
-    pub(super) async fn start(self, input: crate::game_puzzles::Start) -> ApiResult {
-        command_json(commands::game_puzzle_start(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn start(self, input: crate::game_puzzles::Start) -> ViewResult {
+        commands::game_puzzle_start(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -1195,8 +1195,8 @@ impl GamePuzzleArchiveControl {
 
 operation_state!(PackMove { writer: writer::Writer, database: PathBuf });
 impl PackMove {
-    pub(super) async fn pack_move(self, input: full_line::Move) -> ApiResult {
-        command_json(commands::pack_move(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn pack_move(self, input: full_line::Move) -> ViewResult {
+        commands::pack_move(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2120,8 +2120,8 @@ impl Contrast {
 
 operation_state!(Answer { writer: writer::Writer, database: PathBuf });
 impl Answer {
-    pub(super) async fn answer(self, input: study::AnswerWire) -> ApiResult {
-        command_json(study_storage::answer(self.writer, self.database, input.into()).await.map_err(ApiError)?)
+    pub(super) async fn answer(self, input: study::AnswerWire) -> ViewResult {
+        study_storage::answer(self.writer, self.database, input.into()).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2134,15 +2134,15 @@ impl FromRef<App> for OpeningLineCommand {
 }
 
 impl OpeningLineCommand {
-    pub(super) async fn opening_line(&self, input: crate::opening_line::Command) -> ApiResult {
-        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    pub(super) async fn opening_line(&self, input: crate::opening_line::Command) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
 operation_state!(StudyPuzzleMove { writer: writer::Writer, database: PathBuf });
 impl StudyPuzzleMove {
-    pub(super) async fn study_puzzle_move(self, input: full_line::Move) -> ApiResult {
-        command_json(study_storage::puzzle_move(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn study_puzzle_move(self, input: full_line::Move) -> ViewResult {
+        study_storage::puzzle_move(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2448,20 +2448,20 @@ impl OpeningPatterns {
 
 operation_state!(AnswerCorrection { writer: writer::Writer, database: PathBuf });
 impl AnswerCorrection {
-    pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(study_storage::answer_correction(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ViewResult {
+        study_storage::answer_correction(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 operation_state!(StudyCorrection { writer: writer::Writer, database: PathBuf });
 impl StudyCorrection {
-    pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(study_storage::study_correction(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ViewResult {
+        study_storage::study_correction(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 operation_state!(PracticeCorrection { writer: writer::Writer, database: PathBuf });
 impl PracticeCorrection {
-    pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
-        command_json(study_storage::practice_correction(self.writer, self.database, input).await.map_err(ApiError)?)
+    pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ViewResult {
+        study_storage::practice_correction(self.writer, self.database, input).await.map(json_view).map_err(ApiError)
     }
 }
 

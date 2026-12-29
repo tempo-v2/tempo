@@ -90,7 +90,7 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     assert_eq!(view["attempt"], attempt);
     release.send(())?;
     gate.wait().await?;
-    let receipt = serde_json::to_value(acceptance.await??)?;
+    let receipt: serde_json::Value = serde_json::from_slice(&acceptance.await??)?;
     assert_eq!(receipt["rating"], "Good");
     assert!(optional.await??, "Study must precede older optional work");
 
@@ -118,7 +118,7 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     let started = running.await?;
     let replay = study::answer(writer.clone(), path.clone(), intent());
     let retried = timeout(wait, replay).await??;
-    assert_eq!(receipt, serde_json::to_value(retried)?);
+    assert_eq!(receipt, serde_json::from_slice::<serde_json::Value>(&retried)?);
     assert!(expensive.await?.is_err());
     eprintln!(
         "Interrupted optional SQL and delivered Answer replay in {:?}",
@@ -161,7 +161,22 @@ async fn tactic_receipt_limits_encoded_json_in_the_projection() -> Result<()> {
     // A valid, authorized payload fits as raw text but exceeds the limit
     // after JSON escaping. Returning an unencoded value would bypass it.
     let reply = "\n".repeat(crate::optional_read::MAX_JSON / 2);
-    let result = super::practice::authorize(path, dataset, reply, |_, _, _| Ok(())).await;
+    let result = super::practice::authorize(
+        path.clone(), dataset.clone(), reply, |_, _, _| Ok(()),
+    ).await;
     assert!(matches!(result, Err(error) if error.is::<crate::optional_read::Unavailable>()));
+
+    // A failed projection still acknowledges the exact committed step.
+    let held = super::practice::deliver(
+        path.clone(), dataset.clone(),
+        super::practice::Address::Move { play: 17, step: 2 },
+        "x".repeat(crate::optional_read::MAX_JSON), |_, _, _| Ok(()),
+    ).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&held)?,
+        serde_json::json!({"accepted":true,"dataset":dataset,"play":17,"step":2,"code":"view_unavailable"})
+    );
+    let shown = super::practice::authorize(path, dataset, "visible", |_, _, _| Ok(())).await?;
+    assert_eq!(shown, br#""visible""#);
     Ok(())
 }
