@@ -56,18 +56,21 @@ export function useCoverageDefaults(dataset) {
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const writing = useRef(false);
+  const writeEpoch = useRef(0);
   useEffect(() => visibleRead(async signal => {
     if (writing.current) return;
+    const epoch = writeEpoch.current;
+    const superseded = () => signal.aborted || epoch !== writeEpoch.current;
     try {
       const scope = dataset ?? (await readView("context", signal)).dataset;
       if (!scope) throw new Error("Coverage defaults require a current dataset.");
-      if (signal.aborted) return;
+      if (superseded()) return;
       const value = validate(await readView(endpoint, signal), scope);
-      if (signal.aborted || writing.current) return;
+      if (superseded()) return;
       setSaved(old => old?.dataset === value.dataset && old.revision > value.revision ? old : value);
       setError("");
     } catch (failure) {
-      if (!signal.aborted && !writing.current) {
+      if (!superseded()) {
         setSaved(null);
         setError(failure.message);
       }
@@ -77,6 +80,7 @@ export function useCoverageDefaults(dataset) {
   async function save(index, rule) {
     if (!saved || writing.current) return false;
     writing.current = true;
+    writeEpoch.current++;
     setBusy(true);
     setError("");
     try {

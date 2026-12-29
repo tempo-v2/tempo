@@ -2270,3 +2270,35 @@ test("manual override of a coverage default survives a lost save and changed pre
   await screen.click(/^Retry same save$/);
   assert.deepEqual(saves, [saves[0], saves[0]]);
 });
+
+test("coverage defaults survive a late refresh failure after a shortcut save on the next gap", async t => {
+  const refresh = deferred();
+  let reads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      fixture.gaps[1].route.moves = ["e2e4", "c7c5", "g1f3", "d7d6"];
+      fixture.gaps[1].destinations = [0, 1];
+      return Response.json(fixture);
+    },
+    scopedRequest: (url, body) => {
+      if (url.pathname !== "/api/settings/coverage-defaults") return;
+      if (body) return Response.json({ dataset: "profile", revision: 2, rules: [body.rule] });
+      if (++reads === 1) return Response.json({ dataset: "profile", revision: 1, rules: [e4Rule] });
+      return refresh.response;
+    },
+  });
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.equal(reads, 2);
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Make default for this line$/);
+  await screen.click(/^Save default · My White book$/);
+  assert.match(screen.document.body.textContent, /Saved default for 1.e4 c5/);
+  await act(async () => refresh.resolve({}, { status: 503 }));
+  await screen.click(/^Skip$/);
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  assert.match(screen.document.body.textContent, /Default for 1.e4 c5/);
+  assert.equal(screen.document.querySelector(".priority-gap-destination select").value, "b");
+  assert.equal(reads, 2);
+});
