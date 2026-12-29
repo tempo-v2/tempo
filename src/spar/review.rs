@@ -1084,6 +1084,11 @@ impl Offer {
 }
 
 #[cfg(test)]
+pub(super) fn finished_wait_available() -> bool {
+    FINISHED_WAIT.available_permits() == 1
+}
+
+#[cfg(test)]
 pub(super) async fn hold_finished_wait() -> tokio::sync::OwnedSemaphorePermit {
     FINISHED_WAIT.clone().acquire_owned().await.expect("test finished queue")
 }

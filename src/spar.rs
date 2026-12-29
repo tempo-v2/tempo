@@ -1328,12 +1328,15 @@ mod tests {
             }
             drop(unavailable);
             // Restoring optional admission cannot change the receipt either.
+            let running_review = review::hold_slot().await;
             let replay = move_body("move-3", "opponent", 3, Some("d8h4"));
             let restored: Value = post(replay).await?.error_for_status()?.json().await?;
             let saved: String = db::Database::read(&path)?.query_row(
                 "SELECT response FROM spar_receipts WHERE request='move-3'", [], |row| row.get(0),
             )?;
             assert_eq!(restored, serde_json::from_str::<Value>(&saved)?);
+            assert!(review::finished_wait_available(), "receipt replay queued a duplicate finished review");
+            drop(running_review);
             let evidence: Value = client.post(format!("{endpoint}/spar/evidence")).json(&json!({"dataset":dataset,"game":"game-start","ply":0})).send().await?.error_for_status()?.json().await?;
             assert_eq!(evidence["kind"],"complete");
             let report: Value = client.post(format!("{endpoint}/spar/report")).json(&json!({"dataset":dataset,"game":"game-start"})).send().await?.error_for_status()?.json().await?;
