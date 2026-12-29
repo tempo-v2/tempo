@@ -63,7 +63,22 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
         extra["unpublished"] = json!({"expected_uci":"e2e4"});
         let mut bad_priority: Value = serde_json::from_str(&original)?;
         bad_priority["priority"] = json!({"goal_id":1,"intent":"recorded","other":true});
+        let change = |pointer: &str, value: Value| {
+            let mut row: Value = serde_json::from_str(&original).unwrap();
+            *row.pointer_mut(pointer).unwrap() = value;
+            row.to_string()
+        };
+        let mut negative: Value = serde_json::from_str(&original)?;
+        negative["priority"] = json!({"goal_id":-1,"intent":"recorded"});
         let invalid = [
+            ("again", change("/target/color", json!("purple"))),
+            ("again", change("/target/card_id", json!(""))),
+            ("again", change("/target/position_id", json!("bad"))),
+            ("again", change("/target/answer_version", json!("x".repeat(129)))),
+            ("again", change("/target/expected_uci", json!("a1a1"))),
+            ("again", change("/played_uci", json!("not a move"))),
+            ("again", negative.to_string()),
+            ("again", change("/origin/source_date", json!("2026-02-31"))),
             ("no_book", r#"{"origin":{"source_date":["unexpected"]}}"#.into()),
             ("no_book", r#"{"origin":{"origin":"archive","other":1}}"#.into()),
             ("selected_introduction", extra.to_string()),
@@ -81,11 +96,11 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
             ("no_book", r#"{"target":{"expected_uci":"e2e4"}}"#.into()),
         ];
         let at_limit = format!("{:<32768}", "{}");
-        for ordinal in 6..=38 {
+        for ordinal in 6..=46 {
             let (result, detail) = invalid.get(ordinal - 6).map_or(
                 (
                     "no_book",
-                    if ordinal == 21 {
+                    if ordinal == 29 {
                         at_limit.as_str()
                     } else {
                         "{}"
@@ -143,13 +158,13 @@ async fn backfill_report(corrupt: bool) -> Result<()> {
         assert_eq!(page["next_after"], 32);
         assert_eq!(page["counts_withheld"], true);
         assert_eq!(page["counts"]["future"], json!({"no_book":22}));
-        for ordinal in 6..=20 {
+        for ordinal in 6..=28 {
             assert_eq!(
                 page["items"][ordinal - 1],
                 json!({"ordinal":ordinal,"withheld":true})
             );
         }
-        for i in [4, 20, 31] {
+        for i in [4, 28, 31] {
             assert_eq!(page["items"][i]["result"], "no_book");
         }
     };
