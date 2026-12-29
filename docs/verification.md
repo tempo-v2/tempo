@@ -22,6 +22,23 @@ Run one case with `cargo test --locked --bin tempo -- <name> --exact`.
 | Material qualification | [simplest](../src/capture_publication/simplest.rs) | [capture_publication::simplest::tests](../src/capture_publication/simplest/tests.rs) |
 | Drill sessions | [drill](../src/drill.rs) | [drill::tests](../src/drill/tests.rs) |
 | Opening gap edits | [gap_edit](../src/gap_edit.rs) | [gap_edit::tests](../src/gap_edit/tests.rs) |
+| Coverage reports | [coverage](../src/coverage.rs) | [coverage::tests](../src/coverage/tests.rs) |
+| Combined coverage | [combined](../src/coverage/combined.rs) | [coverage::combined::tests](../src/coverage/combined/tests.rs) |
+| Coverage exclusions | [exclusion](../src/coverage/exclusion.rs) | [coverage::exclusion::tests](../src/coverage/exclusion/tests.rs) |
+| Priority gaps | [priority](../src/coverage/priority.rs) | [coverage::priority::tests](../src/coverage/priority/tests.rs) |
+| Coverage scans | [scan](../src/coverage/scan.rs) | [coverage::scan::tests](../src/coverage/scan/tests.rs) |
+| Opening positions | [opening_browser](../src/opening_browser.rs) | [opening_browser::tests](../src/opening_browser/tests.rs) |
+| Opening edits | [opening_edit](../src/opening_edit.rs) | [opening_edit::tests](../src/opening_edit_tests.rs) |
+| Reply publication | [opening_reply_job](../src/opening_reply_job.rs) | [opening_reply_job::tests](../src/opening_reply_job/tests.rs) |
+| Variation authoring | [variant_authoring](../src/variant_authoring.rs) | [variant_authoring::tests](../src/variant_authoring/tests.rs) |
+| Opening passes | [opening_pass](../src/daily_store/opening_pass.rs) | [daily_store::opening_pass::tests](../src/daily_store/opening_pass/tests.rs) |
+| Capture confirmation | [capture_recall](../src/capture_recall.rs) | [capture_recall::tests](../src/capture_recall/tests.rs) |
+| Capture answer rechecks | [capture_answer_recheck](../src/capture_answer_recheck.rs) | [capture_publication::answer_recheck::tests](../src/capture_answer_recheck_tests.rs) |
+| Pasted game departures | [paste_book](../src/paste_book.rs) | [paste_book::tests](../src/paste_book/tests.rs) |
+| Threat sequences | [threat_analysis](../src/threat_analysis.rs) | [threat_analysis::tests](../src/threat_analysis/tests.rs) |
+| Analysis requests | [http_analysis](../src/http_analysis.rs) | [http_analysis::tests](../src/http_analysis_tests.rs) |
+| Job admission and recovery | [job_store](../src/job_store.rs) | [job_store::tests](../src/job_store_tests.rs) |
+| Activity reports | [activity](../src/activity.rs) | [activity::tests](../src/activity/tests.rs) |
 
 ## Type and boundary checks
 

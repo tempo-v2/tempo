@@ -8,7 +8,7 @@
     #[test]
     fn daily_preparation_does_not_depend_on_selection() {
         // Only skip an explicitly test-only item, up to its unindented
-        // closing brace. Production can follow it (opening_pass::member_current).
+        // closing brace. The rest of the file can contain production code.
         fn without_test_item(source: &str, item: &str) -> String {
             let marker = format!("\n#[cfg(test)]\n{item}");
             let (before, body) = source.split_once(&marker).expect("missing test-only item");
@@ -22,7 +22,6 @@
             ("order", include_str!("../daily_store/order.rs")),
             ("add_new", include_str!("../daily_store/add_new.rs")),
             ("game_openings", include_str!("../daily_store/game_openings.rs")),
-            ("opening_pass", include_str!("../daily_store/opening_pass.rs")),
             ("priority", include_str!("../daily_store/priority.rs")),
             ("rebuild", rebuild.as_str()),
         ] {
@@ -30,6 +29,7 @@
             assert!(!production.contains("queue_store"), "{path} imports the selector");
         }
         for (path, source) in [
+            ("opening_pass", include_str!("../daily_store/opening_pass.rs")),
             ("opening_rank", include_str!("../opening_rank.rs")),
             ("focus", include_str!("../daily_store/focus.rs")),
             ("forecast", include_str!("../daily_store/forecast.rs")),
