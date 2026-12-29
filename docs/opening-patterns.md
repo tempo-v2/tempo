@@ -83,6 +83,9 @@ while the replay remains available.
 Application composition reads Study's withheld positions in the report's
 own read transaction. Games checks the matched prefix and first departure.
 Completed feedback checks assessed decisions even for a known generation.
+When no complete comparison exists, status and Compare omit any verdict.
+A retained mismatch-only observation supplies neither a denominator nor a
+status hint. The observation stays in storage.
 Patterns checks the filtered evidence contributing to the selected report or
 detail, including rows beyond the current page. Evaluated totals include fully
 matched games and correct Study plays even when no mistake is listed. A later first departure also
