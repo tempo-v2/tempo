@@ -732,6 +732,48 @@ impl Database {
     pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
         Self::remove_cutoff_fixture(db)?;
         let tx = db.unchecked_transaction()?;
+        // These schema 88/94/99 images predate trend storage altogether.
+        // Drop the projections, including the schema-125 repair scan column,
+        // so the real stopped migration must build them from retained facts.
+        tx.execute_batch(
+            "DROP TABLE main.trend_impact;
+             DROP TABLE main.coverage_defaults;
+             DROP TABLE main.paste_reviews;
+             DROP TABLE main.trend_recheck_stage;
+             DROP TABLE main.trend_pending;
+             DROP TABLE main.trend_repair;
+             DROP TABLE main.trend_daily;
+             DROP TABLE main.trend_fact;
+             DROP TABLE main.trend_coverage;
+             DROP TABLE main.trend_redate;
+             DROP TABLE main.trend_wait;
+             DROP TABLE main.trend_game;
+             DROP TABLE main.trend_head;
+             ALTER TABLE main.opening_pattern_evidence DROP COLUMN matched_positions;
+             DROP TRIGGER main.opening_line_insert;
+             DROP TRIGGER main.opening_catalog_card_insert;
+             DROP VIEW main.current_opening_catalog_reply;",
+        )?;
+        // All three predecessors used the same inline label definitions.
+        // Read the historical DDL without replaying unrelated data backfills.
+        let prior = Self::create(Path::new(":memory:"), MISSED_MATE_REVIEW_SCHEMA)?;
+        for name in [
+            "opening_catalog_study_name", "current_opening_catalog_reply",
+            "opening_line_insert", "opening_catalog_card_insert",
+            "opening_catalog_choice_insert", "opening_catalog_choice_rename",
+        ] {
+            let sql: String = prior.query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE name=?1", [name], |r| r.get(0),
+            )?;
+            tx.execute_batch(&sql)?;
+        }
+        tx.prepare("SELECT study_label FROM main.current_opening_catalog_reply")?;
+        ensure!(!tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='trend_repair')
+                 OR EXISTS(SELECT 1 FROM pragma_table_info('opening_pattern_evidence','main')
+                           WHERE name='matched_positions')",
+            [], |row| row.get::<_, bool>(0),
+        )?, "Rewound predecessor still contains newer migration inputs");
         // These fixtures start at the current schema. Rewind comparison storage
         // too, so the real upgrade must install it on the predecessor image.
         tx.execute_batch(
