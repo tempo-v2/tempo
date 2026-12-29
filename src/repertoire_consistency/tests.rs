@@ -843,8 +843,8 @@ async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
     let db = Database::init(&database)?;
     let app = std::sync::Arc::new(crate::Runtime::new(database, writer::Writer::start(db, None)?, None));
     let router = crate::router(directory.path(), 0, app);
-    let post = |suffix: &str, body| {
-        let request = Request::post(format!("/api/openings/consistency/{suffix}"))
+    let opening_post = |path: &str, body| {
+        let request = Request::post(format!("/api/openings/{path}"))
             .header(header::HOST, "127.0.0.1:0")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body).unwrap();
@@ -853,6 +853,28 @@ async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
     let incomplete = || Body::from_stream(futures_util::stream::pending::<
         Result<axum::body::Bytes, std::io::Error>,
     >());
+    for (path, other) in [
+        ("similar-moves", "consistency/reply"),
+        ("consistency/reply", "similar-moves"),
+    ] {
+        let mut pending = Box::pin(opening_post(path, incomplete()));
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        let slot = RepertoireSimilarity.slot();
+        assert_eq!(slot.available_permits(), 0, "unadmitted {path} body");
+        let busy = tokio::time::timeout(Duration::from_millis(100), opening_post(other, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(slot.available_permits(), 0);
+        drop(pending);
+        assert_eq!(slot.available_permits(), 1, "cancelled {path} body");
+        let expired = tokio::time::timeout(
+            optional_read::DEADLINE + Duration::from_millis(500),
+            opening_post(path, incomplete()),
+        ).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(slot.available_permits(), 1, "expired {path} body");
+        assert_eq!(opening_post(other, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    let post = |suffix: &str, body| opening_post(&format!("consistency/{suffix}"), body);
     let mut reads = Vec::new();
     for (suffix, reader) in [
         ("scan", RepertoireReviewScan),
