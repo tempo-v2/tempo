@@ -1454,7 +1454,8 @@ mod tests {
             let other = post(json!({"dataset":dataset,"request":"free-game","kind":"start","line":"line","color":"white","line_revision":1})).await?.error_for_status()?.json::<Value>().await?;
             assert_eq!(other["revision"],0);
             let moved = post(json!({"dataset":dataset,"request":"deviate","kind":"move","game":"free-game","revision":0,"movement":"e2e4"})).await?.error_for_status()?.json::<Value>().await?;
-            assert_eq!(moved["free"],true);
+            assert_eq!(game(&db::Database::read(&path)?, "free-game")?.free,true);
+            assert!(moved.get("free").is_none(), "live receipt disclosed whether the learner matched");
             let retry = json!({"dataset":dataset,"request":"maia-wait","kind":"opponent","game":"free-game","revision":1});
             assert_eq!(post(retry).await?.error_for_status()?.json::<Value>().await?["kind"],"opponent_unavailable");
             let resumed: Value = client.get(format!("{endpoint}/spar")).query(&[("dataset",dataset.as_str()),("color","white"),("game","free-game")]).send().await?.error_for_status()?.json().await?;
@@ -1644,7 +1645,12 @@ mod tests {
         let hidden = [read("cached").await?,read("cold").await?,read("review").await?,read("proof").await?];
         let replay = read("replay").await?;
         assert_eq!(replay.1["route"]["moves"], json!(saved.route.moves));
-        let deliveries = [replay,read("prior").await?,read("catalog").await?,read("note").await?];
+        let old = read("prior").await?;
+        for (_, payload) in [&replay, &old] {
+            assert!(payload.get("model_moves").is_none(), "replay discloses scripted moves");
+            assert!(payload.get("free").is_none() && payload["line"].get("move_count").is_none());
+        }
+        let deliveries = [replay,old,read("catalog").await?,read("note").await?];
         assert_eq!(deliveries.map(|(status, body)| (status,body.to_string().contains("h5f7"))),
             [(200,false),(200,false),(200,false),(409,false)]);
         assert_eq!(read("game").await?.0, 200);
@@ -1673,6 +1679,12 @@ mod tests {
         let mut saved = game(&db, "game")?;
         saved.id = "matching".into();
         saved.route.moves = vec!["e2e4".into()];
+        persist(&db, &saved)?;
+        saved.id = "coverage".into();
+        saved.route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. d3 d6 5. Nc3 Nf6 6. h3 *")?.main;
+        saved.line.moves = saved.route.moves[..10].to_vec();
+        saved.line.moves.extend(["a2a3".into(),"a7a6".into()]);
+        saved.departure = Some(10);
         persist(&db, &saved)?;
         saved.id = "empty".into();
         saved.route.moves.clear();
@@ -1704,6 +1716,13 @@ mod tests {
                 .await?;
             Ok((r.status().as_u16(), r.json().await?))
         };
+        let coverage = async || -> Result<(u16,Value)> {
+            let r = client.get(format!("{base}/spar/review?dataset={dataset}&game=coverage")).send().await?;
+            Ok((r.status().as_u16(), r.json().await?))
+        };
+        let prior_coverage = coverage().await?;
+        assert_eq!(prior_coverage.1["evaluation"]["eligible"], 1);
+        assert_eq!(prior_coverage.1["moments"], json!([]));
         let prior = read("matching").await?;
         assert_eq!(prior.1["learner"]["status"], "no_departure");
         let v: Value = client
@@ -1717,6 +1736,7 @@ mod tests {
         assert_eq!(v["opening"]["role"], "scheduled");
         assert!(v["opening"]["guide"].is_null());
         let blocked = [read("matching").await?, read("game").await?];
+        let protected_coverage = coverage().await?;
         let cold_rows = db::Database::read(&path)?.query_row(
             "SELECT count(*) FROM spar_reports WHERE game='game'",
             [],
@@ -1746,6 +1766,9 @@ mod tests {
             .await?;
         assert_eq!(played["view"]["opening"]["feedback"]["rating"], "Good");
         assert_eq!(read("matching").await?, prior);
+        assert_eq!(coverage().await?, prior_coverage);
+        assert_eq!(protected_coverage.0, 409, "empty moments reveal matched moves via cutoff and eligible counts");
+        assert!(protected_coverage.1.get("evaluation").is_none());
         assert_eq!(read("game").await?.1["learner"]["status"], "departure");
         server.abort();
         writer.close();
