@@ -440,3 +440,64 @@ fn holds_fence_daily_and_practice_without_changing_user_holds() -> Result<()> {
     game_puzzles::start(&mut db, launch())?;
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn competing_cards_follow_daily_cutoff_and_pending_changes() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    let now = Utc::now().timestamp();
+    let day = crate::daily_store::day_at(now)?;
+    db.execute_batch("
+        CREATE TABLE metadata(dataset TEXT PRIMARY KEY);
+        INSERT INTO metadata VALUES('priority');
+        CREATE TABLE game_puzzle_collection(game,ply,puzzle,version,verified_motif,played_day,PRIMARY KEY(game,ply));
+        CREATE TABLE game_puzzle_study(puzzle PRIMARY KEY,card UNIQUE,publication_version,alias_puzzle,alias_version,publication_current,withdrawn);
+        CREATE TABLE games(id PRIMARY KEY,learner_color,outcome);
+        CREATE TABLE game_tactic_cutoff_exclusions(game_id PRIMARY KEY);
+        CREATE TABLE retired_material_game(game_id PRIMARY KEY);
+        CREATE TABLE daily_day(day PRIMARY KEY,cutoff);
+        CREATE TABLE prepared_queue(card_id PRIMARY KEY,kind,active,due_at,tactic_source,game_played_day,game_recency_exempt,availability_version);
+        CREATE TABLE queue_pending(card_id PRIMARY KEY);
+        CREATE TABLE study_card_holds(card PRIMARY KEY,until_day);")?;
+    // Include the production projection with no access to Learning or attempts.
+    db.execute_batch(include_str!("db/exchange.sql"))?;
+    db.execute("INSERT INTO daily_day VALUES(?,?)", (&day, now - 10))?;
+    for (card, due) in [
+        ("due", Some(now - 11)),
+        ("pending", Some(now + 100)),
+        ("intro", None),
+        ("future", Some(now - 5)),
+    ] {
+        db.execute(
+            "INSERT INTO game_puzzle_collection VALUES(?1,1,?1,'v','Winning exchange',?2)",
+            (card, &day),
+        )?;
+        db.execute(
+            "INSERT INTO game_puzzle_study VALUES(?1,?1,'v',NULL,NULL,1,0)",
+            [card],
+        )?;
+        db.execute("INSERT INTO games VALUES(?,'white','1-0')", [card])?;
+        db.execute(
+            "INSERT INTO prepared_queue VALUES(?,'tactic',1,?,'games',?,1,5)",
+            (card, due, &day),
+        )?;
+    }
+    let first = || pick(&db, now).map(|v| v.unwrap().card);
+    db.execute("INSERT INTO queue_pending VALUES('pending')", [])?;
+    assert_eq!(first()?, "pending");
+    db.execute("DELETE FROM queue_pending", [])?;
+    assert_eq!(first()?, "due");
+    db.execute(
+        "INSERT INTO study_card_holds VALUES('due','9999-12-31')",
+        [],
+    )?;
+    assert_eq!(first()?, "intro");
+    db.execute(
+        "UPDATE prepared_queue SET game_played_day='2000-01-01' WHERE card_id='intro'",
+        [],
+    )?;
+    assert_eq!(first()?, "future");
+    db.execute("INSERT INTO retired_material_game VALUES('future')", [])?;
+    assert_eq!(first()?, "pending");
+    Ok(())
+}
