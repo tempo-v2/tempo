@@ -596,10 +596,19 @@ pub(crate) fn study_correction(writer: Writer) -> StudyCommand<crate::tactic_cor
     }
 }
 
-pub(crate) fn practice_correction(writer: Writer) -> Command<crate::tactic_correction::Command, crate::study::CorrectionView> {
+pub(crate) fn practice_correction(writer: Writer) -> Command<crate::tactic_correction::Command, super::practice::Delivery<crate::study::CorrectionView>> {
+    use super::practice;
     Command {
         writer,
-        apply: |db, input| review::correct_tactic(db, input, "puzzle", false),
+        apply: |db, input| {
+            let activity = input.activity;
+            let address = practice::Address::Correction { activity, step: input.step };
+            let dataset = input.dataset.clone();
+            let reply = review::correct_tactic(db, input, "puzzle", false)?;
+            Ok(practice::deliver(db, dataset, address, reply, |tx, _| {
+                crate::study_disclosure::check_correction(tx, "puzzle", activity)
+            }))
+        },
     }
 }
 

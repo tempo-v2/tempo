@@ -1189,7 +1189,7 @@ impl GamePuzzleArchiveControl {
     }
 }
 
-store_capability!(PackMove, Command<full_line::Move, full_line::MoveReply>, commands::pack_move, writer);
+store_capability!(PackMove, Command<full_line::Move, db::interactive::practice::Delivery<full_line::MoveReply>>, commands::pack_move, writer);
 
 impl PackMove {
     pub(super) async fn pack_move(&self, input: full_line::Move) -> ApiResult {
@@ -2456,7 +2456,7 @@ impl StudyCorrection {
         command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
-store_capability!(PracticeCorrection, study_storage::Command<crate::tactic_correction::Command, crate::study::CorrectionView>, study_storage::practice_correction, writer);
+store_capability!(PracticeCorrection, study_storage::Command<crate::tactic_correction::Command, db::interactive::practice::Delivery<crate::study::CorrectionView>>, study_storage::practice_correction, writer);
 impl PracticeCorrection {
     pub(super) async fn call(self, input: crate::tactic_correction::Command) -> ApiResult {
         command_json(self.0.execute(input).await.map_err(ApiError)?)

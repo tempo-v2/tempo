@@ -1,4 +1,4 @@
-use super::{Command, Writer};
+use super::{Command, Writer, practice};
 use crate::{
     book_miss, catalog, db, full_line, game_feedback, job_store, jobs, lichess_play, opening_miss,
     coverage_defaults, opening_playback, queue, queue_store, review, tactic_capture, tactic_import, uploads,
@@ -49,19 +49,24 @@ command!(
     pack_start,
     lichess_play::Start,
     crate::study::FullLineView,
-    lichess_play::start
+    |db, input| {
+        let view = lichess_play::start(db, input)?;
+        practice::start(db, view)
+    }
 );
 command!(
     pack_move,
     full_line::Move,
-    full_line::MoveReply,
-    |db, input| review::move_full_line(
-        db,
-        input,
-        review::FullLineSurface::Tactics {
-            first_card: lichess_play::first_card
-        }
-    )
+    practice::Delivery<full_line::MoveReply>,
+    |db, input| {
+        let address = practice::Address::Move { play: input.play, step: input.step };
+        let reply = review::move_full_line(
+            db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
+        )?;
+        Ok(practice::deliver(db, reply.view.dataset.clone(), address, reply, |tx, reply| {
+            crate::study_disclosure::check_play(tx, &reply.view)
+        }))
+    }
 );
 command!(
     prepare_book_misses,
@@ -343,5 +348,8 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     Ok(json!({"id":id}))
 });
 
-command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, crate::game_puzzles::start);
+command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, |db, input| {
+    let view = crate::game_puzzles::start(db, input)?;
+    practice::start(db, view)
+});
 command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

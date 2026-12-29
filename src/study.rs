@@ -389,7 +389,7 @@ pub struct IssuedAnswer {
 }
 
 pub enum AnswerState {
-    Replayed(AcceptedView),
+    Replayed { view: AcceptedView, fen: String },
     Pending(IssuedAnswer),
 }
 

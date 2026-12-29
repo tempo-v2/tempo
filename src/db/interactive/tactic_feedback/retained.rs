@@ -170,3 +170,46 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     writer.close();
     Ok(())
 }
+
+#[test]
+fn ordinary_tactic_disclosure_needs_only_active_position_facts() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("scope.sqlite");
+    let db = db::Database::init(&path)?;
+    let fen = chess::fen(&chess::position("")?);
+    db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+        VALUES('root','tactic','','white',?1,'root',json_array('e2e4'))",
+        [&fen],
+    )?;
+    study_store::issue(&db, Some(("root", "tactic")))?;
+    let reader = db::Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+    reader.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read {
+            table_name,
+            column_name,
+        } if matches!(
+            (table_name, column_name),
+            ("opening_session_current", "")
+                | ("study", "active" | "comparison" | "singleton")
+                | ("attempts", "id" | "result" | "card_id")
+                | ("lichess_plays", "id" | "review" | "ply" | "result" | "mode")
+                | ("cards", "id" | "kind" | "fen")
+        ) =>
+        {
+            Authorization::Allow
+        }
+        AuthAction::Read { .. }
+        | AuthAction::Insert { .. }
+        | AuthAction::Delete { .. }
+        | AuthAction::Update { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let result = crate::study_disclosure::check_tactic_root(&reader, &fen);
+    assert!(
+        matches!(&result,Err(e) if e.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
+        "{result:?}"
+    );
+    Ok(())
+}

@@ -35,3 +35,42 @@ pub(crate) fn check_opening_positions(positions: &[String], withheld: &[String])
 
 #[cfg(test)]
 mod tactical_reports;
+
+/// Check only the pre-move positions exposed by this delivery. In particular
+/// the board *reached* at the end of a prefix can still be a blind exercise.
+pub(crate) fn check_tactic_route(db: &Connection, route: &crate::chess::Route) -> Result<()> {
+    let withheld = withheld_opening_positions(db)?;
+    ensure!(
+        !crate::chess::route_crosses_positions(route, &withheld, &|| Ok(()))?,
+        OpeningAnswerWithheld
+    );
+    Ok(())
+}
+
+pub(crate) fn check_tactic_root(db: &Connection, fen: &str) -> Result<()> {
+    let withheld = withheld_opening_positions(db)?;
+    if !withheld.is_empty() {
+        let id = crate::chess::position_id(&crate::chess::position(fen)?);
+        ensure!(!withheld.contains(&id), OpeningAnswerWithheld);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_play(db: &Connection, view: &crate::study::FullLineView) -> Result<()> {
+    if let Some(solution) = &view.solution {
+        return check_tactic_route(db, solution);
+    }
+    if view.step != 0 {
+        let mut route = crate::full_line_store::load(db, view.play)?.route;
+        let end = usize::try_from(view.step)?;
+        ensure!(end <= route.moves.len(), crate::study::Conflict::Attempt);
+        route.moves.truncate(end);
+        check_tactic_route(db, &route)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_correction(db: &Connection, kind: &str, activity: i64) -> Result<()> {
+    let route = crate::tactic_correction::issued_route(db, kind, activity)?;
+    check_tactic_route(db, &route)
+}

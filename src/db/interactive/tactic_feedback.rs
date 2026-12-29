@@ -24,18 +24,31 @@ fn read(
     (dataset, attempt): (String, i64),
 ) -> Result<Option<game_tactic_feedback::View>> {
     let tx = db.transaction()?;
-    ensure!(db::dataset(&tx)? == dataset, Conflict::Dataset);
-    let Some(miss) = study_store::settled_tactic_root(&tx, attempt)? else {
+    let Some((fen, feedback)) = saved_feedback(&tx, &dataset, attempt)? else {
         return Ok(None);
     };
-    game_tactic_feedback::read(
-        &tx,
+    crate::study_disclosure::check_tactic_root(&tx, &fen)?;
+    Ok(Some(feedback))
+}
+
+fn saved_feedback(
+    tx: &Connection,
+    dataset: &str,
+    attempt: i64,
+) -> Result<Option<(String, game_tactic_feedback::View)>> {
+    ensure!(db::dataset(tx)? == dataset, Conflict::Dataset);
+    let Some(miss) = study_store::settled_tactic_root(tx, attempt)? else {
+        return Ok(None);
+    };
+    let feedback = game_tactic_feedback::read(
+        tx,
         &miss.card,
         &miss.fen,
         &miss.best,
         &miss.version,
         miss.tried.as_deref(),
-    )
+    )?;
+    Ok(feedback.map(|view| (miss.fen, view)))
 }
 
 pub(crate) fn demonstration_query(
@@ -50,10 +63,17 @@ fn demonstration(
 ) -> Result<Option<crate::game_tactic_feedback::Demonstration>> {
     let tx = db.transaction()?;
     ensure!(db::dataset(&tx)? == dataset, Conflict::Dataset);
-    let Some((puzzle, version, root)) = crate::full_line_store::settled_feedback_address(&tx, play)? else {
+    let Some((puzzle, version, root, fen)) = crate::full_line_store::settled_feedback_address(&tx, play)? else {
         return Ok(None);
     };
-    game_tactic_feedback::read_demonstration(&tx, &puzzle, &version, &root)
+    let proof = game_tactic_feedback::read_demonstration(&tx, &puzzle, &version, &root)?;
+    if let Some(proof) = &proof {
+        ensure!(proof.moves.len() <= crate::chess::exchanges::MAX_PLIES, Conflict::Attempt);
+        crate::study_disclosure::check_tactic_route(
+            &tx, &crate::chess::Route { fen, moves: proof.moves.clone() },
+        )?;
+    }
+    Ok(proof)
 }
 
 #[cfg(test)]
@@ -131,6 +151,11 @@ mod tests {
             }
             _ => Authorization::Allow,
         }));
+        // Guard the addressed projection separately from the disclosure
+        // resolver. Neither operation gets the other's storage capabilities.
+        let saved = |reader: &mut Connection, (dataset, attempt): (String, i64)| {
+            saved_feedback(reader, &dataset, attempt).map(|result| result.map(|(_, view)| view))
+        };
         let mut first_miss = None;
         for (action, expected) in [
             (AnswerAction::Play(tried.into()), Some(tried)),
@@ -141,14 +166,14 @@ mod tests {
             study_store::issue(&db, Some((&card, "tactic")))?;
             let attempt = study_store::state(&db)?.unwrap();
             let key = || (dataset.clone(), attempt);
-            assert!(read(&mut reader, key())?.is_none());
+            assert!(saved(&mut reader, key())?.is_none());
             let intent = || AnswerIntentV1 {
                 dataset: dataset.clone(),
                 attempt,
                 action: action.clone(),
             };
             let accepted = serde_json::to_value(review::answer(&mut db, intent())?)?;
-            let feedback = serde_json::to_value(read(&mut reader, key())?)?;
+            let feedback = serde_json::to_value(saved(&mut reader, key())?)?;
             assert_eq!(feedback["best"], best);
             assert_eq!(feedback["game"]["first_move"], played);
             assert_eq!(feedback["best_score"]["white"], 31);
@@ -171,7 +196,7 @@ mod tests {
             );
         }
         let missed = || (dataset.clone(), first_miss.unwrap());
-        let before = serde_json::to_value(read(&mut reader, missed())?)?;
+        let before = serde_json::to_value(saved(&mut reader, missed())?)?;
         // Replace the projection with an equivalent view that reads Games.
         // The consumer must reject the dependency even if the scores match.
         db.execute_batch(
@@ -181,7 +206,7 @@ mod tests {
                     CASE WHEN EXISTS(SELECT id FROM games) THEN scores END AS scores,targets,arrows
              FROM feedback_fixture;",
         )?;
-        let error = read(&mut reader, missed())
+        let error = saved(&mut reader, missed())
             .err()
             .expect("Games read must be denied");
         assert!(
@@ -192,7 +217,7 @@ mod tests {
             "DROP VIEW game_tactic_feedback;
              ALTER TABLE feedback_fixture RENAME TO game_tactic_feedback;",
         )?;
-        assert_eq!(serde_json::to_value(read(&mut reader, missed())?)?, before);
+        assert_eq!(serde_json::to_value(saved(&mut reader, missed())?)?, before);
         Ok(())
     }
     #[test]

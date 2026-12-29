@@ -30,7 +30,10 @@ fn completed_card(db: &Connection, card: &str) -> Result<()> {
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let issued = match study_store::begin_answer(&tx, &input)? {
-        AnswerState::Replayed(view) => return Ok(view),
+        AnswerState::Replayed { view, fen } => {
+            crate::study_disclosure::check_tactic_root(&tx, &fen)?;
+            return Ok(view);
+        }
         AnswerState::Pending(issued) => issued,
     };
     let rating = if chess::answer_matches(&issued.answers, issued.action.played()) {
@@ -65,7 +68,12 @@ pub(crate) fn correct_tactic(
         full_line_store::check_surface(&tx, input.activity,
             if study { full_line::Surface::Study } else { full_line::Surface::Tactics })?;
     }
-    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? { return Ok(reply); }
+    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? {
+        if study {
+            crate::study_disclosure::check_correction(&tx, kind, input.activity)?;
+        }
+        return Ok(reply);
+    }
     if study {
         let attempt = if kind == "answer" { input.activity }
             else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
@@ -128,6 +136,9 @@ pub(crate) fn move_full_line_at(
         .map_or(AnswerAction::Reveal, AnswerAction::Play);
     let encoded = serde_json::to_string(&action)?;
     if let Some(reply) = full_line_store::replay_move(&tx, input.play, input.step, &encoded)? {
+        if matches!(surface, FullLineSurface::Study) {
+            crate::study_disclosure::check_play(&tx, &reply.view)?;
+        }
         return Ok(reply);
     }
 

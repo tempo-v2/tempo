@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 
 pub(crate) mod commands;
+pub(crate) mod practice;
 pub(crate) mod move_glyphs;
 pub(crate) mod opening_authoring;
 pub(crate) mod opening_reads;
