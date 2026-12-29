@@ -1,5 +1,6 @@
 //! A draw is disposable. Only the existing versioned practice Start can issue a play.
-use super::{full_line_store, random_index};
+use super::full_line_store;
+use crate::db::random_index;
 use crate::{games::trends, optional_read::Unavailable};
 use anyhow::{Result, ensure};
 use rand::Rng;

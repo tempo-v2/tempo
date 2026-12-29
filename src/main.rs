@@ -23,6 +23,7 @@ mod explorer_provider;
 mod full_line;
 mod full_line_store;
 mod tactic_correction;
+mod tactic_family;
 mod tactic_lesson;
 mod game_departure;
 mod game_feedback;
