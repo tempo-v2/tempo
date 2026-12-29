@@ -1663,11 +1663,12 @@ fn study_is_independent_of_inline_label_columns() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
+#[tokio::test]
+async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
     use crate::{daily_store, queue_store, review};
     let directory = tempfile::tempdir()?;
-    let mut db = db::Database::init(&directory.path().join("history.sqlite3"))?;
+    let path = directory.path().join("history.sqlite3");
+    let mut db = db::Database::init(&path)?;
     let now = chrono::Utc::now().timestamp();
     catalog::save_opening(
         &db,
@@ -1702,6 +1703,11 @@ fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         "INSERT INTO attempts(card_id,issued_answers) VALUES('proof',json_array('e2e4'));
          UPDATE study SET active=last_insert_rowid();",
     )?;
+    let writer = crate::writer::Writer::start(db::Database::open(&path)?, None)?;
+    let commands = db::interactive::study::opening_line(writer.clone());
+    let changes = |writer: crate::writer::Writer| async move {
+        writer.study(|db| Ok(db.total_changes())).await
+    };
     for archive in [false, true] {
         if archive {
             db.execute_batch(
@@ -1710,16 +1716,16 @@ fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
                  DELETE FROM opening_session_receipt WHERE revision=0;",
             )?;
         }
-        let writes = db.total_changes();
+        let writes = changes(writer.clone()).await?;
         assert_eq!(
-            review::opening_command_at(&mut db, play(), now)?,
+            commands.execute(play()).await?,
             json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"opening_answer_withheld"})
         );
-        assert_eq!(writes, db.total_changes());
+        assert_eq!(writes, changes(writer.clone()).await?);
     }
     db.execute("UPDATE study SET active=NULL", [])?;
-    let writes = db.total_changes();
-    assert_eq!(review::opening_command_at(&mut db, play(), now)?, accepted);
-    assert_eq!(writes, db.total_changes());
+    let writes = changes(writer.clone()).await?;
+    assert_eq!(commands.execute(play()).await?, accepted);
+    assert_eq!(writes, changes(writer.clone()).await?);
     Ok(())
 }

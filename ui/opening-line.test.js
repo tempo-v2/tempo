@@ -230,7 +230,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance } of [
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance, withheld } of [
+      { withheld: true },
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
       { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
     ]) {
@@ -355,6 +356,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const intent = JSON.parse(options.body);
               assert.deepEqual(intent, globalThis.openingJournal.pending.intent);
               trace.posted.push(intent);
+              if (withheld) {
+                current = { ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 } };
+                return Response.json({ dataset, run: intent.run, revision: intent.revision,
+                  accepted: true, code: "opening_answer_withheld" });
+              }
               if (lostOpeningReceipt?.revision === intent.revision) {
                 assert.deepEqual(intent, trace.commands.at(-1), "recover the exact interrupted command");
                 const receipt = lostOpeningReceipt;
@@ -443,6 +449,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
           "opening board and aggregate counts arrive");
           assertQuietScreen();
           assertNoActiveCount();
+          if (withheld) {
+            await clickAction("Reveal answer");
+            await until(() => trace.resolved.length && !globalThis.openingJournal.pending &&
+              document.querySelector('[aria-label="Interactive chessboard"]')?.getAttribute("aria-disabled") === "false",
+            "withheld Reveal settles its journal and refreshes Current");
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["reveal"]);
+            assert.deepEqual(trace.resolved, trace.posted);
+            assert.deepEqual(trace.next, []);
+            assert.equal(button("Retry"), undefined);
+            continue;
+          }
           if (interrupted) {
             if (!retained) {
               await move("c2c3");
