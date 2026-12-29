@@ -296,6 +296,24 @@ fn ordinary_tactic_disclosure_needs_only_active_position_facts() -> Result<()> {
     });
     assert!(matches!(interrupted, Err(e) if e.is::<crate::optional_read::Unavailable>()));
     assert_eq!(visited.get(), 2);
+    // Delivery authorization may read active Study facts only. The earlier
+    // hidden root does not occur in this playback or its guide.
+    let issued = chess::Route {
+        fen: fen.clone(),
+        moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"].map(String::from).to_vec(),
+    };
+    let view = crate::study::CorrectionView {
+        replayed: true,
+        step: 4,
+        fen: chess::fen(&chess::board_at(&issued, 4)?),
+        guide: Some(issued.moves[4].clone()),
+        last_move: Some(issued.moves[3].clone()),
+        playback: Some(crate::study::CorrectionPlayback {
+            before: chess::fen(&chess::board_at(&issued, 2)?),
+            moves: issued.moves[2..4].to_vec(),
+        }),
+    };
+    crate::study_disclosure::check_correction(&reader, &view, &|| false)?;
     let result = crate::study_disclosure::check_tactic_root(&reader, &fen);
     assert!(
         matches!(&result,Err(e) if e.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
