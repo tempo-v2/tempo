@@ -1,4 +1,8 @@
 mod disclosure;
+
+fn read(db: &mut Connection, query: Query) -> Result<Value> {
+    super::read(&db.transaction()?, &[], query)
+}
 use super::*;
 
 fn save_main_line(db: &Connection) -> Result<String> {
@@ -764,7 +768,8 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
     );
     assert_eq!(rows[2].expected, "O-O");
     let replay = crate::game_opening_review::read(
-        &mut db::Database::read(&path)?,
+        &db::Database::read(&path)?.transaction()?,
+        &[],
         crate::game_feedback::Pair {
             game: setup_game,
             repertoire: transposed.repertoire.clone(),
@@ -841,7 +846,8 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
     assert_eq!((rows[1].played.as_str(), rows[1].ply), ("Nf6", Some(6)));
 
     let replay = crate::game_opening_review::read(
-        &mut db::Database::read(&path)?,
+        &db::Database::read(&path)?.transaction()?,
+        &[],
         crate::game_feedback::Pair {
             game: setup_departure,
             repertoire: scope.repertoire.clone(),

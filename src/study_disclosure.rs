@@ -23,18 +23,7 @@ pub(crate) fn withheld_opening_positions(db: &Connection) -> Result<Vec<String>>
         .map_or_else(Vec::new, |(_, positions)| positions))
 }
 
-#[derive(Debug)]
-pub(crate) struct OpeningAnswerWithheld;
-
-impl std::fmt::Display for OpeningAnswerWithheld {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "Finish the active Study exercise before viewing or saving these opening moves.",
-        )
-    }
-}
-
-impl std::error::Error for OpeningAnswerWithheld {}
+pub(crate) use crate::opening_disclosure::OpeningAnswerWithheld;
 
 pub(crate) fn check_opening_positions(positions: &[String], withheld: &[String]) -> Result<()> {
     ensure!(

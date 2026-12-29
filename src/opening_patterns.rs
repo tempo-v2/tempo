@@ -230,7 +230,7 @@ fn game_page(
             ..Evidence::default()
         };
         let (mainline, learner) = games::book_game(db, &row.reference)?;
-        if let BookOutcome::Observed(found) = book.observe(&mainline, learner, stop)?
+        if let BookOutcome::Observed(found) = book.observe(&mainline, learner, &[], stop)?
             && found.actionable
         {
             let authored = catalog::authored_reply_position(
@@ -629,7 +629,7 @@ struct Pattern {
     last_seen: String,
 }
 
-pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
+pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Query) -> Result<Value> {
     let Query {
         scope,
         days,
@@ -646,19 +646,18 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
             && pattern.as_deref().is_none_or(|id| key(id, 64)),
         "Invalid opening patterns filters"
     );
-    let tx = db.transaction()?;
-    scope.verify(&tx)?;
+    scope.verify(tx)?;
     let game_snapshot = (|| -> Result<_> {
         Ok((
-            game_revision(&tx, &scope)?,
-            progress(&tx, &scope, Source::Games)?,
+            game_revision(tx, &scope)?,
+            progress(tx, &scope, Source::Games)?,
         ))
     })()
     .ok();
     let study_snapshot = (|| -> Result<_> {
         Ok((
-            basis(&tx, &scope, Source::Study)?,
-            progress(&tx, &scope, Source::Study)?,
+            basis(tx, &scope, Source::Study)?,
+            progress(tx, &scope, Source::Study)?,
         ))
     })()
     .ok();
@@ -740,13 +739,25 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
         )
     };
     let selected = format!("WITH selected AS NOT MATERIALIZED (
-        SELECT {game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
+        SELECT position,{game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
           AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
           AND kind!='none' AND {provider_clause} {match_clause}
         UNION ALL
-        SELECT {study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
+        SELECT position,{study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
           AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 AND kind!='none' {match_clause}
         )");
+    if !withheld.is_empty() {
+        // Check the same filtered population, including off-page rows contributing to totals.
+        let protected = serde_json::to_string(withheld)?;
+        let mut inputs = bounds.to_vec();
+        inputs.push(&protected);
+        let affected: bool = tx.query_row(
+            &format!("{selected} SELECT EXISTS(SELECT 1 FROM selected WHERE position IN (SELECT value FROM json_each(?10)))"),
+            inputs.as_slice(),
+            |row| row.get(0),
+        )?;
+        ensure!(!affected, crate::opening_disclosure::OpeningAnswerWithheld);
+    }
     if pattern.is_some() {
         let mut statement = tx.prepare(&format!(
             "{selected}

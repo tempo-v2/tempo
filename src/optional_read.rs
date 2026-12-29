@@ -856,7 +856,7 @@ mod tests {
         let admission = Admission::enqueue(reader, reader.deadline())?;
         let trace = admission.trace.clone().unwrap();
         let report = admission.project(path.clone(), 5_000,
-            move |db, _| crate::opening_patterns::read(db, query), |value, _, _| Ok(value)).await?;
+            move |db, _| crate::opening_patterns::read(&db.transaction()?, &[], query), |value, _, _| Ok(value)).await?;
         assert_eq!(report["rows"], serde_json::json!([]));
         let measured = trace.snapshot("test", false);
         assert!(measured.setup_steps > 0 && measured.setup_steps < READ_SETUP_STEPS);

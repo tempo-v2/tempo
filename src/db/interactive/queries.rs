@@ -373,7 +373,11 @@ query!(
     (game_feedback::Pair, game_feedback::ReadQuery),
     game_feedback::View,
     GameFeedback,
-    |db, (pair, query)| game_feedback::read(db, pair, query)
+    |db, (pair, query)| {
+        let tx = db.transaction()?;
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        game_feedback::read(&tx, &withheld, pair, query)
+    }
 );
 query!(job_views, (), Vec<jobs::JobView>, GamesStatus, |db, ()| {
     job_store::views(db)

@@ -158,7 +158,11 @@ pub(crate) async fn game_review(
     optional_read::read_until(
         optional_read::Reader::GameOpeningReview,
         database,
-        move |db, stopped| crate::game_opening_review::read(db, pair, query, stopped),
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            crate::game_opening_review::read(&tx, &withheld, pair, query, stopped)
+        },
     )
     .await
 }
@@ -223,7 +227,11 @@ impl Patterns {
         optional_read::read(
             optional_read::Reader::OpeningPatterns,
             self.0.clone(),
-            move |db| crate::opening_patterns::read(db, query),
+            move |db| {
+                let tx = db.transaction()?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                crate::opening_patterns::read(&tx, &withheld, query)
+            },
         )
         .await
     }

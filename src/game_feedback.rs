@@ -348,16 +348,21 @@ pub struct View {
     report: Option<Report>,
 }
 
-pub fn read(db: &mut Connection, pair: Pair, input: ReadQuery) -> Result<View> {
-    let snapshot = db.transaction()?;
-    db::check_dataset(&snapshot, &input.dataset)?;
-    let (color, revision) = scope(&snapshot, &pair)?;
-    let saved = work(&snapshot, &pair)?;
-    let status = status(&snapshot, pair, color, revision, saved)?;
+pub fn read(
+    snapshot: &Transaction<'_>,
+    withheld: &[String],
+    pair: Pair,
+    input: ReadQuery,
+) -> Result<View> {
+    db::check_dataset(snapshot, &input.dataset)?;
+    let (color, revision) = scope(snapshot, &pair)?;
+    let saved = work(snapshot, &pair)?;
+    let status = status(snapshot, pair, color, revision, saved)?;
+    let known = status.completed.as_ref().is_some_and(|basis| input.known_result == Some(basis.generation));
     let report = status
         .completed
         .as_ref()
-        .filter(|basis| input.known_result != Some(basis.generation))
+        .filter(|_| !known || !withheld.is_empty())
         .map(|_| -> Result<Report> {
             let bytes: Vec<u8> = snapshot.query_row(
                 "SELECT report FROM repertoire_feedback WHERE game_id=?1 AND repertoire_id=?2",
@@ -367,7 +372,16 @@ pub fn read(db: &mut Connection, pair: Pair, input: ReadQuery) -> Result<View> {
             Ok(serde_json::from_slice(&bytes)?)
         })
         .transpose()?;
-    Ok(View { status, report })
+    if let Some(report) = &report {
+        ensure!(
+            !report.decisions.iter().any(|decision| {
+                !matches!(decision.outcome, RepertoireOutcome::Unassessed { .. })
+                    && withheld.contains(&decision.position)
+            }),
+            crate::opening_disclosure::OpeningAnswerWithheld
+        );
+    }
+    Ok(View { status, report: report.filter(|_| !known) })
 }
 
 #[derive(Serialize, Deserialize)]

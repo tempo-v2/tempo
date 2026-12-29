@@ -18,3 +18,16 @@ pub(crate) fn basis(withheld: &[String]) -> String {
     }
     digest.finalize().to_hex().to_string()
 }
+
+#[derive(Debug)]
+pub(crate) struct OpeningAnswerWithheld;
+
+impl std::fmt::Display for OpeningAnswerWithheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Finish the active Study exercise before viewing or saving these opening moves.",
+        )
+    }
+}
+
+impl std::error::Error for OpeningAnswerWithheld {}

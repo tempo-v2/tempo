@@ -59,7 +59,8 @@ fn deadline() -> Instant {
 fn get(db: &mut Connection, pair: &Pair) -> Result<View> {
     let dataset = db::dataset(db)?;
     read(
-        db,
+        &db.transaction()?,
+        &[],
         pair.clone(),
         ReadQuery {
             dataset,
