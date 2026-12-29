@@ -160,6 +160,9 @@ pub async fn disclosure(database: PathBuf) -> ViewResult {
             Ok(json!({
                 "dataset": db::dataset(&tx)?,
                 "disclosure_basis": crate::opening_disclosure::basis(&withheld),
+                // Older parked drafts lack the issued address needed to
+                // check for overlap. Authorize them only without a blind line.
+                "legacy_drafts_allowed": withheld.is_empty(),
             }))
         },
     )
