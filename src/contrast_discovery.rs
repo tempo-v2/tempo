@@ -615,17 +615,12 @@ fn rank(positions: &[Candidate], stop: &dyn Fn() -> bool) -> Result<Vec<Ranked>>
 
 fn write<T: Send + 'static>(
     writer: &writer::Writer,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
     deadline: Instant,
     work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let deadline = deadline.min(Instant::now() + Duration::from_millis(500));
-    writer.background_until(deadline, move |db| {
-        writer::bounded_transaction(
-            db,
-            deadline.min(Instant::now() + Duration::from_millis(50)),
-            |tx| work(tx),
-        )
-    })
+    writer.publish_optional(deadline, shutdown, |tx| work(tx))
 }
 
 fn turn(
@@ -688,7 +683,7 @@ fn turn(
             let content = serde_json::to_string(&row.pair)?;
             page.push((ordinal, row, content));
         }
-        write(writer, deadline, move |db| {
+        write(writer, shutdown, deadline, move |db| {
             let mut insert = db.prepare_cached(
                 "INSERT INTO contrast_pair(generation,id,rank,tier,color,a,b,content,evidence)
               VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -713,7 +708,7 @@ fn turn(
     for page in cross.chunks(32) {
         ensure!(!stop(), crate::optional_read::Unavailable);
         let rows = page.to_vec();
-        write(writer, deadline, move |db| {
+        write(writer, shutdown, deadline, move |db| {
             let mut insert = db.prepare_cached(
                 "INSERT INTO contrast_cross(generation,repertoire,rank,id,other)
                 VALUES(?1,?2,?3,?4,?5)",
@@ -724,7 +719,7 @@ fn turn(
             Ok(())
         })?;
     }
-    write(writer, deadline, move |db| {
+    write(writer, shutdown, deadline, move |db| {
         ensure!(basis(db)? == input, "Comparison basis changed");
         ensure!(db.execute("UPDATE contrast_head SET generation=?1,basis=?2,authored=?5,introduced=?6,day=?7 WHERE singleton=1 AND generation=?3
             AND (SELECT coalesce(max(rank),0) FROM contrast_pair WHERE generation=?1)=?4",
@@ -752,7 +747,7 @@ fn reclaim(
             let delete = format!(
                 "DELETE FROM contrast_cross WHERE (generation,repertoire,rank) IN ({cross})"
             );
-            write(writer, deadline, move |tx| Ok(tx.execute(&delete, [])?))?;
+            write(writer, shutdown, deadline, move |tx| Ok(tx.execute(&delete, [])?))?;
         }
         let sql = format!(
             "SELECT generation,id FROM contrast_pair WHERE generation {op}
@@ -763,13 +758,18 @@ fn reclaim(
         })? {
             ensure!(!*shutdown.borrow(), crate::optional_read::Unavailable);
             let delete = format!("DELETE FROM contrast_pair WHERE (generation,id) IN ({sql})");
-            write(writer, deadline, move |tx| Ok(tx.execute(&delete, [])?))?;
+            write(writer, shutdown, deadline, move |tx| Ok(tx.execute(&delete, [])?))?;
         }
     }
     Ok(())
 }
 
-fn recover_missing_head(db: &Connection, writer: &writer::Writer, deadline: Instant) -> Result<()> {
+fn recover_missing_head(
+    db: &Connection,
+    writer: &writer::Writer,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<()> {
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM contrast_head WHERE singleton=1)",
         [],
@@ -777,7 +777,7 @@ fn recover_missing_head(db: &Connection, writer: &writer::Writer, deadline: Inst
     )? {
         // Published generations start at one. Generation zero fences all
         // old offers until bounded reclamation has cascaded to their rows.
-        write(writer, deadline, |tx| {
+        write(writer, shutdown, deadline, |tx| {
             tx.execute(
                 "INSERT OR IGNORE INTO contrast_head(singleton,generation) VALUES(1,0)",
                 [],
@@ -803,7 +803,7 @@ fn worker_turn(
             1000,
             Some(move || *cancelled.borrow() || Instant::now() >= deadline),
         );
-        let work = recover_missing_head(&db, writer, deadline)
+        let work = recover_missing_head(&db, writer, shutdown, deadline)
             .and_then(|_| reclaim(&db, writer, shutdown, deadline))
             .and_then(|_| turn(REPLY_LIMIT, &db, writer, history, shutdown, deadline))
             .and_then(|_| reclaim(&db, writer, shutdown, deadline));
@@ -814,7 +814,7 @@ fn worker_turn(
     // publication nor the separate priority update budget depends on its success.
     let projection_deadline = Instant::now() + Duration::from_secs(5);
     while !*shutdown.borrow() && Instant::now() < projection_deadline {
-        match write(writer, projection_deadline, project) {
+        match write(writer, shutdown, projection_deadline, project) {
             Ok(true) => break,
             Ok(false) => continue,
             Err(error) => {
@@ -825,7 +825,7 @@ fn worker_turn(
     }
     if !*shutdown.borrow() {
         let queue_deadline = Instant::now() + Duration::from_millis(500);
-        if let Err(error) = write(writer, queue_deadline, move |db| {
+        if let Err(error) = write(writer, shutdown, queue_deadline, move |db| {
             prepare(db, chrono::Utc::now().timestamp())
         }) {
             eprintln!("Contrast priority unavailable: {error:#}");
@@ -891,17 +891,31 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("shutdown.sqlite");
             let db = db::Database::init(&path)?;
-            let prior = db.query_row("SELECT generation FROM contrast_head", [], |r| r.get::<_,i64>(0))?;
+            let prior = db.query_row("SELECT generation FROM contrast_head", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
             let shutdown = crate::writer::report_tests::cancel_on_write(&db, "contrast_head");
             let writer = crate::writer::Writer::start(db, None)?;
             let read = db::Database::read(&path)?;
             let deadline = Instant::now() + Duration::from_secs(2);
-            let result = turn(REPLY_LIMIT, &read, &writer, &mut History::default(), &shutdown, deadline);
+            let result = turn(
+                REPLY_LIMIT,
+                &read,
+                &writer,
+                &mut History::default(),
+                &shutdown,
+                deadline,
+            );
             assert!(*shutdown.borrow());
-            assert_eq!(read.query_row("SELECT generation FROM contrast_head", [], |r| r.get::<_,i64>(0))?, prior);
+            assert_eq!(
+                read.query_row("SELECT generation FROM contrast_head", [], |r| r
+                    .get::<_, i64>(0))?,
+                prior
+            );
             assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
             Ok(())
-        }).await?
+        })
+        .await?
     }
 
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

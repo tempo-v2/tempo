@@ -2,7 +2,7 @@
 use crate::{catalog, chess, db, opening_variants, writer::Writer};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
@@ -195,30 +195,9 @@ fn write<T: Send + 'static>(
     writer: &Writer,
     shutdown: &watch::Receiver<bool>,
     deadline: Instant,
-    mut work: impl FnMut(&Connection) -> Result<T> + Send + 'static,
+    work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    writer.recovery_until(deadline, shutdown, move |db| {
-        ensure!(
-            Instant::now() < deadline,
-            "Opening branch publication expired"
-        );
-        let previous: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-        db.busy_timeout(Duration::ZERO)?;
-        db.progress_handler(100, Some(move || Instant::now() >= deadline));
-        let result = (|| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let result = work(&tx)?;
-            ensure!(
-                Instant::now() < deadline,
-                "Opening branch publication expired"
-            );
-            tx.commit()?;
-            Ok(result)
-        })();
-        db.progress_handler(0, None::<fn() -> bool>);
-        db.busy_timeout(Duration::from_millis(previous))?;
-        result
-    })
+    writer.publish_optional(deadline, shutdown, |tx| work(tx))
 }
 
 fn reclaim(writer: &Writer, shutdown: &watch::Receiver<bool>, deadline: Instant) -> Result<()> {
@@ -361,7 +340,8 @@ mod tests {
             let path = dir.path().join("shutdown.sqlite");
             let db = db::Database::init(&path)?;
             db.execute("UPDATE opening_study_branch_basis SET ready=NULL", [])?;
-            let shutdown = crate::writer::report_tests::cancel_on_write(&db, "opening_study_branch_basis");
+            let shutdown =
+                crate::writer::report_tests::cancel_on_write(&db, "opening_study_branch_basis");
             let writer = crate::writer::Writer::start(db, None)?;
             let mut read = db::Database::read(&path)?;
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -370,7 +350,8 @@ mod tests {
             assert_eq!(basis(&read)?.1, None);
             assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
             Ok(())
-        }).await?
+        })
+        .await?
     }
 
     use crate::{daily_store, opening_line, review, study::Next};

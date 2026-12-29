@@ -882,59 +882,69 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("patterns.sqlite");
-    let mut db = db::Database::init(&path)?;
-    let scope = Scope {
-        dataset: db::dataset(&db)?,
-        repertoire: "a".repeat(64),
-        color: "white".into(),
-    };
-    let mut blocker = db::Database::init(&path)?;
-    let lock = blocker.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    let entered = std::cell::Cell::new(false);
-    let blocked = write_before(
-        &mut db,
-        Instant::now() + Duration::from_secs(1),
-        &scope,
-        |_| {
-            entered.set(true);
-            Ok(())
-        },
-    );
-    assert!(blocked.is_err());
-    assert!(!entered.get());
-    drop(lock);
-
-    let deadline = Instant::now() + Duration::from_millis(30);
-    let expired = write_before(&mut db, deadline, &scope, |tx| {
-        entered.set(true);
-        tx.execute("INSERT INTO opening_pattern_progress VALUES ('fixture','white','games','fixture',0,0,'ready')", [])?;
-        thread::sleep(
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+#[tokio::test]
+async fn opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("patterns.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let mut blocker = db::Database::open(&path)?;
+        let reader = db::Database::read(&path)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        let (sent, entered) = std::sync::mpsc::channel();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "opening_pattern_progress" {
+                let _ = sent.send(());
+                thread::sleep(Duration::from_millis(40));
+            }
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let (_stop, shutdown) = watch::channel(false);
+        let attempt = |deadline| {
+            turn(
+                &reader,
+                &writer,
+                &scope,
+                Source::Study,
+                &mut BookCache(None),
+                &shutdown,
+                deadline,
+            )
+        };
+        let lock = blocker.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Instant::now();
+        assert!(attempt(now + TURN).unwrap_err().is::<writer::Unavailable>());
+        assert!(now.elapsed() < Duration::from_secs(1));
+        assert!(entered.try_recv().is_err());
+        drop(lock);
+        assert!(
+            attempt(Instant::now() + Duration::from_millis(20))
+                .unwrap_err()
+                .is::<writer::Unavailable>()
         );
-        Ok(())
-    });
-    assert!(entered.get());
-    assert!(
-        expired
-            .unwrap_err()
-            .is::<crate::optional_read::Unavailable>()
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM opening_pattern_progress", [], |row| {
-            row.get::<_, i64>(0)
-        })?,
-        0
-    );
-    assert_eq!(
-        db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
-        2000
-    );
-    Ok(())
+        entered.try_recv()?;
+        assert_eq!(
+            reader.query_row("SELECT count(*) FROM opening_pattern_progress", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+        writer.background_until(Instant::now() + TURN, |db| {
+            assert!(db.is_autocommit());
+            assert_eq!(
+                db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?,
+                2000
+            );
+            Ok(())
+        })
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -1047,26 +1057,49 @@ async fn optional_writer_patterns_expire_with_study_waiting() -> Result<()> {
     let report = writer.clone();
     let publication = tokio::task::spawn_blocking(move || {
         let (_stop, shutdown) = watch::channel(false);
-        turn(&reader, &report, &scope, Source::Study, &mut BookCache(None), &shutdown, Instant::now() + TURN)
+        turn(
+            &reader,
+            &report,
+            &scope,
+            Source::Study,
+            &mut BookCache(None),
+            &shutdown,
+            Instant::now() + TURN,
+        )
     });
     let wait = Duration::from_secs(1);
     assert_eq!(tokio::time::timeout(wait, start.recv()).await?, Some(()));
     let next = db::interactive::study::next(writer.clone());
     let study = tokio::spawn(async move {
-        next.execute((crate::study::Next { after: None, dataset: Some(dataset) }, None, None)).await
+        next.execute((
+            crate::study::Next {
+                after: None,
+                dataset: Some(dataset),
+            },
+            None,
+            None,
+        ))
+        .await
     });
     tokio::time::timeout(wait, async {
         while writer.queued_study() == 0 {
             tokio::task::yield_now().await;
         }
-    }).await?;
+    })
+    .await?;
     tokio::time::sleep(Duration::from_millis(75)).await;
     assert!(!study.is_finished());
     release.send(())?;
     let result = publication.await?;
     assert!(tokio::time::timeout(wait, study).await???.is_some());
     let read = db::Database::read(&path)?;
-    assert_eq!(read.query_row("SELECT count(*) FROM opening_pattern_progress", [], |r| r.get::<_, i64>(0))?, 0);
+    assert_eq!(
+        read.query_row("SELECT count(*) FROM opening_pattern_progress", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
     assert!(result.unwrap_err().is::<writer::Unavailable>());
     Ok(())
 }
@@ -1083,7 +1116,15 @@ async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Resul
             color: "white".into(),
         };
         let planned = basis(&db, &scope, Source::Study)?;
-        assert!(publish(&db, &scope, Source::Study, &planned, planned.through, "ready", &[])?);
+        assert!(publish(
+            &db,
+            &scope,
+            Source::Study,
+            &planned,
+            planned.through,
+            "ready",
+            &[]
+        )?);
         db.execute(
             "INSERT INTO opening_pattern_evidence
              VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
@@ -1092,10 +1133,25 @@ async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Resul
         let shutdown = writer::report_tests::cancel_on_write(&db, "opening_pattern_evidence");
         let writer = writer::Writer::start(db, None)?;
         let read = db::Database::read(&path)?;
-        let result = turn(&read, &writer, &scope, Source::Study, &mut BookCache(None), &shutdown, Instant::now() + TURN);
+        let result = turn(
+            &read,
+            &writer,
+            &scope,
+            Source::Study,
+            &mut BookCache(None),
+            &shutdown,
+            Instant::now() + TURN,
+        );
         assert!(*shutdown.borrow());
-        assert_eq!(read.query_row("SELECT count(*) FROM opening_pattern_evidence", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(
+            read.query_row("SELECT count(*) FROM opening_pattern_evidence", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            1
+        );
         assert!(result.unwrap_err().is::<writer::Unavailable>());
         Ok(())
-    }).await?
+    })
+    .await?
 }

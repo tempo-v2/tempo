@@ -55,7 +55,10 @@ publication before its payload is decoded. Every reply counts, including
 duplicate positions and unintroduced answers. The shared game verification book
 uses a 32 MiB capture budget under the same deadline. Linked route resolution
 allows 128 scopes, 250,000 plies and 100,000 reply reads. Writer admission and
-work share 500 ms within the turn, with 50 ms for each transaction. Publication
+work share 500 ms within the turn. Each optional transaction waits behind
+ordinary work and gets zero SQLite lock wait and at most 25 ms before commit.
+Store checks shutdown and expiry during SQL and at commit for staging,
+publication, cleanup, head recovery and Queue projection. Publication
 checks dataset, local day, repertoire, archive, introduction, reset and Study watermarks
 before switching generations. Both capture and publication read only
 repertoire IDs for each colour, with a 50-address limit and one lookahead.

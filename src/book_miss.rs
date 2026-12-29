@@ -700,55 +700,34 @@ fn refresh_departures(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Res
         updates.push((row, departure));
     }
     tx.commit()?;
-    let deadline = turn.deadline;
-    let shutdown = turn.shutdown.clone();
-    turn.write(move |db| {
-        let stopping = || Instant::now() >= deadline || *shutdown.borrow();
-        publish_refresh(db, revision, cursor, last, &updates, &stopping)
+    turn.writer.publish_optional(turn.deadline, turn.shutdown, move |tx| {
+        publish_refresh(tx, revision, cursor, last, &updates)
     })
 }
 
 fn publish_refresh(
-    db: &mut Connection,
+    tx: &rusqlite::Transaction<'_>,
     revision: i64,
     cursor: (i64, i64),
     last: i64,
     updates: &[(i64, Option<VerifiedDeparture>)],
-    stopping: &dyn Fn() -> bool,
 ) -> Result<bool> {
-    if stopping() {
+    if revision != authoring(tx)? || cursor != refresh_cursor(tx)? {
         return Ok(false);
     }
-    // A claimed optional job must not spend the writer's ordinary busy timeout
-    // waiting for an external SQLite writer. Restore the connection policy
-    // before returning it to durable command processing.
-    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-    db.busy_timeout(Duration::ZERO)?;
-    let result = (|| {
-        let tx = db.transaction_with_behavior(Immediate)?;
-        if revision != authoring(&tx)? || cursor != refresh_cursor(&tx)? {
-            return Ok(false);
-        }
-        for (row, departure) in updates {
-            let result = departure.as_ref();
-            tx.execute("UPDATE book_miss_item SET verified_book=?2,verified_card=?3,verified_position=?4,
-                verified_version=?5,verified_ply=?6,verified_move=?7,verified_source_day=?8 WHERE rowid=?1",
-                params![row,result.map(|d| d.book),result.map(|d| &d.target.card_id),result.map(|d| &d.target.position_id),
-                    result.map(|d| &d.target.answer_version),result.map(|d| d.ply),result.map(|d| &d.played),
-                    result.map(|d| &d.source_day)])?;
-        }
-        tx.execute(
-            "UPDATE game_departure_refresh SET book=?1,after_row=?2 WHERE singleton=1",
-            (revision, last),
-        )?;
-        if stopping() {
-            return Ok(false);
-        }
-        tx.commit()?;
-        Ok(true)
-    })();
-    db.busy_timeout(Duration::from_millis(wait))?;
-    result
+    for (row, departure) in updates {
+        let result = departure.as_ref();
+        tx.execute("UPDATE book_miss_item SET verified_book=?2,verified_card=?3,verified_position=?4,
+            verified_version=?5,verified_ply=?6,verified_move=?7,verified_source_day=?8 WHERE rowid=?1",
+            params![row,result.map(|d| d.book),result.map(|d| &d.target.card_id),result.map(|d| &d.target.position_id),
+                result.map(|d| &d.target.answer_version),result.map(|d| d.ply),result.map(|d| &d.played),
+                result.map(|d| &d.source_day)])?;
+    }
+    tx.execute(
+        "UPDATE game_departure_refresh SET book=?1,after_row=?2 WHERE singleton=1",
+        (revision, last),
+    )?;
+    Ok(true)
 }
 
 fn prepare_page(
@@ -2166,58 +2145,62 @@ mod tests {
             assert_eq!(refresh_cursor(&read)?, prior);
             assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
             Ok(())
-        }).await?
+        })
+        .await?
     }
 
-    #[test]
-    fn optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("publication.sqlite3");
-        let mut db = db::Database::init(&path)?;
-        let revision = authoring(&db)?;
-        let cursor = refresh_cursor(&db)?;
-        let mut competing = db::Database::open(&path)?;
-        let lock = competing.transaction_with_behavior(Immediate)?;
-        let now = Instant::now();
-        let error = publish_refresh(&mut db, revision, cursor, 1, &[], &|| false).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::DatabaseBusy
-        ));
-        assert!(now.elapsed() < Duration::from_secs(1));
-        drop(lock);
-        assert_eq!(
-            db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
-            2_000
-        );
-        let calls = std::cell::Cell::new(0);
-        let stopping = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        };
-        assert!(!publish_refresh(
-            &mut db,
-            revision,
-            cursor,
-            1,
-            &[],
-            &stopping
-        )?);
-        assert_eq!(refresh_cursor(&db)?, cursor);
-        assert!(!publish_refresh(
-            &mut db,
-            revision - 1,
-            cursor,
-            1,
-            &[],
-            &|| false
-        )?);
-        assert_eq!(refresh_cursor(&db)?, cursor);
-        assert!(publish_refresh(&mut db, revision, cursor, 1, &[], &|| {
-            false
-        })?);
-        assert_eq!(refresh_cursor(&db)?, (revision, 1));
-        Ok(())
+    #[tokio::test]
+    async fn optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry() -> Result<()> {
+        tokio::task::spawn_blocking(|| -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("publication.sqlite3");
+            let db = db::Database::init(&path)?;
+            let revision = authoring(&db)?;
+            let cursor = refresh_cursor(&db)?;
+            let mut competing = db::Database::open(&path)?;
+            let writer = Writer::start(db, None)?;
+            let (_stop, shutdown) = watch::channel(false);
+            let attempt = |book, delay| {
+                writer.publish_optional(
+                    Instant::now() + Duration::from_secs(2),
+                    &shutdown,
+                    move |tx| {
+                        let result = publish_refresh(tx, book, cursor, 1, &[])?;
+                        if delay {
+                            std::thread::sleep(Duration::from_millis(75));
+                        }
+                        Ok(result)
+                    },
+                )
+            };
+            let lock = competing.transaction_with_behavior(Immediate)?;
+            let now = Instant::now();
+            assert!(
+                attempt(revision, false)
+                    .unwrap_err()
+                    .is::<crate::writer::Unavailable>()
+            );
+            assert!(now.elapsed() < Duration::from_secs(1));
+            drop(lock);
+            assert!(
+                attempt(revision, true)
+                    .unwrap_err()
+                    .is::<crate::writer::Unavailable>()
+            );
+            assert_eq!(refresh_cursor(&competing)?, cursor);
+            assert!(!attempt(revision - 1, false)?);
+            assert_eq!(refresh_cursor(&competing)?, cursor);
+            assert!(attempt(revision, false)?);
+            assert_eq!(refresh_cursor(&competing)?, (revision, 1));
+            writer.background_until(Instant::now() + Duration::from_secs(2), |db| {
+                assert_eq!(
+                    db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
+                    2_000
+                );
+                Ok(())
+            })
+        })
+        .await?
     }
 
     #[test]

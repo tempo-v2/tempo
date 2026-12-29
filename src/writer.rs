@@ -703,6 +703,17 @@ impl Writer {
         }
     }
 
+    /// Blocking projection workers supply their own shutdown signal in addition
+    /// to the physical writer's. Both can veto an in-flight optional commit.
+    pub(crate) fn publish_optional<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: &watch::Receiver<bool>,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.forecast(deadline, Some(shutdown), move |db| apply_optional(db, apply))
+    }
+
     /// Pace one addressed archive write behind both ordinary queues.
     pub(crate) fn archive_write<T: Send + 'static>(
         &self,
