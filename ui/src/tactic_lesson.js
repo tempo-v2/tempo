@@ -21,6 +21,12 @@ function piece(board, at) {
   check(square(at) && board.get(at));
   return pieces[board.get(at).type] + " on " + at;
 }
+function captureSquare(move) {
+  return move.isEnPassant() ? move.to[0] + move.from[1] : move.to;
+}
+function captureName(move) {
+  return pieces[move.captured] + " on " + captureSquare(move) + (move.isEnPassant() ? " en passant" : "");
+}
 function apply(board, uci) {
   check(typeof uci === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci));
   const move = board.move({ from: uci.slice(0,2), to: uci.slice(2,4), promotion: uci[4] });
@@ -140,7 +146,7 @@ function describe(pattern, before, after, move) {
           for (const at of pattern.material) ring(at);
         }
       }
-      if (move.captured) text += " You also take the " + pieces[move.captured] + " on " + to + ".";
+      if (move.captured) text += " You also take the " + captureName(move) + ".";
       ring(pattern.through, teaching);
       ring(target);
       arrow(slider, target);
@@ -167,16 +173,15 @@ function describe(pattern, before, after, move) {
     case "winning_exchange":
       check(target === to && Number.isInteger(pattern.gain) && pattern.gain > 0 && pattern.sequence[0] === move.lan);
       title = "Winning exchange";
+      check(move.captured && pattern.victim === captureSquare(move));
       if (pattern.sequence.length === 1) {
-        const victim = move.isEnPassant() ? to[0] + move.from[1] : to;
-        check(pattern.victim === victim);
-        text = san + " takes the " + piece(before, victim) + (move.isEnPassant() ? " en passant" : "") + ". ";
+        text = san + " takes the " + captureName(move) + ". ";
         text += "The capture gains ";
       } else {
         text = "In the exchange on " + target + ", " + variation(before.fen(), pattern.sequence) + " gains ";
       }
       text += pattern.gain + (pattern.gain === 1 ? " point" : " points") + " of material.";
-      ring(pattern.victim, teaching);
+      if (!move.isEnPassant()) ring(pattern.victim, teaching);
       break;
     default: throw new Error("Unknown motif");
   }
@@ -185,8 +190,10 @@ function describe(pattern, before, after, move) {
   const initial = shapes.filter(s => !s.dest ||
     (before.get(s.orig) && before.get(s.orig)?.type === after.get(s.orig)?.type &&
       before.get(s.orig)?.color === after.get(s.orig)?.color && before.attackers(s.dest, move.color).includes(s.orig)));
-  if (kind === "winning_exchange" && pattern.victim !== target) {
-    shapes.splice(0, shapes.length, { orig: target, brush: teaching });
+  if (move.isEnPassant()) {
+    const victim = captureSquare(move);
+    if (!initial.some(s => !s.dest && s.orig === victim)) initial.push({ orig: victim, brush: teaching });
+    if (!shapes.some(s => !s.dest && s.orig === to)) ring(to, teaching);
   }
   return { title, text, shapes, initial, extra, details, king: pattern.net?.king };
 }
@@ -232,13 +239,14 @@ export function presentLessonFrame(lesson, ply, displayedFen, details) {
   }
   let progress = "";
   if (ply > 1) {
+    if (last.isEnPassant()) cues.push({ orig: last.to, brush: teaching });
     const actor = last.color === line[0].color ? "You played " : "Your opponent played ";
     progress = actor + last.san + ". ";
     if (last.san.endsWith("#")) progress += "Checkmate.";
     else if (next && next.color === line[0].color) {
       if (next.captured) {
-        cues.push({ orig: next.to, brush: tacticalTarget });
-        progress += next.san + " takes the " + pieces[next.captured] + ".";
+        cues.push({ orig: captureSquare(next), brush: tacticalTarget });
+        progress += next.san + " takes the " + captureName(next) + ".";
       } else if (next.san.endsWith("#") && lesson.finalNet) {
         progress += next.san + " delivers mate. The king has no escape.";
         cues.push({ orig: lesson.finalNet.king, brush: teaching });

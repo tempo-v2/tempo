@@ -310,3 +310,22 @@ test("uncertain Answer replays its move and lost Next retries only Next across t
     ]);
   }
 });
+
+test("en passant marks the captured pawn and then the landing square across motifs and later plies",async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  for(const [start,line,pattern,recognition] of [
+    ["4k3/2p5/8/3pP3/8/8/8/4R2K w - d6 0 40",["e5d6"],
+      {kind:"discovered_check",material:[],slider:"e1",through:"e5",target:"e8"},"uncover_line"],
+    ["6k1/3p4/8/4P2r/5N2/8/8/6K1 w - - 0 1",["f4h5","d7d5","e5d6"],
+      {kind:"hanging_piece",target:"h5"},"test_defender"],
+  ]){
+    const lesson={pattern,recognition,frames:frames(start,line),moves:line};
+    const decoded=decodeLesson({...evidence("study-play"),lesson},
+      JSON.stringify([dataset,"study-play",17,0,start,line]));
+    const at=ply=>presentLessonFrame(decoded,ply,lesson.frames[ply].fen,false);
+    const before=at(line.length-1),after=at(line.length);
+    assert.match(before.progress||before.text,/pawn on d5 en passant/);
+    assert.ok(before.shapes.some(s=>s.orig==="d5" && !s.dest));
+    assert.ok(after.shapes.some(s=>s.orig==="d6" && !s.dest));
+  }
+});
