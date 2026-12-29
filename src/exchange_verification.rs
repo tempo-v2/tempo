@@ -424,6 +424,30 @@ fn holds_fence_daily_and_practice_without_changing_user_holds() -> Result<()> {
         assert!(pick(&tx, now + 3600)?.is_none());
         tx.rollback()?;
     }
+    // Release after the Due lane has published a generation without the
+    // held review. Order and optional maintenance must wait for recapture.
+    {
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE prepared_queue SET due_at=? WHERE card_id=?",
+            (now - 10, &w.card),
+        )?;
+        tx.execute("UPDATE daily_day SET due_head=23,due_coverage=(SELECT coverage FROM daily_clock) WHERE day=?",[&day])?;
+        apply(&tx, &retry, Some(true), now + 60)?;
+        assert!(
+            tx.query_row(
+                "SELECT due_head IS NULL AND due_coverage IS NULL FROM daily_day WHERE day=?",
+                [&day],
+                |r| r.get::<_, bool>(0)
+            )?,
+            "released review needs a new due capture"
+        );
+        assert!(matches!(
+            daily_store::maintenance_order(&tx, now)?,
+            daily_store::MaintenanceOrder::Preparing
+        ));
+        tx.rollback()?;
+    }
     db.execute("INSERT INTO study_card_holds VALUES(?,NULL)", [&w.card])?;
     apply(&db, &retry, Some(true), now + 60)?;
     assert_eq!(

@@ -16,6 +16,8 @@ CREATE VIEW queue_exchange_priority AS
 CREATE TRIGGER exchange_pause AFTER INSERT ON exchange_check WHEN new.status<>'verified' BEGIN
  UPDATE prepared_queue SET tactic_hold_until='~~' WHERE card_id=new.card;
  UPDATE daily_clock SET coverage=coverage+1,personal_tactics=personal_tactics+1;
+ UPDATE daily_day SET due_head=NULL,due_coverage=NULL
+ WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL;
  UPDATE study_order_state SET revision=revision+1;
 END;
 
@@ -23,6 +25,8 @@ CREATE TRIGGER exchange_restore AFTER DELETE ON exchange_check WHEN old.status<>
  UPDATE prepared_queue SET tactic_hold_until=(SELECT coalesce(until_day,'~') FROM study_card_holds WHERE card=old.card)
  WHERE card_id=old.card;
  UPDATE daily_clock SET coverage=coverage+1,personal_tactics=personal_tactics+1;
+ UPDATE daily_day SET due_head=NULL,due_coverage=NULL
+ WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL;
  UPDATE study_order_state SET revision=revision+1;
 END;
 
