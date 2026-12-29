@@ -1771,6 +1771,17 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         "opening_answer_withheld"
     );
     assert_eq!(writes, changes(writer.clone()).await?);
+    let mut oversized = accepted.clone();
+    oversized["view"]["title"] = json!("x".repeat(crate::optional_read::MAX_JSON));
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        (serde_json::to_string(&oversized)?, run),
+    )?;
+    let held = commands.execute(play()).await?;
+    assert_eq!(held["code"], "view_unavailable");
+    assert_eq!(held["accepted"], true);
+    assert!(held.get("view").is_none());
+    assert_eq!(writes, changes(writer.clone()).await?);
     db.execute(
         "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
         (serde_json::to_string(&accepted)?, run),

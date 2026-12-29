@@ -151,3 +151,17 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn tactic_receipt_limits_encoded_json_in_the_projection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("writer.sqlite3");
+    let db = crate::Database::init(&path)?;
+    let dataset = crate::db::dataset(&db)?;
+    // A valid, authorized payload fits as raw text but exceeds the limit
+    // after JSON escaping. Returning an unencoded value would bypass it.
+    let reply = "\n".repeat(crate::optional_read::MAX_JSON / 2);
+    let result = super::practice::authorize(path, dataset, reply, |_, _, _| Ok(())).await;
+    assert!(matches!(result, Err(error) if error.is::<crate::optional_read::Unavailable>()));
+    Ok(())
+}
