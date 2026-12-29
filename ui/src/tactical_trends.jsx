@@ -85,7 +85,10 @@ export function TacticalTrends({ dataset, onDatasetChanged, ...replay }) {
   const [retry, setRetry] = useState(0);
   const end = ends.at(-1);
   const query = new URLSearchParams({ dataset, range, ...(end && { end }) }).toString();
-  const refresh = () => { setResult(null); setRetry(n => n + 1); };
+  // A retry of the chart read retains the established query basis. A
+  // revision conflict explicitly invalidates it, including its impact view.
+  const retryChart = () => setRetry(n => n + 1);
+  const refresh = () => { setResult(null); retryChart(); };
   useEffect(() => visibleRead(async signal => {
     try {
       const data = decodeTrends(await readViewWithRetry("games/tactical-trends?" + query, signal), dataset);
@@ -93,8 +96,13 @@ export function TacticalTrends({ dataset, onDatasetChanged, ...replay }) {
         prev.data.end === data.end && !prev.error ? prev : { query, data });
     } catch (error) {
       if (signal.aborted) return;
-      if (error.code === "game_dataset_changed") onDatasetChanged();
-      else setResult(prev => ({ query, data: prev?.query === query ? prev.data : null, error: error.message }));
+      if (error.code === "game_dataset_changed") {
+        setResult(null);
+        onDatasetChanged();
+      } else {
+        const invalid = [401, 403, 409].includes(error.status);
+        setResult(prev => ({ query, data: !invalid && prev?.query === query ? prev.data : null, error: error.message }));
+      }
     }
   }, 15000), [query, retry]);
   const visible = result?.query === query ? result : null;
@@ -107,14 +115,14 @@ export function TacticalTrends({ dataset, onDatasetChanged, ...replay }) {
       </div>
     </div>
     {!visible && <p role="status">Loading tactical trends…</p>}
-    {visible?.error && <p role="alert">{data && "Showing the last update. "}{visible.error} <button onClick={refresh}>Retry</button></p>}
+    {visible?.error && <p role="alert">{data && "Showing the last update. "}{visible.error} <button onClick={retryChart}>Retry</button></p>}
     {data && <>
       {range === "all" && (ends.length > 0 || (data.earliest && data.start > data.earliest)) &&
         <p>Showing up to 1,095 days at a time.</p>}
       {(range === "all" || range === 30) && data.earliest && data.start > data.earliest &&
         <button onClick={() => setEnds([...ends, previousDay(data.start)])}>{range === 30 ? "Previous 30 days" : "Earlier history"}</button>}
       {ends.length > 0 && <button onClick={() => setEnds(ends.slice(0, -1))}>{range === 30 ? "Next 30 days" : "Later history"}</button>}
-      <Dashboard key={query} impactView={impactView} showImpact={showImpact} latest={!end && !visible.error} data={data} refresh={refresh} width={width} setWidth={setWidth} filter={filter} setFilter={setFilter}
+      <Dashboard key={query} impactView={impactView} showImpact={showImpact} latest={!end} data={data} refresh={refresh} width={width} setWidth={setWidth} filter={filter} setFilter={setFilter}
         dataset={dataset} onDatasetChanged={onDatasetChanged} {...replay} />
     </>}
   </section>;

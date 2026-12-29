@@ -191,7 +191,7 @@ test("Stale or malformed impact data cannot authorize practice or imply zero imp
   }
 });
 
-test("Mounted dashboard offers both windows and graded practice while impact failures leave accuracy usable", async t => {
+async function dashboardHarness(t) {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/tactical_trends.jsx"],
     bundle: true, platform: "node", format: "cjs", external: ["react"], write: false,
@@ -208,6 +208,18 @@ test("Mounted dashboard offers both windows and graded practice while impact fai
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  const click = async text => {
+    const button = [...document.querySelectorAll("button")].find(node => node.textContent === text);
+    assert.ok(button, text);
+    await act(async () => button.click());
+  };
+  const fire = async () => act(async () => t.mock.timers.tick(15000));
+  return { document, window, click, fire, render: props =>
+    act(async () => root.render(createElement(module.exports.TacticalTrends, props))) };
+}
+
+test("Mounted dashboard offers both windows and graded practice while impact failures leave accuracy usable", async t => {
+  const { document, window, click, fire, render } = await dashboardHarness(t);
   const calls = [], starts = [];
   let mode = "ok", held;
   const trendsURL = "/api/games/tactical-trends?dataset=profile&range=90";
@@ -225,15 +237,7 @@ test("Mounted dashboard offers both windows and graded practice while impact fai
     }
     return Response.json({}, { status: 404 });
   });
-  const click = async text => {
-    const button = [...document.querySelectorAll("button")].find(node => node.textContent === text);
-    assert.ok(button, text);
-    await act(async () => button.click());
-  };
-  const fire = async () => act(async () => t.mock.timers.tick(15000));
-  await act(async () => root.render(createElement(module.exports.TacticalTrends, {
-    dataset: reply.dataset, onPracticeSet: set => starts.push(set),
-  })));
+  await render({ dataset: reply.dataset, onPracticeSet: set => starts.push(set) });
   assert.deepEqual(calls, [trendsURL, impactURL]);
   assert.equal(document.querySelectorAll(".trend-plot .trend-line").length, 2);
   assert.equal(document.querySelectorAll(".trend-mini .trend-line").length, 6);
@@ -282,4 +286,75 @@ test("Mounted dashboard offers both windows and graded practice while impact fai
   assert.equal(held.aborted, true);
   await fire();
   assert.deepEqual(calls, [trendsURL, impactURL, trendsURL, impactURL, impactURL]);
+});
+
+test("Accuracy refresh failure and retry preserve independent impact until the basis changes", async t => {
+  const { document, click, fire, render } = await dashboardHarness(t);
+  const launches = [], reports = [];
+  let accuracy = "ok", revision = 8, releaseRetry, changed = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    const { pathname, searchParams } = new URL(path, "http://tempo.test");
+    if (pathname === "/api/games/tactical-trends") {
+      if (accuracy === "down") return Response.json({ error: "Accuracy offline" }, { status: 502 });
+      if (accuracy === "hold") await new Promise(resolve => { releaseRetry = resolve; });
+      if (accuracy === "profile") return Response.json({ code: "game_dataset_changed" }, { status: 409 });
+      if (accuracy === "conflict") return Response.json({ error: "Conflict" }, { status: 409 });
+      if (searchParams.has("end")) return Response.json({ ...reply, revision, start: "2026-02-06",
+        end: "2026-03-07", earliest: "2026-02-06", days: [], coverage: [], pending: 0 });
+      return Response.json({ ...reply, revision });
+    }
+    if (pathname === "/api/games/tactical-impact") {
+      const basis = Number(searchParams.get("revision"));
+      reports.push(basis);
+      if (basis === 9) return Response.json({ error: "Stale" }, { status: 409 });
+      return Response.json({ ...impact, revision: basis, candidates: [candidate(reports.length, "Fork", 60)] });
+    }
+    return Response.json({}, { status: 404 });
+  });
+  const props = { dataset: reply.dataset, onPracticeSet: entries => launches.push(entries),
+    onDatasetChanged: () => { changed++; } };
+  const launch = () => document.querySelector(".trend-launch");
+  await render(props);
+  assert.ok(launch());
+  accuracy = "down";
+  await fire();
+  assert.match(document.body.textContent, /Showing the last update. Accuracy offline/);
+  assert.ok(launch(), "a valid impact reply must remain actionable");
+  assert.match(document.querySelector("table").textContent, /Major \/ 100.*33.3/);
+  await fire();
+  assert.deepEqual(reports, [8, 8, 8], "independent impact keeps polling");
+  await click("Practise recommended set");
+  assert.equal(launches.at(-1)[0].puzzle, "p3", "use the new impact response");
+  accuracy = "hold";
+  await click("Retry");
+  assert.ok(launch(), "manual retry must not unmount the working impact view");
+  accuracy = "ok";
+  await act(async () => releaseRetry());
+  assert.deepEqual(reports, [8, 8, 8], "same basis needs no new impact read on retry");
+  revision = 9;
+  await fire();
+  assert.equal(reports.at(-1), 9);
+  assert.equal(launch(), null);
+  assert.match(document.body.textContent, /Analysis has changed/);
+  revision = 10;
+  await click("Reload trends");
+  assert.ok(launch());
+  await click("30 days");
+  assert.ok(launch());
+  const beforeHistory = reports.length;
+  await click("Previous 30 days");
+  assert.equal(launch(), null);
+  assert.equal(reports.length, beforeHistory);
+  await click("Next 30 days");
+  assert.ok(launch());
+  accuracy = "conflict";
+  await fire();
+  assert.equal(launch(), null, "409 invalidates the previous accuracy basis");
+  accuracy = "ok";
+  await click("Retry");
+  assert.ok(launch());
+  accuracy = "profile";
+  await fire();
+  assert.equal(changed, 1);
+  assert.equal(launch(), null, "profile invalidation discards old recommendations");
 });
