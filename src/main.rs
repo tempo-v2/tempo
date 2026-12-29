@@ -78,6 +78,7 @@ mod move_glyph_batch;
 mod move_glyphs;
 mod evaluation;
 mod tactical_impact_worker;
+mod exchange_verification;
 mod opening_miss;
 mod coverage_defaults;
 mod opening_playback;

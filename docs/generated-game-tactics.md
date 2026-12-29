@@ -731,3 +731,35 @@ receipts remain authoritative. Retry the same Start after interruption. Allow
 explicit skip of a withdrawn target. A miss or reveal follows normal Daily
 Study review, including the one-grade-per-card-per-day rule and holds.
 No recommendation or chart read enrolls a card or changes Queue order.
+
+## Background checks for winning exchanges
+
+Tactics rechecks an exact current game publication bound to an active Games
+card. Queue supplies the pending flag, schedule, introduction order and
+recency facts. Check pending work first, then eligible reviews by due time,
+then recent introductions in Queue order, then older material. Break equal
+priorities by losses, draws, other results and newest occurrence. Skip
+permanent user holds and retired or excluded source games.
+
+On three out of four paced Impact turns, select at most one exchange using
+the motif index and the ImpactDispatch read budget of two million VM steps.
+An empty or failed dispatch yields the turn to impact reporting. Release the
+snapshot before searching. Use one Impact engine slot, one history request
+of at most 12 KiB, at most 1,024 plies and a 60 second search deadline.
+Compare all legal roots at depth 16. Require the exact published first moves
+within the 30 cp equivalence rule, a nonlosing evaluation, a missed game
+move, a positive local exchange and a surviving material demonstration in
+the returned continuation of up to eight plies.
+
+After rechecking the dataset, game, ply, publication, card and previous
+status, the optional writer has 250 ms to record the result. A dispute
+pauses new practice and Queue selection until a depth 18 confirmation
+eligible after one minute. A second disagreement rejects this version.
+Missing evidence pauses selection and retries the same depth after 15
+minutes. Untested publications retain their original qualification.
+A failed write leaves no new decision. A successful verification removes
+only the verification hold. Replacement or withdrawal clears the old
+decision. Queue projects the hold as a distinct nonexpiring marker and
+invalidates due coverage and prepared order atomically. User holds, active
+attempts, receipts, pending obligations, Learning and game reports survive.
+A retained practice link can become unavailable before launch.

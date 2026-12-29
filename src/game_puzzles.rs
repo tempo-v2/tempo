@@ -674,7 +674,8 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         .ok_or_else(|| Conflict::Attempt.into());
     }
     let current: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version=?2)",
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version=?2)
+         AND NOT EXISTS(SELECT 1 FROM exchange_check WHERE puzzle=?1 AND version=?2 AND status<>'verified')",
         params![input.puzzle, input.revision],
         |row| row.get(0),
     )?;

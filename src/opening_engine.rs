@@ -517,6 +517,14 @@ pub(crate) async fn history_roots(
 
 /// The impact runner has one private companion slot. It can only ask for
 /// complete depth-12 evidence with the remaining budget of this turn.
+pub(crate) async fn exchange_roots(
+    database: &Path, owner: u32, fen: String, history: wire::PositionHistory, depth:u8, deadline: Instant,
+) -> wire::SparRootsReply {
+    let endpoint = Endpoint::at(wire::impact_path(database), owner);
+    background_roots(Some(&endpoint), fen, deadline, wire::CONFIRM_MILLIS, wire::HISTORY_REQUEST_BYTES,
+        |remaining_ms| wire::EngineMode::HistoryRoots { history, depth, remaining_ms }).await
+}
+
 pub(crate) async fn impact_roots(
     database: &Path, owner: u32, fen: String, history: wire::PositionHistory, deadline: Instant,
 ) -> wire::SparRootsReply {

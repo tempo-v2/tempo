@@ -349,7 +349,7 @@ async fn read_lane(
                 coalesce(p.active=1 AND p.reserved=0 AND p.schedule_version=d.schedule_version
                 AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=d.card_id)
                 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-                AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
+                AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
                     (excluded.day,excluded.card,excluded.availability,excluded.schedule,excluded.authoring)
                     =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock))),p.kind='opening' AND EXISTS(
@@ -371,7 +371,7 @@ async fn read_lane(
                 coalesce(p.active=1 AND p.reserved=0 AND p.due_at IS NULL AND p.tactic_source IS NULL
                 AND p.availability_version=n.availability_version
                 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-                AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
+                AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
                     (excluded.day,excluded.card,excluded.availability,excluded.schedule,excluded.authoring)
                     =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock))),p.kind='opening' AND EXISTS(
@@ -935,7 +935,7 @@ async fn read_pending(
           coalesce(({eligible_scope}) AND p.active=1 AND p.availability_version=q.availability
            AND NOT EXISTS(SELECT 1 FROM capture_recall_waiting w WHERE w.card_id=q.card_id)
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
+           AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
                     (excluded.day,excluded.card,excluded.availability,excluded.schedule,excluded.authoring)
                     =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock))),p.kind='opening' AND EXISTS(
