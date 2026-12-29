@@ -223,6 +223,7 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
     if (path === "/api/openings/consistency/disclosure") return reply({ dataset: "profile", disclosure_basis: "open" });
     if (path === "/api/openings/consistency/scan") return reply({ disclosure_basis: "open", positions: 4, matches: 2, pairs: [pair, secondPair] });
+    if (path === "/api/openings/consistency/preview") return reply({ edit: body, impact: [] });
     if (path === "/api/openings/consistency/routes") {
       if (returning) return new Promise(resolve => { verification = resolve; });
       initialRoutes++;
@@ -267,6 +268,10 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
   assert.equal(calls.slice(before).filter(call => /engine-moves|consistency\/engine/.test(call.path)).length, 0);
   assert.equal(calls.filter(call => call.path === "/api/openings/consistency/scan").length, 1);
   assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/routes").at(-1).body, address);
+  if (outcome === "authorized") {
+    assert.ok(screen.button("Keep both replies"), "the authorized pair remains actionable while routes load");
+    assert.ok(screen.button("Preview Bc4 in both"));
+  }
   const failure = outcome === "withheld" ? "repertoire_reply_withheld" : "unavailable";
   await act(async () => verification(outcome === "authorized" ? reply(routes) : Response.json({ code: failure, message: failure }, { status: 409 })));
   if (outcome === "authorized") {
@@ -281,6 +286,17 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
     assert.ok(screen.button("Qh5 and Nf3"));
     assert.doesNotMatch(screen.document.body.textContent, /Saved reply|1\. e4/);
     assert.equal(screen.document.querySelector("textarea"), null);
+    assert.ok(screen.button("Keep both replies"));
+    assert.ok(screen.button("Preview Nf3 in both"));
+    await screen.click("Preview Bc4 in both");
+    assert.deepEqual(calls.findLast(call => call.path.endsWith("/preview")).body, { address, keep: 0 });
+    assert.ok(screen.button("Confirm and save"));
+    assert.equal(calls.slice(before).filter(call => call.path.endsWith("/routes")).length, 1);
+    assert.equal(calls.slice(before).filter(call => call.path.endsWith("/disclosure")).length, outcome === "withheld" ? 2 : 1);
+    await screen.click("Cancel preview");
+    await screen.click("Keep both replies");
+    assert.equal(screen.button("Bc4 and Nf3"), undefined);
+    assert.equal(screen.button("Qh5 and Nf3").getAttribute("aria-pressed"), "true");
   }
   assert.equal(calls.slice(before).filter(call => /stockfish|consistency\/engine/.test(call.path)).length, 0);
 });
@@ -508,6 +524,7 @@ test("Repertoire consistency refuses authoring when the displayed pair revision 
   await screen.until(() => screen.button("Retry saved pair"), "stale pair refusal");
   assert.equal(screen.document.querySelector("textarea"), null);
   assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3/);
+  assert.equal(screen.button("Keep both replies"), undefined);
   assert.ok(routes >= 2);
 });
 
