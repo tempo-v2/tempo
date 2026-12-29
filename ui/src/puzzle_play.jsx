@@ -261,7 +261,7 @@ function PracticeStudyFeedback({ result }) {
 }
 
 export function PuzzleBoard({
-  tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
+  tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onCorrected,
   onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
   allowDemonstration = false, analysisControls,
 }) {
@@ -364,10 +364,12 @@ export function PuzzleBoard({
   const look = usePracticeLook(["puzzle", flipIdentity]);
   const [review, setReview] = useState(null);
   const reviewPly = finished && review?.decision === decision ? review.ply : null;
-  const solved = onSolved && view.result?.rating === "Good";
+  const proceed = view.result?.rating === "Good" ? onSolved
+    : view.result?.rating === "Again" && correction?.guide === null ? onCorrected : undefined;
   const seek = ply => setReview({ decision, ply });
-  useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || reviewPly !== null, onSolved);
+  useSuccessContinuation(proceed ? JSON.stringify([view.dataset, view.play, view.step]) : null,
+    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || reviewPly !== null ||
+      correctionMove.pending || motion.moving || motion.previewed, proceed);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";

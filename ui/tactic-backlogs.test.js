@@ -160,6 +160,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const reportDate = "2026-12-29";
     const trendsURL = "/api/games/tactical-trends?dataset=" + dataset + "&range=90";
     const impactURL = "/api/games/tactical-impact?dataset=" + dataset + "&revision=1&end=" + reportDate;
+    const randomPath = "/api/tactics/game-puzzles/random?dataset=" + dataset;
+    const weights = [["Mate", 4], ["Hanging piece", 1]];
+    let randomEntry = null;
+    const draws = () => requests.filter(request => request.path.startsWith(randomPath));
     let candidates = [];
     let stalePuzzle = false;
     let failMotifList = false;
@@ -170,6 +174,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
       requests.push(body ? { method, path, body } : { method, path });
+      if (path.startsWith(randomPath)) {
+        return Response.json({ dataset, weights, entry: randomEntry && { dataset, ...randomEntry } });
+      }
       if (path.startsWith("/api/games/tactical-opportunities?")) {
         return Response.json({ dataset, revision: 1, next: null, items: [
           {game: firstPuzzle.game, day: reportDate, white: "White", black: "Black", ply: firstPuzzle.ply,
@@ -239,6 +246,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
             : { gain: 4, moves: ["d1d5", "e6d5"] });
+        case "/api/tactics/plays/74": return Response.json(exchangeView);
         case "/api/tactics/plays/73":
           if (restoreSolved) return Response.json(solved);
           if (restoreCorrected) return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
@@ -250,6 +258,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json(pendingGameCorrection ? { ...gameView, legal: [], result: { rating: "Again" },
             solution: { fen: gameView.fen, moves: ["f7g7"] },
             correction: { step: 0, fen: gameView.fen, guide: "f7g7", last_move: null } } : gameView);
+        case "/api/tactics/plays/correction":
+          pendingGameCorrection = false;
+          return Response.json({ step: 1, guide: null, last_move: "f7g7", fen: solved.fen,
+            playback: { before: gameView.fen, moves: ["f7g7"] } });
         case "/api/tactics/plays/move":
           if (body.play === 73 && body.played === "f7g7") return Response.json(solved);
           if (body.play === 999) {
@@ -879,6 +891,66 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       assert.ok(button("View source game"));
       assert.equal(button("Next puzzle"), undefined);
     }
+    const randomAt = requests.length;
+    const savedSet = storage.getItem("tempo.tactical-practice." + dataset);
+    const beforeRandom = starts().length;
+    await click("Random game puzzle");
+    assert.match(document.body.textContent, /No game puzzles match/);
+    assert.equal(starts().length, beforeRandom);
+    randomEntry = firstPuzzle;
+    await click("Retry");
+    assert.deepEqual(draws(), reads(randomPath, randomPath));
+    assert.equal(starts().length, beforeRandom + 1);
+    assert.doesNotMatch(document.body.textContent, /Mate|Hanging piece/);
+    await solve();
+    await tick(1499);
+    assert.equal(draws().length, 2);
+    randomEntry = following;
+    lostNext = true;
+    await tick(1);
+    assert.deepEqual(draws().slice(2), reads(randomPath + "&" + new URLSearchParams({
+      weights: JSON.stringify(weights), previous: firstPuzzle.puzzle,
+    })));
+    const interrupted = starts().at(-1);
+    assert.equal(interrupted.body.puzzle, following.puzzle);
+    assert.ok(button("Retry"));
+    await act(async () => root.render(null));
+    await dashboard();
+    await click("Random game puzzle");
+    assert.deepEqual(starts().slice(beforeRandom + 1), [interrupted, interrupted]);
+    assert.equal(draws().length, 3);
+    await click("Back to dashboard");
+    randomEntry = firstPuzzle;
+    await click("Random game puzzle");
+    pendingGameCorrection = true;
+    await click("Reveal answer");
+    await tick(3000);
+    assert.match(document.body.textContent, /Correct the move/);
+    assert.equal(draws().length, 4);
+    await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "f7g7"));
+    await tick(10);
+    await tick(800);
+    await tick(700);
+    assert.ok(button("View source game"));
+    assert.equal(button("Next puzzle"), undefined);
+    assert.equal(draws().length, 4);
+    await dashboard(true);
+    await tick(3000);
+    assert.equal(draws().length, 4, "covering feedback holds continuation");
+    await dashboard();
+    await tick(1499);
+    assert.equal(draws().length, 4);
+    await tick(1);
+    assert.equal(draws().length, 5);
+    await solve();
+    await click("Back to dashboard");
+    await tick(3000);
+    assert.equal(draws().length, 5, "navigation cancels the successor");
+    assert.equal(storage.getItem("tempo.tactical-practice." + dataset), savedSet);
+    assert.ok(button("View last set"));
+    const randomRequests = requests.slice(randomAt);
+    assert.equal(randomRequests.filter(request => request.path === "/api/tactics/plays/move").length, 3);
+    assert.equal(randomRequests.filter(request => request.path === "/api/tactics/plays/correction").length, 1);
     const fixed = t.mock.method(Math, "random", () => 0.95);
     await click("Practise recommended set");
     fixed.mock.restore();
@@ -912,7 +984,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.match(document.body.textContent, /Correct the move: Qg7/);
     assert.equal(button("Next puzzle"), undefined);
     assert.equal(starts().length, acceptedStarts, "an earlier correction must finish before the first set Start");
-    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/move").length, 3);
+    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/move" && !randomRequests.includes(request)).length, 3);
     assert.ok(!requests.some(({path}) => path.startsWith("/api/study") ||
       path.startsWith("/api/tactics/game-puzzles?") || path.includes("/archive") || path.includes("/analysis")),
       "focused practice uses addressed plays only, independent of Study and archive scanning");
