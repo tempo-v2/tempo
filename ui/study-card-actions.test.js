@@ -1220,6 +1220,11 @@ test("marked notes draw and save by position with exact recovery and revision co
     await draw("e2");
     await draw("a3", "a3", 0);
     await draw("e4", "e4", 0);
+    for (const hidden of [true, false]) await act(async () => {
+      document.hidden = hidden;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.deepEqual(await boardShapes(), ["circle"], "authorized return restores unsaved markings");
     persisted = { revision: 1, notes: remote };
     await click("Save notes");
     assert.equal(submissions[0].action.revision, 0);
@@ -1317,7 +1322,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
   try {
     const { outputFiles: [bundle] } = await build({
       absWorkingDir: uiDir,
-      stdin: { contents: `export { MarkedCards } from "./src/marked_cards.jsx";
+      stdin: { contents: `export { MarkedCards, CardAnnotations, useCardFeedback } from "./src/marked_cards.jsx";
         export { DeleteOpeningCard, PersonalTacticEditor } from "./src/card_editors.jsx";`, resolveDir: uiDir },
       bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
       loader: { ".svg": "dataurl" }, write: false,
@@ -1339,7 +1344,11 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
 
-    for (const editor of ["MarkedCards", "PersonalTacticEditor", "DeleteOpeningCard"]) {
+    function Feedback() {
+      const annotation = module.exports.useCardFeedback({ dataset: target.dataset, attempt: 19, result: {} }, true);
+      return createElement(module.exports.CardAnnotations, { annotation });
+    }
+    for (const editor of ["MarkedCards", "PersonalTacticEditor", "DeleteOpeningCard", "Feedback"]) {
       await t.test(editor + " clears retained answers on peer Study, hide and missed hints", async sub => {
         const channels = new Set();
         const timers = new Set();
@@ -1368,26 +1377,28 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
         let reads = 0;
         let wait;
         const mark = { id: 3, title: "Marked puzzle", current: true };
-        const paths = { MarkedCards: "/api/study/marked/card", PersonalTacticEditor: "/api/tactics/edit",
+        const paths = { Feedback: "/api/study/card-notes", MarkedCards: "/api/study/marked/card", PersonalTacticEditor: "/api/tactics/edit",
           DeleteOpeningCard: "/api/openings/removal-preview" };
         const unexpected = [];
         sub.mock.method(globalThis, "fetch", async (path, options) => {
           const url = new URL(path, "http://tempo.test");
           if (url.pathname === "/api/study/marked") return Response.json([mark]);
           if (url.pathname !== paths[editor] || options.body || url.searchParams.get("dataset") !== target.dataset ||
-              (editor === "MarkedCards" ? url.searchParams.get("mark") !== String(mark.id) :
+              (editor === "Feedback" ? url.searchParams.get("attempt") !== "19" :
+               editor === "MarkedCards" ? url.searchParams.get("mark") !== String(mark.id) :
                 url.searchParams.get("card") !== card.card || url.searchParams.get("version") !== card.version)) {
             unexpected.push(path);
           }
           reads++;
-          if (blind) return denied();
+          if (blind) return editor === "Feedback" ? Response.json(null) : denied();
           await wait;
           return Response.json({ target: card, kind: "tactic", title: "Private puzzle", route,
             saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "Private annotation", shapes: [] } },
             affected: [{ name: "Private line", route, keep: null }], removed_cards: 1, basis: "opening-basis" });
         });
         const visible = () => {
-          if (editor === "DeleteOpeningCard") assert.ok(button("Confirm delete from repertoire"));
+          if (editor === "Feedback") assert.match(document.querySelector("main").textContent, /Private notes/);
+          else if (editor === "DeleteOpeningCard") assert.ok(button("Confirm delete from repertoire"));
           else assert.ok(document.querySelector(".card-annotation-board") && document.querySelector("textarea"));
         };
         const withheld = () => {
@@ -1396,10 +1407,10 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
           assert.ok(!button("Confirm delete from repertoire"));
         };
         try {
-          await act(async () => { root.render(createElement(module.exports[editor], { dataset: target.dataset, target })); });
+          await act(async () => { root.render(createElement(editor === "Feedback" ? Feedback : module.exports[editor], { dataset: target.dataset, target })); });
           if (editor === "MarkedCards") await click(mark.title);
           visible();
-          if (editor !== "DeleteOpeningCard") await click("Next position");
+          if (editor !== "DeleteOpeningCard" && editor !== "Feedback") await click("Next position");
           assert.equal(reads, 1);
           let release;
           wait = new Promise(resolve => { release = resolve; });
