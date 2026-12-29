@@ -112,8 +112,9 @@ competing report wins publication, the caller makes one fresh read of the
 winner under the original deadline and checks its own compared positions.
 A missing winner or exhausted deadline yields unavailable. A saved
 report survives withholding and reads resume after settlement without a
-write. Played-move replay stays available. Game receipts and replay carry
-the line length and omit the saved moves and departure verdict. This
+write. Played-move replay stays available. Game receipts and replay omit
+the line length, saved moves, free-play indicator, model provenance and
+departure verdict. Only the stored game needs those facts for gameplay. This
 projection also applies to old receipts without rewriting stored records.
 
 A separate read with departure=true checks the addressed finished game's
@@ -125,6 +126,9 @@ editor retains its draft privately until the same revision and moves are
 authorized again. The list and note subscribe to Study changes and recheck
 every three seconds while visible. Neither read starts a review.
 
+When the line extends past the fixed eight-ply exclusion, the engine's
+coverage numbers can confirm the matched prefix. Check through departure
+or the last played line move even when there are no highlights.
 Engine status checks its own six selected moments and the positions
 before each move in returned mate, material and engine lines. The reader
 checks cancellation during replay and permits up to 1,024 positions across

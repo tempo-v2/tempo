@@ -594,10 +594,8 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
       {gameAfter && <button onClick={()=>setGameAfter("")}>First games</button>}
     </>}
     {game && <>
-      {!game.result && <p className="spar-guidance">{game.free ? "Continue with any legal move." : <>
-        Rehearse from memory. A different move starts free play. <strong>{game.route.moves.length} of {game.line.move_count ?? game.line.moves.length} half-moves played.</strong>
-      </>}</p>}
-      <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")}{!game.result && (game.free ? " · Free play" : " · Named line")}</p>
+      {!game.result && <p className="spar-guidance">Rehearse from memory. You can play any legal move.</p>}
+      <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")}</p>
       <div className="spar-game-board"><ChessBoard game={board} identity={game.id} orientation={game.line.color} learnerColor={game.line.color} lastMove={moveSquares(route.moves[displayedPly - 1])} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/></div>
       {!game.result && <>
         {learnerTurn && game.draw_claim && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"claim_draw",game:game.id,revision:game.revision})}>Claim draw</button>}

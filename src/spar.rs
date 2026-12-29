@@ -216,14 +216,15 @@ fn persist(db: &Connection, game: &Game) -> Result<()> {
 // no new permission to see its unplayed replies or post-game assessment.
 fn game_delivery(mut value: Value) -> Value {
     if let Some(line) = value.get_mut("line").and_then(Value::as_object_mut) {
-        if let Some(moves) = line.get("moves").and_then(Value::as_array) {
-            let length = moves.len();
-            line.entry("move_count").or_insert(json!(length));
-            line.insert("moves".into(), json!([]));
-        }
-        value["departure"] = Value::Null;
-        if !value["result"].is_null() {
-            value["free"] = Value::Null;
+        line.retain(|key, _| matches!(key.as_str(), "id" | "name" | "color" | "revision"));
+        line.insert("moves".into(), json!([]));
+        // Never distinguish a scripted opponent from a model choice, or
+        // identify whether the last move agreed with the issued line.
+        if let Some(game) = value.as_object_mut() {
+            game.retain(|key, _| matches!(key.as_str(),
+                "request" | "dataset" | "id" | "revision" | "line" | "route" |
+                "result" | "draw_claim" | "timing" | "started_at" | "finished_at"));
+            game.insert("departure".into(), Value::Null);
         }
     }
     value
@@ -992,7 +993,7 @@ mod tests {
             let started = apply(&mut db, command(&dataset, &format!("game-{color}"),
                 Action::Start { line: format!("line-{color}"), color: color.into(), line_revision: 1 }), None)?;
             assert_eq!(started["line"]["moves"], json!([]));
-            assert_eq!(started["line"]["move_count"], prefix.len());
+            assert!(started["line"].get("move_count").is_none());
             assert_eq!(game(&db, &format!("game-{color}"))?.line.moves, prefix);
             assert_eq!(started["route"]["moves"], if color == "black" { json!(["e2e4"]) } else { json!([]) });
             let mut wrong = save.clone();
@@ -1198,7 +1199,8 @@ mod tests {
         let accepted = apply(&mut db, move_command.clone(), None)?;
         assert!(accepted["departure"].is_null());
         assert_eq!(game(&db, "game")?.departure, Some(1));
-        assert_eq!(accepted["free"], true);
+        assert!(game(&db, "game")?.free);
+        assert!(accepted.get("free").is_none());
         assert_eq!(accepted["timing"][1]["status"], "unknown");
         assert_eq!(accepted["line"]["name"], "King pawn");
         let invalid = command(

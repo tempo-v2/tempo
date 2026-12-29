@@ -177,8 +177,9 @@ impl Observation {
 
 // Zero-based ply 8 is 5.White. Departure is the index of the first
 // unscripted move, whereas an exhausted line ends after its final ply.
+const OPENING_EXCLUSION: usize = 8;
 fn cutoff(game: &Game) -> usize {
-    8.max(game.departure.unwrap_or(game.line.moves.len()))
+    OPENING_EXCLUSION.max(game.departure.unwrap_or(game.line.moves.len()))
 }
 
 fn compare(
@@ -1375,6 +1376,18 @@ fn moment_positions(
 ) -> Result<Vec<String>> {
     let mut positions = Vec::new();
     let mut board = chess::position(&game.route.fen)?;
+    // Once the named line can extend beyond the fixed opening exclusion,
+    // even an empty report can identify its departure via eligible counts.
+    if game.line.moves.len() > OPENING_EXCLUSION {
+        let end = game.departure.map_or(game.line.moves.len(), |ply| ply.saturating_add(1));
+        ensure!(end <= 64, optional_read::Unavailable);
+        let mut prefix = board.clone();
+        for movement in game.route.moves.iter().take(end) {
+            ensure!(!stopped(), optional_read::Unavailable);
+            positions.push(chess::position_id(&prefix));
+            prefix.play_unchecked(chess::parse_move(&prefix, movement)?);
+        }
+    }
     let mut cursor = 0;
     for item in chosen {
         ensure!(item.ply < MAX_PLIES && game.route.moves.get(item.ply) == Some(&item.played),
@@ -1417,8 +1430,9 @@ pub(crate) async fn status(
 ) -> crate::http_result::ViewResult {
     optional_read::read_until(Reader::SparReport, path, move |db, stopped| {
         db::Database::with_read_snapshot(db, |tx| report(tx, &input, |game, chosen| {
-            if chosen.is_empty() { return Ok(()); }
-            authorize(tx, &moment_positions(game, chosen, stopped)?)
+            let positions = moment_positions(game, chosen, stopped)?;
+            if positions.is_empty() { return Ok(()); }
+            authorize(tx, &positions)
         }))
     })
     .await
