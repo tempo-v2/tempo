@@ -470,6 +470,7 @@ test("mounted Settings adds, edits and removes a legal Coverage default", async 
   const root = createRoot(document.querySelector("main"));
   const commands = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return Response.json({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return Response.json([{ id: "a", color: "white", example_line: "Aggressive" }]);
     if (path.startsWith("/api/coverage/variants/")) return Response.json({ dataset: "profile", variants: [] });
     if (path !== "/api/settings/coverage-defaults") return Response.json({});
@@ -513,4 +514,43 @@ test("mounted Settings adds, edits and removes a legal Coverage default", async 
   } finally {
     await act(async () => root.unmount());
   }
+});
+
+test("Coverage defaults clear the previous dataset before a failed settings refresh", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  let hidden = false, dataset = "first", fail = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  const root = createRoot(document.querySelector("main"));
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/context") return Response.json({ dataset });
+    if (path.startsWith("/api/openings/repertoires")) return Response.json([{ id: "a", color: "white", example_line: dataset }]);
+    if (path === "/api/settings/coverage-defaults") return fail ? new Response("", { status: 503 }) :
+      Response.json({ dataset, revision: 1, rules: [{ target: "a", color: "white", moves: [dataset === "first" ? "e2e4" : "d2d4"] }] });
+    return Response.json({});
+  });
+  const section = () => document.querySelector('[aria-labelledby="coverage-defaults"]');
+  const click = text => act(async () => [...section().querySelectorAll("button")].find(el => el.textContent === text).click());
+  const visibility = value => act(async () => {
+    hidden = value;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    }))));
+    await click("Manage defaults");
+    assert.match(section().textContent, /1.e4 → first/);
+    await visibility(true);
+    dataset = "second";
+    fail = true;
+    await visibility(false);
+    assert.doesNotMatch(section().textContent, /1.e4|first · white/);
+    assert.equal(section().querySelector("form"), null);
+    fail = false;
+    await click("Reload defaults");
+    assert.match(section().textContent, /1.d4 → second/);
+  } finally { await act(async () => root.unmount()); }
 });

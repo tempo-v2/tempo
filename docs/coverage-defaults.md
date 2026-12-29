@@ -34,7 +34,8 @@ rules of up to 32 plies, 64 KiB stored JSON. Each edit requires at most two
 dataset reads, one settings read, two destination lookups and one update.
 No preview, opening content, Learning or Coverage writes.
 
-Read once when Priority gaps mounts or Manage defaults opens, refresh on
+Use application context for dataset identity. Read once when Priority gaps
+mounts or Manage defaults opens, retire the Settings editor on hide, refresh on
 visibility return or explicit retry, cancel on hide/unmount and use the
 confirmed response after a change. No polling. Only the Settings editor
 pages repertoire choices and reads variants for its selected book. A failed

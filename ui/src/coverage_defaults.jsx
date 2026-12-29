@@ -59,12 +59,18 @@ export function useCoverageDefaults(dataset) {
   useEffect(() => visibleRead(async signal => {
     if (writing.current) return;
     try {
-      const value = validate(await readView(endpoint, signal), dataset);
+      const scope = dataset ?? (await readView("context", signal)).dataset;
+      if (!scope) throw new Error("Coverage defaults require a current dataset.");
+      if (signal.aborted) return;
+      const value = validate(await readView(endpoint, signal), scope);
       if (signal.aborted || writing.current) return;
       setSaved(old => old?.dataset === value.dataset && old.revision > value.revision ? old : value);
       setError("");
     } catch (failure) {
-      if (!signal.aborted) setError(failure.message);
+      if (!signal.aborted && !writing.current) {
+        setSaved(null);
+        setError(failure.message);
+      }
     }
   }, undefined, { refreshOnReturn: true }), [dataset, attempt]);
 
@@ -99,8 +105,8 @@ function Problem({ defaults }) {
 export function DefaultShortcut({ defaults, row, target, disabled }) {
   const [length, setLength] = useState(0);
   const [notice, setNotice] = useState("");
-  if (!target || !standard(row.route) || !row.route.moves.length) return null;
   if (!defaults.saved) return <Problem defaults={defaults} />;
+  if (!target || !standard(row.route) || !row.route.moves.length) return null;
   const moves = row.route.moves.slice(0, 32);
   const rule = { moves: moves.slice(0, length), color: row.color,
     target: target.variant ? target.base : target.id, variant: target.variant ? target.id : null };
@@ -136,6 +142,17 @@ export function CoverageDefaults() {
 }
 
 function DefaultsPanel() {
+  // Retire the editor before a returning tab can display a different dataset.
+  const [visible, setVisible] = useState(!document.hidden);
+  useEffect(() => {
+    function update() { setVisible(!document.hidden); }
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  return visible && <VisibleDefaults />;
+}
+
+function VisibleDefaults() {
   const defaults = useCoverageDefaults();
   return <><Problem defaults={defaults} />
     {defaults.saved && <Editor key={defaults.saved.dataset + "/" + defaults.saved.revision} defaults={defaults} />}

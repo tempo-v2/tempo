@@ -2209,3 +2209,64 @@ test("coverage defaults shortcut shortens a recorded line and preserves a manual
   assert.deepEqual(change, { dataset: "profile", revision: 1, index: 0, rule: { ...e4Rule, target: "b" } });
   assert.match(screen.document.body.textContent, /Saved default for 1.e4/);
 });
+
+test("coverage defaults can retry an unavailable read before choosing a repertoire", async t => {
+  let reads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: url => {
+      if (url.pathname !== "/api/settings/coverage-defaults") return;
+      reads++;
+      return reads === 1 ? new Response("", { status: 503 })
+        : Response.json({ dataset: "profile", revision: 0, rules: [e4Rule] });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, true);
+  assert.ok(screen.button(/^Reload defaults$/), "empty picker needs a retry");
+  await screen.click(/^Reload defaults$/);
+  assert.equal(reads, 2);
+  assert.match(screen.document.body.textContent, /Default for 1.e4/);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/).disabled, false);
+});
+
+test("Black coverage defaults match an eligible linked destination by stable base and variant", async t => {
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      fixture.summary[0].color = "black";
+      fixture.summary[0].targets[1] = { base: "a", id: "v", name: "Linked", variant: true };
+      fixture.gaps = [{ ...fixture.gaps[0], color: "black", route: { fen: new Chess().fen(), moves: ["e2e4"] } }];
+      return Response.json({ ...fixture, total: 1 });
+    },
+    scopedRequest: url => url.pathname === "/api/settings/coverage-defaults"
+      ? Response.json({ dataset: "profile", revision: 1, rules: [{ ...e4Rule, color: "black", variant: "v" }] }) : undefined,
+  });
+  await screen.click(/^e4$/);
+  assert.match(screen.document.body.textContent, /Default for 1.e4/);
+  assert.equal(screen.document.querySelector('[aria-label="Save to repertoire"]').title, "Linked");
+});
+
+test("manual override of a coverage default survives a lost save and changed preference", async t => {
+  const saves = [];
+  let target = "a";
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: url => url.pathname === "/api/settings/coverage-defaults"
+      ? Response.json({ dataset: "profile", revision: 1, rules: [{ ...e4Rule, target }] }) : undefined,
+    preview: () => Response.json(previewResult),
+    save: request => {
+      saves.push(request.body);
+      return saves.length === 1 ? Response.json({ error: "Response lost" }, { status: 503 }) : Response.json(saveReceipt);
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  assert.match(screen.document.body.textContent, /Default for 1.e4/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(JSON.parse(saves[0]).draft.priority_repertoire, "b");
+  target = "removed";
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^Retry same save$/);
+  assert.deepEqual(saves, [saves[0], saves[0]]);
+});
