@@ -275,10 +275,11 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
     await screen.click("Import PGN branches");
     assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
     assert.match(screen.document.body.textContent, /Saved reply Nf3/);
-    assert.doesNotMatch(screen.document.body.textContent, /Qh5/);
+    assert.ok(screen.button("Qh5 and Nf3"));
   } else {
     await screen.until(() => screen.button("Retry saved pair"), "explicit retry");
-    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    assert.ok(screen.button("Qh5 and Nf3"));
+    assert.doesNotMatch(screen.document.body.textContent, /Saved reply|1\. e4/);
     assert.equal(screen.document.querySelector("textarea"), null);
   }
   assert.equal(calls.slice(before).filter(call => /stockfish|consistency\/engine/.test(call.path)).length, 0);
@@ -855,4 +856,93 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
   }
   await screen.clear();
   assert.equal(channels.size, 0);
+});
+
+for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]) test(`Consistency restoration after ${outcome}`, async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
+  const hint = () => act(async () => { for (const c of [...channels]) c.onmessage(); });
+  const dataset = "profile";
+  const address = { basis: { selection: { dataset, repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4" }, { fen: otherFen, san: "Nf3" }] };
+  const unrelated = { ...pair, address: { ...address, positions: ["x", "y"] }, replies: [{ fen, san: "Qh5" }, pair.replies[1]] };
+
+  t.mock.timers.enable({ apis: ["Date"] });
+  let basis = "initial", scans = 0;
+  const routes = [];
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    if (path === "/api/context") return reply({ dataset });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis: basis });
+    if (path === "/api/openings/consistency/scan") {
+      scans++;
+      if (basis === "settled" && (scans === 2 || outcome === "busy twice" && scans === 3)) {
+        return Response.json({ error: "Briefly occupied" }, { status: outcome === "permanent" ? 409 : 503 });
+      }
+      const pairs = basis === "initial" && outcome !== "route withheld" ? [unrelated] : [pair, unrelated];
+      return reply({ disclosure_basis: basis, positions: 4, matches: pairs.length, pairs });
+    }
+    if (path === "/api/openings/consistency/routes") {
+      const [first] = JSON.parse(options.body).positions;
+      routes.push(first);
+      if (basis === "protected" && first === "left") {
+        return Response.json({ code: "repertoire_reply_withheld", error: "Lead-in withheld" }, { status: 409 });
+      }
+      return reply({ lines: ["Route " + first, "B"], targets: [leftTarget, rightTarget] });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  await screen.until(() => screen.button("Qh5 and Nf3"), "unrelated row");
+  if (outcome === "route withheld") {
+    basis = "protected";
+    await hint();
+    await screen.until(() => screen.button("Retry saved pair"), "addressed refusal");
+    assert.ok(screen.button("Qh5 and Nf3"));
+    assert.doesNotMatch(screen.document.body.textContent, /Route left|Saved reply Bc4/);
+    assert.deepEqual(routes, ["left", "left"]);
+    await screen.click("Qh5 and Nf3");
+    await screen.until(() => screen.document.body.textContent.includes("Route x"), "unrelated route");
+    assert.equal(scans, 2);
+    await screen.click("Bc4 and Nf3");
+    await screen.until(() => screen.button("Retry saved pair"), "withheld again");
+    basis = "settled";
+    await hint();
+    await screen.until(() => screen.document.body.textContent.includes("Route left"), "released route");
+  } else {
+    basis = "settled";
+    await hint();
+    assert.match(screen.document.body.textContent, /Briefly occupied/);
+    assert.equal(screen.button("Qh5 and Nf3"), undefined);
+    await hint();
+    assert.equal(scans, 2, "overlapping hints respect backoff");
+    t.mock.timers.tick(5000);
+    await hint();
+    if (outcome === "permanent") {
+      assert.equal(scans, 2);
+      await screen.click("Scan repertoire");
+    } else if (outcome === "busy twice") {
+      assert.equal(scans, 3);
+      t.mock.timers.tick(5000);
+      await hint();
+      assert.equal(scans, 3);
+      t.mock.timers.tick(5000);
+      await hint();
+    }
+    assert.ok(screen.button("Bc4 and Nf3"));
+    assert.doesNotMatch(screen.document.body.textContent, /Briefly occupied/);
+  }
+  t.mock.timers.tick(30000);
+  await hint();
+  assert.equal(scans, outcome === "busy twice" ? 4 : 3, "unchanged basis never polls the scan");
 });
