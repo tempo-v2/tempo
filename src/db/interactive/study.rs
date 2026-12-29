@@ -59,7 +59,14 @@ pub(crate) fn opening_focus_unseen(
 pub(crate) fn answer(writer: Writer) -> StudyCommand<AnswerIntentV1, AcceptedView> {
     StudyCommand {
         writer,
-        apply: review::answer,
+        apply: |db, input| {
+            let reply = review::answer(db, input)?;
+            if let Some(fen) = &reply.replay_fen {
+                let tx = db.transaction()?;
+                crate::study_disclosure::check_tactic_root(&tx, fen)?;
+            }
+            Ok(reply)
+        },
     }
 }
 
@@ -73,7 +80,14 @@ pub(crate) fn opening_line(writer: Writer) -> StudyCommand<opening_line::Command
 pub(crate) fn puzzle_move(writer: Writer) -> StudyCommand<full_line::Move, full_line::MoveReply> {
     StudyCommand {
         writer,
-        apply: |db, input| review::move_full_line(db, input, review::FullLineSurface::Study),
+        apply: |db, input| {
+            let reply = review::move_full_line(db, input, review::FullLineSurface::Study)?;
+            if reply.replayed {
+                let tx = db.transaction()?;
+                crate::study_disclosure::check_play(&tx, &reply.view)?;
+            }
+            Ok(reply)
+        },
     }
 }
 
@@ -582,17 +596,31 @@ impl TacticEditPreparation {
     }
 }
 
+fn deliver_correction(
+    db: &mut rusqlite::Connection,
+    input: crate::tactic_correction::Command,
+    kind: &str,
+) -> anyhow::Result<crate::study::CorrectionView> {
+    let activity = input.activity;
+    let reply = review::correct_tactic(db, input, kind, true)?;
+    if reply.replayed {
+        let tx = db.transaction()?;
+        crate::study_disclosure::check_correction(&tx, kind, activity)?;
+    }
+    Ok(reply)
+}
+
 pub(crate) fn answer_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {
     StudyCommand {
         writer,
-        apply: |db, input| review::correct_tactic(db, input, "answer", true),
+        apply: |db, input| deliver_correction(db, input, "answer"),
     }
 }
 
 pub(crate) fn study_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {
     StudyCommand {
         writer,
-        apply: |db, input| review::correct_tactic(db, input, "puzzle", true),
+        apply: |db, input| deliver_correction(db, input, "puzzle"),
     }
 }
 

@@ -766,6 +766,7 @@ pub fn replay_move(
         let route = load(db, play)?.route;
         let before = chess::board_at(&route, step.try_into()?)?;
         return Ok(Some(MoveReply {
+            replayed: true,
             view: serde_json::from_str(&reply)?,
             before_fen: chess::fen(&before),
         }));

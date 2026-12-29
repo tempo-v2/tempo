@@ -30,10 +30,7 @@ fn completed_card(db: &Connection, card: &str) -> Result<()> {
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let issued = match study_store::begin_answer(&tx, &input)? {
-        AnswerState::Replayed { view, fen } => {
-            crate::study_disclosure::check_tactic_root(&tx, &fen)?;
-            return Ok(view);
-        }
+        AnswerState::Replayed(view) => return Ok(view),
         AnswerState::Pending(issued) => issued,
     };
     let rating = if chess::answer_matches(&issued.answers, issued.action.played()) {
@@ -68,21 +65,12 @@ pub(crate) fn correct_tactic(
         full_line_store::check_surface(&tx, input.activity,
             if study { full_line::Surface::Study } else { full_line::Surface::Tactics })?;
     }
-    let historical = if study {
+    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? { return Ok(reply); }
+    if study {
         let attempt = if kind == "answer" { input.activity }
             else { full_line_store::review_for_play(&tx, input.activity)?.ok_or(Conflict::Attempt)? };
-        study_store::state(&tx)? != Some(attempt)
-    } else {
-        false
-    };
-    if let Some(reply) = crate::tactic_correction::replay(&tx, kind, &input)? {
-        // A correction of the still-active settled attempt is already shown.
-        if historical {
-            crate::study_disclosure::check_correction(&tx, kind, input.activity)?;
-        }
-        return Ok(reply);
+        anyhow::ensure!(study_store::state(&tx)? == Some(attempt), Conflict::Attempt);
     }
-    anyhow::ensure!(!historical, Conflict::Attempt);
     let reply = crate::tactic_correction::advance(&tx, kind, &input)?;
     tx.commit()?;
     Ok(reply)
@@ -140,9 +128,6 @@ pub(crate) fn move_full_line_at(
         .map_or(AnswerAction::Reveal, AnswerAction::Play);
     let encoded = serde_json::to_string(&action)?;
     if let Some(reply) = full_line_store::replay_move(&tx, input.play, input.step, &encoded)? {
-        if matches!(surface, FullLineSurface::Study) {
-            crate::study_disclosure::check_play(&tx, &reply.view)?;
-        }
         return Ok(reply);
     }
 
@@ -207,7 +192,7 @@ pub(crate) fn move_full_line_at(
     };
     let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
-    Ok(full_line::MoveReply { view, before_fen })
+    Ok(full_line::MoveReply { view, before_fen, replayed: false })
 }
 
 fn settle_game_puzzle(
