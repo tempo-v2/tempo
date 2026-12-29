@@ -96,8 +96,9 @@ async function fixture(t, { unavailableWorker = false } = {}) {
     if (searchParams.has("known_result")) return Response.json({ ...data.comparison, report: null });
     return Response.json(data[target]);
   });
-  await act(async () => root.render(createElement("div", null,
-    createElement(GameFeedback, { game, ply: 0, onSelect() {} }), createElement(OpeningPatterns))));
+  state.render = key => act(async () => root.render(createElement("div", null,
+    createElement(GameFeedback, { key, game, ply: 0, onSelect() {} }), createElement(OpeningPatterns))));
+  await state.render(0);
   await act(async () => {
     const comparison = document.querySelector(".game-comparison");
     comparison.open = true;
@@ -166,6 +167,28 @@ test("a second tab issues and settles a prompt while a pre-issue review is in fl
   state.denied = [];
   await act(async () => { await commandAttempt("study/opening-line", {}); });
   assert.deepEqual(state.visible(), [true, true, true, true]);
+});
+
+test("remounted game review waits for the old fetch while patterns keep polling", async t => {
+  const state = await fixture(t);
+  const count = target => state.reads.filter(r => r.target === target).length;
+  state.hold = true;
+  await state.tick(5000);
+  const pending = state.reads.findLast(r => r.target === "review");
+  const before = count("review");
+  const patterns = count("patterns");
+  state.hold = false;
+  await state.render(1);
+  await state.render(2);
+  await act(async () => { await selectionAttempt("study/next", {}); });
+  assert.equal(pending.signal.aborted, true);
+  assert.equal(count("review"), before);
+  assert.ok(count("patterns") > patterns);
+  state.denied = ["review"];
+  await act(async () => state.finish());
+  assert.equal(count("review"), before + 1);
+  assert.equal(state.visible()[0], false);
+  assert.equal(state.reads.findLast(r => r.target === "review").searchParams.has("known_basis"), false);
 });
 
 test("Games times out a retained comparison but waits for JSON settlement before polling again", async t => {

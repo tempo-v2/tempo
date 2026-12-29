@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AnalysisBoard } from "./board.jsx";
-import { api, readView, visibleRead, visibleOpeningReport } from "./api.js";
+import { readWorkspaceView, readView, visibleRead, visibleOpeningReport } from "./api.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -57,7 +57,8 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
 
   useEffect(() => visibleOpeningReport(async signal => {
     try {
-      const reply = await readView(patternQuery(scope, days, provider, { pattern: row.id, offset }), signal);
+      const reply = await readWorkspaceView(patternQuery(scope, days, provider, { pattern: row.id, offset }), signal,
+        { key: "openings/patterns/examples" });
       if (signal.aborted) return;
       if (reply.dataset !== scope.dataset) {
         onDatasetChanged(scope.dataset);
@@ -157,7 +158,7 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
     let requestedBasis;
     return visibleOpeningReport(async signal => {
       try {
-        const reply = await readView(patternQuery(scope, days, provider, { offset }), signal);
+        const reply = await readWorkspaceView(patternQuery(scope, days, provider, { offset }), signal, { key: path });
         if (signal.aborted) return;
         if (reply.dataset !== scope.dataset) {
           onDatasetChanged(scope.dataset);
@@ -169,7 +170,10 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
         const sources = [reply.games, reply.study];
         if (requestedBasis !== reply.basis || sources.some(source => source.state === "preparing")) {
           try {
-            await api(path, scope, AbortSignal.any([signal, AbortSignal.timeout(1000)]));
+            // The worker hint shares cancellation, but its physical completion
+            // belongs to its own slot and cannot delay the next disclosure poll.
+            const preparation = AbortSignal.any([signal]);
+            await readWorkspaceView(path, preparation, { key: "openings/patterns/prepare", data: scope });
             requestedBasis = reply.basis;
           } catch (failure) {
             if (signal.aborted) return;

@@ -1,6 +1,6 @@
 import { PracticePair, savedPractice } from "./contrast.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, commandAttempt, readView, visibleOpeningReport, visibleRead } from "./api.js";
+import { api, commandAttempt, readView, readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { PositionAnalysis } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -382,7 +382,7 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
     }
     const subscription = visibleOpeningReport(async signal => {
       try {
-        const state = await readView(endpoint + "disclosure", signal);
+        const state = await readWorkspaceView(endpoint + "disclosure", signal);
         if (signal.aborted || document.hidden) return;
         if (state?.dataset !== dataset || typeof state.disclosure_basis !== "string" || !state.disclosure_basis) {
           throw new Error("Saved reply disclosure unavailable.");
@@ -410,8 +410,9 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
         if (retry && Date.now() < retry.after) return;
         let result;
         try {
-          result = await api(endpoint + "scan", { selection: report.selection, after: report.after },
-            timed(signal, 3000), { requireJson: true });
+          result = await readWorkspaceView(endpoint + "scan", signal, {
+            data: { selection: report.selection, after: report.after }, timeoutMs: 3000,
+          });
         } catch (failure) {
           if (!signal.aborted) {
             const transient = failure.status >= 500 || [408, 429].includes(failure.status) ||
@@ -492,9 +493,9 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
     setScanning(true);
     try {
       const scope = { dataset, repertoire: repertoire.id, color: repertoire.color };
-      const result = await api(endpoint + "scan",
-        { selection: scope, after },
-        timed(request.signal, 3000), { requireJson: true });
+      const result = await readWorkspaceView(endpoint + "scan", request.signal, {
+        data: { selection: scope, after }, timeoutMs: 3000,
+      });
       if (request.signal.aborted || document.hidden) return;
       setReport({ ...result, selection: scope, after });
       setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");

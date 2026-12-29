@@ -72,7 +72,7 @@ export function useCardFeedback(card, available) {
     if (!query) return;
     const report = visibleOpeningReport(async signal => {
       try {
-        const view = await readWorkspaceView("study/card-notes?" + query, signal);
+        const view = await readWorkspaceView("study/card-notes?" + query, signal, { key: "study/card-notes" });
         if (!signal.aborted && !document.hidden) setValue({ query, shown, view });
       } catch {
         if (!signal.aborted) setValue(null);

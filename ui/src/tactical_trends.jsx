@@ -1,6 +1,6 @@
 import { tacticalReport, useTacticalReport } from "./tactical_report.js";
 import React, { useEffect, useMemo, useState } from "react";
-import { readViewWithRetry, visibleRead } from "./api.js";
+import { readViewWithRetry, readWorkspaceViewWithRetry, visibleRead } from "./api.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { compareMetric, count, dashboardRows, decodeImpact, decodeTrends, outcomes, practiceSet, previousDay, shuffledAddresses } from "./tactical_trends.js";
 
@@ -16,7 +16,7 @@ function Opportunities({ dataset, revision, start, end, motif, selected, retaine
   const query = new URLSearchParams({ dataset, revision, start, end, ...(motif && { motif }),
     ...(outcome && { outcome }), ...(cursor && { cursor }) }).toString();
   const pageReport = useMemo(() => tacticalReport(query, async signal => {
-    const data = await readViewWithRetry("games/tactical-opportunities?" + query, signal);
+    const data = await readWorkspaceViewWithRetry("games/tactical-opportunities?" + query, signal, "games/tactical-opportunities");
     if (data?.dataset !== dataset || data.revision !== revision || !Array.isArray(data.items) ||
         data.items.length > 25 || !(data.next === null || (typeof data.next === "string" && data.next)) ||
         !data.items.every(row => row.day >= start && row.day <= end && typeof row.game === "string" &&

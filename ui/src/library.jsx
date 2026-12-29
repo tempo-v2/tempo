@@ -11,7 +11,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import { GamePuzzles } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, readWorkspaceView, retryView, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, readWorkspaceView, readWorkspaceViewWithRetry, retryView, subscribeOpeningDisclosure, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -1583,7 +1583,7 @@ function TacticLibrary({ sounds, captured }) {
     if (!lookup) return;
     const subscription = visibleOpeningReport(async signal => {
       try {
-        const rows = await readViewWithRetry("tactics?" + new URLSearchParams({ selected: lookup }), signal);
+        const rows = await readWorkspaceViewWithRetry("tactics?" + new URLSearchParams({ selected: lookup }), signal, "tactics/selected");
         if (!signal.aborted) setExtra(rows.find(row => row.id === lookup) ?? null);
       } catch {
         if (!signal.aborted) setExtra({ id: lookup, disclosure_basis: list.disclosureBasis, unavailable: true, withheld: true });

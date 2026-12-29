@@ -1,6 +1,6 @@
 import { tacticalReport, useTacticalReport } from "./tactical_report.js";
 import React, { useMemo, useLayoutEffect, useState } from "react";
-import { readView } from "./api.js";
+import { readWorkspaceView } from "./api.js";
 import { play, position } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -39,12 +39,13 @@ export function BetterCaptures({ game, variation, onReview, onShow, onReset }) {
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState(null);
   const report = useMemo(() => open ? tacticalReport(game.id, async signal => {
-    const context = await readView("context", signal);
+    const context = await readWorkspaceView("context", signal, { key: "games/better-captures" });
     if (!game.dataset || context?.dataset !== game.dataset) {
       throw new Error("The game archive changed. Reopen this game to review better captures.");
     }
     const path = "games/archive/" + encodeURIComponent(game.id) + "/better-captures?";
-    const reply = await readView(path + new URLSearchParams({ dataset: context.dataset }), signal);
+    const reply = await readWorkspaceView(path + new URLSearchParams({ dataset: context.dataset }), signal,
+      { key: "games/better-captures" });
     return { rows: captureChoices(game, reply) };
   }) : undefined, [game, open]);
   const result = useTacticalReport(report);

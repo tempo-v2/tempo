@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { readViewWithRetry, visibleOpeningReport, visibleRead } from "./api.js";
+import { readWorkspaceViewWithRetry, visibleOpeningReport, visibleRead } from "./api.js";
 import { decodeLesson, presentLessonFrame } from "./tactic_lesson.js";
 
 const empty = { shapes: [], panel: null };
@@ -19,7 +19,8 @@ export function useTacticExplanation(address, visible, displayedPly, displayedFe
     const [dataset, kind, id, ply] = JSON.parse(active);
     const load = async signal => {
       try {
-        const value = await readViewWithRetry(`tactics/explanations/${kind}/${id}?dataset=${encodeURIComponent(dataset)}&miss_ply=${ply}`, signal);
+        const value = await readWorkspaceViewWithRetry(`tactics/explanations/${kind}/${id}?dataset=${encodeURIComponent(dataset)}&miss_ply=${ply}`,
+          signal, "tactics/explanations/" + kind);
         if (!signal.aborted) setSaved({ key: active, lesson: decodeLesson(value, active) });
       } catch {
         if (!signal.aborted) setSaved(null);

@@ -1,6 +1,6 @@
 import { tacticalReport, useTacticalReport } from "./tactical_report.js";
 import React, { useEffect, useMemo, useState } from "react";
-import { readViewWithRetry, visibleRead } from "./api.js";
+import { readViewWithRetry, readWorkspaceViewWithRetry, visibleRead } from "./api.js";
 
 const movePattern = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 
@@ -61,7 +61,7 @@ export function MissedTactics({ dataset, selected, retained, open, onDatasetChan
   const query = new URLSearchParams({ dataset, ...(after
     ? { after_game: after.id, after_ply: after.ply } : {}) }).toString();
   const pageReport = useMemo(() => tacticalReport(query, async signal => {
-    const data = await readViewWithRetry("games/missed-tactics?" + query, signal);
+    const data = await readWorkspaceViewWithRetry("games/missed-tactics?" + query, signal, "games/missed-tactics");
     return decode(data, dataset);
   }), [dataset, query]);
   const report = retained?.query === query ? retained : pageReport;

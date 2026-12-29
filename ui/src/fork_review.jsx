@@ -1,6 +1,6 @@
 import { tacticalReport, useTacticalReport } from "./tactical_report.js";
 import React, { useMemo, useState } from "react";
-import { readViewWithRetry } from "./api.js";
+import { readWorkspaceViewWithRetry } from "./api.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const pieces = ["Knight", "Bishop", "Rook", "Queen", "Pawn", "King"];
@@ -37,7 +37,7 @@ export function ForkReview({ dataset, selected, retained, open, onFilter, onData
         signal.throwIfAborted();
         debounce = false;
       }
-      return readViewWithRetry("games/forks?" + query, signal);
+      return readWorkspaceViewWithRetry("games/forks?" + query, signal, "games/forks");
     });
   }, [query]);
   const report = retained?.query === query ? retained : pageReport;

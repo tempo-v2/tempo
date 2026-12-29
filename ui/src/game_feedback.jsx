@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, readView, visibleRead, visibleOpeningReport } from "./api.js";
+import { api, readView, readWorkspaceView, visibleRead, visibleOpeningReport } from "./api.js";
 import { position } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -141,7 +141,7 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onAnalyze, onD
       try {
         const query = new URLSearchParams({ dataset: game.dataset });
         if (basis) query.set("known_basis", basis);
-        const reply = await readView(path + "?" + query, signal);
+        const reply = await readWorkspaceView(path + "?" + query, signal, { key: "games/opening-review" });
         if (signal.aborted) return;
         if (reply?.game !== game.id || reply.repertoire !== repertoire.id ||
             typeof reply.basis !== "string" || !/^[a-f0-9]{64}$/.test(reply.basis)) {
@@ -271,7 +271,7 @@ function FeedbackResult({ game, repertoire, ply, onPly, onDatasetChanged }) {
         const generation = cache?.status.completed?.generation;
         const query = new URLSearchParams({ dataset: game.dataset });
         if (generation != null) query.set("known_result", generation);
-        const reply = await readView(path + "?" + query, signal);
+        const reply = await readWorkspaceView(path + "?" + query, signal, { key: "games/feedback" });
         if (signal.aborted) return;
         cache = { status: reply, report: readReport(reply, game, repertoire, cache) };
         setView(cache);

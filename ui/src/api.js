@@ -155,6 +155,10 @@ export async function readWorkspaceView(path, signal, { key = path, data, timeou
   });
 }
 
+export function readWorkspaceViewWithRetry(path, signal, key) {
+  return retryView(() => readWorkspaceView(path, signal, { key }), signal);
+}
+
 export function readViewWithRetry(path, signal) {
   return retryView(() => readView(path, signal), signal);
 }

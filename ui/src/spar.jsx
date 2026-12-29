@@ -1,7 +1,7 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChessBoard, moveSquares, position, play } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
-import { commandAttempt, readView, disposableAttempt, visibleRead, visibleOpeningReport } from "./api.js";
+import { commandAttempt, readView, readWorkspaceView, visibleRead, visibleOpeningReport } from "./api.js";
 import { useRepertoirePages } from "./repertoire_pages.js";
 
 const blank = color => ({ id: crypto.randomUUID(), color, repertoire: "", name: "", moves: [], revision: 0 });
@@ -43,9 +43,9 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
     const clear = () => { setPage(null); onBasis(null); };
     return visibleOpeningReport(async signal => {
       try {
-        const reply = await disposableAttempt("openings/browse", {
+        const reply = await readWorkspaceView("openings/browse", signal, { key: "spar/route", timeoutMs: 2000, data: {
           dataset, projection:"prefix", moves, book: {id:draft.repertoire,color:draft.color}
-        }, signal, 2000);
+        } });
         if (signal.aborted) return;
         const book = reply.kind === "prefix" && reply;
         if (!book || book.matched !== moves.length || !book.spar_basis) {
@@ -90,7 +90,7 @@ function NamedDeparture({ game, dataset, onReplay }) {
   const [note, setNote] = useState(null);
   useEffect(() => visibleOpeningReport(async signal => {
     try {
-      const value = await readView(query(dataset, game.line.color, {game:game.id, departure:true}), signal);
+      const value = await readWorkspaceView(query(dataset, game.line.color, {game:game.id, departure:true}), signal, { key: "spar/departure" });
       if (!signal.aborted && value.game === game.id && value.revision === game.revision) setNote(value);
     } catch (error) {
       if (!signal.aborted) setNote({unavailable:true, withheld:error.code === "opening_answer_withheld"});
@@ -121,7 +121,7 @@ function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
       });
       try {
         const load = async () => {
-          const value = await readView("spar/review?"+new URLSearchParams(address),signal,3000);
+          const value = await readWorkspaceView("spar/review?" + new URLSearchParams(address), signal, { key: "spar/review", timeoutMs: 3000 });
           if(signal.aborted)return null;
           if(value.game!==game.id || value.revision!==game.revision)throw Error("Review changed");
           return value;
@@ -313,7 +313,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     clear();
     const delivery = visibleOpeningReport(async signal => {
       try {
-        const value = await readView(query(dataset, color, {line_after:lineAfter,game_after:gameAfter}), signal);
+        const value = await readWorkspaceView(query(dataset, color, {line_after:lineAfter,game_after:gameAfter}), signal, { key: "spar/catalog" });
         if (!signal.aborted) setCatalog(value);
       } catch (error) {
         if (!signal.aborted) { clear(); setError(error.message); }
@@ -507,7 +507,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     const subscription = visibleOpeningReport(async signal => {
       const current = () => !signal.aborted && Object.keys(address).every(key => view.current[key] === address[key]);
       try {
-        const result = await disposableAttempt("spar/report", {dataset, game:address.game}, signal, 3000);
+        const result = await readWorkspaceView("spar/report", signal, { data: { dataset, game: address.game }, timeoutMs: 3000 });
         if (result?.game !== address.game || result.revision !== address.revision) throw new Error("Report unavailable");
         if (current()) setReport({...address, report:result});
       } catch (error) {

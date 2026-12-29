@@ -1,7 +1,7 @@
 import { usePracticeLook } from "./practice_look.js";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess, SQUARES } from "chess.js";
-import { commandAttempt, disposableAttempt, visibleOpeningReport } from "./api.js";
+import { commandAttempt, readWorkspaceView, visibleOpeningReport } from "./api.js";
 import { arrowBrush } from "./arrow_presentation.js";
 import { ChessBoard, moveSquares, play } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
@@ -183,7 +183,7 @@ export function PracticePair({ start, onClose }) {
     function hide() { setConfirmed(null); setPause(""); }
     return visibleOpeningReport(async signal => {
       try {
-        const result = await disposableAttempt("study/contrast/practice/view", start, signal);
+        const result = await readWorkspaceView("study/contrast/practice/view", signal, { data: start });
         if (signal.aborted || document.hidden) return;
         if (result?.dataset === start.dataset && result.contrast === null) return leave();
         const current = decodeContrast(result, start.dataset, true);

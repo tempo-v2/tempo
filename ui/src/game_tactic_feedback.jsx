@@ -1,7 +1,7 @@
 import { MoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useState } from "react";
 import { Chess } from "chess.js";
-import { readView, visibleOpeningReport } from "./api.js";
+import { readWorkspaceView, visibleOpeningReport } from "./api.js";
 import { isMove } from "./answer-journal.js";
 import { play } from "./board.jsx";
 
@@ -56,8 +56,8 @@ export function useGameTacticFeedback(card, visible) {
     if (!attempt) { setSaved(null); return; }
     return visibleOpeningReport(async signal => {
       try {
-        const result = await readView(`study/tactic-feedback/${attempt}?dataset=${encodeURIComponent(dataset)}`,
-          signal);
+        const result = await readWorkspaceView(`study/tactic-feedback/${attempt}?dataset=${encodeURIComponent(dataset)}`,
+          signal, { key: "study/tactic-feedback" });
         const feedback = decodeTacticFeedback(result, fen, answer);
         if (!signal.aborted) setSaved({ dataset, attempt, fen, answer, feedback });
       } catch {

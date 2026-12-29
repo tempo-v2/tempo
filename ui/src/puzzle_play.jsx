@@ -10,7 +10,7 @@ import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { readView, commandAttempt, visibleOpeningReport, subscribeOpeningDisclosure } from "./api.js";
+import { readWorkspaceView, commandAttempt, visibleOpeningReport, subscribeOpeningDisclosure } from "./api.js";
 import { MoveSteps, AnalysisBoard, play, position, useBoardPlayback } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
@@ -260,7 +260,8 @@ function useTacticDemonstration(view, reading) {
     return visibleOpeningReport(async signal => {
       try {
         const [dataset, playId, , settledMoves] = JSON.parse(key);
-        const proof = await readView(`tactics/demonstrations/${playId}?dataset=${encodeURIComponent(dataset)}`, signal);
+        const proof = await readWorkspaceView(`tactics/demonstrations/${playId}?dataset=${encodeURIComponent(dataset)}`,
+          signal, { key: "tactics/demonstrations" });
         if (signal.aborted || !Number.isInteger(proof?.gain) || proof.gain < 1 ||
             !Array.isArray(proof.moves) || proof.moves.length < 1 || proof.moves.length > 12 ||
             !proof.moves.every(isMove) || !settledMoves.every((move, ply) => proof.moves[ply] === move)) {
@@ -297,7 +298,7 @@ function usePracticeReport(view, scope, onView) {
     return visibleOpeningReport(async signal => {
       if (fresh) { fresh = false; return; }
       try {
-        const next = decodePuzzle(await readView("tactics/plays/" + view.play, signal), scope,
+        const next = decodePuzzle(await readWorkspaceView("tactics/plays/" + view.play, signal, { key: "tactics/plays" }), scope,
           { dataset: view.dataset, play: view.play, puzzle: view.puzzle });
         if (signal.aborted) return;
         if (waiting && (view.correction ? !(next.correction?.step > view.correction.step) :

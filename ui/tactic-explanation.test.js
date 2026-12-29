@@ -22,7 +22,11 @@ async function loadExport(path, plugins = []) {
         resolveDir: fileURLToPath(new URL("./src", import.meta.url)),
         contents: `
           export * from "./api.js";
-          import { readViewWithRetry as read } from "./api.js";
+          import { readViewWithRetry as read, readWorkspaceViewWithRetry as workspace } from "./api.js";
+          export function readWorkspaceViewWithRetry(path, ...args) {
+            recordLessonRead("/api/" + path);
+            return workspace(path, ...args);
+          }
           export function readViewWithRetry(path, ...args) {
             recordLessonRead("/api/" + path);
             return read(path, ...args);
@@ -267,6 +271,7 @@ test("blind, solved, covered, stale and failed puzzle reads never project clues"
   await render({});
   await render({play:18});
   assert.equal(reads[0][1].aborted,true);
+  assert.equal(reads.length,1,"a replacement waits for the abandoned lesson transport");
   await act(async()=>late.resolve(Response.json(evidence("study-play"))));
   assert.equal(panel(),null);
   assert.match(document.body.textContent,/Correct the move/);
