@@ -223,8 +223,8 @@ fn apply(db: &Connection, w: &Work, result: Option<bool>, now: i64) -> Result<()
     };
     if matches!(w.previous.as_deref(), Some("disputed" | "pending")) && result != Some(true) {
         db.execute(
-            "UPDATE exchange_check SET status=?,retry=?,game=?,ply=? WHERE card=?",
-            (status, retry, &w.game, w.ply, &w.card),
+            "UPDATE exchange_check SET status=?,retry=?,game=?,ply=?,puzzle=?,version=? WHERE card=?",
+            (status, retry, &w.game, w.ply, &w.puzzle, &w.version, &w.card),
         )?;
     } else {
         db.execute("DELETE FROM exchange_check WHERE card=?", [&w.card])?;
@@ -412,6 +412,18 @@ fn holds_fence_daily_and_practice_without_changing_user_holds() -> Result<()> {
     let retry = pick(&db, now + 60)?.unwrap();
     assert_eq!(retry.game, "shared");
     assert_eq!(retry.previous.as_deref(), Some("disputed"));
+    // Model a withdrawn alias as the prior evidence source. The surviving
+    // publication must become the full source of the terminal decision.
+    {
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE exchange_check SET puzzle='withdrawn-alias',version='old' WHERE card=?",
+            [&w.card],
+        )?;
+        apply(&tx, &retry, Some(false), now + 60)?;
+        assert!(pick(&tx, now + 3600)?.is_none());
+        tx.rollback()?;
+    }
     db.execute("INSERT INTO study_card_holds VALUES(?,NULL)", [&w.card])?;
     apply(&db, &retry, Some(true), now + 60)?;
     assert_eq!(

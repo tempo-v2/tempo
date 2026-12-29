@@ -1,5 +1,5 @@
 CREATE TABLE exchange_check (
- card TEXT PRIMARY KEY REFERENCES cards(id),
+ card TEXT PRIMARY KEY REFERENCES game_puzzle_study(card),
  puzzle TEXT NOT NULL, version TEXT NOT NULL, game TEXT NOT NULL, ply INTEGER NOT NULL,
  status TEXT NOT NULL CHECK(status IN ('pending','disputed','verified','rejected')),
  retry INTEGER NOT NULL, primary_puzzle TEXT NOT NULL, primary_version TEXT NOT NULL,
@@ -26,10 +26,18 @@ CREATE TRIGGER exchange_restore AFTER DELETE ON exchange_check WHEN old.status<>
  UPDATE study_order_state SET revision=revision+1;
 END;
 
-CREATE TRIGGER exchange_overlay AFTER UPDATE OF tactic_hold_until ON prepared_queue
- WHEN old.tactic_hold_until='~~' AND new.tactic_hold_until IS NOT '~~'
- AND EXISTS(SELECT 1 FROM exchange_check WHERE card=new.card_id AND status<>'verified') BEGIN
- UPDATE prepared_queue SET tactic_hold_until='~~' WHERE card_id=new.card_id;
+CREATE TRIGGER prepare_tactic_hold_insert AFTER INSERT ON study_card_holds BEGIN
+    UPDATE prepared_queue SET tactic_hold_until=coalesce(new.until_day,'~')
+    WHERE card_id=new.card AND kind='tactic' AND tactic_hold_until IS NOT '~~';
+END;
+
+CREATE TRIGGER prepare_tactic_hold_update AFTER UPDATE OF until_day ON study_card_holds BEGIN
+    UPDATE prepared_queue SET tactic_hold_until=coalesce(new.until_day,'~')
+    WHERE card_id=new.card AND kind='tactic' AND tactic_hold_until IS NOT '~~';
+END;
+
+CREATE TRIGGER prepare_tactic_hold_delete AFTER DELETE ON study_card_holds BEGIN
+    UPDATE prepared_queue SET tactic_hold_until=NULL WHERE card_id=old.card AND kind='tactic' AND tactic_hold_until IS NOT '~~';
 END;
 
 CREATE TRIGGER exchange_remove AFTER DELETE ON game_puzzle_study BEGIN

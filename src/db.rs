@@ -76,6 +76,10 @@ fn check_exchange_layout(db: &Connection) -> Result<()> {
 }
 
 fn install_exchange_layout(db: &Connection) -> Result<()> {
+    // Keep ordinary hold writes independent of the optional qualification table.
+    db.execute_batch("DROP TRIGGER prepare_tactic_hold_insert;
+                      DROP TRIGGER prepare_tactic_hold_update;
+                      DROP TRIGGER prepare_tactic_hold_delete;")?;
     db.execute_batch(EXCHANGE_LAYOUT)?;
     check_exchange_layout(db)
 }
