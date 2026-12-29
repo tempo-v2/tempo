@@ -704,3 +704,80 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
     delete globalThis.window;
   }
 });
+
+test("visible Maia and Similar moves retry independently until ready and retire stale waits", async t => {
+  const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
+  function Analysis(props) {
+    const data = useOpeningAnalysis(props);
+    return createElement(OpeningAnalysis, { ...props, data, side: "white" });
+  }
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const game = new Chess();
+  const props = { game, route: { fen: game.fen(), moves: [] }, dataset: "A",
+    book: { id: "opening", color: "white" }, next: [], onMove() {} };
+  let human = 0, similar = 0, others = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/openings/maia") {
+      human++;
+      if (human === 2) throw new TypeError("offline");
+      if (human === 6) return Response.json({ kind: "ready", probabilities: { e2e4: 1 } });
+      return Response.json({ kind: "busy" });
+    }
+    if (path === "/api/openings/similar-moves") {
+      similar++;
+      if (similar === 1) return Response.json({}, { status: 503 });
+      if (similar === 2) return Response.json({ status: "unavailable" });
+      if (similar === 3) return Response.json({ status: "ranked", moves: [] });
+      if (similar === 4) return Response.json({ status: "withheld" });
+      return Response.json({}, { status: 413 });
+    }
+    others++;
+    return Response.json({}, { status: 503 });
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tick = ms => act(async () => t.mock.timers.tick(ms));
+  const show = async () => {
+    await act(async () => root.render(createElement(Analysis, { ...props })));
+    await tick(110);
+  };
+  try {
+    await show();
+    assert.match(document.body.textContent, /Maia is busy. Retrying automatically/);
+    for (const [i, delay] of [1000, 2000, 4000, 8000, 8000].entries()) {
+      await tick(delay - 1);
+      assert.equal(human, i + 1);
+      await tick(1);
+      assert.equal(human, i + 2);
+      assert.equal(similar, Math.min(3, i + 2));
+    }
+    assert.match(document.body.textContent, /Maia ready/);
+    assert.match(document.body.textContent, /Similar moves ready/);
+    await tick(30000);
+    assert.deepEqual([human, similar, others], [6, 3, 3]);
+    props.game = new Chess();
+    props.game.move("e4");
+    props.route = { fen: game.fen(), moves: ["e4"] };
+    await show();
+    assert.match(document.body.textContent, /Saved replies are hidden/);
+    await tick(1000);
+    assert.deepEqual([human, similar], [8, 4]);
+    props.dataset = "B";
+    await show();
+    await tick(1000);
+    assert.equal(similar, 5, "permanent rejection does not loop");
+    document.hidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await tick(30000);
+    assert.equal(human, 8);
+    document.hidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await tick(110);
+    assert.equal(human, 9);
+  } finally {
+    await act(async () => root.unmount());
+  }
+  await tick(30000);
+  assert.equal(human, 9);
+});
