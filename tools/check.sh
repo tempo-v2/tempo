@@ -59,6 +59,9 @@ case "${1:-develop}" in
     check_boundary spar::tests::spar_report_ignores_positions_after_comparison_ends
     check_boundary db::integrity_accepts_equivalent_index_layout
     check_boundary db::integrity_rejects_incomplete_trigger
+    check_boundary db::integrity_upgrades_live_impact_and_preserves_coverage
+    check_boundary db::integrity_impact_accepts_layout_spacing_but_rejects_weakened_constraint
+    check_boundary db::integrity_missing_impact_rolls_back_upgrade
     check_boundary db::integrity_preserves_schema_121_defaults
     check_boundary db::integrity_migrates_legacy_repair_conservatively
     check_boundary games::trends::recovery_tests::integrity_replays_scan_evidence
