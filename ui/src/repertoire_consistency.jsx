@@ -92,7 +92,7 @@ function PositionEvaluations({ board, reply, color, index }) {
   </>;
 }
 
-function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
+function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, reportAuthorized, authorized, verifiedRoutes, onDisclosureLost }) {
   const { color, dataset, repertoire } = pair.address.basis.selection;
   const [activePosition, setActivePosition] = useState(null);
   const [routes, setRoutes] = useState(null);
@@ -175,7 +175,10 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
   }
 
   useLayoutEffect(() => {
-    if (!authorized) { reviewing.current?.abort(); authoring.current?.abort(); setRoutes(null); setPreview(null); setPreviewError(""); setAuthoringError(""); }
+    if (!reportAuthorized) { reviewing.current?.abort(); setPreview(null); setPreviewError(""); }
+  }, [reportAuthorized]);
+  useLayoutEffect(() => {
+    if (!authorized) { authoring.current?.abort(); setRoutes(null); setAuthoringError(""); }
   }, [authorized]);
   const visibleRoutes = verifiedRoutes ?? routes;
   const preferred = recommendation(evidence);
@@ -205,8 +208,8 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     {authorized && <>{authoringError && <p role="alert">{authoringError}</p>}
     {routesError && <p className="error" role="alert">{routesError}{" "}
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
-    </p>}
-    <div className="repertoire-review-actions">
+    </p>}</>}
+    {reportAuthorized && <><div className="repertoire-review-actions">
       {practise && <button onClick={practise} disabled={saveDisabled}>Practise this pair</button>}
       <button onClick={keepBoth} disabled={saveDisabled}>Keep both replies</button>
       {canCompare(pair) && evidence?.status !== "compared" &&
@@ -662,7 +665,7 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
           }} />}
         <ReviewPair practise={offers?.eligible.has(current) ? () => practise(current.address) : null} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
-          authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
+          reportAuthorized={reportAuthorized} authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
           onDisclosureLost={refuseDetail}
           analyzing={analyzing} analyze={() => compare([current])} save={save}
           saveDisabled={saving || Boolean(pending)}
