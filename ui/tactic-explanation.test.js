@@ -135,6 +135,7 @@ test("a pending explanation cannot gate correction and the same evidence follows
   const {PuzzleBoard,lessonReads}=await loadExport("src/puzzle_play.jsx");
   const response=Promise.withResolvers(), calls=[], commands=[];
   const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
+  let withheld=false;
   let view={dataset,play:17,puzzle:"not-a-policy",mode:"practice",color:"white",fen,step:0,
     legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
   t.mock.method(globalThis,"fetch",async(path,options)=>{
@@ -142,6 +143,8 @@ test("a pending explanation cannot gate correction and the same evidence follows
       calls.push(path);
       return response.promise;
     }
+    if (path === "/api/tactics/plays/17") return withheld ?
+      Response.json({code:"opening_answer_withheld"},{status:409}) : Response.json(view);
     if (!options.body) return Response.json(null);
     const body=JSON.parse(options.body);
     commands.push([path,body]);
@@ -166,6 +169,17 @@ test("a pending explanation cannot gate correction and the same evidence follows
   await act(async()=>button("Review solution").click());
   assert.match(panel().textContent,/only to c8 and e8/);
   await act(async()=>document.querySelector('[aria-label="Next move"]').click());
+  assert.match(panel().textContent,/Ke8.*Qg8#/);
+  // A later blind Study decision invalidates the whole retained board.
+  withheld=true;
+  await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+  await until(()=>document.body.textContent.includes("Finish the active Study"));
+  assert.equal(panel(),null);
+  assert.equal(board(),null);
+  assert.doesNotMatch(document.body.textContent,/Qg8#/);
+  withheld=false;
+  await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+  await until(panel);
   assert.match(panel().textContent,/Ke8.*Qg8#/);
   assert.deepEqual(lessonReads,calls);
   assert.deepEqual(calls,["/api/tactics/explanations/tactics-play/17?dataset=retained&miss_ply=0"]);
