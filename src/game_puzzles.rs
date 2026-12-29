@@ -649,6 +649,8 @@ pub(crate) struct Start {
     revision: String,
     request: String,
     practice: bool,
+    #[serde(default)]
+    misses_only: bool,
 }
 
 pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
@@ -671,14 +673,16 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         |row| row.get(0),
     )?;
     if replay {
-        return full_line_store::replay_start(
+        let prior = full_line_store::replay_start(
             &tx,
             &input.request,
             &input.puzzle,
             true,
             &input.revision,
         )?
-        .ok_or_else(|| Conflict::Attempt.into());
+        .ok_or(Conflict::Attempt)?;
+        ensure!(full_line_store::is_game_drill(&tx, prior.play)? == input.misses_only, Conflict::Submission);
+        return Ok(prior);
     }
     let current: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version=?2)
@@ -694,6 +698,9 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         &input.puzzle,
         &input.revision,
     )?;
+    if input.misses_only {
+        tx.execute("INSERT INTO game_puzzle_drills(play) VALUES (?1)", [view.play])?;
+    }
     tx.execute(
         "INSERT INTO game_puzzle_launches VALUES (?1)",
         [&input.request],

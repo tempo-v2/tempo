@@ -168,7 +168,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       if (path.startsWith("/api/tactics/game-puzzles?")) {
         const params = new URLSearchParams(path.split("?")[1]);
         assert.ok(!params.has("filter"));
-        if (params.has("after") && params.has("piece")) {
+        if (params.has("after") && params.get("piece") === "rook") {
           return Response.json({ code: "stale_puzzle_cursor" }, { status: 409 });
         }
         const motifs = ["Hanging piece", "Mate in 1", "Skewer"];
@@ -178,6 +178,11 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           (!params.has("from") || entry.played_day >= params.get("from")) &&
           (!params.has("through") || entry.played_day <= params.get("through")));
         const next = params.get("motif") === "Hanging piece" && !params.has("after") ? "older" : null;
+        if (params.get("motif") === "Mate in 1") {
+          return Response.json(params.has("after")
+            ? { dataset, rows: [{ ...firstPuzzle, game: "another-game" }], motifs, next: null }
+            : { dataset, rows, motifs, next: "older-mate" });
+        }
         return Response.json({ dataset, rows, motifs, next });
       }
       switch (path) {
@@ -336,7 +341,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.match(document.body.textContent, /Only the first missed mate from each game is included/);
     for (const retired of ["All", "Found", "Missed"]) assert.equal(button(retired), undefined);
     assert.doesNotMatch(document.querySelector(".game-puzzle-list").textContent, /Found|Missed/);
-    await click("Show themes and pieces");
+    await click("Choose a motif to drill");
     assert.ok([...document.querySelector(themeSelect).options].some(option => option.value === "Skewer"));
     await chooseTheme("Hanging piece");
     assert.equal(document.querySelectorAll(".puzzle-row").length, 1);
@@ -354,7 +359,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Hide themes and pieces");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.equal(document.querySelectorAll(".puzzle-row").length, 2);
-    await click("Show themes and pieces");
+    await click("Choose a motif to drill");
     assert.deepEqual(requests.splice(0), reads(
       "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece",
       "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&after=older",
@@ -406,13 +411,26 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const moves = requests.filter(request => request.path === "/api/tactics/plays/move");
     assert.equal(moves.length, 2, "Returning to the collection recovers a move even after its play pointer is gone");
     assert.deepEqual(moves[0], moves[1]);
-    await click("Show themes and pieces");
+    await click("Choose a motif to drill");
     await chooseTheme("Mate in 1");
-    await click("Mate in 1 · QueenMove 42022-01-01Practice →");
+    await click("Drill Mate in 1");
+    assert.equal(requests.at(-1).body.misses_only, true);
+    assert.equal(requests.at(-1).body.puzzle, firstPuzzle.puzzle);
+    await act(async () => root.render(null));
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    assert.match(document.body.textContent, /Motif drill/);
     await click("Reveal answer");
     assert.ok(button("View source game"));
     assert.doesNotMatch(document.body.textContent, /Found in game|Missed in game/);
     assert.match(document.body.textContent, /Queued for Study review/);
+    await click("Next puzzle");
+    assert.match(requests.at(-2).path, /motif=Mate\+in\+1&after=older-mate$/);
+    assert.equal(requests.at(-1).body.misses_only, true);
+    await click("Reveal answer");
     assert.equal(button("Next puzzle"), undefined);
     await click("Back to game puzzles");
     await chooseTheme("");
@@ -594,6 +612,29 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(requests.filter(request => request.path === "/api/tactics/plays/73").length, 3);
     assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start").length, 0,
       "restoring an accepted play never creates a new Start");
+
+    // Start was accepted but the tab closed before saving its play pointer.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    const drill = new URLSearchParams({ dataset, motif: "Mate in 1", piece: "queen",
+      from: "2021-12-01", through: "2022-02-01" }).toString();
+    const intent = { dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision,
+      practice: true, misses_only: true, request: crypto.randomUUID() };
+    globals.indexedDB.seed(["game-puzzles", dataset, "start", intent.request],
+      { kind: "start", entry: { ...firstPuzzle, drill }, intent });
+    requests.splice(0);
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    assert.deepEqual(requests.filter(r => r.path.endsWith("/start")).map(r => r.body), [intent]);
+    await click("Reveal answer");
+    assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
+    await click("Next puzzle");
+    assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
+    assert.equal(requests.at(-1).body.misses_only, true);
 
     // Start IDs from the v1 journal remain immutable and recover independently.
     // A held, unrelated pending Start cannot block a selected exact target or
