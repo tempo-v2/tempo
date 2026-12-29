@@ -165,7 +165,9 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         let current = get(&format!("{base}/study")).await?;
         let hidden = get(&backfill).await?;
         assert_eq!(hidden.0, 200);
-        assert_eq!(hidden.1["counts"], page.1["counts"]);
+        assert_eq!(hidden.1["counts_withheld"], true);
+        assert_eq!(hidden.1["counts"]["backfill"], json!({}));
+        assert_eq!(hidden.1["items"][0], json!({"ordinal":1, "withheld":true}));
         if !hidden.1["items"][0]["detail"].is_null() {
             failures.push((san, "backfill", hidden.0));
         }
