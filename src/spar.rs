@@ -650,46 +650,50 @@ pub(crate) async fn prepare_report(
     writer: writer::Writer,
     input: ReportRequest,
 ) -> crate::http_result::ApiResult {
+    let reader = crate::optional_read::Reader::SparReport;
+    let deadline = reader.deadline();
     let dataset = input.dataset.clone();
-    let result = crate::optional_read::read_value(
-        crate::optional_read::Reader::SparReport,
+    let saved = crate::optional_read::project_before(
+        reader,
         path,
+        deadline,
+        crate::optional_read::VM_BUDGET,
         move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped)),
+        |value, _, _| Ok(value),
     )
     .await
     .map_err(crate::http_result::ApiError)?;
-    let saved = result;
+    let payload = serde_json::to_string(&saved)
+        .map_err(|error| crate::http_result::ApiError(error.into()))?;
+    let (_owner, caller) = tokio::sync::watch::channel(());
     let result = writer
-        .submit(true, move |db| {
-            writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
-                ensure!(db::dataset(tx)? == dataset, "Stale dataset");
-                let current = game(tx, saved["game"].as_str().unwrap_or_default())?;
-                ensure!(
-                    current.result.is_some()
-                        && Some(current.revision) == saved["revision"].as_i64(),
-                    "Stale report"
-                );
-                tx.execute(
-                    "INSERT OR IGNORE INTO spar_reports VALUES (?1,?2,?3)",
-                    (
-                        saved["game"].as_str().unwrap_or_default(),
-                        saved["revision"].as_i64().unwrap_or_default(),
-                        serde_json::to_string(&saved)?,
-                    ),
-                )?;
-                let persisted: String = tx.query_row(
-                    "SELECT payload FROM spar_reports WHERE game=?1",
-                    [saved["game"].as_str().unwrap_or_default()],
-                    |row| row.get(0),
-                )?;
-                Ok(serde_json::from_str::<Value>(&persisted)?)
-            })
+        .optional_transaction_for_caller(deadline, Some(caller), move |tx| {
+            ensure!(db::dataset(tx)? == dataset, "Stale dataset");
+            let current = game(tx, saved["game"].as_str().unwrap_or_default())?;
+            ensure!(
+                current.result.is_some() && Some(current.revision) == saved["revision"].as_i64(),
+                "Stale report"
+            );
+            tx.execute(
+                "INSERT OR IGNORE INTO spar_reports VALUES (?1,?2,?3)",
+                (
+                    saved["game"].as_str().unwrap_or_default(),
+                    saved["revision"].as_i64().unwrap_or_default(),
+                    payload,
+                ),
+            )?;
+            let persisted: String = tx.query_row(
+                "SELECT payload FROM spar_reports WHERE game=?1",
+                [saved["game"].as_str().unwrap_or_default()],
+                |row| row.get(0),
+            )?;
+            Ok(persisted)
         })
-        .map_err(crate::http_result::ApiError)?
-        .wait()
         .await
         .map_err(crate::http_result::ApiError)?;
-    Ok(axum::Json(result))
+    let report = serde_json::from_str(&result)
+        .map_err(|error| crate::http_result::ApiError(error.into()))?;
+    Ok(axum::Json(report))
 }
 
 #[derive(Deserialize)]
@@ -704,11 +708,15 @@ pub(crate) async fn prepare_evidence(
     writer: writer::Writer,
     input: EvidenceRequest,
 ) -> crate::http_result::ApiResult {
+    let reader = crate::optional_read::Reader::SparReport;
+    let deadline = reader.deadline();
     let dataset = input.dataset.clone();
     let id = input.game.clone();
-    let evidence = crate::optional_read::read_value(
-        crate::optional_read::Reader::SparReport,
+    let evidence = crate::optional_read::project_before(
+        reader,
         path,
+        deadline,
+        crate::optional_read::VM_BUDGET,
         move |db, _| {
             ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
             let game = game(db, &input.game)?;
@@ -724,28 +732,26 @@ pub(crate) async fn prepare_evidence(
             );
             crate::spar_analysis::check(db, &game.id, input.ply, &board, played)
         },
+        |value, _, _| Ok(value),
     )
     .await
     .map_err(crate::http_result::ApiError)?;
+    let (_owner, caller) = tokio::sync::watch::channel(());
     writer
-        .submit(true, move |db| {
-            writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
-                ensure!(db::dataset(tx)? == dataset, "Stale dataset");
-                let committed = game(tx, &id)?;
-                ensure!(
-                    committed.route.moves.get(evidence.ply) == Some(&evidence.played),
-                    "Stale evidence"
-                );
-                let board = chess::board_at(&committed.route, evidence.ply)?;
-                ensure!(
-                    chess::position_id(&board) == evidence.position,
-                    "Stale position"
-                );
-                crate::spar_analysis::publish(tx, &id, &evidence)
-            })
+        .optional_transaction_for_caller(deadline, Some(caller), move |tx| {
+            ensure!(db::dataset(tx)? == dataset, "Stale dataset");
+            let committed = game(tx, &id)?;
+            ensure!(
+                committed.route.moves.get(evidence.ply) == Some(&evidence.played),
+                "Stale evidence"
+            );
+            let board = chess::board_at(&committed.route, evidence.ply)?;
+            ensure!(
+                chess::position_id(&board) == evidence.position,
+                "Stale position"
+            );
+            crate::spar_analysis::publish(tx, &id, &evidence)
         })
-        .map_err(crate::http_result::ApiError)?
-        .wait()
         .await
         .map_err(crate::http_result::ApiError)?;
     Ok(axum::Json(json!({"kind":"complete"})))
@@ -1303,11 +1309,7 @@ mod tests {
         server.abort();
         result
     }
-    #[test]
-    fn report_marks_changed_repertoire_basis_unknown() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut db = db::Database::init(&dir.path().join("spar-basis.sqlite"))?;
-        let dataset = db::dataset(&db)?;
+    fn finished_report_game(db: &mut Connection, dataset: &str) -> Result<()> {
         let authored = crate::catalog::OpeningInput {
             name: "King pawn".into(),
             color: "white".into(),
@@ -1317,8 +1319,8 @@ mod tests {
             },
             start_at: 0,
         };
-        crate::catalog::save_opening(&db, &authored, None)?;
-        let rep = crate::catalog::repertoires_for_color(&db, "white", "")?
+        crate::catalog::save_opening(db, &authored, None)?;
+        let rep = crate::catalog::repertoires_for_color(db, "white", "")?
             .pop()
             .unwrap();
         let line = Line {
@@ -1331,14 +1333,14 @@ mod tests {
             repertoire_basis: None,
         };
         apply(
-            &mut db,
-            command(&dataset, "line-save", Action::SaveLine { line }),
+            db,
+            command(dataset, "line-save", Action::SaveLine { line }),
             None,
         )?;
         apply(
-            &mut db,
+            db,
             command(
-                &dataset,
+                dataset,
                 "game",
                 Action::Start {
                     line: "line".into(),
@@ -1349,9 +1351,9 @@ mod tests {
             None,
         )?;
         apply(
-            &mut db,
+            db,
             command(
-                &dataset,
+                dataset,
                 "move",
                 Action::Move {
                     game: "game".into(),
@@ -1363,9 +1365,9 @@ mod tests {
             None,
         )?;
         apply(
-            &mut db,
+            db,
             command(
-                &dataset,
+                dataset,
                 "finish",
                 Action::Finish {
                     game: "game".into(),
@@ -1375,6 +1377,68 @@ mod tests {
             ),
             None,
         )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_writer_late_spar_reports_preserve_game() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-late.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let (sent, entered) = std::sync::mpsc::channel();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if matches!(table, "spar_reports" | "spar_ply_evidence") {
+                let _ = sent.send(table.to_owned());
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let evidence = prepare_evidence(
+            path.clone(),
+            writer.clone(),
+            EvidenceRequest {
+                dataset: dataset.clone(),
+                game: "game".into(),
+                ply: 0,
+            },
+        )
+        .await;
+        let report = prepare_report(
+            path.clone(),
+            writer,
+            ReportRequest {
+                dataset,
+                game: "game".into(),
+            },
+        )
+        .await;
+        assert_eq!(entered.try_recv()?, "spar_ply_evidence");
+        assert_eq!(entered.try_recv()?, "spar_reports");
+        let read = db::Database::read(&path)?;
+        assert_eq!(game(&read, "game")?.revision, 2);
+        assert_eq!(
+            read.query_row(
+                "SELECT (SELECT count(*) FROM spar_ply_evidence), (SELECT count(*) FROM spar_reports)",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?,
+            (0, 0)
+        );
+        for result in [evidence, report] {
+            assert!(result.unwrap_err().0.is::<writer::Unavailable>());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_marks_changed_repertoire_basis_unknown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("spar-basis.sqlite"))?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
         let request = ReportRequest {
             dataset: dataset.clone(),
             game: "game".into(),
