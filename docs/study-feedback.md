@@ -421,6 +421,13 @@ is open. The server returns notes and markings only for the
 matching issued revision after its scheduled answer is shown. A failed read
 leaves Study available and creates no accepted effect.
 
+Visible marked detail, personal tactic edits and opening removal previews
+share the workspace disclosure observer. Conceal the route, notes, previews
+and dependent controls on invalidation or hiding. After a Study change or
+return to visibility, reauthorize each addressed detail before redisplaying
+it. Keep unsaved changes scoped to their original target. Recover pending
+writes through their existing journals independently of display permission.
+
 Opening the editor or reviewing a marked card that would disclose the active
 scheduled answer or the visible blind opening prefix, including the same
 position in another repertoire, requires confirmation and closes that
@@ -725,8 +732,12 @@ It is unavailable in manual comparison practice. Back to Study resumes owed
 correction. The analysis board never submits Study moves.
 
 GET /api/study/card-analysis takes dataset (at most 128 bytes), kind, positive
-id and opening revision. One visible request per workspace, no polling. Abort on
-hide or exit and reauthorize on return. The optional reader has two workers,
+id and opening revision. One visible request per workspace. Retire the
+display on a Study change or hide. The shared disclosure observer checks
+every five seconds while visible. Reauthorize on return, invalidation or
+changed disclosure basis, including after a previous refusal. Recheck
+the addressed decision before restoring the board or external handoffs.
+Abort disposable work on exit. The optional reader has two workers,
 zero waiting places, a 250 ms deadline, 2 million SQLite steps and a 2 MiB
 response ceiling. Read one issued exercise and its disclosure evidence, active
 blind positions and up to two current editor addresses in one read transaction.
