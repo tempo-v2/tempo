@@ -115,7 +115,7 @@ fn game_revision(db: &Connection, scope: &Scope) -> Result<(String, i64)> {
     let replies = catalog::authored_reply_revision(db, &scope.repertoire)?;
     let archive = games::pattern_revision(db)?;
     // Older evidence cannot prove which replies a first departure confirms.
-    Ok((format!("prefix-v1/{revision}/{replies}/{archive}"), revision))
+    Ok((format!("prefix-v2/{revision}/{replies}/{archive}"), revision))
 }
 
 struct Progress {
@@ -233,9 +233,20 @@ fn game_page(
             ..Evidence::default()
         };
         let (mainline, learner) = games::book_game(db, &row.reference)?;
-        if let BookOutcome::Observed(found) = book.observe(&mainline, learner, &[], stop)?
-            && found.actionable
-        {
+        // Even a game without a ranked mistake contributes to the evaluated total.
+        let finding = match book.observe(&mainline, learner, &[], stop)? {
+            BookOutcome::Unmatched => None,
+            BookOutcome::Followed(positions) => {
+                row.matched_positions = positions;
+                None
+            }
+            BookOutcome::Observed(mut found) => {
+                row.matched_positions = std::mem::take(&mut found.matched_positions);
+                row.position.clone_from(&found.position);
+                found.actionable.then_some(found)
+            }
+        };
+        if let Some(found) = finding {
             let authored = catalog::authored_reply_position(
                 db,
                 &scope.repertoire,
@@ -253,8 +264,6 @@ fn game_page(
             if let Some(version) = version {
                 row.kind = found.kind;
                 row.pattern = chess::id(&[found.kind, &found.position, version]);
-                row.position = found.position;
-                row.matched_positions = found.matched_positions;
                 row.fen = found.fen;
                 row.expected = if found.kind == "miss" {
                     found.expected_san.join(", ")
@@ -718,16 +727,26 @@ pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Q
             "pattern,kind,expected,played,0 AS game,day",
         )
     };
-    let selected = format!("WITH selected AS NOT MATERIALIZED (
-        SELECT position,matched_positions,{game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
-          AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
-          AND kind!='none' AND {provider_clause} {match_clause}
-        UNION ALL
-        SELECT position,matched_positions,{study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
-          AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 AND kind!='none' {match_clause}
-        )");
+    let population = |totals: bool| {
+        // The partial ranking indexes omit correct Study plays and followed games.
+        // A detail has no evaluated total and covers only its contributing mistakes.
+        let (games, study, filter) = if totals {
+            (if provider.is_some() { "opening_pattern_provider_window" } else { "opening_pattern_window" },
+             "opening_pattern_window", "")
+        } else {
+            (game_index, study_index, "AND kind!='none'")
+        };
+        format!("WITH selected AS NOT MATERIALIZED (
+            SELECT position,matched_positions,{game_columns} FROM opening_pattern_evidence INDEXED BY {games} WHERE repertoire=?1 AND color=?2
+              AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
+              {filter} AND {provider_clause} {match_clause}
+            UNION ALL
+            SELECT position,matched_positions,{study_columns} FROM opening_pattern_evidence INDEXED BY {study} WHERE repertoire=?1 AND color=?2
+              AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 {filter} {match_clause}
+            )")
+    };
     if !withheld.is_empty() {
-        // Check the same filtered population, including off-page rows contributing to totals.
+        let selected = population(pattern.is_none());
         let protected = serde_json::to_string(withheld)?;
         let mut inputs = bounds.to_vec();
         inputs.push(&protected);
@@ -741,6 +760,7 @@ pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Q
         )?;
         ensure!(!affected, crate::opening_disclosure::OpeningAnswerWithheld);
     }
+    let selected = population(false);
     if pattern.is_some() {
         let mut statement = tx.prepare(&format!(
             "{selected}

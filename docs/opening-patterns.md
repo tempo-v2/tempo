@@ -84,7 +84,8 @@ Application composition reads Study's withheld positions in the report's
 own read transaction. Games checks the matched prefix and first departure.
 Completed feedback checks assessed decisions even for a known generation.
 Patterns checks the filtered evidence contributing to the selected report or
-detail, including rows beyond the current page. A later first departure also
+detail, including rows beyond the current page. Evaluated totals include fully
+matched games and correct Study plays even when no mistake is listed. A later first departure also
 confirms earlier matched moves. Schema 123 retains those positions in the
 prepared Games evidence and changes its basis so older rows are rebuilt.
 The worker retains a comparison trie only for the same dataset, repertoire,

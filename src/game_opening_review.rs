@@ -74,7 +74,7 @@ pub fn read(
     let book = PatternBook::capture(snapshot, &pair.repertoire, &color, stopped)?;
     let result = match book.observe(&game, learner, withheld, stopped)? {
         BookOutcome::Unmatched => Outcome::NoMatchingLine,
-        BookOutcome::Followed => Outcome::Followed,
+        BookOutcome::Followed(_) => Outcome::Followed,
         BookOutcome::Observed(found) if found.kind == "extension" => Outcome::Followed,
         BookOutcome::Observed(found) => Outcome::Departure {
             ply: found.observed_ply,
@@ -262,7 +262,7 @@ struct PatternNode {
 
 pub(crate) enum BookOutcome {
     Unmatched,
-    Followed,
+    Followed(Vec<String>),
     Observed(OpeningObservation),
 }
 
@@ -396,7 +396,7 @@ impl PatternBook {
             if observing_opponent {
                 board.play_unchecked(movement);
                 if kind == "extension" && moves.next().is_none() {
-                    return Ok(BookOutcome::Followed);
+                    return Ok(BookOutcome::Followed(matched_positions));
                 }
             }
             let anchor = chess::position_id(&board);
@@ -423,6 +423,6 @@ impl PatternBook {
                     && !board.legal_moves().is_empty(),
             }));
         }
-        Ok(BookOutcome::Followed)
+        Ok(BookOutcome::Followed(matched_positions))
     }
 }
