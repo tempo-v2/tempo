@@ -40,13 +40,8 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
   useEffect(() => {
     onBasis(null);
     if (!dataset || !draft.repertoire) return;
-    const hide = () => {
-      if (document.hidden) { setPage(null); onBasis(null); }
-    };
-    document.addEventListener("visibilitychange", hide);
-    const cleanup = visibleRead(async signal => {
-      setPage(null);
-      onBasis(null);
+    const clear = () => { setPage(null); onBasis(null); };
+    return visibleOpeningReport(async signal => {
       try {
         const reply = await disposableAttempt("openings/browse", {
           dataset, projection:"prefix", moves, book: {id:draft.repertoire,color:draft.color}
@@ -54,16 +49,18 @@ function RoutePicker({ dataset, draft, moves, onMoves, onBasis, onManual, refres
         if (signal.aborted) return;
         const book = reply.kind === "prefix" && reply;
         if (!book || book.matched !== moves.length || !book.spar_basis) {
+          onBasis(null);
           setPage({key, error:"Saved route changed or is unavailable. Go back or refresh."});
           return;
         }
         setPage({key, book});
         onBasis(book.spar_basis);
       } catch {
-        if (!signal.aborted) setPage({key,error:"Route unavailable. Refresh to continue."});
+        if (signal.aborted) return;
+        onBasis(null);
+        setPage({key,error:"Route unavailable. Refresh to continue."});
       }
-    }, undefined, {refreshOnReturn:true});
-    return () => { cleanup(); document.removeEventListener("visibilitychange", hide); };
+    }, 5000, clear).stop;
   }, [key]);
   const board = current?.book ? position({fen:"",moves}) : null;
   return <>

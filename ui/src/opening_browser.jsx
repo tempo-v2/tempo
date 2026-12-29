@@ -1,7 +1,7 @@
 import { MAX_PLIES, mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
-import { disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
+import { disposableAttempt, readViewWithRetry, retryView, subscribeOpeningDisclosure, visibleRead } from "./api.js";
 import { MistakeNote, MistakeSaveJournal } from "./mistake_note.jsx";
 import { RepertoireNotes } from "./repertoire_notes.jsx";
 import { play, position } from "./board.jsx";
@@ -61,16 +61,24 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
       setResult(null);
     };
     document.addEventListener("visibilitychange", hide);
+    const unsubscribe = subscribeOpeningDisclosure(() => {
+      pending.current?.controller.abort();
+      setExtra(null);
+      invalidatePages();
+    });
+    let polling = false;
     const cleanup = visibleRead(async parent => {
       // The move itself is local. Collapse rapid play and seek only the latest prefix.
       if (parent.aborted) return;
       const delayed = AbortSignal.any([parent, AbortSignal.timeout(70)]);
       await new Promise(resolve => delayed.addEventListener("abort", resolve, { once: true }));
       if (parent.aborted) return;
-      await load({}, parent);
-    }, undefined, { refreshOnReturn: true });
+      if (!polling || !pending.current) await load({}, parent, polling);
+      polling = true;
+    }, 5000, { refreshOnReturn: true });
     return () => {
       document.removeEventListener("visibilitychange", hide);
+      unsubscribe();
       cleanup();
     };
   }, [key, handoff, reload]);
@@ -81,7 +89,7 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
     retry(n => n + 1);
   }
 
-  async function load(page, signal) {
+  async function load(page, signal, polling = false) {
     const append = Boolean(page.after);
     const basis = current?.disclosure_basis;
     if (append && !basis) { invalidatePages(); return; }
@@ -116,6 +124,9 @@ function useBook(dataset, moves, selected, handoff, discardSavedTape) {
         }
         setResult(prior => {
           if (append && (prior?.key !== key || prior.handoff !== handoff || prior.reload !== reload || prior.disclosure_basis !== basis)) return prior;
+          // A periodic check of the same disclosure must preserve later pages.
+          if (polling && prior?.key === key && prior.handoff === handoff && prior.reload === reload &&
+              prior.disclosure_basis === reply.disclosure_basis && prior.books.length > reply.books.length) return prior;
           if (page.after) reply.books = [...prior.books, ...reply.books];
           return { ...reply, key, handoff, reload };
         });
@@ -273,6 +284,10 @@ function OpeningBoard({ dataset, overlayOpen, contextError, retryContext, sounds
   const { current: bookResult, retry, setExtra, busy } = useBook(dataset,
     pendingStart?.route.moves ?? resumeTape?.queryMoves ?? queryMoves,
     pendingStart?.book ?? resumeTape?.origin.selected ?? selected, resumeTape ?? handoff?.request, () => {
+      setReplacementPrompt(null);
+      setDeleteTarget(null);
+      setNoteKey(null);
+      setNotesOpen(false);
       primaryPgn.current = null;
       setParkedTape(null);
       setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);

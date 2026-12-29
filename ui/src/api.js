@@ -170,11 +170,16 @@ function openingChannel() {
   catch { return null; }
 }
 
+export function subscribeOpeningDisclosure(invalidate) {
+  const channel = openingChannel();
+  if (channel) channel.onmessage = invalidate;
+  return () => channel?.close();
+}
+
 export function visibleOpeningReport(load, interval, clear) {
   let request;
   let timer;
   let active = true;
-  const channel = openingChannel();
   async function poll() {
     if (!active || document.hidden || request) return;
     const current = new AbortController();
@@ -196,7 +201,7 @@ export function visibleOpeningReport(load, interval, clear) {
     clear();
     void poll();
   }
-  if (channel) channel.onmessage = invalidate;
+  const unsubscribe = subscribeOpeningDisclosure(invalidate);
   document.addEventListener("visibilitychange", invalidate);
   void poll();
   return {
@@ -205,7 +210,7 @@ export function visibleOpeningReport(load, interval, clear) {
       active = false;
       clearTimeout(timer);
       request?.abort();
-      channel?.close();
+      unsubscribe();
       document.removeEventListener("visibilitychange", invalidate);
     },
   };

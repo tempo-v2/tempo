@@ -10,7 +10,7 @@ import { TacticPacks } from "./tactic_packs.jsx";
 import { GamePuzzles } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, subscribeOpeningDisclosure, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -27,7 +27,8 @@ const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" 
 
 const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null, disclosureBasis: null };
 
-function useList(endpoint, dataset) {
+function useList(endpoint, dataset, onDisclosure) {
+  const conceal = useEffectEvent(() => onDisclosure?.());
   const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
   const { session } = list;
   if (session.endpoint !== endpoint || session.dataset !== dataset) {
@@ -46,7 +47,7 @@ function useList(endpoint, dataset) {
   }, [load]);
 
   useEffect(() => {
-    if (!session.endpoint) return;
+    if (!session.endpoint) return session.dataset ? subscribeOpeningDisclosure(conceal) : undefined;
     const { endpoint, dataset } = session;
     let active = true;
     let request;
@@ -54,13 +55,15 @@ function useList(endpoint, dataset) {
     let tail;
     let basis;
     let retired = false;
+    let timer;
     function update(project) {
       setList(prior => prior.session === session ? { ...prior, ...project(prior) } : prior);
     }
-    async function read(append = false) {
+    async function read(append = false, polling = false) {
       if (!active || retired) return;
       if (!append) refresh = true;
       if (request || document.hidden || (append && !tail)) return;
+      clearTimeout(timer);
       const current = new AbortController();
       request = current;
       const appendPage = append && !refresh;
@@ -86,6 +89,8 @@ function useList(endpoint, dataset) {
         if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
         }
+        // Recheck the disclosure without replacing an unchanged paginated view.
+        if (polling && reply.disclosure_basis === basis) return;
         const disclosureChange = dataset && basis && reply.disclosure_basis !== basis ? Symbol() : null;
         if (dataset) basis = reply.disclosure_basis;
         tail = page.at(-1)?.id;
@@ -113,11 +118,13 @@ function useList(endpoint, dataset) {
         if (active) {
           update(() => ({ busy: false }));
           if (refresh && !document.hidden) void read();
+          else if (dataset && !retired && !document.hidden) timer = setTimeout(() => void read(false, true), 5000);
         }
       }
     }
     function visibilityChanged() {
       if (document.hidden) {
+        clearTimeout(timer);
         if (request || dataset) refresh = true;
         if (dataset) {
           tail = undefined;
@@ -129,12 +136,22 @@ function useList(endpoint, dataset) {
         void read();
       }
     }
+    const unsubscribe = dataset && subscribeOpeningDisclosure(() => {
+      conceal();
+      if (retired) return;
+      tail = basis = undefined;
+      update(() => emptyList);
+      request?.abort();
+      void read();
+    });
     controller.current = { session, read };
     document.addEventListener("visibilitychange", visibilityChanged);
     void read();
     return () => {
       active = false;
       controller.current = null;
+      clearTimeout(timer);
+      unsubscribe?.();
       request?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
@@ -264,7 +281,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
   const catalogDataset = contextVerified && !libraryProfileChanged ? dataset : null;
   const scopedRepertoire = catalogDataset && selectedRepertoire?.dataset === catalogDataset ? selectedRepertoire : null;
-  const list = useList(scopedRepertoire ? repertoireLinesPath(scopedRepertoire, catalogDataset) : null, catalogDataset);
+  const list = useList(scopedRepertoire ? repertoireLinesPath(scopedRepertoire, catalogDataset) : null, catalogDataset, () => {
+    setSavedAnalysisProof(null);
+    setSavedAnalysisCheck(null);
+    concealSavedView(undefined, false, true);
+  });
   const [draftDataset, setDraftDataset] = useState(fromGame?.dataset ?? null);
   const matchingDraftDataset = !draftDataset || dataset === draftDataset;
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
@@ -421,8 +442,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
     sourceRequest.current = null;
     setCheckingReplacement(false);
   }
-  const concealSavedView = useEffectEvent((scope, preserveAnalysis = false) => {
-    if (!scope && renameToast.current) {
+  const concealSavedView = useEffectEvent((scope, preserveAnalysis = false, disclosureOnly = false) => {
+    if (!scope && !disclosureOnly && renameToast.current) {
       dismiss(renameToast.current);
       renameToast.current = null;
     }
@@ -439,7 +460,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       setConfirmedReply(null);
     }
     if (!scope || (saveDestination?.id === scope.id && saveDestination.color === scope.color)) {
-      cancelSource();
+      if (!disclosureOnly || checkingReplacement) cancelSource();
       setReplacementPreview(null);
       setReplyConflict(null);
     }

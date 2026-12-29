@@ -1,3 +1,4 @@
+import { selectionAttempt, commandAttempt } from "./src/api.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -53,6 +54,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   const globals = {
     BroadcastChannel: class {
       constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+      postMessage(data) { for (const peer of channels) if (peer !== this) peer.onmessage?.({ data }); }
       close() { channels.delete(this); }
     },
     window, document, HTMLElement:window.HTMLElement, IS_REACT_ACT_ENVIRONMENT:true,
@@ -64,6 +66,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       const url = new URL(path,"http://tempo.test");
       const body = options.body && JSON.parse(options.body);
       calls.push({path:url.pathname,body});
+      if (["/api/study/next", "/api/study/opening-line"].includes(url.pathname)) return Response.json({});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
       if (url.pathname === "/api/openings/browse") {
         if (body.book) {
@@ -248,6 +251,13 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     const choices = document.querySelector('option[value="fixture"]').parentNode;
     Object.defineProperty(choices, "value", {value:"fixture", configurable:true});
     await act(async()=>choices.dispatchEvent(new window.Event("change",{bubbles:true})));
+    assert.ok(button("e4"));
+    protectedChoices = true;
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(Boolean(button("e4")), false, "visible route picker revokes saved replies");
+    assert.ok(document.body.textContent.includes("public name sentinel"));
+    protectedChoices = false;
+    await act(async () => { await commandAttempt("study/opening-line", {}); });
     await click("e4");
     assert.ok(calls.some(call=>call.body?.projection==="prefix" && call.body.book.id==="fixture" && call.body.moves.join(" ")==="e2e4"));
     assert.ok(document.body.textContent.includes("e4"));
