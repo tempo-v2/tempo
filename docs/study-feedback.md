@@ -123,11 +123,13 @@ JSON null. A retained Practice lesson that overlaps an active blind Study positi
 and a busy, expired or unreadable projection returns 503. A missing endpoint,
 malformed evidence or a stale delivery leaves normal feedback usable.
 The controller has one visible request in flight, uses the shared one-second
-read timeout and one transient retry after 300 ms, cancels obsolete reads and
-never polls. Resume after hiding may redeliver a cancelled read. No global
-cache, preference or command journal is involved. The enclosing Practice
-board clears the visible lesson on Study invalidation and rechecks the
-addressed play before restoring the display.
+read timeout and one transient retry after 300 ms, and cancels obsolete reads.
+Study uses a single delivery for local playback. A visible Practice lesson
+rechecks its own address five seconds after each completed read and on Study
+or visibility changes. Clear obsolete clues immediately on invalidation,
+denial or hiding. Stop timers and listeners on exit. An authorized board
+can remain playable while the lesson is withheld. No global cache,
+preference or command journal is involved.
 
 ### Proof and presentation rules
 
