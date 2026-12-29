@@ -569,7 +569,7 @@ Catalog owns training availability and Queue owns invalidation. Review analysis,
 Study attempts and Learning history are never inputs to the collection decision.
 The existing detector job budgets, single writer and retry identities apply.
 
-## Tactical trends (schema 119)
+## Tactical trends (schemas 119 and 122)
 
 Games records performance independently of exercise collection, Study,
 holds and grading. Qualification supplies a typed outcome, played move,
@@ -595,9 +595,26 @@ verdict revision per game and ply, including the played move and either a
 complete negative or the verified motif, outcome and solution. One paced
 archive turn reapplies one result through the same revision and sequence
 checks. It clears that receipt only when the projection or a superseding
-revision commits. Failed date or scan updates retain a separate game marker
-for restoring the current date and marking coverage incomplete. Tactical
-reads stay unavailable while any recovery or date transfer is pending.
+revision commits.
+
+Schema 122 adds a bounded scan receipt to each game repair marker. A failed
+date update schedules a fresh Games chronology lookup. A failed scan also
+retains the exact mate and material completion signals and the union of its
+material candidate plies. The receipt holds at most 1,024 plies in 5 KiB.
+A repair turn rechecks up to 40 candidates against current verdicts, then
+persists the remaining work. Only the last turn applies completion signals
+and removes the marker. It uses the same coverage rule as ordinary intake.
+Both lanes must finish, all waits must settle, and any permanent failure must
+remain clear. A failed repair transaction leaves its receipt intact.
+
+Schema 119 through 121 markers lack the lost inputs. Stopped migration
+preserves those markers as unknown losses and preserves prior failure flags.
+Replaying completion signals alone cannot certify those games. The September 1,
+2026 cutoff still applies at Games intake. Tactical reads stay unavailable
+while any recovery or date transfer is pending. Startup and stopped migration
+check all eight Trends trigger bodies, including the coverage transfer on a
+date change. The guard allows whitespace changes and unquoted letter case
+while retaining the required SQL operations and exact string literals.
 Writing a recovery receipt never updates the chart revision. Games checks
 each receipt table for presence only, together with the date transfer signal,
 for both read freshness and Runner readiness. Removing a receipt advances

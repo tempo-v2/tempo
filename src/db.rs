@@ -61,12 +61,13 @@ const CAPTURE_GRANT_SCHEMA: i32 = 117;
 const DAILY_ENCOUNTER_SCHEMA: i32 = 118;
 const TREND_SCHEMA: i32 = 119;
 const REVIEW_SCHEMA: i32 = 120;
-pub(crate) const SCHEMA: i32 = 121;
+const DEFAULTS_SCHEMA: i32 = 121;
+pub(crate) const SCHEMA: i32 = 122;
 const DEFAULTS_LAYOUT: &str = include_str!("coverage_defaults.sql");
 
 fn check_defaults_layout(db: &Connection) -> Result<()> {
     let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name='coverage_defaults' AND type='table'", [], |r| r.get(0))?;
-    ensure!(Some(sql.as_str()) == DEFAULTS_LAYOUT.split(';').next(), "Unexpected coverage defaults layout");
+    ensure!(layout_tokens(&sql) == layout_tokens(DEFAULTS_LAYOUT.split(';').next().unwrap()), "Unexpected coverage defaults layout");
     Ok(())
 }
 
@@ -79,12 +80,58 @@ fn install_defaults_layout(db: &Connection) -> Result<()> {
 
 const REVIEW_LAYOUT: &str = include_str!("paste_review.sql");
 
+// Compare only the restricted DDL used here. Preserve quoted bytes and
+// token boundaries. Unrecognized syntax fails closed against the owned DDL.
+fn layout_tokens(sql: &str) -> Vec<String> {
+    let mut chars = sql.chars().peekable();
+    let mut tokens = Vec::new();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let mut token = c.to_string();
+        if c == '\'' {
+            for next in chars.by_ref() {
+                token.push(next);
+                if next == '\'' { break; }
+            }
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            while let Some(next) = chars.next_if(|ch| ch.is_ascii_alphanumeric() || *ch == '_') {
+                token.push(next);
+            }
+            token.make_ascii_lowercase();
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
 fn check_review_layout(db: &Connection) -> Result<()> {
-    let mut expected = REVIEW_LAYOUT.split_terminator(';').map(str::trim);
-    for name in ["paste_reviews", "paste_expiry", "paste_turn"] {
-        let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name=? AND tbl_name='paste_reviews'",
-            [name], |r| r.get(0))?;
-        ensure!(Some(sql.as_str()) == expected.next(), "Unexpected review layout for {name}");
+    let table: String = db.query_row(
+        "SELECT sql FROM main.sqlite_schema WHERE type='table' AND name='paste_reviews'",
+        [], |r| r.get(0),
+    )?;
+    ensure!(layout_tokens(&table) == layout_tokens(REVIEW_LAYOUT.split(';').next().unwrap()),
+        "Unexpected review layout for paste_reviews");
+    for (name, column, partial) in [("paste_expiry", "expires", false), ("paste_turn", "turn", true)] {
+        let valid: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('paste_reviews','main')
+                WHERE name=?1 AND origin='c' AND NOT [unique] AND partial=?2)
+             AND (SELECT count(*)=1 AND min(name=?3 AND NOT [desc] AND coll='BINARY')
+                FROM pragma_index_xinfo(?1,'main') WHERE [key])",
+            (name, partial, column), |r| r.get(0),
+        )?;
+        ensure!(valid, "Unexpected review layout for {name}");
+        if partial {
+            let sql: String = db.query_row(
+                "SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=?1",
+                [name], |r| r.get(0),
+            )?;
+            let tokens = layout_tokens(&sql);
+            let predicate = layout_tokens("WHERE state IN ('running','waiting')");
+            ensure!(tokens.iter().skip_while(|s| *s != "where").eq(predicate.iter()),
+                "Unexpected review predicate for {name}");
+        }
     }
     Ok(())
 }
@@ -1221,9 +1268,10 @@ impl Database {
         if version >= CAPTURE_GRANT_SCHEMA { db.execute_batch(CAPTURE_GRANT)?; }
         if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
         if version >= REVIEW_SCHEMA { install_review_layout(&db)?; }
-        if version >= SCHEMA { install_defaults_layout(&db)?; }
+        if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
+            if version >= SCHEMA { trend_upgrade::install_repair_receipts(&db)?; }
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -1337,14 +1385,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -3937,5 +3985,98 @@ fn paste_review_upgrade_preserves_schema_119() -> Result<()> {
     assert!(Database::migrate_games(&path).is_err());
     assert!(Database::migrate_tactic_storage(&path, &dir.path().join("unused")).is_err());
     assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_accepts_equivalent_index_layout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("review.db");
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP INDEX paste_expiry; CREATE INDEX paste_expiry ON paste_reviews( expires );
+        DROP INDEX paste_turn; CREATE INDEX paste_turn ON paste_reviews( turn )
+        WHERE state in ( 'running' , 'waiting' );")?;
+    drop(db);
+    let db = Database::init(&path)?;
+    for definition in [
+        "CREATE INDEX paste_expiry ON paste_reviews(expires DESC)",
+        "CREATE INDEX paste_expiry ON paste_reviews(expires COLLATE NOCASE)",
+        "CREATE INDEX paste_expiry ON paste_reviews(expires,turn)",
+        "CREATE INDEX paste_expiry ON paste_reviews(expires) WHERE turn>0",
+        "CREATE UNIQUE INDEX paste_expiry ON paste_reviews(expires)",
+    ] {
+        db.execute_batch(&format!("DROP INDEX paste_expiry; {definition};"))?;
+        assert!(Database::init(&path).is_err(), "{definition}");
+    }
+    db.execute_batch("DROP INDEX paste_expiry; CREATE INDEX paste_expiry ON paste_reviews(expires);
+        DROP INDEX paste_turn; CREATE INDEX paste_turn ON paste_reviews(turn)
+        WHERE state IN ('running','WAITING');")?;
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_rejects_incomplete_trigger() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("trigger.db");
+    let db = Database::init(&path)?;
+    let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='trend_game_changed'", [], |r| r.get(0))?;
+    db.execute_batch(&format!("DROP TRIGGER trend_game_changed; {}", sql.replace("revision+1", "revision + 1")))?;
+    drop(Database::init(&path)?);
+    db.execute_batch("DROP TRIGGER trend_game_changed;
+        CREATE TRIGGER trend_game_changed AFTER UPDATE ON trend_game
+        WHEN OLD.day<>NEW.day OR OLD.complete<>NEW.complete BEGIN
+        UPDATE trend_head SET revision=revision+1; END;")?;
+    drop(db);
+    assert!(Database::init(&path).is_err(), "a revision without coverage transfer is unsafe");
+    assert!(Database::migrate_games(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_migrates_legacy_repair_conservatively() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    let mut db = Database::create(&path, 120)?;
+    let tx = db.transaction()?;
+    for (id, day) in [("legacy", "2026.09.01"), ("old", "2026.08.31")] {
+        crate::games::test_puzzle_game(&tx, id, Some(day))?;
+        let (_, eligible) = crate::game_pipeline::refresh_eligibility(&tx, id, true)?;
+        assert_eq!(eligible, id == "legacy");
+    }
+    tx.execute("INSERT INTO trend_repair(game) VALUES('legacy')", [])?;
+    crate::games::trends::incomplete(&tx, "old")?;
+    tx.commit()?;
+    drop(db);
+    Database::migrate_empty_or_current(&path)?;
+    let mut db = Database::init(&path)?;
+    assert_eq!(Database::version(&db)?, 122);
+    let tx = db.transaction()?;
+    crate::games::trends::redate(&tx)?;
+    for mates in [true, false] {
+        crate::games::trends::scan(&tx, "legacy", mates, true, std::iter::empty())?;
+    }
+    tx.commit()?;
+    assert_eq!(db.query_row("SELECT count(*) FROM trend_game WHERE failed AND NOT complete", [], |r| r.get::<_,i64>(0))?, 2);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_preserves_schema_121_defaults() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("defaults.db");
+    let db = Database::create(&path, 121)?;
+    db.execute_batch("DROP TABLE coverage_defaults;")?;
+    db.execute_batch(&DEFAULTS_LAYOUT.replace("CHECK(revision>=0)", "CHECK( revision >= 0 )"))?;
+    db.execute("UPDATE coverage_defaults SET revision=17", [])?;
+    drop(db);
+    Database::migrate_games(&path)?;
+    let db = Database::init(&path)?;
+    assert_eq!(Database::version(&db)?, 122);
+    assert_eq!(db.query_row("SELECT revision FROM coverage_defaults", [], |r| r.get::<_,i64>(0))?, 17);
     Ok(())
 }

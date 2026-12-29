@@ -2,7 +2,27 @@
 use super::*;
 use crate::games;
 
+pub(super) fn install_repair_receipts(db: &Connection) -> Result<()> {
+    // NULL identifies an older loss whose scan inputs were never retained.
+    db.execute_batch("ALTER TABLE trend_repair ADD COLUMN scan TEXT
+        CHECK(scan IS NULL OR octet_length(scan)<=5120)")?;
+    Ok(())
+}
+
 pub(super) fn check(db: &Connection) -> Result<()> {
+    db.prepare("SELECT game,scan FROM main.trend_repair")?;
+    // The required name alone does not prove the coverage or revision effect.
+    let mut trigger = db.prepare("SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?1")?;
+    let mut checked = 0;
+    for definition in games::trends::INSTALL.split("CREATE TRIGGER IF NOT EXISTS ").skip(1) {
+        let name = definition.split_whitespace().next().unwrap();
+        let (body, _) = definition.split_once("END;").expect("owned trigger terminator");
+        let sql: String = trigger.query_row([name], |r| r.get(0))?;
+        ensure!(layout_tokens(&sql) == layout_tokens(&format!("CREATE TRIGGER {body}END")),
+            "Unexpected tactical projection trigger {name}");
+        checked += 1;
+    }
+    ensure!(checked == 8, "Incomplete tactical trigger definitions");
     db.prepare(
         "SELECT game,ply,revision,played,motif,outcome,solution,first,day FROM main.trend_fact",
     )?;
@@ -82,6 +102,7 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
         AND game NOT IN (SELECT game_id FROM retired_material_game)
         AND NOT EXISTS(SELECT 1 FROM trend_wait w WHERE w.game=trend_game.game);",
     )?;
+    install_repair_receipts(&tx)?;
     check(&tx)?;
     super::install_review_layout(&tx)?;
     super::install_defaults_layout(&tx)?;

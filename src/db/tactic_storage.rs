@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -144,19 +144,24 @@ impl Database {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         let prior = Self::version(&db)?;
-        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA) {
+        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(Self::version(&tx)? == prior);
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
+            super::trend_upgrade::install_repair_receipts(&tx)?;
             super::trend_upgrade::check(&tx)?;
             if prior == super::TREND_SCHEMA {
                 super::install_review_layout(&tx)?;
             } else {
                 super::check_review_layout(&tx)?;
             }
-            super::install_defaults_layout(&tx)?;
+            if prior < super::DEFAULTS_SCHEMA {
+                super::install_defaults_layout(&tx)?;
+            } else {
+                super::check_defaults_layout(&tx)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
