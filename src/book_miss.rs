@@ -2129,6 +2129,46 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn optional_writer_late_cue_preserves_cursor() -> Result<()> {
+        tokio::task::spawn_blocking(|| -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("cue.sqlite");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            study_fixture(&mut db, now, 1)?;
+            let games::Acceptance::Added(game) = imported_game(&db, now, "Bc4")? else {
+                panic!("expected new game");
+            };
+            db.execute(
+                "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,detail)
+                 VALUES ('forward-test','future',1,?1,'2026-11-20','unknown_date','{}')",
+                [game],
+            )?;
+            let prior = refresh_cursor(&db)?;
+            let (sent, reached) = std::sync::mpsc::channel();
+            db.update_hook(Some(move |_, _: &str, table: &str, _| {
+                if table == "game_departure_refresh" {
+                    let _ = sent.send(());
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+            }));
+            let writer = Writer::start(db, None)?;
+            let read = db::Database::read(&path)?;
+            let (_stop, shutdown) = watch::channel(false);
+            let turn = Turn {
+                writer: &writer,
+                shutdown: &shutdown,
+                deadline: Instant::now() + Duration::from_secs(2),
+            };
+            let result = refresh_departures(&read, &mut Cache::default(), &turn);
+            reached.try_recv()?;
+            assert_eq!(refresh_cursor(&read)?, prior);
+            assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
+            Ok(())
+        }).await?
+    }
+
     #[test]
     fn optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry() -> Result<()> {
         let directory = tempfile::tempdir()?;

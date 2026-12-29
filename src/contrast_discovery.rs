@@ -884,6 +884,26 @@ pub(crate) async fn publish_without_labels(path: &std::path::Path) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn optional_writer_shutdown_preserves_head() -> Result<()> {
+        tokio::task::spawn_blocking(|| -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("shutdown.sqlite");
+            let db = db::Database::init(&path)?;
+            let prior = db.query_row("SELECT generation FROM contrast_head", [], |r| r.get::<_,i64>(0))?;
+            let shutdown = crate::writer::report_tests::cancel_on_write(&db, "contrast_head");
+            let writer = crate::writer::Writer::start(db, None)?;
+            let read = db::Database::read(&path)?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let result = turn(REPLY_LIMIT, &read, &writer, &mut History::default(), &shutdown, deadline);
+            assert!(*shutdown.borrow());
+            assert_eq!(read.query_row("SELECT generation FROM contrast_head", [], |r| r.get::<_,i64>(0))?, prior);
+            assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
+            Ok(())
+        }).await?
+    }
+
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     fn save(db: &Connection, reply: &str, answer: &str) -> Result<()> {

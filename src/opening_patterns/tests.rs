@@ -1012,3 +1012,90 @@ async fn opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn optional_writer_patterns_expire_with_study_waiting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("turn.sqlite");
+    let mut db = db::Database::init(&path)?;
+    let dataset = db::dataset(&db)?;
+    let scope = Scope {
+        dataset: dataset.clone(),
+        repertoire: save_main_line(&db)?,
+        color: "white".into(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    db.execute(
+        r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+           VALUES('a','tactic','a','white',?1,'a','["e2e4"]')"#,
+        [chess::fen(&chess::position("")?)],
+    )?;
+    db.execute("INSERT INTO learning VALUES('a',1,1,?1,?1)", [now - 86400])?;
+    while !crate::queue_store::seed_batch(&mut db)? {}
+    crate::daily_store::prepare_test_day(&mut db, now)?;
+
+    let (entered, mut start) = tokio::sync::mpsc::channel(1);
+    let (release, held) = std::sync::mpsc::channel();
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "opening_pattern_progress" {
+            let _ = entered.try_send(());
+            let _ = held.recv_timeout(Duration::from_secs(2));
+        }
+    }));
+    let writer = writer::Writer::start(db, None)?;
+    let reader = db::Database::read(&path)?;
+    let report = writer.clone();
+    let publication = tokio::task::spawn_blocking(move || {
+        let (_stop, shutdown) = watch::channel(false);
+        turn(&reader, &report, &scope, Source::Study, &mut BookCache(None), &shutdown, Instant::now() + TURN)
+    });
+    let wait = Duration::from_secs(1);
+    assert_eq!(tokio::time::timeout(wait, start.recv()).await?, Some(()));
+    let next = db::interactive::study::next(writer.clone());
+    let study = tokio::spawn(async move {
+        next.execute((crate::study::Next { after: None, dataset: Some(dataset) }, None, None)).await
+    });
+    tokio::time::timeout(wait, async {
+        while writer.queued_study() == 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await?;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(!study.is_finished());
+    release.send(())?;
+    let result = publication.await?;
+    assert!(tokio::time::timeout(wait, study).await???.is_some());
+    let read = db::Database::read(&path)?;
+    assert_eq!(read.query_row("SELECT count(*) FROM opening_pattern_progress", [], |r| r.get::<_, i64>(0))?, 0);
+    assert!(result.unwrap_err().is::<writer::Unavailable>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shutdown.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let planned = basis(&db, &scope, Source::Study)?;
+        assert!(publish(&db, &scope, Source::Study, &planned, planned.through, "ready", &[])?);
+        db.execute(
+            "INSERT INTO opening_pattern_evidence
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+            (&scope.repertoire, &scope.color),
+        )?;
+        let shutdown = writer::report_tests::cancel_on_write(&db, "opening_pattern_evidence");
+        let writer = writer::Writer::start(db, None)?;
+        let read = db::Database::read(&path)?;
+        let result = turn(&read, &writer, &scope, Source::Study, &mut BookCache(None), &shutdown, Instant::now() + TURN);
+        assert!(*shutdown.borrow());
+        assert_eq!(read.query_row("SELECT count(*) FROM opening_pattern_evidence", [], |r| r.get::<_, i64>(0))?, 1);
+        assert!(result.unwrap_err().is::<writer::Unavailable>());
+        Ok(())
+    }).await?
+}

@@ -1416,3 +1416,20 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod report_tests {
+    use super::*;
+
+    // Signal cancellation from inside the addressed SQL statement, after
+    // admission and BEGIN, before the transaction can authorize a commit.
+    pub(crate) fn cancel_on_write(db: &Connection, target: &'static str) -> watch::Receiver<bool> {
+        let (stop, shutdown) = watch::channel(false);
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == target {
+                stop.send_replace(true);
+            }
+        }));
+        shutdown
+    }
+}

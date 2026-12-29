@@ -353,6 +353,26 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn optional_writer_shutdown_preserves_head() -> Result<()> {
+        tokio::task::spawn_blocking(|| -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("shutdown.sqlite");
+            let db = db::Database::init(&path)?;
+            db.execute("UPDATE opening_study_branch_basis SET ready=NULL", [])?;
+            let shutdown = crate::writer::report_tests::cancel_on_write(&db, "opening_study_branch_basis");
+            let writer = crate::writer::Writer::start(db, None)?;
+            let mut read = db::Database::read(&path)?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let result = refresh(&mut read, &writer, &shutdown, deadline);
+            assert!(*shutdown.borrow());
+            assert_eq!(basis(&read)?.1, None);
+            assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
+            Ok(())
+        }).await?
+    }
+
     use crate::{daily_store, opening_line, review, study::Next};
     use chrono::Utc;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
