@@ -286,3 +286,28 @@ test("an unfinished Practice prefix clears on Study invalidation and returns by 
   assert.ok(document.querySelector(".board-shell"));
   assert.deepEqual(requests, Array(2).fill(["/api/tactics/plays/24", "GET"]));
 });
+
+test("waiting for an obsolete workspace delivery consumes the read deadline", async t => {
+  const { readWorkspaceView } = await import("./src/api.js");
+  const first = new AbortController();
+  const second = new AbortController();
+  const path = "study/card-analysis?dataset=old&kind=tactic&id=1";
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const transport = t.mock.method(globalThis, "fetch", () => held);
+  const old = readWorkspaceView(path, first.signal).catch(error => error.name);
+  first.abort();
+  assert.equal(await old, "AbortError");
+  const waiting = readWorkspaceView(path, second.signal).catch(error => error.name);
+  let timer;
+  try {
+    const guard = new Promise(resolve => { timer = setTimeout(() => resolve("still blocked"), 1500); });
+    assert.equal(await Promise.race([waiting, guard]), "TimeoutError");
+    assert.equal(transport.mock.callCount(), 1);
+  } finally {
+    clearTimeout(timer);
+    second.abort();
+    release(Response.json({}));
+    await waiting;
+  }
+});
