@@ -3187,7 +3187,7 @@ mod tests {
     #[test]
     fn opening_label_seeks_only_a_bounded_covering_index() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        for source in [51, 52, 53, crate::db::SCHEMA] {
+        for source in [51, 52, 53, 120, 121, crate::db::SCHEMA] {
             let database = directory.path().join(format!("labels-{source}.sqlite3"));
             let db = if source == crate::db::SCHEMA {
                 crate::db::Database::init(&database)?
@@ -3222,15 +3222,12 @@ mod tests {
             }
             let db = crate::db::Database::read(&database)?;
             assert_eq!(crate::db::Database::version(&db)?, crate::db::SCHEMA);
-            let published = |id: &str| -> rusqlite::Result<Option<String>> {
-                db.query_row(
-                    "SELECT study_label FROM opening_catalog_head WHERE repertoire=?1 AND color='black'",
-                    [id],
-                    |row| row.get(0),
-                )
-            };
-            assert_eq!(published("a")?.as_ref(), Some(&permitted));
-            assert_eq!(published("b")?, None);
+            let projections: i64 = db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type IN ('view','trigger')
+                 AND (sql LIKE '%study_label%' OR sql LIKE '%issued_repertoire_label%')",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(projections, 0, "historical display columns must be inert");
             assert_eq!(repertoire_label(&db, "a", "black")?, Some(permitted));
             assert_eq!(repertoire_label(&db, "b", "black")?, None);
             assert_eq!(

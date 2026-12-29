@@ -317,6 +317,14 @@ pub(crate) fn install_prepared_opening_content(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Stopped migration and fresh creation both run in the caller's transaction.
+fn install_schema_122(db: &Connection) -> Result<()> {
+    trend_upgrade::install_repair_receipts(db)?;
+    db.execute_batch("ALTER TABLE opening_pattern_evidence ADD COLUMN matched_positions TEXT NOT NULL DEFAULT '[]';")?;
+    db.execute_batch(include_str!("retire_inline_opening_labels.sql"))?;
+    Ok(())
+}
+
 fn upgrade_issued_repertoire_labels(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("opening_catalog_study_labels.sql"))?;
     db.execute_batch(include_str!("study_issued_repertoire_labels.sql"))?;
@@ -1271,7 +1279,9 @@ impl Database {
         if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
-            if version >= SCHEMA { trend_upgrade::install_repair_receipts(&db)?; }
+            if version >= SCHEMA {
+                install_schema_122(&db)?;
+            }
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
         }
         db.pragma_update(None, "user_version", version)?;

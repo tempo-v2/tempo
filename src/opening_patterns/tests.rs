@@ -433,13 +433,13 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<105001)
         INSERT INTO opening_pattern_evidence
         SELECT 'unrelated','black','study',n,'other','2026-12-04','','miss','other',
-               'other','','e4','d4','','',NULL FROM seq",
+               'other','','e4','d4','','',NULL,'[]' FROM seq",
     )?;
     db.execute(
         "WITH RECURSIVE seq(n) AS (
         VALUES(2) UNION ALL SELECT n+1 FROM seq WHERE n<105002)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'study',n,?3,?4,'','miss','earlier','earlier','','e4','d4','','',NULL
+        SELECT ?1,?2,'study',n,?3,?4,'','miss','earlier','earlier','','e4','d4','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -536,7 +536,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         "WITH RECURSIVE seq(n) AS (
         VALUES(100) UNION ALL SELECT n+1 FROM seq WHERE n<105100)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'games',n,?3,?4,'lichess','miss',?5,'other-source','','e4','d4','','',NULL
+        SELECT ?1,?2,'games',n,?3,?4,'lichess','miss',?5,'other-source','','e4','d4','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -559,7 +559,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         "WITH RECURSIVE seq(n) AS (
         VALUES(106000) UNION ALL SELECT n+1 FROM seq WHERE n<211000)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'study',n,?3,?4,'','none',?5,'same-position','','Nf3','Nf3','','',NULL
+        SELECT ?1,?2,'study',n,?3,?4,'','none',?5,'same-position','','Nf3','Nf3','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -965,7 +965,7 @@ async fn opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis
     let seed_expired = |db: &Connection, scope: &Scope| -> Result<()> {
         db.execute(
             "INSERT INTO opening_pattern_evidence
-             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL,'[]')",
             (&scope.repertoire, &scope.color),
         )?;
         Ok(())
@@ -1127,7 +1127,7 @@ async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Resul
         )?);
         db.execute(
             "INSERT INTO opening_pattern_evidence
-             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL,'[]')",
             (&scope.repertoire, &scope.color),
         )?;
         let shutdown = writer::report_tests::cancel_on_write(&db, "opening_pattern_evidence");

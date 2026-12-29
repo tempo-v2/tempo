@@ -51,8 +51,11 @@ case "${1:-develop}" in
     check_boundary review::tests::tactic_answer_without_successor_rewrite_http
     check_boundary jobs::tests::local_upload_survives_provider_client_failure
     check_boundary jobs::tests::provider_client_failure_retries_same_window
+    check_boundary catalog::tests::opening_label_seeks_only_a_bounded_covering_index
+    check_boundary spar::tests::blind_repertoire_hides_saved_and_fresh_spar_reports_until_settlement
     check_boundary db::integrity_accepts_equivalent_index_layout
     check_boundary db::integrity_rejects_incomplete_trigger
+    check_boundary db::integrity_preserves_schema_121_defaults
     check_boundary db::integrity_migrates_legacy_repair_conservatively
     check_boundary games::trends::recovery_tests::integrity_replays_scan_evidence
     check_boundary games::trends::recovery_tests::integrity_transient_completion_is_not_permanent_loss

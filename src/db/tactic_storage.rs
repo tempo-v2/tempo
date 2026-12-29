@@ -150,7 +150,7 @@ impl Database {
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
-            super::trend_upgrade::install_repair_receipts(&tx)?;
+            super::install_schema_122(&tx)?;
             super::trend_upgrade::check(&tx)?;
             if prior == super::TREND_SCHEMA {
                 super::install_review_layout(&tx)?;

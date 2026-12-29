@@ -110,7 +110,8 @@ fn game_revision(db: &Connection, scope: &Scope) -> Result<String> {
     let revision = catalog::game_review_revision(db, &scope.repertoire, &scope.color)?;
     let replies = catalog::authored_reply_revision(db, &scope.repertoire)?;
     let archive = games::pattern_revision(db)?;
-    Ok(format!("{revision}/{replies}/{archive}"))
+    // Older evidence cannot prove which replies a first departure confirms.
+    Ok(format!("prefix-v1/{revision}/{replies}/{archive}"))
 }
 
 struct Progress {
@@ -149,6 +150,7 @@ fn status<'a>(saved: Option<&'a Progress>, revision: &str, through: Option<i64>)
 
 #[derive(Default)]
 struct Evidence {
+    matched_positions: Vec<String>,
     occurrence: i64,
     day: String,
     provider: String,
@@ -251,6 +253,7 @@ fn game_page(
                 row.kind = found.kind;
                 row.pattern = chess::id(&[found.kind, &found.position, version]);
                 row.position = found.position;
+                row.matched_positions = found.matched_positions;
                 row.fen = found.fen;
                 row.expected = if found.kind == "miss" {
                     found.expected_san.join(", ")
@@ -314,7 +317,7 @@ fn publish(
     {
         let mut insert = db.prepare_cached(
             "INSERT OR REPLACE INTO opening_pattern_evidence VALUES
-             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         )?;
         for row in rows {
             insert.execute(params![
@@ -333,7 +336,8 @@ fn publish(
                 row.played,
                 row.reference,
                 row.label,
-                row.ply
+                row.ply,
+                serde_json::to_string(&row.matched_positions)?
             ])?;
         }
     }
@@ -713,11 +717,11 @@ pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Q
         )
     };
     let selected = format!("WITH selected AS NOT MATERIALIZED (
-        SELECT position,{game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
+        SELECT position,matched_positions,{game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
           AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
           AND kind!='none' AND {provider_clause} {match_clause}
         UNION ALL
-        SELECT position,{study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
+        SELECT position,matched_positions,{study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
           AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 AND kind!='none' {match_clause}
         )");
     if !withheld.is_empty() {
@@ -726,7 +730,10 @@ pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Q
         let mut inputs = bounds.to_vec();
         inputs.push(&protected);
         let affected: bool = tx.query_row(
-            &format!("{selected} SELECT EXISTS(SELECT 1 FROM selected WHERE position IN (SELECT value FROM json_each(?10)))"),
+            &format!("{selected} SELECT EXISTS(
+                SELECT 1 FROM selected WHERE position IN (SELECT value FROM json_each(?10))
+                    OR EXISTS(SELECT 1 FROM json_each(selected.matched_positions)
+                              WHERE value IN (SELECT value FROM json_each(?10))))"),
             inputs.as_slice(),
             |row| row.get(0),
         )?;

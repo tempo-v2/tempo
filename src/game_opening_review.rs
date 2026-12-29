@@ -268,6 +268,7 @@ pub(crate) enum BookOutcome {
 
 
 pub(crate) struct OpeningObservation {
+    pub(crate) matched_positions: Vec<String>,
     pub(crate) kind: &'static str,
     pub(crate) position: String,
     pub(crate) fen: String,
@@ -354,6 +355,7 @@ impl PatternBook {
         };
         let mut node = root;
         let mut moves = game.moves().enumerate();
+        let mut matched_positions = Vec::new();
         while let Some((ply, played)) = moves.next() {
             ensure!(!stopped(), Unavailable);
             let matched = &self.nodes[node];
@@ -364,6 +366,7 @@ impl PatternBook {
                 crate::opening_disclosure::OpeningAnswerWithheld
             );
             if let Some(&next) = edges.get(&played) {
+                matched_positions.push(chess::position_id(&board));
                 node = next;
                 board.play_unchecked(chess::parse_move(&board, &played)?);
                 continue;
@@ -403,6 +406,7 @@ impl PatternBook {
                 position
             };
             return Ok(BookOutcome::Observed(OpeningObservation {
+                matched_positions,
                 kind,
                 position,
                 fen: chess::fen(&board),

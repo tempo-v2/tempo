@@ -389,7 +389,6 @@ mod tests {
         "opening_catalog_reply",
         "opening_catalog_route_label",
         "opening_catalog_sequence",
-        "opening_catalog_study_name",
         "opening_line_label",
         "opening_line_revision",
         "opening_reply_line",
@@ -478,31 +477,6 @@ mod tests {
             {
                 true
             }
-            Some("opening_catalog_study_name") => matches!(
-                context.action,
-                Select
-                    | Function {
-                        function_name: "octet_length"
-                    }
-                    | Read {
-                        table_name: "repertoire_choices",
-                        column_name: "repertoire_id" | "color" | "example_line",
-                    }
-            ),
-            Some("opening_catalog_choice_insert" | "opening_catalog_choice_rename") => matches!(
-                context.action,
-                Select
-                    | Read {
-                        table_name: "repertoire_choices"
-                            | "opening_catalog_study_name"
-                            | "opening_catalog_head",
-                        column_name: "repertoire_id" | "repertoire" | "color" | "label",
-                    }
-                    | Update {
-                        table_name: "opening_catalog_head",
-                        column_name: "study_label"
-                    }
-            ),
             Some(
                 "opening_study_branches_new_replies"
                 | "opening_study_branches_changed_replies"
