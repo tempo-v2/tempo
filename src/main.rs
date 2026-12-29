@@ -6799,16 +6799,14 @@ mod preview_tests {
 [FEN "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1"]
 
 1... c1=Q+ *"#;
-        post(
-            "tactics/capture",
-            json!({
-                "dataset": command["dataset"],
-                "request":"00000000-0000-4000-8000-000000000013",
-                "input":{"pgn":solver_first,"format":"chess_com_puzzle","setup_default":"main_line_parity"}
-            }),
-        )
-        .await?
-        .error_for_status()?;
+        let solver_command = json!({
+            "dataset": command["dataset"],
+            "request":"00000000-0000-4000-8000-000000000013",
+            "input":{"pgn":solver_first,"format":"chess_com_puzzle","setup_default":"main_line_parity"}
+        });
+        let solver_receipt = post("tactics/capture", solver_command.clone())
+            .await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(solver_receipt["puzzle"]["route"]["moves"], json!(["c2c1q"]));
         let clock_conflict = post(
             "tactics/capture",
             json!({
@@ -6892,10 +6890,27 @@ mod preview_tests {
         .json::<Value>()
         .await?;
         assert_eq!(captured["activity_mode"], "full_line", "{captured}");
+        let recover_solver = || client
+            .get(format!("{base}/tactics/capture-receipts/{}", solver_command["request"].as_str().unwrap()))
+            .query(&[("dataset", command["dataset"].as_str().unwrap())])
+            .send();
+        let hidden = json!({
+            "request":solver_command["request"], "id":solver_receipt["id"], "withheld":true
+        });
+        let before_hidden_reads = data_version()?;
+        assert_eq!(recover_solver().await?.error_for_status()?.json::<Value>().await?, hidden);
+        assert_eq!(post("tactics/capture", solver_command.clone()).await?
+            .error_for_status()?.json::<Value>().await?, hidden);
+        assert_eq!(post("tactics/capture", command.clone()).await?
+            .error_for_status()?.json::<Value>().await?, capture);
+        assert_eq!(data_version()?, before_hidden_reads);
         let move_reply = post("study/puzzle-move", json!({
             "dataset":captured["dataset"],"play":captured["puzzle"]["play"],"step":0,"played":"c2c1q"
         })).await?.error_for_status()?.json::<Value>().await?;
         assert_eq!(move_reply["result"]["rating"], "Good");
+        assert_eq!(recover_solver().await?.error_for_status()?.json::<Value>().await?, solver_receipt);
+        assert_eq!(post("tactics/capture", solver_command.clone()).await?
+            .error_for_status()?.json::<Value>().await?, solver_receipt);
         assert_eq!(engine_calls.load(SeqCst), calls_after_save);
         let replay = post("tactics/capture", command.clone())
             .await?
