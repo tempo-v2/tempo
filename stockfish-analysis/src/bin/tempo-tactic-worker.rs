@@ -1578,6 +1578,29 @@ done
         Ok(())
     }
 
+    #[tokio::test]
+    async fn comparison_worker_obeys_remaining_budget() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (scratch, executable) = watch_fixture("compare-budget")?;
+        let engine = Stockfish::new(executable);
+        let admission = Semaphore::new(1);
+        let (mut client, server) = UnixStream::pair()?;
+        let request = serde_json::json!({
+            "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "mode": {"compare_replies":{"moves":["e2e4","d2d4"],"remaining_ms":600}}
+        });
+        client.write_all(format!("{request}\n").as_bytes()).await?;
+        // Keep the client connected. The worker must stop its own stalled search.
+        timeout(Duration::from_millis(1500), serve_engine(
+            server, &engine, &admission, EngineService::Analysis, Instant::now(),
+        )).await.context("comparison restarted the worker budget")??;
+        assert!(scratch.0.join("search-started").exists());
+        assert_eq!(admission.available_permits(), 1);
+        let response: Value = wire::read(&mut client).await?;
+        assert_eq!(response["status"], "unavailable");
+        Ok(())
+    }
+
     async fn request_quick(
         engine: &Stockfish,
         admission: &Semaphore,

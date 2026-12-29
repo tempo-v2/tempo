@@ -878,3 +878,35 @@ async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn comparison_forwards_remaining_budget() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let folder = tempfile::Builder::new().prefix("tc").tempdir_in("/tmp")?;
+    let database = folder.path().join("budget.sqlite");
+    std::fs::File::create(&database)?;
+    let socket = wire::engine_path(&database);
+    std::fs::create_dir(socket.parent().unwrap())?;
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    let endpoint = opening_engine::Endpoint::new(&database, std::fs::metadata(&database)?.uid());
+    let peer = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut text = String::new();
+        BufReader::new(&mut stream).read_line(&mut text).await?;
+        wire::send(&mut stream, &wire::ReplyComparison::Unavailable).await?;
+        Ok::<_, anyhow::Error>(serde_json::from_str::<Value>(&text)?)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    let (_, frame) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            opening_engine::compare_replies(
+                Some(&endpoint), "fixture".into(), ["e2e4".into(), "d2d4".into()], deadline,
+            ),
+            peer,
+        )
+    }).await?;
+    let mode = &frame?["mode"]["compare_replies"];
+    assert!(matches!(mode["remaining_ms"].as_u64(), Some(1..=750)), "{mode}");
+    Ok(())
+}
