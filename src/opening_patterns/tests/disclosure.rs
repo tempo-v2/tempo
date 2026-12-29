@@ -229,3 +229,38 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn retained_book_receipt_protects_earlier_confirmed_moves() -> Result<()> {
+    use crate::{opening_book, opening_miss};
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("receipt.sqlite"))?;
+    let repertoire = save_main_line(&db)?;
+    let dataset = db::dataset(&db)?;
+    let game = archive(&db, "Other", "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6")?;
+    let (line, learner) = games::book_game(&db, &game)?;
+    let mut cache = opening_book::Cache::default();
+    let book = cache.current(&db, opening_book::game_revision(&db)?, &|| false)?;
+    let opening_book::Decision::Miss { ply, target, .. } = book.evaluate(&line, learner, &|| false)?
+        else { panic!("expected first departure") };
+    assert_eq!(ply, 4);
+    let position = target.position_id.clone();
+    let (apply, _) = opening_miss::prepare_book(&db, game.clone(), *target, ply, json!({"ply":ply}))?;
+    let receipt = apply.accept(&mut db)?["receipt"].clone();
+    let request = receipt["request_id"].as_str().unwrap();
+    let masked = [chess::position_id(&chess::position(line.start())?)];
+    assert_ne!(masked[0], position);
+    let known = serde_json::from_value(json!({
+        "dataset":dataset, "position_id":position, "request_id":"12345678-1234-1234-1234-000000000003",
+        "source":{"kind":"archived_game","game_id":game,"repertoire_id":repertoire,
+            "decision_plies":[4],"report_generation":0,"comparator_version":1,"repertoire_revision":0}
+    }))?;
+    let tx = db.transaction()?;
+    let direct = opening_miss::disclosed_receipt(&tx, &dataset, request, &masked);
+    let preview = opening_miss::preview_in(&tx, known, &masked);
+    let blocked = [direct, preview].map(|result| result.is_err_and(|e|
+        e.is::<crate::opening_disclosure::OpeningAnswerWithheld>()));
+    assert_eq!(blocked, [true, true], "first departure confirms the earlier blind reply");
+    assert_eq!(opening_miss::disclosed_receipt(&tx, &dataset, request, &[])?["receipt"], receipt);
+    Ok(())
+}
