@@ -24,17 +24,24 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const authoringHandoffs = [];
   const calls = [];
   let protectedCard = null;
+  let proofUnavailable = false;
   let poll;
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-    if (delay === 5000 && callback.name === "poll") poll = callback;
-    return schedule(callback, delay, ...args);
+    const timer = schedule(callback, delay, ...args);
+    if (delay === 5000 && callback.name === "poll") poll = () => { clearTimeout(timer); return callback(); };
+    return timer;
   });
+  const channels = new Set();
+  const originalChannel = globalThis.BroadcastChannel;
+  t.after(() => { globalThis.BroadcastChannel = originalChannel; });
+  globalThis.BroadcastChannel = class {
+    constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+    close() { channels.delete(this); }
+    postMessage() {}
+  };
   const announce = () => act(async () => {
-    const channel = new BroadcastChannel("tempo-opening-disclosure");
-    channel.postMessage(null);
-    channel.close();
-    await new Promise(resolve => setTimeout(resolve, 25));
+    for (const channel of [...channels]) channel.onmessage();
   });
   let withholdPreview = true;
   let holdStockfish = false;
@@ -98,6 +105,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         return Response.json({ dataset, boards: [{ ...left,
           editor: { ...current, kind: "opening", editable: true, title: left.name } }] });
       case "/api/openings/consistency/disclosure":
+        if (proofUnavailable) return Response.json({}, { status: 503 });
         return Response.json({ dataset, disclosure_basis: protectedCard ?? "open" });
       case "/api/openings/edit":
         if (input) {
@@ -330,6 +338,21 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       assert.equal(notation(), originalDraft);
     });
     protectedCard = null;
+    await t.test("failed disclosure observations refresh addressed data without restarting Stockfish", async () => {
+      await settle();
+      const count = () => calls.filter(call => call.path.endsWith("/engine-moves")).length;
+      const before = count();
+      const reads = lookups(current.card).length;
+      proofUnavailable = true;
+      for (let index = 0; index < 2; index++) {
+        await act(async () => poll?.());
+        await settle();
+        assert.equal(notation(), originalDraft);
+      }
+      proofUnavailable = false;
+      assert.equal(lookups(current.card).length, reads + 2);
+      assert.equal(count(), before);
+    });
     const initialLookups = lookups(current.card).length;
     const protectedReply = holdOpening(current.card);
     const callsBeforeHide = calls.length;
@@ -382,16 +405,30 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await settle();
     assert.match(compared.textContent, /Private variation/);
     await t.test("a missed hint retires selected replies and engine results without repeating the comparison", async () => {
+      await click("Analyze position");
+      await act(async () => compared.querySelector(".analysis-pgn a").click());
+      await act(async () => {
+        const field = compared.querySelector(".analysis-pgn textarea");
+        field.value = "8... Bxc3";
+        field.dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+      await settle();
+      const engineCount = () => calls.filter(call => call.path.endsWith("/engine-moves")).length;
+      const before = engineCount();
       protectedCard = similar.card;
       await act(async () => poll?.());
       await settle();
       assert.equal(Boolean(button("d5 · Distance 6")), false);
       assert.doesNotMatch(document.body.textContent, /Private variation/);
+      assert.equal(compared.querySelector("textarea"), null);
       assert.equal(notation(), originalDraft);
       protectedCard = null;
       await announce();
       await settle();
       assert.ok(button("Edit similar reply"));
+      assert.equal(compared.querySelector(".analysis-pgn textarea").value, "8... Bxc3");
+      assert.doesNotMatch(document.body.textContent, /Private variation/);
+      assert.equal(engineCount(), before);
       assert.equal(calls.filter(call => call.path.endsWith("/compare")).length, 1);
     });
     protectedCard = null;

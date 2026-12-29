@@ -960,6 +960,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     }
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
+      case "/api/openings/consistency/disclosure": return Response.json({ dataset, disclosure_basis: savedLineBasis });
       case "/api/study/next":
       case "/api/study/opening-line": return Response.json({});
       case "/api/spar": return Response.json({ lines: [], games: [] });
@@ -1721,11 +1722,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Finish the active Study exercise/);
     withheldSavedLinePage = false;
     const schedule = globalThis.setTimeout;
-    let poll;
-    const timers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-      if (delay === 5000) poll = callback;
-      return schedule(callback, delay, ...args);
+    // Library and a visible workspace each own a disclosure observation.
+    const polls = new Map();
+    const cancel = globalThis.clearTimeout;
+    const cancellations = t.mock.method(globalThis, "clearTimeout", timer => {
+      polls.delete(timer);
+      cancel(timer);
     });
+    const timers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+      const timer = schedule(callback, delay, ...args);
+      if (delay === 5000) polls.set(timer, callback);
+      return timer;
+    });
+    async function poll() {
+      const pending = [...polls];
+      polls.clear();
+      for (const [timer, callback] of pending) {
+        clearTimeout(timer);
+        await callback();
+      }
+    }
     await act(async () => { await commandAttempt("study/opening-line", {}); });
     await click("A saved line 0");
     await click("Analyze position");
@@ -1749,6 +1765,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Page 1 of 10/, "the stable basis keeps both loaded pages");
     await act(async () => poll());
     timers.mock.restore();
+    cancellations.mock.restore();
     assert.match(document.body.textContent, /Page 1 of 10/, "a periodic authorization check preserves later pages");
     savedLineBasis = "next disclosure";
     await click("Load more");
