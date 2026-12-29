@@ -152,6 +152,55 @@ fn counts_games_once_and_denies_unrelated_reads() -> Result<()> {
 }
 
 #[test]
+fn reserves_distinct_unscored_losses_and_draws_after_collisions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("reserve"))?;
+    let tx = db.transaction()?;
+    // Newest ten unscored misses overlap the top scored games. One more
+    // shares their puzzle. Forty scored games could otherwise fill the pool.
+    for i in 0..51 {
+        let game = format!("g{i:02}");
+        games::test_puzzle_game(&tx, &game, Some("2026.12.01"))?;
+        let outcome = if i % 2 == 0 { "0-1" } else { "1/2-1/2" };
+        tx.execute("UPDATE games SET outcome=? WHERE id=?", (outcome, &game))?;
+        for ply in [0, 4] {
+            let scored = ply == 0;
+            if (scored && i < 11) || (!scored && (11..41).contains(&i)) {
+                continue;
+            }
+            trends::record(&tx, &game, ply, 2, "e2e4", Some(("Fork", "missed", "d2d4")))?;
+            tx.execute(
+                "INSERT INTO missed_game_tactics VALUES(?1,?2,2,0,'e2e4','d2d4','Fork','[]',-200,?3,?3)",
+                (&game, ply, scored.then_some(200)),
+            )?;
+            let puzzle = if i == 10 {
+                "g50-0".into()
+            } else {
+                format!("{game}-{ply}")
+            };
+            tx.execute(
+                "INSERT INTO game_review_exercise VALUES(?,?,?,'v1',NULL)",
+                (&game, ply, puzzle),
+            )?;
+        }
+    }
+    tx.commit()?;
+    let query = request(&db)?;
+    let response = browse(&mut db, query)?;
+    let pool = response["candidates"].as_array().unwrap();
+    assert_eq!(pool.len(), 40);
+    for field in ["game", "puzzle"] {
+        let ids: BTreeSet<_> = pool.iter().map(|c| c[field].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 40);
+    }
+    let reserved: Vec<_> = pool.iter().filter(|c| c["swing"].is_null()).collect();
+    assert_eq!(reserved.len(), 10);
+    assert_eq!(reserved[0]["game"], "g09");
+    assert_eq!(reserved[9]["game"], "g00");
+    Ok(())
+}
+
+#[test]
 fn retries_and_supersession_fence_late_analysis() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = db::Database::init(&dir.path().join("repair"))?;

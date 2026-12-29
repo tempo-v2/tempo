@@ -188,23 +188,26 @@ pub(crate) fn browse(db: &mut Connection, q: Query) -> Result<Value> {
             .partition(|c| c.swing.is_none() && matches!(c.result, "loss" | "draw"));
         let mut games = BTreeSet::new();
         let mut puzzles = BTreeSet::new();
-        let (reserved, rest) = unscored.split_at(unscored.len().min(10));
+        let mut distinct = |c: &Candidate<'_>| {
+            if games.contains(&c.game) || puzzles.contains(&c.puzzle) {
+                return false;
+            }
+            games.insert(c.game.clone());
+            puzzles.insert(c.puzzle.clone());
+            true
+        };
+        let mut other = other.into_iter();
+        let mut unscored = unscored.into_iter();
+        let mut selected = Vec::with_capacity(40);
+        selected.extend(other.by_ref().filter(&mut distinct).take(20));
+        // Only distinct additions consume a reserved slot. Keep looking past
+        // collisions with higher-ranked games and shared puzzles.
+        selected.extend(unscored.by_ref().filter(&mut distinct).take(10));
+        let remaining = 40 - selected.len();
+        selected.extend(other.chain(unscored).filter(distinct).take(remaining));
         candidates.extend(
-            other
-                .iter()
-                .take(20)
-                .chain(reserved)
-                .chain(other.iter().skip(20))
-                .chain(rest)
-                .filter(|c| {
-                    if games.contains(&c.game) || puzzles.contains(&c.puzzle) {
-                        return false;
-                    }
-                    games.insert(c.game.clone());
-                    puzzles.insert(c.puzzle.clone());
-                    true
-                })
-                .take(40)
+            selected
+                .into_iter()
                 .map(serde_json::to_value)
                 .collect::<serde_json::Result<Vec<_>>>()?,
         );
