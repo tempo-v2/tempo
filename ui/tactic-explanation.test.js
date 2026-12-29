@@ -1,0 +1,226 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { Chess } from "chess.js";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
+
+async function loadExport(path) {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    stdin: { contents: 'export * from "./' + path + '"; export { Notifications } from "./src/notifications.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)) }, bundle: true, platform: "node", format: "cjs",
+    external: ["react", "react-dom"], write: false, loader: { ".svg": "dataurl" },
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  return module.exports;
+}
+
+const fen = "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+const moves = ["c5d5","d8e8","d5g8"];
+const dataset = "retained";
+const sounds = { play() {}, cancel() {} };
+const flights = { king: "d8", flights: ["c8","e8"], blocked: [], other_replies: 0, checkers: [],
+  covered: [["d6","c7"],["d6","d7"],["d6","e7"]] };
+const mate = { king: "e8", flights: [], blocked: [], other_replies: 0, checkers: ["g8"],
+  covered: [["d6","d7"],["d6","e7"],["g8","f7"],["g8","d8"],["g8","f8"]] };
+
+function frames(start, line) {
+  const board = new Chess(start);
+  return [null,...line].map((move,relative_ply) => {
+    if (move) board.move(move);
+    return { relative_ply, fen: board.fen(), balance: 0 };
+  });
+}
+function evidence(kind, activity = 17) {
+  const line = kind === "study-answer" ? moves.slice(0,1) : moves;
+  const timeline = frames(fen,line);
+  timeline[1].net = flights;
+  if (timeline[3]) timeline[3].net = mate;
+  return { dataset, kind, activity, version:1, miss_ply:0,
+    lesson:{moves:line, frames:timeline, recognition:"count_escapes",pattern:{kind:"mate",distance:2,net:flights},
+      contrast:{kind:"escapes_mate",distance:2,tried:"c5a5",defense:"d8e8"}} };
+}
+
+function mount(t) {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restore = installBoardGeometry(window);
+  window.matchMedia = () => ({matches:true});
+  const globals = {document,window,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,
+    requestAnimationFrame:fn=>setTimeout(fn,0),cancelAnimationFrame:clearTimeout,
+    getComputedStyle:()=>({getPropertyValue:()=>""}),sessionStorage:{getItem:()=>null},
+    ResizeObserver:class {observe() {} disconnect() {}}};
+  const previous = Object.fromEntries(Object.keys(globals).map(k=>[k,globalThis[k]]));
+  Object.assign(globalThis,globals);
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    Object.assign(globalThis,previous);
+    restore();
+  });
+  return {root,window,board:()=>document.querySelector('[aria-label="Interactive chessboard"]'),
+    panel:()=>document.querySelector(".tactic-lesson"),
+    button:text=>[...document.querySelectorAll("button")].find(b=>b.textContent===text)};
+}
+async function until(predicate) {
+  for (let i=0;i<240 && !predicate();i++) await act(()=>new Promise(resolve=>setTimeout(resolve,10)));
+  assert.ok(predicate(), document.body.textContent);
+}
+
+test("mounted Study requests only the accepted single-answer decision, independently of title", async t=>{
+  const {root, panel, board, button} = mount(t);
+  const {Study,Notifications} = await loadExport("src/study.jsx");
+  const reads = [];
+  let current = {dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"white",
+    fen,legal:["c5a5","c5d5"],result:null};
+  t.mock.method(globalThis,"fetch",async path=>{
+    if (path === "/api/study") return Response.json(current);
+    if (path.startsWith("/api/tactics/explanations/")) {
+      reads.push(path);
+      return Response.json(evidence("study-answer"));
+    }
+    return Response.json(null);
+  });
+  let key = 0;
+  const show = () => act(async()=>root.render(createElement(Notifications,null,createElement(Study,{key:++key,sounds}))));
+  await show();
+  await until(board);
+  assert.deepEqual(reads,[]);
+  for(const title of ["Skewer","Other",undefined]){
+    current={...current,title,result:{rating:"Again",display_move:moves[0],answers:[moves[0]],
+      correction:{step:0,fen,guide:moves[0]}}};
+    await show();
+    await until(panel);
+    assert.match(panel().textContent,/only to c8 and e8/);
+    assert.match(panel().textContent,/Qa5\+ Ke8.*no mate in one/);
+    assert.equal(board().dataset.fen,fen);
+    await act(async()=>button("Hide clues").click());
+    assert.equal(panel(),null);
+    await until(() => board().querySelector(".cg-shapes g path[filter]"));
+    await act(async()=>button("Show clues").click());
+    assert.ok(panel());
+  }
+  assert.deepEqual(reads,Array(3).fill("/api/tactics/explanations/study-answer/17?dataset=retained&miss_ply=0"));
+});
+
+test("a pending explanation cannot gate correction and the same evidence follows review",async t=>{
+  const {root,window,board,panel,button}=mount(t);
+  const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+  const response=Promise.withResolvers(), calls=[], commands=[];
+  const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
+  let view={dataset,play:17,puzzle:"not-a-policy",mode:"practice",color:"white",fen,step:0,
+    legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
+  t.mock.method(globalThis,"fetch",async(path,options)=>{
+    if (path.startsWith("/api/tactics/explanations/")) {
+      calls.push(path);
+      return response.promise;
+    }
+    if (!options.body) return Response.json(null);
+    const body=JSON.parse(options.body);
+    commands.push([path,body]);
+    const step=Math.min(body.step+2,moves.length);
+    return Response.json({step,fen:timeline[step].fen,guide:moves[step]??null,last_move:moves[step-1],
+      playback:{before:timeline[body.step].fen,moves:moves.slice(body.step,step)}});
+  });
+  const render=()=>root.render(createElement(PuzzleBoard,{view,scope:"tactics",sounds,onView:next=>{view=next;render();}}));
+  await act(async()=>render());
+  await until(()=>board()?.getAttribute("aria-disabled")==="false");
+  assert.equal(panel(),null);
+  await act(async()=>playBoardMove(window,board(),moves[0]));
+  await until(()=>view.correction.step===2);
+  await act(async()=>response.resolve(Response.json(proof)));
+  await until(panel);
+  assert.match(panel().textContent,/Ke8.*Qg8# delivers mate/);
+  assert.doesNotMatch(panel().textContent,/Your move/);
+  await act(async()=>playBoardMove(window,board(),moves[2]));
+  await until(()=>button("Review solution"));
+  assert.match(panel().textContent,/Checkmate/);
+  assert.match(panel().textContent,/After Qg8#/);
+  await act(async()=>button("Review solution").click());
+  assert.match(panel().textContent,/only to c8 and e8/);
+  await act(async()=>document.querySelector('[aria-label="Next move"]').click());
+  assert.match(panel().textContent,/Ke8.*Qg8#/);
+  assert.deepEqual(calls,["/api/tactics/explanations/tactics-play/17?dataset=retained&miss_ply=0"]);
+  assert.deepEqual(commands,[0,2].map(step=>["/api/tactics/plays/correction",{dataset,activity:17,step,played:moves[step]}]));
+});
+
+test("blind, solved, covered, stale and failed puzzle reads never project clues",async t=>{
+  const {root,panel} = mount(t);
+  const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+  const late=Promise.withResolvers(),reads=[];
+  const view={dataset,play:17,puzzle:"fork",mode:"study",color:"white",fen,step:0,legal:[],last_move:null,
+    result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
+  t.mock.method(globalThis,"fetch",async(path,options)=>{
+    if (!path.startsWith("/api/tactics/explanations/")) return Response.json(null);
+    reads.push([path,options.signal]);
+    return reads.length===1 ? late.promise : Response.json({}, {status:500});
+  });
+  const render=(change,blocked=false)=>act(async()=>root.render(createElement(PuzzleBoard,{
+    view:{...view,...change},blocked,scope:"study",sounds})));
+  await render({result:null,solution:null,correction:null});
+  await render({result:{rating:"Good"},step:3,fen:frames(fen,moves)[3].fen,correction:null});
+  await render({},true);
+  assert.equal(reads.length,0);
+  await render({});
+  await render({play:18});
+  assert.equal(reads[0][1].aborted,true);
+  await act(async()=>late.resolve(Response.json(evidence("study-play"))));
+  assert.equal(panel(),null);
+  assert.match(document.body.textContent,/Correct the move/);
+  assert.deepEqual(reads.map(([path])=>path),[17,18].map(id=>"/api/tactics/explanations/study-play/"+id+"?dataset=retained&miss_ply=0"));
+});
+
+test("verify version, exact branch, legal replay and current position before composing shapes",async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  const reply=evidence("study-play");
+  const key=JSON.stringify([dataset,"study-play",17,0,fen,moves]);
+  for (const change of [{version:2},{dataset:"old"},{activity:1},{miss_ply:2},{kind:"tactics-play"},
+    {lesson:{...reply.lesson,moves:["c5d5","d8c8","d5a8"]}},{lesson:{...reply.lesson,frames:[]}}]) {
+    assert.equal(decodeLesson({...reply,...change},key),null);
+  }
+  const lesson=decodeLesson(reply,key);
+  assert.equal(presentLessonFrame(lesson,2,fen,false),null);
+  assert.deepEqual(presentLessonFrame(lesson,0,fen,false).shapes.filter(s=>s.brush==="red").map(s=>s.orig),["c8","e8"]);
+  const pin="4k3/8/4n3/8/3q4/2B5/8/4R2K w - - 0 1";
+  const line=["c3d4"];
+  const pinned=decodeLesson({...reply,lesson:{moves:line,frames:frames(pin,line),recognition:"test_defender",
+    pattern:{kind:"pin",slider:"e1",front:"e6",rear:"e8",denied_retake:true}}},
+    JSON.stringify([dataset,"study-play",17,0,pin,line]));
+  assert.match(pinned.text,/rook on e1 pins the knight on e6 to the king on e8.*recapture on d4/);
+  assert.ok(pinned.initial.some(s=>s.orig==="e1" && s.dest==="e6"));
+});
+
+test("material lessons identify the actual targets and withhold future attack rays",async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  for (const [start,root,pattern,recognition,text,ray] of [
+    ["4q3/8/8/4k3/8/8/8/R6K w - - 0 1","a1e1",
+      {kind:"skewer",slider:"e1",front:"e5",rear:"e8"},"look_through_target",/king on e5.*queen on e8/,["e1","e5"]],
+    ["8/q7/8/8/8/3k4/N7/R1K5 w - - 0 1","a2b4",
+      {kind:"discovered_attack",slider:"a1",through:"a2",target:"a7"},"uncover_line",/clears a2.*rook on a1.*queen on a7/,["a1","a7"]],
+    ["k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1","a2b4",
+      {kind:"discovered_check",slider:"a1",through:"a2",target:"a8"},"uncover_line",/king on a8.*take the queen/,["a1","a8"]],
+    ["8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1","b5d4",
+      {kind:"fork",targets:["f3","f5"]},"find_double_attack",/king on f3.*rook on f5/,["d4","f3"]],
+    ["6k1/p7/8/3r4/5N2/8/8/6K1 w - - 0 1","f4d5",
+      {kind:"hanging_piece",target:"d5"},"test_defender",/rook on d5.*can’t recapture/],
+    ["6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1","f4d5",
+      {kind:"winning_exchange",target:"d5",sequence:["f4d5","e6d5"],gain:2},"count_trades",/Nxd5 exd5 gains 2 points/],
+  ]){
+    const lesson={pattern,recognition,frames:frames(start,[root]),moves:[root],contrast:null};
+    const decoded=decodeLesson({...evidence("study-play"),lesson},
+      JSON.stringify([dataset,"study-play",17,0,start,[root]]));
+    assert.match(decoded.text,text);
+    assert.equal(decoded.contrast,null);
+    if(ray){
+      const showsRay=ply=>presentLessonFrame(decoded,ply,lesson.frames[ply].fen,false)
+        .shapes.some(s=>s.orig===ray[0] && s.dest===ray[1]);
+      assert.equal(showsRay(0),false);
+      assert.equal(showsRay(1),true);
+    }
+  }
+});

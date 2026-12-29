@@ -1,0 +1,113 @@
+use super::*;
+use crate::chess::Route;
+use std::{
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
+
+fn route(fen: &str, line: &str) -> Route {
+    Route {
+        fen: fen.into(),
+        moves: line.split_whitespace().map(str::to_owned).collect(),
+    }
+}
+
+fn proof(fen: &str, line: &str, tried: Option<&str>) -> Result<Evidence> {
+    let stop = AtomicBool::new(false);
+    let limit = ProofBudget::new(Instant::now() + Duration::from_secs(2), &stop);
+    verify(&route(fen, line), tried, &limit)?.with_context(|| format!("No proof for {fen} {line}"))
+}
+
+#[test]
+fn legal_witnesses_and_issued_defenses() -> Result<()> {
+    for (kind, fen, root) in [
+        ("pin", "4k3/8/8/4n3/8/8/8/R6K w - - 0 1", "a1e1"),
+        ("pin", "4k3/8/4n3/8/3q4/2B5/8/4R2K w - - 0 1", "c3d4"),
+        ("skewer", "4q3/8/8/4k3/8/8/8/R6K w - - 0 1", "a1e1"),
+        (
+            "discovered_attack",
+            "8/q7/8/8/8/3k4/N7/R1K5 w - - 0 1",
+            "a2b4",
+        ),
+        (
+            "discovered_check",
+            "k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1",
+            "a2b4",
+        ),
+        ("fork", "8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", "b5d4"),
+        (
+            "winning_exchange",
+            "6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1",
+            "f4d5",
+        ),
+        (
+            "hanging_piece",
+            "6k1/p7/8/3r4/5N2/8/8/6K1 w - - 0 1",
+            "f4d5",
+        ),
+    ] {
+        let facts = proof(fen, root, None)?;
+        let p = serde_json::to_value(facts.pattern)?;
+        assert_eq!(p["kind"], kind, "{fen} {p}");
+        if root == "c3d4" {
+            assert_eq!(p["denied_retake"], true);
+            assert_eq!(p["front"], "e6");
+        }
+        if kind == "winning_exchange" {
+            assert_eq!(p["gain"], 2);
+        }
+        assert!(facts.contrast.is_none());
+    }
+    // The same geometry becomes a draw without the spare pawn.
+    for (fen, root) in [
+        ("8/8/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1", "b5d4"),
+        ("6k1/8/8/3r4/5N2/8/8/6K1 w - - 0 1", "f4d5"),
+    ] {
+        let stop = AtomicBool::new(false);
+        let limit = ProofBudget::new(Instant::now() + Duration::from_secs(2), &stop);
+        assert!(verify(&route(fen, root), None, &limit)?.is_none());
+    }
+    let fen = "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+    for line in ["c5d5 d8c8 d5a8", "c5d5 d8e8 d5g8"] {
+        let facts = proof(fen, line, Some("c5a5"))?;
+        assert_eq!(facts.moves.join(" "), line);
+        let Pattern::Mate { distance: 2, net } = facts.pattern else {
+            panic!("expected mate in two")
+        };
+        assert_eq!(net.flights, ["c8", "e8"]);
+        assert_eq!(net.other_replies, 0);
+        assert!(net.covered.contains(&["d6".to_owned(), "d7".to_owned()]));
+        assert!(facts.frames[3].net.as_ref().unwrap().flights.is_empty());
+        assert!(matches!(
+            facts.contrast,
+            Some(Contrast::EscapesMate { distance: 2, .. })
+        ));
+    }
+    let both = "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1";
+    assert!(proof(both, "a1a8", Some("e1e8"))?.contrast.is_none());
+    assert!(proof(both, "a1a8", Some("a1b8"))?.contrast.is_none());
+    let black = proof("r3r1k1/8/8/8/8/8/5PPP/6K1 b - - 0 1", "a8a1", None)?;
+    assert!(matches!(black.pattern, Pattern::Mate { distance: 1, .. }));
+    let stop = AtomicBool::new(false);
+    let budget = ProofBudget::new(Instant::now() + Duration::from_secs(1), &stop);
+    assert!(
+        verify(
+            &route(&crate::chess::fen(&crate::chess::position("")?), "e2e4"),
+            None,
+            &budget
+        )?
+        .is_none()
+    );
+    assert!(verify(&route(fen, "c5d5 a1a8"), None, &budget).is_err());
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(verify(&route(fen, "c5d5"), None, &budget).is_err());
+    assert!(
+        verify(
+            &route(fen, "c5d5"),
+            None,
+            &ProofBudget::new(Instant::now(), &AtomicBool::new(false))
+        )
+        .is_err()
+    );
+    Ok(())
+}

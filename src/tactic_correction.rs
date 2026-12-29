@@ -201,3 +201,17 @@ mod tests {
         Ok(())
     }
 }
+
+/// For a disclosed decision only. The immutable snapshot has the same
+/// address for its entire lifetime, including after the cursor completes.
+pub(crate) fn original(db: &Connection, kind: &str, id: i64) -> Result<Option<chess::Route>> {
+    let row: Option<(String, String, usize)> = db.query_row(
+        "SELECT fen,moves,total FROM tactic_correction WHERE kind=?1 AND activity=?2
+         AND octet_length(fen) BETWEEN 1 AND 256 AND octet_length(moves) BETWEEN 1 AND 16384",
+        (kind, id), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    let Some((fen, encoded, total)) = row else { return Ok(None); };
+    let moves: Vec<String> = serde_json::from_str(&encoded)?;
+    ensure!(moves.len() == total && (1..=chess::MAX_PLIES).contains(&total));
+    Ok(Some(chess::Route { fen, moves }))
+}

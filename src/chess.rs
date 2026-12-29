@@ -1,3 +1,5 @@
+pub(crate) mod evidence;
+pub(crate) mod limit;
 pub(crate) mod exchanges;
 
 pub mod forks;
@@ -989,23 +991,33 @@ pub fn missed_captures(board: &Chess, played: Move) -> Vec<String> {
 }
 
 pub(crate) fn clean_piece_capture(board: &Chess, movement: Move) -> bool {
+    clean_capture_before(board, movement, Unlimited).expect("unlimited proof")
+}
+
+#[derive(Clone, Copy)]
+struct Unlimited;
+impl limit::Limit for Unlimited {
+    fn visit(self) -> bool { true }
+}
+
+fn clean_capture_before(board: &Chess, movement: Move, limit: impl limit::Limit) -> Result<bool> {
     let Some(victim) = movement.capture().filter(|&role| value(role) >= 3) else {
-        return false;
+        return Ok(false);
     };
     let mut after = board.clone();
     after.play_unchecked(movement);
-    !after.legal_moves().into_iter().any(|reply| {
-        if reply
-            .capture()
-            .is_some_and(|role| reply.to() == movement.to() || value(role) >= value(victim))
-        {
-            return true;
+    for reply in after.legal_moves() {
+        ensure!(limit.visit(), "Capture proof interrupted");
+        if reply.capture().is_some_and(|role| reply.to() == movement.to() || value(role) >= value(victim)) {
+            return Ok(false);
         }
         let mut response = after.clone();
         response.play_unchecked(reply);
-        response.is_checkmate()
-    })
+        if response.is_checkmate() { return Ok(false); }
+    }
+    Ok(true)
 }
+
 
 #[cfg(test)]
 mod tests {

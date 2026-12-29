@@ -127,18 +127,15 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     const payload = { depth: 10, best: "d4f3", arrows: [["f3", "d2"], ["f3", "g5"]], best_score: cp(-300),
       game: { first_move: "d4b3", score: cp(-196) },
       tried: { first_move: "d4c2", score: { kind: "mate", winner: "white", moves: 3 } } };
-    const expectedShapes = [{ orig: "f3", dest: "d2", brush: "blue" }, { orig: "f3", dest: "g5", brush: "blue" }];
-    assert.deepEqual(decodeTacticFeedback(payload, fen, "d4f3")?.shapes, expectedShapes);
-    assert.equal(decodeTacticFeedback({ ...payload, arrows: [["f3", "d2"], ["f3", "h5"]] }, fen, "d4f3"), null);
+    // A missing or malformed legacy arrow must never hide a valid comparison.
+    assert.equal(decodeTacticFeedback(payload, fen, "d4f3").shapes, undefined);
+    assert.equal(decodeTacticFeedback({ ...payload, arrows: "invalid" }, fen, "d4f3").best.san, "Nxf3+");
 
     const discoveredFen = "k7/8/8/3p4/8/8/N7/R6K w - - 0 1";
     const discovered = { depth: 10, best: "a2c3", arrows: [["a1", "a8"]], best_score: cp(300),
       game: { first_move: "h1g1", score: cp(0) } };
-    assert.deepEqual(decodeTacticFeedback(discovered, discoveredFen, "a2c3")?.shapes,
-      [{ orig: "a1", dest: "a8", brush: "blue" }]);
-    assert.deepEqual(decodeTacticFeedback(discovered, discoveredFen, "a2b4")?.shapes, []);
-    assert.equal(decodeTacticFeedback({ ...discovered, arrows: [["c3", "a8"]] }, discoveredFen, "a2c3"), null);
-    assert.equal(decodeTacticFeedback({ ...discovered, arrows: [["a1", "a8"], ["a1", "a8"]] }, discoveredFen, "a2c3"), null);
+    assert.equal(decodeTacticFeedback(discovered, discoveredFen, "a2c3").shapes, undefined);
+    assert.equal(decodeTacticFeedback(discovered, discoveredFen, "a2b4").differentBest, true);
 
     const calls = [];
     t.mock.method(globalThis, "fetch", async url => {
@@ -173,7 +170,7 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     const firstDecisionAgain = { step: 0, result: { rating: "Again" }, solution };
     await render(firstDecisionAgain);
     assert.deepEqual(calls, [10, 11, 7].map(id => `/api/study/tactic-feedback/${id}?dataset=test`));
-    assert.deepEqual(shapes, expectedShapes);
+    assert.deepEqual(shapes, []);
     assert.match(content(), /Best move · Nxf3\+ · \+3.00/);
     assert.match(content(), /\+1.96 \(1.04 pawns worse\)/);
     assert.match(content(), /Tried in Study.*Opponent gives mate in 3/);
@@ -187,7 +184,7 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     assert.deepEqual(shapes, []);
     assert.equal(calls.length, 5);
     await render({ ...firstDecisionAgain, solution: { fen: discoveredFen, moves: ["a2c3"] } }, 12);
-    assert.deepEqual(shapes, [{ orig: "a1", dest: "a8", brush: "blue" }]);
+    assert.deepEqual(shapes, []);
     assert.match(content(), /Best move · Nc3\+/);
   } finally {
     await act(async () => root.unmount());

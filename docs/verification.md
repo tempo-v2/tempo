@@ -32,6 +32,13 @@ requires `an_intermediate_target_is_assessed_and_advances_after_correction`
 to execute and pass, so an empty run fails verification. It then requires
 each named Rust case to execute and pass:
 
+- Missed-tactic explanations run through [the operation contract](study-feedback.md#explain-a-missed-tactic).
+  The guard checks dependencies in the proof, composition and UI modules.
+  The named native cases cover eight motifs, a changed defense, SQL column
+  authorization with 10,000 unrelated cards, a later miss on an alternative
+  branch, replay and correction during saturation. The mounted
+  `tactic-explanation.test.js` cases check disclosure, delayed delivery,
+  exact command identity, review, stale frames and title independence.
 - Optional writes must yield to queued Study. Exercise Current, Next and
   Answer with competing optional work, including interrupted SQL, an exact
   Answer replay and a lost Next delivery. Check the shared 25 ms transaction

@@ -1,0 +1,280 @@
+use super::*;
+use crate::{
+    db::Database,
+    full_line::{self, Branch, PublishedExercise},
+    review,
+    study::{AnswerAction, AnswerIntentV1},
+};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use serde_json::Value;
+use std::{path::Path, sync::Arc, time::Duration};
+
+fn limited(path: &Path) -> Result<Connection> {
+    let reader = Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name,
+            column_name,
+            ..
+        } => match (table_name, column_name) {
+            ("metadata", "dataset")
+            | ("study", "singleton" | "active")
+            | ("attempts", "id" | "result" | "submission" | "assessment_kind")
+            | ("lichess_plays", "id" | "review" | "mode" | "ply" | "result")
+            | ("lichess_moves", "play" | "step" | "action")
+            | ("tactic_correction", "kind" | "activity" | "fen" | "moves" | "total") => {
+                Authorization::Allow
+            }
+            _ => {
+                eprintln!("Undeclared read {table_name}.{column_name}");
+                Authorization::Deny
+            }
+        },
+        AuthAction::Insert { .. } | AuthAction::Delete { .. } | AuthAction::Update { .. } => {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }));
+    Ok(reader)
+}
+
+fn issue(db: &Connection) -> Result<i64> {
+    db.execute(r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('t','tactic',CAST(x'ff' AS TEXT),'white','6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1','t','["a1a8"]')"#,[])?;
+    study_store::issue(db, Some(("t", "tactic")))?;
+    Ok(study_store::state(db)?.unwrap())
+}
+
+#[test]
+fn only_disclosed_decisions_read_immutable_corrections() -> Result<()> {
+    for played in [Some("a1a8"), Some("a1a2"), None] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = Database::init(&path)?;
+        let address = Address {
+            dataset: db::dataset(&db)?,
+            miss_ply: 0,
+        };
+        let attempt = issue(&db)?;
+        let mut reader = limited(&path)?;
+        let get = |reader: &mut Connection| capture(reader, Kind::StudyAnswer, attempt, &address);
+        assert!(get(&mut reader)?.is_none());
+        let input = || AnswerIntentV1 {
+            dataset: address.dataset.clone(),
+            attempt,
+            action: played.map_or(AnswerAction::Reveal, |s| AnswerAction::Play(s.into())),
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, input())?)?;
+        let writes = db.total_changes();
+        assert_eq!(
+            accepted,
+            serde_json::to_value(review::answer(&mut db, input())?)?
+        );
+        assert_eq!(writes, db.total_changes());
+        if played == Some("a1a8") {
+            assert!(get(&mut reader)?.is_none());
+            continue;
+        }
+        db.execute_batch(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<10000)
+            INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+            SELECT 'other'||x,'tactic','','white','poison','other'||x,'[]' FROM n;
+            UPDATE cards SET fen='poison', answers='invalid' WHERE id='t';",
+        )?;
+        reader.progress_handler(2000, Some(|| true));
+        let miss = get(&mut reader)?.unwrap();
+        assert_eq!(miss.attempted.as_deref(), played);
+        assert_eq!(miss.route.moves, ["a1a8"]);
+        assert!(miss.route.fen.starts_with("6k1/"));
+        review::complete_test_correction(&mut db, &address.dataset, attempt)?;
+        assert_eq!(get(&mut reader)?.unwrap().route.fen, miss.route.fen);
+        // Make the same consumer cross an undeclared Catalog edge through a
+        // view with identical values. A count-only assertion would miss it.
+        db.execute_batch(
+            "ALTER TABLE tactic_correction RENAME TO original_correction;
+            CREATE VIEW tactic_correction AS SELECT o.* FROM original_correction o
+            WHERE EXISTS (SELECT 1 FROM cards WHERE id='t');",
+        )?;
+        assert!(get(&mut reader).is_err());
+        db.execute_batch(
+            "DROP VIEW tactic_correction;
+            ALTER TABLE original_correction RENAME TO tactic_correction;",
+        )?;
+        assert_eq!(get(&mut reader)?.unwrap().route.fen, miss.route.fen);
+        db.execute("UPDATE study SET active=NULL", [])?;
+        assert!(get(&mut reader)?.is_none());
+        assert_eq!(reader.total_changes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn later_miss_uses_the_accepted_branch_across_sources() -> Result<()> {
+    for namespace in ["captured", "game", "pack", "another-source"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let branches = ["c5f2 e8d8 f2f8", "c5f5 e8d8 f5d7"].map(|s| Branch {
+            moves: s.split_whitespace().map(str::to_owned).collect(),
+            endings: vec![],
+            checkmate_finish: true,
+        });
+        let route = chess::Route {
+            fen: "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1".into(),
+            moves: branches[0].moves.clone(),
+        };
+        let exercise = if namespace == "pack" {
+            PublishedExercise::from_legacy_pack("abcde".into(), "v".into(), route)?
+        } else {
+            PublishedExercise::from_source(namespace, "a", "v".into(), route)?
+        }
+        .with_branches(branches.to_vec())?;
+        let tx = db.transaction()?;
+        full_line_store::publish(&tx, &exercise)?;
+        let play = full_line_store::start_practice(
+            &tx,
+            "01234567890123456789012345678901",
+            exercise.key(),
+            "v",
+            "v",
+        )?
+        .play;
+        tx.commit()?;
+        let mut reader = limited(&path)?;
+        let get = |reader: &mut Connection, kind, miss_ply| {
+            capture(
+                reader,
+                kind,
+                play,
+                &Address {
+                    dataset: dataset.clone(),
+                    miss_ply,
+                },
+            )
+        };
+        for (step, played) in [(0, "c5f5"), (2, "f5f4")] {
+            assert!(get(&mut reader, Kind::TacticsPlay, step)?.is_none());
+            review::move_full_line(
+                &mut db,
+                full_line::Move {
+                    dataset: dataset.clone(),
+                    play,
+                    step: step as i64,
+                    played: Some(played.into()),
+                },
+                review::FullLineSurface::Tactics {
+                    first_card: |_| panic!("unexpected enrollment"),
+                },
+            )?;
+        }
+        assert!(get(&mut reader, Kind::StudyPlay, 2)?.is_none());
+        assert!(get(&mut reader, Kind::TacticsPlay, 0)?.is_none());
+        let miss = get(&mut reader, Kind::TacticsPlay, 2)?.unwrap();
+        assert_eq!(miss.route.moves, ["f5d7"]);
+        assert_eq!(miss.attempted.as_deref(), Some("f5f4"));
+        assert!(miss.route.fen.starts_with("3k4/8/3K4/5Q2/"));
+        if namespace == "game" {
+            let tx = db.transaction()?;
+            let card = full_line_store::register_card(&tx, &exercise, "Unauthoritative")?;
+            tx.commit()?;
+            study_store::issue(&db, Some((&card, "tactic")))?;
+            let attempt = study_store::state(&db)?.unwrap();
+            let active = full_line_store::for_review(&db, attempt)?.unwrap();
+            review::move_full_line(
+                &mut db,
+                full_line::Move {
+                    dataset: dataset.clone(),
+                    play: active,
+                    step: 0,
+                    played: None,
+                },
+                review::FullLineSurface::Study,
+            )?;
+            let address = Address {
+                dataset: dataset.clone(),
+                miss_ply: 0,
+            };
+            let reveal = capture(&mut reader, Kind::StudyPlay, active, &address)?.unwrap();
+            assert_eq!(reveal.route.moves[0], "c5f2");
+            assert_eq!(reveal.attempted, None);
+            assert!(capture(&mut reader, Kind::StudyAnswer, attempt, &address)?.is_none());
+            assert!(capture(&mut reader, Kind::TacticsPlay, active, &address)?.is_none());
+        }
+        assert_eq!(reader.total_changes(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    async fn get<S>(mut service: S, url: String) -> Result<(StatusCode, Value)>
+    where
+        S: axum::ServiceExt<
+                axum::extract::Request,
+                Response = axum::response::Response,
+                Error = std::convert::Infallible,
+            >,
+    {
+        let response = service
+            .call(
+                Request::builder()
+                    .uri(url)
+                    .header("host", "127.0.0.1:0")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = response.status();
+        if status.is_success() {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        Ok((
+            status,
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 16384).await?)?,
+        ))
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let mut db = Database::init(&path)?;
+    let dataset = db::dataset(&db)?;
+    let attempt = issue(&db)?;
+    let writer = crate::writer::Writer::start(Database::init(&path)?, None)?;
+    let routes = crate::router(
+        dir.path(),
+        0,
+        Arc::new(crate::Runtime::new(path.clone(), writer, None)),
+    );
+    let url = |id: &str| {
+        format!("/api/tactics/explanations/study-answer/{attempt}?dataset={id}&miss_ply=0")
+    };
+    let held = optional_read::hold_optional_projections(&path).await?;
+    review::answer(
+        &mut db,
+        AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt,
+            action: AnswerAction::Play("a1a2".into()),
+        },
+    )?;
+    assert_eq!(
+        get(routes.clone(), url(&dataset)).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    review::complete_test_correction(&mut db, &dataset, attempt)?;
+    drop(held);
+    let _slot = optional_read::optional_read_fixture().await?;
+    assert_eq!(
+        get(routes.clone(), url("old")).await?.0,
+        StatusCode::CONFLICT
+    );
+    let (status, value) = get(routes, url(&dataset)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["lesson"]["pattern"]["kind"], "mate");
+    assert_eq!(value["lesson"]["contrast"]["tried"], "a1a2");
+    assert_eq!(value["lesson"]["moves"][0], "a1a8");
+    Ok(())
+}

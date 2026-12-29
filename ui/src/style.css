@@ -1270,3 +1270,19 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .coverage-default-shortcut label { min-width: 0; max-width: 100%; }
 .coverage-default-shortcut select { max-width: min(24rem, 65vw); }
 .coverage-defaults :is(input, select) { min-width: 0; width: 100%; }
+
+.tactic-lesson {
+  max-width: 36rem;
+  margin-block: .75rem;
+  padding: .8rem 1rem;
+  border-inline-start: .23rem solid var(--accent);
+  border-radius: .25rem .65rem .65rem .25rem;
+  background: var(--subtle);
+  line-height: 1.45;
+}
+.tactic-lesson .controls { justify-content: space-between; margin: 0; }
+.tactic-lesson strong { color: var(--accent); font-size: 1.08em; }
+.tactic-lesson p { margin: .55rem 0; }
+.tactic-lesson p:last-child { margin-bottom: 0; }
+.tactic-lesson .lesson-tip { color: var(--muted); font-size: .93em; }
+.tactic-lesson button { font-size: .9em; }

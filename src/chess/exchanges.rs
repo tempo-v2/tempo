@@ -1,15 +1,15 @@
 //! Material minimax restricted to legal captures on one square.
-use super::{uci, value};
+use super::{limit::Limit, uci, value};
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, Role, Square};
 use std::time::Instant;
 
 pub(crate) const MAX_PLIES: usize = 12;
 pub(crate) const MAX_NODES: usize = 10_000;
 
-pub(crate) struct Budget {
+pub(crate) struct Budget<L = Instant> {
     pub plies: usize,
     pub remaining: usize,
-    pub deadline: Instant,
+    pub deadline: L,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -31,7 +31,7 @@ struct Witness {
     terminal: bool,
 }
 
-pub(crate) fn evaluate(board: &Chess, capture: Move, budget: &mut Budget) -> Result {
+pub(crate) fn evaluate(board: &Chess, capture: Move, budget: &mut Budget<impl Limit>) -> Result {
     if !capture.is_capture() || !board.is_legal(capture) || budget.plies == 0 {
         return Result::Unresolved;
     }
@@ -73,9 +73,9 @@ impl Search {
         &self,
         board: &Chess,
         ply: usize,
-        budget: &mut Budget,
+        budget: &mut Budget<impl Limit>,
     ) -> std::result::Result<Witness, Result> {
-        if budget.remaining == 0 || Instant::now() >= budget.deadline {
+        if budget.remaining == 0 || !budget.deadline.visit() {
             return Err(Result::Unresolved);
         }
         budget.remaining -= 1;

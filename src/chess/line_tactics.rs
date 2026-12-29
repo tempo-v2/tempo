@@ -1,4 +1,4 @@
-use super::{clean_piece_capture, forks, parse_move, uci, value};
+use super::{clean_piece_capture, forks, limit::Limit, parse_move, uci, value};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{
     Bitboard, Chess, EnPassantMode, FromSetup, Move, Piece, Position, Rank, Role, Square, attacks,
@@ -68,14 +68,14 @@ pub(crate) struct Proof {
 }
 
 #[derive(Clone, Copy)]
-struct Ray {
-    slider: Square,
-    front: Square,
-    rear: Square,
+pub(super) struct Ray {
+    pub(super) slider: Square,
+    pub(super) front: Square,
+    pub(super) rear: Square,
 }
 
 #[derive(Clone, Copy)]
-enum Geometry {
+pub(super) enum Geometry {
     Ray(Ray),
     PinnedRecapture { pinner: Square, defender: Square },
     Discovery { slider: Square, target: Square },
@@ -94,8 +94,8 @@ enum RequiredReply {
     ExposesRear(Ray),
 }
 
-fn deadline_check(deadline: Instant) -> Result<()> {
-    ensure!(Instant::now() < deadline, "Line tactic proof timed out");
+fn deadline_check(deadline: impl Limit) -> Result<()> {
+    ensure!(deadline.visit(), "Line tactic proof timed out");
     Ok(())
 }
 
@@ -131,7 +131,11 @@ pub(crate) fn roots(board: &Chess, family: Family, deadline: Instant) -> Result<
     Ok(roots)
 }
 
-pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Option<Proof>> {
+fn select(
+    board: &Chess,
+    root: &Root,
+    deadline: impl Limit,
+) -> Result<Option<(Geometry, ProvedGeometry)>> {
     deadline_check(deadline)?;
     let movement = parse_move(board, &root.movement)?;
     ensure!(
@@ -139,7 +143,7 @@ pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Opt
         "Noncanonical line tactic move"
     );
     let after = board.clone().play(movement)?;
-    let mut selected: Option<ProvedGeometry> = None;
+    let mut selected: Option<(Geometry, ProvedGeometry)> = None;
     for (kind, geometry) in geometries(board, &after, movement, root.kind.family()) {
         deadline_check(deadline)?;
         if kind != root.kind {
@@ -148,7 +152,7 @@ pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Opt
         let Some(proof) = prove_geometry(board, &after, movement, geometry, deadline)? else {
             continue;
         };
-        if selected.as_ref().is_none_or(|previous| {
+        if selected.as_ref().is_none_or(|(_, previous)| {
             (
                 proof.payoff.forced_plies,
                 &proof.payoff.movements,
@@ -159,17 +163,34 @@ pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Opt
                 previous.arrow,
             )
         }) {
-            selected = Some(proof);
+            selected = Some((geometry, proof));
         }
     }
-    let Some(ProvedGeometry {
-        payoff,
-        arrow,
-        targets,
-    }) = selected
+    Ok(selected)
+}
+
+/// The exact geometry which survived the payoff proof, before reducing it to a display arrow.
+pub(super) fn witness(
+    board: &Chess,
+    root: &Root,
+    limit: impl Limit,
+) -> Result<Option<(Geometry, forks::Payoff)>> {
+    Ok(select(board, root, limit)?.map(|(geometry, proof)| (geometry, proof.payoff)))
+}
+
+pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Option<Proof>> {
+    let Some((
+        _,
+        ProvedGeometry {
+            payoff,
+            arrow,
+            targets,
+        },
+    )) = select(board, root, deadline)?
     else {
         return Ok(None);
     };
+    let movement = parse_move(board, &root.movement)?;
     let mut direct_captures = Vec::new();
     for capture in board.legal_moves() {
         deadline_check(deadline)?;
@@ -326,7 +347,7 @@ fn prove_geometry(
     after: &Chess,
     root: Move,
     geometry: Geometry,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<ProvedGeometry>> {
     match geometry {
         Geometry::Ray(
@@ -439,7 +460,7 @@ fn capture_at_root(
     after: &Chess,
     root: Move,
     denied_defenders: impl Iterator<Item = Square>,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<forks::Payoff>> {
     let target = root.to();
     let board = after.board();
@@ -513,7 +534,7 @@ fn uses_slider_square(reply: Move, from: Square, slider: Square) -> bool {
 }
 
 /// The exact pin must deny a move that would let its victim escape the slider.
-fn pin_denies_escape(board: &Chess, ray: Ray, deadline: Instant) -> Result<bool> {
+fn pin_denies_escape(board: &Chess, ray: Ray, deadline: impl Limit) -> Result<bool> {
     let Some(without_slider) = position_without_slider(board, ray.slider) else {
         return Ok(false);
     };
@@ -543,7 +564,7 @@ fn check_restricted_targets(
     slider: Square,
     attacker: Square,
     targets: Bitboard,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Bitboard> {
     let Some(without_slider) = position_without_slider(board, slider) else {
         return Ok(Bitboard::EMPTY);
@@ -586,7 +607,7 @@ fn payoff_through(
     primary: (Square, Bitboard),
     secondary: Option<(Square, Bitboard)>,
     required: RequiredReply,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<(forks::Payoff, Bitboard)>> {
     let mut hardest: Option<forks::Payoff> = None;
     let mut forced_plies = 0;
