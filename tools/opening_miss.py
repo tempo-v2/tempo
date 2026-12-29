@@ -526,7 +526,7 @@ def backfill(tempo, args):
                     raise
         result = wait_backfill(tempo, dataset, "applying", request["run"])
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    if result["state"] in {"preparing", "applying"}:
+    if result["state"] in {"preparing", "applying"} or result.get("counts_withheld"):
         return 3
     return 2 if (result["state"] == "stale" or
                  result.get("counts", {}).get("backfill", {}).get("needs_review", 0)) else 0

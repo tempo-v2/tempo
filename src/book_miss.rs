@@ -239,24 +239,52 @@ fn header(db: &Connection) -> Result<Value> {
         } else {
             &run.phase
         };
-    let mut counts = json!({"backfill":{},"future":{}});
-    let mut stmt =
-        db.prepare("SELECT cohort,result,count FROM book_miss_counts WHERE run=?1 AND count>0")?;
-    let mut rows = stmt.query([&run.id])?;
-    while let Some(row) = rows.next()? {
-        let cohort: String = row.get(0)?;
-        let result: String = row.get(1)?;
-        counts[&cohort][&result] = json!(row.get::<_, i64>(2)?);
-    }
     Ok(json!({"run":run.id,"state":phase,"as_of":run.as_of,
         "first_day":run.first_day,"last_day":run.last_day,
         "archive_cutoff":run.cutoff,"scanned":run.scanned,"unknown_date":run.unknown_date,
-        "outside_window":run.outside_window,"automatic_enabled":enabled(db)?,"counts":counts}))
+        "outside_window":run.outside_window,"automatic_enabled":enabled(db)?}))
+}
+
+fn verdict_free(result: &str) -> bool {
+    matches!(result, "outside_window" | "unknown_date" | "indeterminate_activation_day" | "no_book")
+}
+
+fn item_visible(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    result: &str,
+    detail: &Value,
+    withheld: &[String],
+) -> bool {
+    if withheld.is_empty() {
+        return true;
+    }
+    if let Some(target) = detail.get("target") {
+        if target.get("position_id").and_then(Value::as_str)
+            .is_none_or(|id| withheld.iter().any(|position| position == id))
+        {
+            return false;
+        }
+    } else if verdict_free(result) {
+        return true;
+    }
+    let plies = if result == "followed_book" {
+        match detail.get("matched_plies") {
+            None => None, // Retained reports have no exact stopping point.
+            Some(value) => Some(value.as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0)),
+        }
+    } else {
+        let Some(ply) = detail["ply"].as_u64().filter(|p| *p < crate::chess::MAX_PLIES as u64) else {
+            return false;
+        };
+        Some(ply as usize + 1)
+    };
+    games::archived_prefix_visible(tx, game, plies, withheld).unwrap_or(false)
 }
 
 pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String]) -> Result<Value> {
-    check_dataset(&tx, &input.dataset)?;
-    let mut reply = header(&tx)?;
+    check_dataset(tx, &input.dataset)?;
+    let mut reply = header(tx)?;
     let Some(id) = reply["run"].as_str() else {
         return Ok(reply);
     };
@@ -265,33 +293,56 @@ pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[St
          WHERE run=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 33",
     )?;
     let mut rows = stmt.query(params![id, input.after.max(0)])?;
-    let mut items = Vec::new();
+    let mut items = Vec::<Value>::new();
+    let mut next = Value::Null;
     while let Some(row) = rows.next()? {
-        let detail: String = row.get(6)?;
-        let mut detail: Value = serde_json::from_str(&detail)?;
-        if !withheld.is_empty() && let Some(target) = detail.get("target") {
-            // Old and current rows retain the original target, even after edits.
-            if target.get("position_id").and_then(Value::as_str)
-                .is_none_or(|id| withheld.iter().any(|position| position == id))
-            {
-                detail = Value::Null;
+        if items.len() == 32 {
+            next = items[31]["ordinal"].clone();
+            break;
+        }
+        let ordinal: i64 = row.get(0)?;
+        let game: String = row.get(1)?;
+        let result: String = row.get(5)?;
+        let detail = serde_json::from_str(&row.get::<_,String>(6)?)?;
+        if !item_visible(tx, &game, &result, &detail, withheld) {
+            items.push(json!({"ordinal":ordinal, "withheld":true}));
+            continue;
+        }
+        items.push(json!({"ordinal":ordinal,"game_id":game,
+            "cohort":row.get::<_,String>(2)?,"day":row.get::<_,String>(3)?,
+            "played_at":row.get::<_,Option<i64>>(4)?,"result":result,"detail":detail}));
+    }
+
+    // A singleton aggregate can identify a hidden verdict, even on a different page.
+    // Publish verdict counts only for a cohort fully authorized on this page.
+    let mut counts = json!({"backfill":{},"future":{}});
+    let mut sizes = [0_i64; 2];
+    let mut stmt =
+        tx.prepare("SELECT cohort,result,count FROM book_miss_counts WHERE run=?1 AND count>0")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let cohort: String = row.get(0)?;
+        let result: String = row.get(1)?;
+        let count: i64 = row.get(2)?;
+        sizes[usize::from(cohort == FUTURE)] += count;
+        counts[&cohort][&result] = json!(count);
+    }
+    if !withheld.is_empty() {
+        for (cohort, size) in [BACKFILL, FUTURE].into_iter().zip(sizes) {
+            let totals = counts[cohort].as_object_mut().unwrap();
+            let visible = items.iter().filter(|item| item["cohort"] == cohort).count();
+            if size != visible as i64 {
+                let before = totals.len();
+                totals.retain(|result, _| verdict_free(result));
+                if totals.len() != before {
+                    reply["counts_withheld"] = json!(true);
+                }
             }
         }
-        items.push(
-            json!({"ordinal":row.get::<_,i64>(0)?,"game_id":row.get::<_,String>(1)?,
-            "cohort":row.get::<_,String>(2)?,"day":row.get::<_,String>(3)?,
-            "played_at":row.get::<_,Option<i64>>(4)?,"result":row.get::<_,String>(5)?,
-            "detail":detail}),
-        );
     }
-    let more = items.len() > 32;
-    items.truncate(32);
-    reply["next_after"] = if more {
-        items.last().unwrap()["ordinal"].clone()
-    } else {
-        Value::Null
-    };
-    reply["items"] = json!(items);
+    reply["counts"] = counts;
+    reply["next_after"] = next;
+    reply["items"] = Value::Array(items);
     Ok(reply)
 }
 
@@ -399,7 +450,10 @@ impl Item {
         let decision = current.evaluate(&mainline, learner, stopping)?;
         item.evaluated = true;
         match decision {
-            Decision::NoMiss { reason, ply } => {
+            Decision::NoMiss { reason, ply, matched_plies } => {
+                if reason == "followed_book" {
+                    item.detail["matched_plies"] = json!(matched_plies);
+                }
                 item.result = reason;
                 item.detail["ply"] = json!(ply);
             }
@@ -998,7 +1052,7 @@ fn record_item(
 mod tests {
     use super::*;
 
-    fn study_fixture(db: &mut Connection, now: i64, allowance: i64) -> Result<Vec<String>> {
+    pub(super) fn study_fixture(db: &mut Connection, now: i64, allowance: i64) -> Result<Vec<String>> {
         use crate::{catalog, chess};
         catalog::save_opening(
             db,
@@ -1033,7 +1087,7 @@ mod tests {
         archive_pgn(db, now, &format!("1. e4 e5 2. Nf3 Nc6 3. {movement}"))
     }
 
-    fn archive_pgn(db: &Connection, now: i64, moves: &str) -> Result<games::Acceptance> {
+    pub(super) fn archive_pgn(db: &Connection, now: i64, moves: &str) -> Result<games::Acceptance> {
         let date = crate::learning::day_at(now - 86400)?.replace('-', ".");
         let pgn = format!(
             "[White \"Learner\"]\n[Black \"Peer\"]\n[Date \"{date}\"]\n[Result \"1-0\"]\n\n{moves} 1-0\n",
@@ -2243,3 +2297,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod disclosure;

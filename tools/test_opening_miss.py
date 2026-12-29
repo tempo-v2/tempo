@@ -1,5 +1,6 @@
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
 
@@ -29,6 +30,18 @@ def delivery(payload, kind, next_version=5):
         "rating": {"after": {"schedule_version": next_version}},
     }
     return {"request_id": payload["request_id"], "delivery": kind, "receipt": receipt}
+
+
+class BackfillTests(unittest.TestCase):
+    def test_hidden_counts_leave_status_unresolved_until_settlement(self):
+        tempo = client.LocalTempo("http://127.0.0.1:9000")
+        args = SimpleNamespace(action="status", after=0)
+        for withheld, expected in [(True, 3), (False, 2)]:
+            page = {"state": "done", "counts_withheld": withheld,
+                    "counts": {"backfill": {} if withheld else {"needs_review": 1}}}
+            with patch.object(tempo, "request", side_effect=[{"dataset": "data"}, page]), \
+                    patch("builtins.print"):
+                self.assertEqual(client.backfill(tempo, args), expected)
 
 
 class JournalTests(unittest.TestCase):
