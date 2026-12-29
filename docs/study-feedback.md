@@ -168,9 +168,12 @@ uses the existing two physical optional workers with zero queued work, a
 reads only dataset identity, active Study identity where required, addressed
 attempt or play and action, and the addressed correction. At most six
 addressed selects for the correction and no writes. For a retained
-tactics-play, application delivery checks the issued blind positions in
-this same snapshot against the immutable correction suffix. Cancellation
-is checked for each disclosed ply within the same deadline and SQL budget. The attempt receipt and encoded correction
+tactics-play, capture the issued blind positions in that same snapshot.
+Before encoding, check every move the lesson discloses against those
+positions. Include the demonstrated line, trial and defense, both exchange
+sequences and any king replies identified on a displayed board. Withhold
+only an overlapping lesson. Check cancellation during traversal within
+the original deadline. The attempt receipt and encoded correction
 moves are each capped at 16 KiB, the play outcome at 1 KiB, the action at
 64 bytes and the FEN at 256 bytes. Release the transaction before proof.
 Use at most 50,000 shared budget visits, including up to 10,000 exchange
