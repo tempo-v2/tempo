@@ -1778,7 +1778,7 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         ("!".repeat(crate::optional_read::MAX_JSON + 1), run),
     )?;
     assert_eq!(
-        commands.execute(play()).await?,
+        serde_json::from_slice::<Value>(&commands.execute(play()).await?)?,
         json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
     );
     assert_eq!(writes, changes(writer.clone()).await?);
