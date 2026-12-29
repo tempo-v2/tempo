@@ -1,23 +1,128 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Chess } from "chess.js";
+import { act } from "react";
 import { loadReview, restoreRecords } from "../src/paste_checkpoint.js";
 import { scanPlan, scanRules } from "../src/paste_review.js";
 import { jobServer, submitPreview } from "./paste-fixture.js";
 
+const legacy = "tempo.paste.v1.demo", journal = "tempo.paste.v2.demo";
+
+test("a confirmed fresh Start ignores denied legacy cleanup without reconnecting", async t => {
+  const calls = [], accesses = [];
+  let start;
+  const {tap,window,storage,text} = await submitPreview(t,{},jobServer((action,body)=>{
+    calls.push(action);
+    if (action === "start") start = body;
+  }));
+  t.mock.timers.enable({apis:["setTimeout"]});
+  for (const method of ["getItem","removeItem"]) {
+    const original = window.localStorage[method];
+    t.mock.method(window.localStorage,method,key=>{
+      if (key === legacy) {
+        accesses.push(method);
+        throw new Error("legacy storage denied");
+      }
+      return original(key);
+    });
+  }
+  await tap("White");
+  const {browser,review,command} = start;
+  assert.deepEqual(JSON.parse(storage.get(journal)),{browser,review,command});
+  const complete = /Analysis complete.*2 of 2 checked/.test(text());
+  await act(async()=>t.mock.timers.tick(15000));
+  assert.deepEqual({complete,calls,accesses},{complete:true,calls:["start"],accesses:[]});
+});
+
+function legacyCheckpoint(expires) {
+  const route = {fen:new Chess().fen(),moves:["e2e4","e7e5","g1f3","b8c6","f1b5"],name:"secret"};
+  return JSON.stringify({route,color:"white",expires,
+    records:[{done:true},{confirm:true}],boundary:JSON.stringify(["miss",0,"v1",scanRules])});
+}
+
 test("a compatible browser-only checkpoint migrates without leaking headers or extending expiry", async t => {
   let input;
   const {tap,storage} = await submitPreview(t,{},jobServer((action,body)=>{ if(action==="start") input=body; }));
-  const route = {fen:new Chess().fen(),moves:["e2e4","e7e5","g1f3","b8c6","f1b5"],name:"secret"};
   const expires = Date.now()+50000;
-  storage.set("tempo.paste.v1.demo", JSON.stringify({route,color:"white",expires,
-    records:[{done:true},{confirm:true}],boundary:JSON.stringify(["miss",0,"v1",scanRules])}));
+  storage.set(legacy,legacyCheckpoint(expires));
   await tap("New game");
   await tap("Resume review");
   assert.deepEqual(input.records,[{done:true},{confirm:true}]);
   assert.equal(input.migrated_expires,expires);
   assert.doesNotMatch(JSON.stringify(input),/secret|answers/);
-  assert.equal(storage.has("tempo.paste.v1.demo"),false);
+  assert.equal(storage.has(legacy),false);
+});
+
+for (const method of ["getItem","removeItem"]) test("a migrated Start survives denied legacy " + method, async t => {
+  const calls = [];
+  const {tap,window,storage,text} = await submitPreview(t,{},jobServer(action=>{
+    calls.push(action);
+    if (action !== "start") return;
+    const original = window.localStorage[method];
+    t.mock.method(window.localStorage,method,key=>{
+      if (key === legacy) throw new Error("cleanup denied");
+      return original(key);
+    });
+  }));
+  const raw = legacyCheckpoint(Date.now()+50000);
+  storage.set(legacy,raw);
+  await tap("New game");
+  await tap("Resume review");
+  assert.match(text(),/Analysis complete.*2 of 2 checked/);
+  await tap("New game");
+  await tap("Clear review");
+  assert.equal(JSON.parse(storage.get(journal)).cleared,true);
+  assert.equal(storage.get(legacy),raw);
+  assert.doesNotMatch(text(),/Resume review/);
+  assert.deepEqual(calls,["start","clear"]);
+});
+
+test("a migration settling after navigation leaves replacement bytes under one lock", async t => {
+  let accept;
+  const {tap,storage} = await submitPreview(t,{},jobServer((action,body,result)=>
+    new Promise(resolve=>{ accept = () => resolve(Response.json(result)); })));
+  const lock = t.mock.method(navigator.locks,"request");
+  const raw = legacyCheckpoint(Date.now()+50000);
+  storage.set(legacy,raw);
+  await tap("New game");
+  await tap("Resume review");
+  const {browser,review,command} = JSON.parse(storage.get(journal)).pending.body;
+  await tap("Back to Games");
+  storage.set(legacy,raw+" ");
+  await act(async()=>accept());
+  assert.equal(lock.mock.callCount(),1);
+  await lock.mock.calls[0].result;
+  assert.deepEqual(JSON.parse(storage.get(journal)),{browser,review,command});
+  assert.equal(storage.get(legacy),raw+" ");
+});
+
+test("a denied v2 confirmation preserves the migration for exact replay", async t => {
+  const calls = [], starts = [];
+  const {tap,window,storage,text} = await submitPreview(t,{},jobServer((action,body)=>{
+    calls.push(action);
+    if (action === "start") starts.push(body);
+  }));
+  const raw = legacyCheckpoint(Date.now()+50000);
+  storage.set(legacy,raw);
+  await tap("New game");
+  const write = window.localStorage.setItem;
+  const denied = t.mock.method(window.localStorage,"setItem",(key,value)=>{
+    if (key === journal && !JSON.parse(value).pending) throw new Error("receipt unavailable");
+    write(key,value);
+  });
+  await tap("Resume review");
+  assert.match(text(),/Allow browser storage/);
+  assert.deepEqual(JSON.parse(storage.get(journal)).pending.body,starts[0]);
+  assert.equal(storage.get(legacy),raw);
+  denied.mock.restore();
+  storage.set(legacy,raw+" ");
+  await tap("Back to Games");
+  await tap("Review a game");
+  await tap("Resume review");
+  assert.deepEqual(calls,["start","start","status"]);
+  assert.deepEqual(starts[1],starts[0]);
+  assert.equal(storage.get(legacy),raw+" ");
+  assert.match(text(),/Analysis complete.*2 of 2 checked/);
 });
 
 function checkpointFixture(t) {

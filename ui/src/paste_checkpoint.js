@@ -5,13 +5,19 @@ import { decodeLegacyRecords, decodeLegacyReview } from "./paste_legacy.js";
 const key = dataset => "tempo.paste.v1." + dataset;
 const limit = 524288;
 
+// Caller holds the dataset lock. Only the exact checkpoint may be retired.
+function removeLegacy(dataset, saved) {
+  try {
+    if (window.localStorage.getItem(key(dataset)) !== saved.raw) return false;
+    window.localStorage.removeItem(key(dataset));
+    return true;
+  } catch { return false; }
+}
+
 async function forgetReview(dataset, saved) {
   try {
-    return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) }, () => {
-      if (window.localStorage.getItem(key(dataset)) !== saved.raw) return false;
-      window.localStorage.removeItem(key(dataset));
-      return true;
-    });
+    return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) },
+      () => removeLegacy(dataset, saved));
   } catch { return false; }
 }
 
@@ -130,7 +136,6 @@ async function deliver(dataset, entry, signal) {
       !Array.isArray(result.records) || !result.command) throw Error("Invalid review receipt");
   const confirmed = { browser: entry.browser, review: entry.review, command: result.command };
   if (entry.pending || entry.command !== result.command) write(dataset, confirmed);
-  if (action === "start") window.localStorage.removeItem(key(dataset));
   return result;
 }
 
@@ -213,6 +218,9 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
       ...(migrating && { migrated_expires: saved.expires }) };
     signal.throwIfAborted();
     session.sent = true;
-    return send(dataset, latest, "start", input, signal);
+    const result = await send(dataset, latest, "start", input, signal);
+    // Only explicit migration knows the original bytes. Its receipt is already settled.
+    if (migrating) removeLegacy(dataset, saved);
+    return result;
   });
 }
