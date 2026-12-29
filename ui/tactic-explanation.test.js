@@ -248,6 +248,16 @@ test("material lessons identify the actual targets and withhold future attack ra
       assert.equal(decoded.initial[0].orig,"d5");
       assert.equal(decoded.shapes[0].orig,"d6");
     }
+    if(pattern.sequence?.length===2){
+      const extended=frames(start,pattern.sequence)[2];
+      const invalid={...lesson,frames:{...lesson.frames,length:2,2:extended}};
+      const key=JSON.stringify([dataset,"study-play",17,0,start,[root]]);
+      assert.equal(decodeLesson({...evidence("study-play"),lesson:invalid},key),null);
+      for(const ply of [-1,0.5,"0",2]){
+        assert.equal(presentLessonFrame({...decoded,frames:[...decoded.frames,extended]},
+          ply,ply===2?extended.fen:start,false),null);
+      }
+    }
     if(ray){
       const showsRay=ply=>presentLessonFrame(decoded,ply,lesson.frames[ply].fen,false)
         .shapes.some(s=>s.orig===ray[0] && s.dest===ray[1]);
@@ -353,6 +363,16 @@ test("en passant marks the captured pawn and then the landing square across moti
     assert.ok(before.shapes.some(s=>s.orig==="d5" && !s.dest));
     assert.ok(after.shapes.some(s=>s.orig==="d6" && !s.dest));
   }
+  const start="6k1/p7/8/3r4/3p1N2/8/4P3/6K1 w - - 0 1";
+  const line=["f4d5","a7a6","e2e4","d4e3","d5e3"];
+  const lesson={pattern:{kind:"hanging_piece",target:"d5"},recognition:"test_defender",
+    frames:frames(start,line),moves:line};
+  const decoded=decodeLesson({...evidence("study-play"),lesson},
+    JSON.stringify([dataset,"study-play",17,0,start,line]));
+  const rings=ply=>presentLessonFrame(decoded,ply,lesson.frames[ply].fen,false)
+    .shapes.filter(s=>!s.dest).map(s=>s.orig);
+  assert.deepEqual(rings(3),["e4"]);
+  assert.deepEqual(rings(4),["e3"]);
 });
 
 test("the mating net includes the king's castling destination on the issued defense",async()=>{

@@ -205,7 +205,8 @@ export function decodeLesson(reply, key) {
         reply.activity !== activity || reply.miss_ply !== missPly) return null;
     const lesson = reply.lesson;
     check(moves.length && moves.length <= 12 && JSON.stringify(moves) === JSON.stringify(lesson.moves));
-    check(lesson.frames.length === moves.length + 1 && Object.hasOwn(tips, lesson.recognition));
+    check(Array.isArray(lesson.frames) && lesson.frames.length === moves.length + 1 &&
+      Object.hasOwn(tips, lesson.recognition));
     const board = new Chess(fen);
     const line = [];
     for (let i = 0; i <= moves.length; i++) {
@@ -226,7 +227,8 @@ export function decodeLesson(reply, key) {
 }
 
 export function presentLessonFrame(lesson, ply, displayedFen, details) {
-  const frame = lesson?.frames[ply];
+  if (!lesson || !Number.isInteger(ply) || ply < 0 || ply > lesson.line.length) return null;
+  const frame = lesson.frames[ply];
   if (!frame || frame.fen !== displayedFen) return null;
   const { line, initial, shapes, extra } = lesson;
   const last = line[ply - 1], next = line[ply];
@@ -237,15 +239,19 @@ export function presentLessonFrame(lesson, ply, displayedFen, details) {
     return { shapes: details ? [...mate.shapes, ...mate.extra] : mate.shapes, text: mate.text,
       details: mate.details, extra: mate.extra, progress: "Checkmate." };
   }
+  const mark = (orig, brush) => {
+    if (!cues.some(s => !s.dest && s.orig === orig)) cues.push({ orig, brush });
+  };
+  if (next?.isEnPassant()) mark(captureSquare(next), tacticalTarget);
+  if (last?.isEnPassant()) mark(last.to, teaching);
   let progress = "";
   if (ply > 1) {
-    if (last.isEnPassant()) cues.push({ orig: last.to, brush: teaching });
     const actor = last.color === line[0].color ? "You played " : "Your opponent played ";
     progress = actor + last.san + ". ";
     if (last.san.endsWith("#")) progress += "Checkmate.";
     else if (next && next.color === line[0].color) {
       if (next.captured) {
-        cues.push({ orig: captureSquare(next), brush: tacticalTarget });
+        mark(captureSquare(next), tacticalTarget);
         progress += next.san + " takes the " + captureName(next) + ".";
       } else if (next.san.endsWith("#") && lesson.finalNet) {
         progress += next.san + " delivers mate. The king has no escape.";
