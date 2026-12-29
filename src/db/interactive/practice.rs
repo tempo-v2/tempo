@@ -1,6 +1,5 @@
-//! A committed move/correction remains accepted even if its presentation
-//! cannot be delivered. Starts and historical Study receipts retain their
-//! immutable request for replay on a withheld or unavailable response.
+//! Keep the committed command address when disclosure or delivery fails.
+//! Only writer-confirmed commands may enter delivery.
 use crate::{
     db,
     optional_read::{self, Reader},
@@ -29,10 +28,11 @@ pub(super) async fn authorize<T: Serialize + Send + 'static>(
     .await
 }
 
-pub(super) async fn start(database: PathBuf, view: FullLineView) -> Result<Vec<u8>> {
-    authorize(
+pub(super) async fn start(database: PathBuf, request: String, view: FullLineView) -> Result<Vec<u8>> {
+    deliver(
         database,
         view.dataset.clone(),
+        Address::Start { request, play: view.play },
         view,
         study_disclosure::check_play,
     )
@@ -51,6 +51,8 @@ struct Held {
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum Address {
+    Start { request: String, play: i64 },
+    Answer { attempt: i64 },
     Move { play: i64, step: i64 },
     Correction { activity: i64, step: usize },
 }

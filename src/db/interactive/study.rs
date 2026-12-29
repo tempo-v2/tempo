@@ -1,6 +1,7 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
 pub(crate) use super::{Command, Query, StudyCommand};
+use super::practice::{Address, deliver};
 use crate::study::{AnswerIntentV1, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
@@ -59,10 +60,11 @@ pub(crate) fn opening_focus_unseen(
 pub(crate) async fn answer(
     writer: Writer, database: PathBuf, input: AnswerIntentV1,
 ) -> anyhow::Result<Vec<u8>> {
+    let address = Address::Answer { attempt: input.attempt };
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| review::answer(db, input)).await?;
     if let Some(fen) = reply.replay_fen.clone() {
-        return super::practice::authorize(database, dataset, reply, move |tx, _, _| {
+        return deliver(database, dataset, address, reply, move |tx, _, _| {
             crate::study_disclosure::check_tactic_root(tx, &fen)
         }).await;
     }
@@ -122,12 +124,13 @@ impl OpeningDelivery {
 pub(crate) async fn puzzle_move(
     writer: Writer, database: PathBuf, input: full_line::Move,
 ) -> anyhow::Result<Vec<u8>> {
+    let address = Address::Move { play: input.play, step: input.step };
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| {
         review::move_full_line(db, input, review::FullLineSurface::Study)
     }).await?;
     if reply.replayed {
-        return super::practice::authorize(database, dataset, reply, |tx, reply, stopped| {
+        return deliver(database, dataset, address, reply, |tx, reply, stopped| {
             crate::study_disclosure::check_play(tx, &reply.view, stopped)
         }).await;
     }
@@ -645,11 +648,12 @@ async fn deliver_correction(
     input: crate::tactic_correction::Command,
     kind: &'static str,
 ) -> anyhow::Result<Vec<u8>> {
+    let address = Address::Correction { activity: input.activity, step: input.step };
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| review::correct_tactic(db, input, kind, true)).await?;
     if reply.replayed {
-        return super::practice::authorize(
-            database, dataset, reply, crate::study_disclosure::check_correction,
+        return deliver(
+            database, dataset, address, reply, crate::study_disclosure::check_correction,
         ).await;
     }
     Ok(serde_json::to_vec(&reply)?)

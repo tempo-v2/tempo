@@ -46,8 +46,9 @@ command!(
     }
 );
 pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<Vec<u8>> {
+    let request = input.request().to_owned();
     let view = writer.foreground(move |db| lichess_play::start(db, input)).await?;
-    practice::start(database, view).await
+    practice::start(database, request, view).await
 }
 
 pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<Vec<u8>> {
@@ -342,7 +343,8 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
 });
 
 pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<Vec<u8>> {
+    let request = input.request().to_owned();
     let view = writer.foreground(move |db| crate::game_puzzles::start(db, input)).await?;
-    practice::start(database, view).await
+    practice::start(database, request, view).await
 }
 command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);
