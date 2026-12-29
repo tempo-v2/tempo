@@ -4162,3 +4162,64 @@ fn impact_upgrade_preserves_defaults_and_rejects_incomplete_predecessors() -> Re
     assert!(Database::init(&path).is_err());
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn integrity_upgrades_live_impact_and_preserves_coverage() -> Result<()> {
+    use crate::games;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("impact.sqlite");
+    let db = Database::create(&path, IMPACT_SCHEMA)?;
+    let identity = dataset(&db)?;
+    let text = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+    let candidate = games::archive_game(crate::chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
+    let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+        anyhow::bail!("expected an archived game");
+    };
+    db.execute("INSERT INTO trend_impact VALUES(?1,0,2,'e2e4','d2d4',1,'test',12,7.5,0,0)", [&game])?;
+    db.execute("UPDATE coverage_defaults SET revision=29", [])?;
+    assert!(db.prepare("SELECT scan FROM trend_repair").is_err());
+    drop(db);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    Database::migrate_empty_or_current(&path)?;
+    let db = Database::init(&path)?;
+    assert_eq!(Database::version(&db)?, 123);
+    assert_eq!(dataset(&db)?, identity);
+    db.prepare("SELECT scan FROM trend_repair")?;
+    db.prepare("SELECT matched_positions FROM opening_pattern_evidence")?;
+    assert_eq!(db.query_row("SELECT swing FROM trend_impact WHERE game=?1", [&game], |r|r.get::<_,f64>(0))?, 7.5);
+    assert_eq!(db.query_row("SELECT revision FROM coverage_defaults", [], |r|r.get::<_,i64>(0))?, 29);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_impact_accepts_layout_spacing_but_rejects_weakened_constraint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("layout.sqlite");
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE trend_impact")?;
+    db.execute_batch(&IMPACT_LAYOUT.replace("game TEXT", "game   TEXT"))?;
+    drop(db);
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TABLE trend_impact")?;
+    db.execute_batch(&IMPACT_LAYOUT.replace("BETWEEN 0 AND 10)", "BETWEEN 0 AND 11)"))?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_missing_impact_rolls_back_upgrade() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("incomplete.sqlite");
+    let db = Database::create(&path, IMPACT_SCHEMA)?;
+    db.execute_batch("DROP TABLE trend_impact")?;
+    drop(db);
+    assert!(Database::migrate_games(&path).is_err());
+    let db = Database::open(&path)?;
+    assert_eq!(Database::version(&db)?, IMPACT_SCHEMA);
+    assert!(db.prepare("SELECT scan FROM trend_repair").is_err());
+    Ok(())
+}
