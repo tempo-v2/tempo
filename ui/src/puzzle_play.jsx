@@ -241,6 +241,25 @@ function useTacticDemonstration(view, reading) {
   return completed ? saved : null;
 }
 
+function PracticeStudyFeedback({ result }) {
+  switch (result?.game_study) {
+    case "scheduled": {
+      const due = new Date(result.due_day + "T12:00:00");
+      const label = Number.isNaN(due.getTime()) ? null :
+        new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(due);
+      return <p role="status">{label ? "Scheduled for " + label : "Scheduled in Study"}</p>;
+    }
+    case "review_queued":
+      return <p role="status">{result.rating === "Again" && "Again · "}Queued for Study review</p>;
+    case "already_counted":
+      return <p role="status">Today’s Study grade already counted</p>;
+    case "unavailable":
+      return <p role="status">Study scheduling is unavailable for this puzzle</p>;
+    default:
+      return result.rating === "Good" ? <p role="status">Solved · Study unchanged</p> : null;
+  }
+}
+
 export function PuzzleBoard({
   tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
   onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
@@ -399,6 +418,9 @@ export function PuzzleBoard({
   return <ExerciseLayout label={scope === "study" ? "Study" : "Play puzzle"} board={board} detailIdentity={view.play}
     top={scope === "study" ? heading : undefined}>
     {scope !== "study" && heading}
+    {view.mode === "practice" && (finished
+      ? <PracticeStudyFeedback result={view.result} />
+      : <p>Misses and reveals go to Study as Again. Correct solves leave your schedule unchanged.</p>)}
     {!finished && <h2>{view.color === "white" ? "White to move" : "Black to move"}</h2>}
     {correction && !correcting && !motion.moving && cue.waiting ? <p role="status">Correction complete</p> : correcting || correction && motion.moving ? <>{correcting && !motion.moving && !motion.previewed && <p role="status">Correct the move: {play(new Chess(correction.fen), correction.guide).san}</p>}{correctionMove.error}</> : finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>

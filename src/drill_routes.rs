@@ -63,6 +63,7 @@ enum Basis {
         line: String,
         path: Vec<String>,
         resets: i64,
+        route_epoch: i64,
     },
 }
 
@@ -247,6 +248,7 @@ pub(crate) fn exact_root(
             line: line.to_owned(),
             path,
             resets: resets(db, repertoire)?,
+            route_epoch: crate::opening_catalog::line_epoch(db, line)?.ok_or_else(|| anyhow::anyhow!("Unavailable Drill line"))?,
         },
     };
     Ok((!moves(db, repertoire, &root, &[])?.is_empty()).then_some(root))
@@ -259,10 +261,30 @@ pub(crate) fn current(db: &Connection, repertoire: &str, issued: &Root) -> Resul
             line,
             path,
             resets: issued_resets,
+            route_epoch,
         } => Ok(resets(db, repertoire)? == *issued_resets
+            && crate::opening_catalog::line_epoch(db, line)? == Some(*route_epoch)
             && exact_path(db, repertoire, &issued.color, line)?
                 .is_some_and(|(fen, active_path)| fen == issued.fen && active_path == *path)),
     }
+}
+
+/// Selected-line recall tolerates unrelated edits, so pin the selected
+/// reply's own publication lifetime in addition to its answer version.
+pub(crate) fn selected_reply_epoch(
+    db: &Connection, root: &Root, board: &Chess, version: &str,
+) -> Result<Option<i64>> {
+    if !matches!(&root.basis, Basis::Exact { .. }) {
+        // Color recall already pins the entire repertoire revision.
+        return Ok(None);
+    }
+    Ok(db.query_row(
+        "SELECT r.epoch FROM active_opening_position c
+         JOIN current_opening_catalog_reply r ON r.card=c.id
+         WHERE (c.repertoire_id,c.color,c.position_id,c.answer_version)=(?1,?2,?3,?4)",
+        (&root.repertoire, &root.color, chess::position_id(board), version),
+        |row| row.get(0),
+    ).optional()?)
 }
 
 pub(crate) fn current_reply(

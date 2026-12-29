@@ -60,7 +60,7 @@ impl Runtime {
         staging: Option<uploads::Staging>,
     ) -> Self {
         Self {
-            drill: crate::drill::Service::new(database.clone()),
+            drill: crate::drill::Service::with_misses(database.clone(), crate::drill::Writer::new(writer.clone())),
             explorer: None,
             database,
             opening_engine: None,

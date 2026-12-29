@@ -1,7 +1,7 @@
 //! Issued comparisons. The application applies the returned first assessment in
 //! the same writer transaction as the attempt and immutable command receipt.
 //! No discovery, repertoire, Queue or Learning access during play or resume.
-use crate::{chess, contrast_content::Pair, db};
+use crate::{chess, contrast_content::Pair, db, practice::Purpose};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -193,20 +193,25 @@ impl Attempt {
     }
 }
 
-fn insert(db: &Connection, issued: Issued, manual: Option<(&str, &str)>) -> Result<Value> {
+fn insert(
+    db: &Connection,
+    issued: Issued,
+    practice: bool,
+    manual: Option<(&str, &str)>,
+) -> Result<Value> {
     issued.validate()?;
     let progress = Progress::default();
     let (request, address) = manual.unzip();
     let id = db.query_row(
-        "INSERT INTO contrast_attempt(request,address,issued,progress) VALUES(?1,?2,?3,?4) RETURNING id",
-        (request,address,serde_json::to_string(&issued)?,serde_json::to_string(&progress)?),
+        "INSERT INTO contrast_attempt(request,address,issued,progress,practice) VALUES(?1,?2,?3,?4,?5) RETURNING id",
+        (request,address,serde_json::to_string(&issued)?,serde_json::to_string(&progress)?,practice),
         |r| r.get::<_,i64>(0),
     )?;
-    if manual.is_none() {
+    if !practice {
         ensure!(db.execute("UPDATE study SET comparison=?1 WHERE singleton=1 AND comparison IS NULL AND active IS NULL", [id])?==1, Conflict);
     }
     Attempt {
-        practice: manual.is_some(),
+        practice,
         id,
         revision: 0,
         issued,
@@ -216,7 +221,7 @@ fn insert(db: &Connection, issued: Issued, manual: Option<(&str, &str)>) -> Resu
 }
 
 pub(crate) fn issue(db: &Connection, pair: &Pair) -> Result<Value> {
-    insert(db, Issued::new(pair), None)
+    insert(db, Issued::new(pair), false, None)
 }
 
 fn read(db: &Connection, id: i64) -> Result<Attempt> {
@@ -225,7 +230,7 @@ fn read(db: &Connection, id: i64) -> Result<Attempt> {
 fn read_attempt(db: &Connection, id: i64, history: bool) -> Result<Attempt> {
     let (revision, issued, progress, practice) = db
         .query_row(
-            "SELECT revision,issued,progress,request IS NOT NULL FROM contrast_attempt
+            "SELECT revision,issued,progress,practice FROM contrast_attempt
          WHERE id=?1 AND (closed=0 OR ?2)",
             (id, history),
             |r| {
@@ -298,7 +303,7 @@ pub(crate) fn needs_disclosure(db: &Connection, input: &Value) -> Result<bool> {
         .filter(|n| *n <= 4)
         .ok_or(Conflict)?;
     db.query_row(
-        "SELECT request IS NOT NULL OR EXISTS(
+        "SELECT practice OR EXISTS(
            SELECT 1 FROM contrast_receipt
            WHERE attempt=?1 AND revision=?2 AND disclosure IS NOT NULL)
          FROM contrast_attempt WHERE id=?1",
@@ -326,7 +331,7 @@ pub(crate) fn practice(
     ensure!(address.len() <= 4096, Conflict);
     let saved = db
         .query_row(
-            "SELECT id,address,closed FROM contrast_attempt WHERE request=?1",
+            "SELECT id,address,closed FROM contrast_attempt WHERE request=?1 AND practice=1",
             [&input.request],
             |r| {
                 Ok((
@@ -343,8 +348,19 @@ pub(crate) fn practice(
             Value::Null
         } else {
             let attempt = read(db, id)?;
-            if attempt.graded() {
-                check_disclosure(&attempt.positions(), withheld)?;
+            if attempt.graded()
+                && let Err(error) = check_disclosure(&attempt.positions(), withheld)
+            {
+                let revision = attempt.revision.checked_sub(1).ok_or(Conflict)?;
+                let saved: String = db.query_row(
+                    "SELECT reply FROM contrast_receipt WHERE attempt=?1 AND revision=?2",
+                    (id, revision),
+                    |r| r.get(0),
+                )?;
+                return Ok(Practice::Resume(
+                    confirm_again(&serde_json::from_str(&saved)?, &input.dataset, id, revision)
+                        .ok_or(error)?,
+                ));
             }
             attempt.view()?
         }
@@ -358,7 +374,12 @@ pub(crate) fn practice(
 
 pub(crate) fn start(db: &Connection, input: Start, pair: &Pair) -> Result<Value> {
     let address = serde_json::to_string(&input.address)?;
-    let view = insert(db, Issued::new(pair), Some((&input.request, &address)))?;
+    let view = insert(
+        db,
+        Issued::new(pair),
+        true,
+        Some((&input.request, &address)),
+    )?;
     Ok(json!({"dataset":input.dataset,"contrast":view}))
 }
 
@@ -373,6 +394,16 @@ struct Command {
     movement: Option<String>,
     finish: Option<bool>,
     surrender: Option<bool>,
+}
+
+// Only the receipt of a committed manual Again carries this marker. Older
+// ungraded receipts and correction replies cannot attest to a schedule change.
+fn confirm_again(reply: &Value, dataset: &str, id: i64, revision: u8) -> Option<Value> {
+    (reply["accepted_again"] == true).then(|| {
+        json!({
+            "dataset": dataset, "status": "accepted_again_withheld", "id": id, "revision": revision
+        })
+    })
 }
 
 type Outcome = (Value, Option<(String, String, bool)>);
@@ -396,46 +427,50 @@ pub(crate) fn command(
         .optional()?;
     if let Some((saved, reply, disclosure)) = saved {
         ensure!(saved == payload, Conflict);
-        if let Some(positions) = disclosure {
-            check_disclosure(&serde_json::from_str(&positions)?, withheld)?;
+        let reply: Value = serde_json::from_str(&reply)?;
+        if let Some(positions) = disclosure
+            && let Err(error) = check_disclosure(&serde_json::from_str(&positions)?, withheld)
+        {
+            return Ok((
+                confirm_again(&reply, &input.dataset, id, input.revision).ok_or(error)?,
+                None,
+            ));
         }
-        return Ok((serde_json::from_str(&reply)?, None));
+        return Ok((reply, None));
     }
     let mut attempt = read(db, input.id)?;
     ensure!(
         attempt.practice == input.practice && attempt.revision == input.revision,
         Conflict
     );
-    let (view, assessment) = match (input.finish, input.side, input.movement, input.surrender) {
-        (None, None, None, Some(true)) if !attempt.practice && !attempt.graded() => {
+    let (view, verdict) = match (input.finish, input.side, input.movement, input.surrender) {
+        (None, None, None, Some(true)) if !attempt.graded() => {
             attempt.progress.surrendered = true;
             attempt.revision += 1;
-            (
-                attempt.view()?,
-                Some((
-                    attempt.issued.key.clone(),
-                    attempt.issued.evidence.clone(),
-                    false,
-                )),
-            )
+            (attempt.view()?, Some(false))
         }
         (Some(true), None, None, None) if attempt.complete() => (Value::Null, None),
         (None, Some(side), Some(movement), None) => {
             let result = attempt.play(side, &movement)?;
             attempt.revision += 1;
-            (
-                attempt.view()?,
-                result.filter(|_| !attempt.practice).map(|passed| {
-                    (
-                        attempt.issued.key.clone(),
-                        attempt.issued.evidence.clone(),
-                        passed,
-                    )
-                }),
-            )
+            (attempt.view()?, result)
         }
         _ => return Err(Conflict.into()),
     };
+    let purpose = if attempt.practice {
+        Purpose::Practice
+    } else {
+        Purpose::Learning
+    };
+    let assessment = verdict
+        .filter(|&passed| purpose.grades(passed))
+        .map(|passed| {
+            (
+                attempt.issued.key.clone(),
+                attempt.issued.evidence.clone(),
+                passed,
+            )
+        });
     let disclosure = if attempt.graded() && input.finish.is_none() {
         let positions = attempt.positions();
         if attempt.practice {
@@ -467,7 +502,10 @@ pub(crate) fn command(
             Conflict
         );
     }
-    let reply = json!({"dataset":input.dataset,"contrast":view});
+    let mut reply = json!({"dataset":input.dataset,"contrast":view});
+    if attempt.practice && verdict == Some(false) && assessment.is_some() {
+        reply["accepted_again"] = json!(true);
+    }
     db.execute(
         "INSERT INTO contrast_receipt(attempt,revision,command,reply,disclosure) VALUES(?1,?2,?3,?4,?5)",
         (id, input.revision, payload, serde_json::to_string(&reply)?,disclosure),
@@ -485,6 +523,7 @@ mod tests {
             "CREATE TABLE study(singleton INTEGER PRIMARY KEY,active INTEGER); INSERT INTO study VALUES(1,NULL); CREATE TABLE metadata(dataset TEXT); INSERT INTO metadata VALUES ('test');",
         )?;
         db.execute_batch(include_str!("contrast.sql"))?;
+        db.execute_batch(crate::db::PAIR_PURPOSE)?;
         Ok(db)
     }
 
@@ -549,7 +588,7 @@ mod tests {
     #[test]
     fn surrender_preserves_played_side_and_requires_real_correction() -> Result<()> {
         let db = database()?;
-        let id = insert(&db, pair(), None)?["id"].as_i64().unwrap();
+        let id = insert(&db, pair(), false, None)?["id"].as_i64().unwrap();
         command(&db, play(id, 0, 0, "g1f3"), no_visibility_read())?;
         assert!(analysis_boards(&db, id, |_, _, _| unreachable!()).is_err());
         let give_up =
@@ -573,7 +612,7 @@ mod tests {
         let moves = ["g1f3", "b1c3"];
         for first in 0..2 {
             for mask in 0..4 {
-                let view = insert(&db, pair(), None)?;
+                let view = insert(&db, pair(), false, None)?;
                 let id = view["id"].as_i64().unwrap();
                 assert_blind(&view);
                 let choice = |i: usize| moves[if mask & (1 << i) == 0 { i } else { 1 - i }];
@@ -657,9 +696,69 @@ mod tests {
     }
 
     #[test]
+    fn purpose_survives_request_changes_and_withheld_replay() -> Result<()> {
+        let db = database()?;
+        let request = "070eb76e-cf82-42c0-8831-5225ef8de451";
+        let start = json!({"dataset":"test","request":request,"address":{}});
+        let manual = insert(&db, pair(), true, Some((request, "{}")))?;
+        let id = manual["id"].as_i64().unwrap();
+        db.execute(
+            "UPDATE contrast_attempt SET request=NULL,address=NULL WHERE id=?1",
+            [id],
+        )?;
+        let mut first = play(id, 0, 0, "g1f3");
+        first["practice"] = json!(true);
+        assert!(needs_disclosure(&db, &first)?);
+        assert_eq!(command(&db, first, Ok(vec![]))?.1, None);
+        let mut second = play(id, 1, 1, "b1c3");
+        second["practice"] = json!(true);
+        assert_eq!(command(&db, second, Ok(vec![]))?.1, None);
+        let id = insert(&db, pair(), true, Some((request, "{}")))?["id"]
+            .as_i64()
+            .unwrap();
+        let give_up =
+            json!({"dataset":"test","id":id,"practice":true,"revision":0,"surrender":true});
+        let (saved, grade) = command(&db, give_up.clone(), Ok(vec![]))?;
+        assert!(!grade.unwrap().2);
+        let daily = insert(&db, pair(), false, None)?;
+        db.execute(
+            "UPDATE contrast_attempt SET request=?1,address='{}' WHERE id=?2",
+            (
+                "070eb76e-cf82-42c0-8831-5225ef8de452",
+                daily["id"].as_i64().unwrap(),
+            ),
+        )?;
+        assert_eq!(current(&db)?.unwrap(), daily);
+        let withheld = || Ok(blind_positions(&db)?.unwrap().1);
+        let writes = db.total_changes();
+        let confirmation =
+            json!({"dataset":"test","status":"accepted_again_withheld","id":id,"revision":0});
+        assert_eq!(
+            command(&db, give_up.clone(), withheld())?,
+            (confirmation.clone(), None)
+        );
+        assert_eq!(resume(&db, start.clone(), withheld())?, confirmation);
+        assert_eq!(db.total_changes(), writes);
+        let daily_id = daily["id"].as_i64().unwrap();
+        command(&db, play(daily_id, 0, 0, "g1f3"), no_visibility_read())?;
+        assert!(
+            command(&db, play(daily_id, 1, 1, "b1c3"), no_visibility_read())?
+                .1
+                .unwrap()
+                .2
+        );
+        assert_eq!(
+            resume(&db, start, Ok(vec![]))?["contrast"],
+            saved["contrast"]
+        );
+        assert_eq!(command(&db, give_up, Ok(vec![]))?, (saved, None));
+        Ok(())
+    }
+
+    #[test]
     fn practice_is_isolated() -> Result<()> {
         let db = database()?;
-        let daily = insert(&db, pair(), None)?;
+        let daily = insert(&db, pair(), false, None)?;
         let request = "070eb76e-cf82-42c0-8831-5225ef8de451";
         let address = json!({"positions":["a","b"]});
         let start = json!({"dataset":"test","request":request,"address":address});
@@ -752,7 +851,7 @@ mod tests {
     #[test]
     fn failed_receipt_rolls_back_grade_and_preserves_issued_answers() -> Result<()> {
         let mut db = database()?;
-        let view = insert(&db, pair(), None)?;
+        let view = insert(&db, pair(), false, None)?;
         let id = view["id"].as_i64().unwrap();
         let (locked, _) = command(&db, play(id, 0, 0, "g1f3"), no_visibility_read())?;
         let answer = play(id, 1, 1, "b1c3");

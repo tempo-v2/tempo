@@ -64,7 +64,35 @@ const REVIEW_SCHEMA: i32 = 120;
 const DEFAULTS_SCHEMA: i32 = 121;
 const IMPACT_SCHEMA: i32 = 122;
 const EXCHANGE_SCHEMA: i32 = 123;
-pub(crate) const SCHEMA: i32 = 124;
+const MOTIF_SCHEMA: i32 = 124;
+pub(crate) const SCHEMA: i32 = 125;
+// Only the stopped migration interprets the predecessor launcher encoding.
+// New issuance persists purpose independently of request and address.
+pub(crate) const PAIR_PURPOSE: &str = "
+    ALTER TABLE contrast_attempt ADD COLUMN practice INTEGER NOT NULL DEFAULT 0 CHECK(practice IN (0,1));
+    UPDATE contrast_attempt SET practice=1 WHERE request IS NOT NULL;
+    DROP INDEX contrast_current;
+    CREATE UNIQUE INDEX contrast_current ON contrast_attempt(closed) WHERE practice=0 AND closed=0;";
+
+const PRACTICE_LAYOUT: &str = "CREATE TABLE drill_miss_receipt(
+    id INTEGER PRIMARY KEY REFERENCES attempts(id),
+    dataset TEXT NOT NULL, session TEXT NOT NULL, incarnation TEXT NOT NULL, revision INTEGER NOT NULL,
+    action TEXT NOT NULL, card TEXT NOT NULL, version TEXT NOT NULL,
+    UNIQUE(session,incarnation,revision)
+) STRICT";
+
+fn install_practice_layout(db: &Connection) -> Result<()> {
+    db.execute_batch(PRACTICE_LAYOUT)?;
+    db.execute_batch(PAIR_PURPOSE)?;
+    check_practice_layout(db)
+}
+
+fn check_practice_layout(db: &Connection) -> Result<()> {
+    let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='drill_miss_receipt'", [], |r| r.get(0))?;
+    db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE practice=0 AND closed=0")?;
+    ensure!(sql == PRACTICE_LAYOUT, "Unexpected Drill receipt layout");
+    Ok(())
+}
 const DRILL_LAYOUT: &str = "CREATE TABLE game_puzzle_drills(play INTEGER PRIMARY KEY REFERENCES lichess_plays(id)) STRICT";
 
 fn check_drill_layout(db: &Connection) -> Result<()> {
@@ -202,7 +230,11 @@ fn check_contrast_layout(db: &Connection) -> Result<()> {
     );
     db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
     db.prepare("SELECT generation,repertoire,rank,id,other FROM main.contrast_cross")?;
-    db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
+    if Database::version(db)? < SCHEMA {
+        db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
+    } else {
+        check_practice_layout(db)?;
+    }
     db.prepare("SELECT attempt,revision,command,reply,disclosure FROM main.contrast_receipt")?;
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
     db.prepare("SELECT id FROM main.contrast_dirty")?;
@@ -464,6 +496,7 @@ impl Database {
             check_impact_layout(&db)?;
             check_exchange_layout(&db)?;
             check_drill_layout(&db)?;
+            check_practice_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -659,7 +692,7 @@ impl Database {
     fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
         // Rewind schema 123 before a disposable predecessor drops the
         // enrollment table and Queue columns referenced by the projection.
-        db.execute_batch("DROP TABLE IF EXISTS game_puzzle_drills; DROP VIEW IF EXISTS queue_exchange_priority;
+        db.execute_batch("DROP TABLE IF EXISTS drill_miss_receipt; DROP TABLE IF EXISTS game_puzzle_drills; DROP VIEW IF EXISTS queue_exchange_priority;
                           DROP TABLE IF EXISTS exchange_check;
                           DROP TRIGGER IF EXISTS exchange_remove;")?;
         db.execute_batch(
@@ -1277,7 +1310,8 @@ impl Database {
         if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
         if version >= IMPACT_SCHEMA { install_impact_layout(&db)?; }
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
-        if version >= SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
+        if version >= MOTIF_SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
+        if version >= SCHEMA { install_practice_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
@@ -1393,14 +1427,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -4089,12 +4123,72 @@ fn motif_drill_upgrade_keeps_ordinary_practice() -> Result<()> {
     let current = Database::init(&path)?;
     assert_eq!(dataset(&current)?, identity);
     check_drill_layout(&current)?;
-    assert!(crate::full_line_store::game_study_intent(&current, play)?);
-    assert!(!crate::full_line_store::is_game_drill(&current, play)?);
+    assert!(crate::full_line_store::is_game_practice(&current, play)?);
+    assert!(!crate::full_line_store::legacy_drill_request(&current, play)?);
     let intent = serde_json::json!({"dataset":identity,"puzzle":exercise.key(),"revision":"v1",
         "practice":true,"request":request});
     let mut current = current;
     assert_eq!(crate::game_puzzles::start(&mut current, serde_json::from_value(intent)?)?.play, play);
     assert_eq!(current.query_row("SELECT count(*) FROM game_puzzle_drills", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
+}
+
+#[test]
+fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("practice.db");
+    let mut prior = Database::create(&path, MOTIF_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    let tx = prior.transaction()?;
+    let exercise = crate::full_line::PublishedExercise::from_source(
+        "game-puzzle", "practice-upgrade", "v1".into(),
+        crate::chess::Route { fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1".into(), moves: vec!["f7e8".into()] },
+    )?;
+    crate::full_line_store::publish(&tx, &exercise)?;
+    let mut launches = Vec::new();
+    for n in 0..3 {
+        let request = format!("00000000-0000-0000-0000-{n:012}");
+        let play = crate::full_line_store::start_game_practice(&tx, &request, exercise.key(), "v1")?.play;
+        tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [&request])?;
+        if n == 1 {
+            tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
+        }
+        launches.push((request, play));
+    }
+    tx.execute_batch("INSERT INTO contrast_attempt(request,address,issued,progress)
+        VALUES(NULL,NULL,'{}','{}'), ('00000000-0000-0000-0000-000000000001','{}','{}','{}')")?;
+    let historical = r#"{"rating":"Good","repeat":"None","due_day":"2026-12-31","game_study":"scheduled"}"#;
+    tx.execute("UPDATE lichess_plays SET result=?1,ply=1 WHERE id=?2", (historical, launches[2].1))?;
+    tx.commit()?;
+    drop(prior);
+    Database::migrate_games(&path)?;
+    let mut current = Database::init(&path)?;
+    check_practice_layout(&current)?;
+    assert_eq!(current.query_row("SELECT sum(practice),sum(practice=0) FROM contrast_attempt", [],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?, (1,1));
+    let before = current.total_changes();
+    for (n,(request, play)) in launches.iter().enumerate() {
+        let mut intent = serde_json::json!({"dataset":identity,"puzzle":exercise.key(),"revision":"v1",
+            "practice":true,"request":request});
+        if n == 1 { intent["misses_only"] = true.into(); }
+        let replay = crate::game_puzzles::start(&mut current, serde_json::from_value(intent)?)?;
+        assert_eq!(replay.play, *play);
+        if n == 2 {
+            assert_eq!(serde_json::to_value(replay)?["result"]["game_study"], "scheduled");
+        }
+    }
+    assert_eq!(current.total_changes(), before);
+    for (_,play) in &launches[..2] {
+        let cmd = || crate::full_line::Move {
+            dataset: identity.clone(), play:*play, step:0, played:Some("f7e8".to_owned()),
+        };
+        let surface = || crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card };
+        let solved = crate::review::move_full_line(&mut current, cmd(), surface())?;
+        assert!(solved.view.result.unwrap().game_study.is_none());
+        let writes = current.total_changes();
+        crate::review::move_full_line(&mut current, cmd(), surface())?;
+        assert_eq!(current.total_changes(), writes);
+    }
+    assert_eq!(current.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_,i64>(0))?, 0);
     Ok(())
 }

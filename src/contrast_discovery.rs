@@ -1542,7 +1542,8 @@ mod tests {
         assert!(crate::contrast_queue::prepared(&db, now)?.is_none());
         queue_store::finish(&db, opening.work, true, now)?;
         assert_eq!(
-            db.query_row("SELECT work FROM queue_opening_pass", [], |r| r.get::<_, i64>(0))?,
+            db.query_row("SELECT work FROM queue_opening_pass", [], |r| r
+                .get::<_, i64>(0))?,
             opening.work
         );
         drop(db);
@@ -1638,6 +1639,116 @@ mod tests {
         review::contrast_command(&mut db, (finish, false))?;
         assert!(crate::contrast::current(&db)?.is_none());
         assert_eq!(opening_retry::completion_basis(&db)?, 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn practice_again_reaches_daily_once_after_spacing() -> Result<()> {
+        use crate::{contrast_queue, daily_store, opening_retry, queue_store, review, study::Next};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("practice.sqlite");
+        let mut db = db::Database::init(&path)?;
+        save(&db, "e7e5", "g1f3")?;
+        save(&db, "e7e6", "b1c3")?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,1,2 FROM cards WHERE kind='opening'",
+            [],
+        )?;
+        use serde_json::json;
+        super::publish_without_labels(&path).await?;
+        let now = chrono::Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        while !contrast_queue::project(&db)? {}
+        let (id, repertoire): (String, String) = db.query_row(
+            "SELECT id,repertoire FROM contrast_cross JOIN contrast_head USING(generation) LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let pair = load(&db, &id)?.unwrap();
+        let dataset = db::dataset(&db)?;
+        let start = |db: &mut Connection, n: usize| -> Result<_> {
+            Ok(review::contrast_command(db,(json!({
+                "dataset":dataset, "request":format!("00000000-0000-4000-8000-{n:012}"),
+                "address":{"contrast_id":id,"selection":{"dataset":dataset,"repertoire":repertoire,"color":"white"}}
+            }),true))?["contrast"].clone())
+        };
+        let play = |view: &serde_json::Value, side: usize, wrong: bool| {
+            let index = usize::from(view["boards"][side]["fen"] != pair.boards[0].fen);
+            json!({"dataset":dataset,"id":view["id"],"practice":view["practice"],"revision":side,"side":side,
+                "movement":pair.boards[if wrong {1-index} else {index}].answer})
+        };
+        let ready = |db: &Connection| -> Result<bool> {
+            contrast_queue::prepare(db, now)?;
+            Ok(contrast_queue::prepared(db, now)?.is_some())
+        };
+        let space = |db: &Connection| -> Result<()> {
+            let (clock, spacing): (i64, i64) = db.query_row(
+                "SELECT after_completion,spacing FROM contrast_learning WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(clock, opening_retry::completion_basis(db)?);
+            assert!((3..=15).contains(&spacing));
+            for i in 0..spacing {
+                assert!(!ready(db)?);
+                opening_retry::completed(db, &format!("other-{clock}-{i}"))?;
+            }
+            assert!(ready(db)?);
+            Ok(())
+        };
+        for i in 0..10 {
+            opening_retry::completed(&db, &format!("initial-{i}"))?;
+        }
+        assert!(!ready(&db)?);
+        let manual = start(&mut db, 1)?;
+        let first = review::contrast_command(&mut db, (play(&manual, 0, true), false))?;
+        assert!(first["contrast"].get("passed").is_none());
+        assert!(crate::contrast_learning::read(&db, &id)?.is_none());
+        let miss = play(&manual, 1, false);
+        db.execute_batch("CREATE TEMP TRIGGER reject_again BEFORE INSERT ON contrast_dirty BEGIN SELECT RAISE(ABORT,'reject Again'); END;")?;
+        assert!(review::contrast_command(&mut db, (miss.clone(), false)).is_err());
+        assert!(crate::contrast_learning::read(&db, &id)?.is_none());
+        db.execute_batch("DROP TRIGGER reject_again")?;
+        let failed = review::contrast_command(&mut db, (miss.clone(), false))?;
+        assert_eq!(failed["contrast"]["phase"], "correction");
+        space(&db)?;
+        let successful = start(&mut db, 2)?;
+        let writes = db.total_changes();
+        for side in 0..2 {
+            review::contrast_command(&mut db, (play(&successful, side, false), false))?;
+        }
+        assert_eq!(db.total_changes() - writes, 4); // Two progress updates and two receipts.
+        assert!(contrast_queue::prepared(&db, now)?.is_some());
+        let give_up = |view: &serde_json::Value| json!({"dataset":dataset,"id":view["id"],"practice":true,"revision":0,"surrender":true});
+        let again = give_up(&start(&mut db, 3)?);
+        review::contrast_command(&mut db, (again, false))?;
+        space(&db)?; // The old prepared offer must not bypass the new gap.
+        let pending = give_up(&start(&mut db, 4)?);
+        let daily = serde_json::to_value(review::next_at(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?)?;
+        assert_eq!(daily["activity_mode"], "contrast");
+        assert!(
+            review::contrast_command(&mut db, (pending.clone(), false))
+                .unwrap_err()
+                .is::<crate::contrast::Withheld>()
+        );
+        for side in 0..2 {
+            review::contrast_command(&mut db, (play(&daily["contrast"], side, false), false))?;
+        }
+        review::contrast_command(&mut db, (pending, false))?;
+        let finish = json!({"dataset":dataset,"id":daily["contrast"]["id"],"practice":false,"revision":2,"finish":true});
+        review::contrast_command(&mut db, (finish, false))?;
+        let writes = db.total_changes();
+        assert_eq!(review::contrast_command(&mut db, (miss, false))?, failed);
+        assert_eq!(db.total_changes(), writes);
+        assert!(crate::contrast_learning::read(&db, &id)?.unwrap().retry());
         Ok(())
     }
 

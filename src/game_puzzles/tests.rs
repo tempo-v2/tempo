@@ -505,16 +505,16 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
         Ok(db.query_row("SELECT source FROM opening_study_branch_basis", [], |row| row.get(0))?)
     };
     let before_openings = opening_revision(&db)?;
-    settling.store(true, std::sync::atomic::Ordering::Relaxed);
     let command = json!({"dataset":dataset,"play":first["play"],"step":0,"played":accepted});
     let solved = send("/api/tactics/plays/move".into(), Some(command.clone())).await?;
     assert_eq!(solved["result"]["rating"], "Good");
-    assert_eq!(solved["result"]["game_study"], "scheduled");
-    assert!(solved["result"]["due_day"].is_string());
+    assert!(solved["result"]["game_study"].is_null());
+    assert!(solved["result"]["due_day"].is_null());
     assert_eq!(
         send("/api/tactics/plays/move".into(), Some(command)).await?,
         solved
     );
+    settling.store(true, std::sync::atomic::Ordering::Relaxed);
     let first_play = first["play"].as_i64().unwrap();
     let feedback = request(format!("/api/study/tactic-feedback/{first_play}?dataset={dataset}"), None).await?;
     let glyphs = request(format!("/api/move-glyphs/study/{first_play}?dataset={dataset}&step=0"), None).await?;
@@ -528,16 +528,10 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
          (StatusCode::CONFLICT, &json!("stale_attempt")), (StatusCode::NOT_FOUND, &json!("note_missing"))),
         "A Tactics play cannot authorize Study receipt or note access",
     );
-    assert_eq!(count(&db, "learning")?, 1);
+    assert_eq!(count(&db, "learning")?, 0);
     assert_eq!(count(&db, "attempts")?, 0);
-    assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
-    assert_eq!(db.query_row("SELECT play FROM game_puzzle_tactics_grade", [], |row| row.get::<_, i64>(0))?, first_play);
-    assert_eq!(db.query_row("SELECT card FROM game_puzzle_study", [], |row| row.get::<_, String>(0))?, legacy_card);
+    assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 0);
     assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
-    let prior: (f32, f32, i64) = db.query_row(
-        "SELECT stability,difficulty,due_at FROM learning", [],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    )?;
 
     let play_again = send("/api/tactics/game-puzzles/start".into(), Some(json!({
         "dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
@@ -555,10 +549,10 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
         Ok(db.query_row("SELECT obligation FROM queue_pending WHERE card_id=?1", [&legacy_card], |row| row.get(0))?)
     };
     assert_eq!(pending(&db)?, -play_again["play"].as_i64().unwrap());
-    assert_eq!(db.query_row(
-        "SELECT stability,difficulty,due_at FROM learning", [],
-        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    )?, prior);
+    assert_eq!(db.query_row("SELECT play FROM game_puzzle_tactics_grade", [], |row| row.get::<_, i64>(0))?, play_again["play"].as_i64().unwrap());
+    assert_eq!(db.query_row("SELECT card FROM game_puzzle_study", [], |row| row.get::<_, String>(0))?, legacy_card);
+    let prior = crate::db::learning_snapshot(&db, &legacy_card)?;
+    assert!(prior.is_some());
     db.execute(
         "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
              VALUES('ordinary','tactic','Game puzzle','white',?1,?2,?3)",
@@ -588,6 +582,7 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
         "dataset":dataset,"play":another["play"],"step":0,"played":"f7f6"
     }))).await?;
     assert_eq!(wrong["result"]["game_study"], "review_queued");
+    assert_eq!(crate::db::learning_snapshot(&db, &legacy_card)?, prior);
     let current_miss = pending(&db)?;
     assert_eq!(current_miss, -another["play"].as_i64().unwrap());
     let completion_clock = |db: &Connection| -> Result<i64> {
@@ -919,10 +914,10 @@ fn confirm_with_newer_miss(correct: bool) -> Result<()> {
         Ok(crate::review::move_full_line_at(db, crate::full_line::Move {
             dataset: dataset.clone(), play: play.play, step: 0, played,
         }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?
-            .view.result.unwrap().game_study.unwrap())
+            .view.result.unwrap().game_study)
     };
 
-    assert!(matches!(finish(&mut db, 1, Some(movement.into()))?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 1, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     for other in ["a", "b", "c"] {
         crate::opening_retry::completed(&db, other)?;
     }
@@ -930,7 +925,7 @@ fn confirm_with_newer_miss(correct: bool) -> Result<()> {
     let active = crate::review::next_at(&mut db, Next { dataset: Some(dataset.clone()), after: None }, now)?.unwrap();
     assert!(crate::capture_recall::granted(&db, &card, active.attempt)?);
     let play = full_line_store::for_review(&db, active.attempt)?.unwrap();
-    assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 2, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     let pending = |db: &Connection| -> Result<Option<(i64,bool,i64,i64)>> {
         Ok(db.query_row(
             "SELECT obligation,immediate,available_after,accepted_at FROM queue_pending WHERE card_id=?1",
@@ -1026,10 +1021,10 @@ fn shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_wit
         Ok(crate::review::move_full_line_at(db, crate::full_line::Move {
             dataset: dataset.clone(), play: play.play, step: 0, played,
         }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?
-            .view.result.unwrap().game_study.unwrap())
+            .view.result.unwrap().game_study)
     };
-    assert!(matches!(finish(&mut db, 1, Some(movement.into()))?, GamePuzzleStudyEffect::Scheduled));
-    assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 1, Some(movement.into()))?, None));
+    assert!(matches!(finish(&mut db, 2, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     let projection = |db: &Connection| -> Result<(String, bool, i64)> {
         Ok(db.query_row(
             "SELECT p.game_played_day,p.game_recency_exempt,
@@ -1041,7 +1036,7 @@ fn shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_wit
     assert_eq!(projection(&db)?, (today.clone(), true, 1));
     withdraw(&mut db, "earlier", true)?;
     assert_eq!(projection(&db)?, (today.clone(), true, 1));
-    assert!(matches!(finish(&mut db, 3, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
+    assert!(matches!(finish(&mut db, 3, Some(movement.into()))?, None));
 
     while !crate::queue_store::seed_batch(&mut db)? {}
     crate::daily_store::prepare_test_day(&mut db, now)?;
@@ -1106,7 +1101,7 @@ fn retained_versions_of_one_shared_exercise_settle_without_grading_the_current_c
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
         let command = || crate::full_line::Move {
-            dataset: dataset.clone(), play: play.play, step: 0, played: Some(movement.clone()),
+            dataset: dataset.clone(), play: play.play, step: 0, played: None,
         };
         let response = |db: &mut Connection| crate::review::move_full_line_at(db, command(),
             crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now);
@@ -1117,11 +1112,11 @@ fn retained_versions_of_one_shared_exercise_settle_without_grading_the_current_c
         Ok(settled.view.result.unwrap())
     };
     let obsolete = settle(&mut db, 1, old.version())?;
-    assert!(matches!(obsolete.rating, crate::learning::Rating::Good));
+    assert!(matches!(obsolete.rating, crate::learning::Rating::Again));
     assert!(matches!(obsolete.game_study, Some(GamePuzzleStudyEffect::Unavailable)));
     assert!(crate::db::learning_snapshot(&db, &card)?.is_none());
     let new = settle(&mut db, 2, current.version())?;
-    assert!(matches!(new.game_study, Some(GamePuzzleStudyEffect::Scheduled)));
+    assert!(matches!(new.game_study, Some(GamePuzzleStudyEffect::ReviewQueued)));
     assert!(crate::db::learning_snapshot(&db, &card)?.is_some());
     assert_eq!(db.query_row(
         "SELECT count(*) FROM game_puzzle_tactics_grade WHERE card=?1", [&card], |row| row.get::<_, i64>(0),
@@ -1170,10 +1165,10 @@ fn listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_d
         Ok(crate::review::move_full_line_at(db, crate::full_line::Move {
             dataset: dataset.clone(), play: play.play, step: 0, played,
         }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?
-            .view.result.unwrap().game_study.unwrap())
+            .view.result.unwrap().game_study)
     };
-    assert!(matches!(finish(&mut db, 1, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::Scheduled));
-    assert!(matches!(finish(&mut db, 2, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 1, &alias, Some(movement.into()))?, None));
+    assert!(matches!(finish(&mut db, 2, &alias, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     let pending = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("SELECT obligation FROM queue_pending WHERE card_id=?1 AND immediate=1", [&card], |r| r.get(0))?)
     };
@@ -1191,10 +1186,10 @@ fn listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_d
     assert!(study_binding(&db, alias.key())?.is_none());
     assert_eq!(study_binding(&db, canonical.key())?.unwrap().card, card);
     assert_eq!(played_day(&db)?, today, "An older canonical occurrence cannot replace the live newer alias date");
-    assert!(matches!(finish(&mut db, 3, &canonical, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
-    assert!(matches!(finish(&mut db, 4, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
+    assert!(matches!(finish(&mut db, 3, &canonical, Some(movement.into()))?, None));
+    assert!(matches!(finish(&mut db, 4, &alias, Some(movement.into()))?, None));
     assert_eq!(pending(&db)?, obligation);
-    assert!(matches!(finish(&mut db, 5, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 5, &alias, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     assert_ne!(pending(&db)?, obligation);
     assert!(study_binding(&db, alias.key())?.is_none());
     let obligation = pending(&db)?;
@@ -1214,8 +1209,8 @@ fn listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_d
     tx.commit()?;
     assert_eq!(played_day(&db)?, oldest.to_string());
     assert_eq!(pending(&db)?, obligation);
-    assert!(matches!(finish(&mut db, 6, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
-    assert!(matches!(finish(&mut db, 7, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 6, &alias, Some(movement.into()))?, None));
+    assert!(matches!(finish(&mut db, 7, &alias, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     let tx = db.transaction()?;
     // The Catalog operation reports withdrawal to composition. It
     // cannot itself dispatch Queue commands. Existing projection triggers
@@ -1289,10 +1284,10 @@ fn exhausted_intake_recovers_a_live_alias_when_the_new_canonical_version_is_unli
         let result = crate::review::move_full_line_at(db, crate::full_line::Move {
             dataset: dataset.clone(), play: play.play, step: 0, played,
         }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?;
-        Ok(result.view.result.unwrap().game_study.unwrap())
+        Ok(result.view.result.unwrap().game_study)
     };
-    assert!(matches!(finish(&mut db, 1, Some(movement.clone()))?, GamePuzzleStudyEffect::Scheduled));
-    assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+    assert!(matches!(finish(&mut db, 1, Some(movement.clone()))?, None));
+    assert!(matches!(finish(&mut db, 2, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
     let schedule = crate::db::learning_snapshot(&db, &original_card)?;
     let pending = |db: &Connection| -> Result<i64> {
         Ok(db.query_row("SELECT count(*) FROM queue_pending WHERE card_id=?1 AND immediate=1", [&original_card], |r| r.get(0))?)
@@ -1479,15 +1474,15 @@ fn older_game_reenters_normal_scheduling_and_next_day_can_grade_again() -> Resul
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
         let reply = crate::review::move_full_line_at(db, crate::full_line::Move {
-            dataset: dataset.clone(), play: started.play, step: 0, played: Some("f7e8".into()),
+            dataset: dataset.clone(), play: started.play, step: 0, played: None,
         }, crate::review::FullLineSurface::Tactics {
             first_card: crate::lichess_play::first_card,
         }, when)?;
         Ok(serde_json::to_value(reply.view.result)?)
     };
-    assert_eq!(finish(&mut db, now, 1)?["game_study"], "scheduled");
-    assert_eq!(finish(&mut db, now, 2)?["game_study"], "already_counted");
-    assert_eq!(finish(&mut db, tomorrow, 3)?["game_study"], "scheduled");
+    assert_eq!(finish(&mut db, now, 1)?["game_study"], "review_queued");
+    assert_eq!(finish(&mut db, now, 2)?["game_study"], "review_queued");
+    assert_eq!(finish(&mut db, tomorrow, 3)?["game_study"], "review_queued");
     let (day_count, due): (i64, i64) = db.query_row(
         "SELECT (SELECT count(*) FROM game_puzzle_tactics_grade),due_at FROM learning", [],
         |row| Ok((row.get(0)?,row.get(1)?)),
@@ -1688,10 +1683,10 @@ fn independent_legacy_revisions_fence_game_study_and_recover_current_publication
                 dataset: dataset.clone(), play: started.play, step: 0, played,
             }, crate::review::FullLineSurface::Tactics {
                 first_card: crate::lichess_play::first_card,
-            }, now)?.view.result.unwrap().game_study.unwrap())
+            }, now)?.view.result.unwrap().game_study)
         };
-        assert!(matches!(finish(&mut db, 1, Some(first.clone()))?, GamePuzzleStudyEffect::Scheduled));
-        assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        assert!(matches!(finish(&mut db, 1, Some(first.clone()))?, None));
+        assert!(matches!(finish(&mut db, 2, None)?, Some(GamePuzzleStudyEffect::ReviewQueued)));
         assert_eq!(projection(&db)?, (true, true));
         let learning = crate::db::learning_snapshot(&db, &card)?;
 
@@ -1799,7 +1794,7 @@ fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> R
     assert!(enroll_issued(&tx, &puzzle, &version)?.is_none());
     assert!(!crate::catalog::study_available(&tx, &card)?);
     tx.execute("UPDATE cards SET retired=0 WHERE id=?1", [&card])?;
-    assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, crate::queue_store::GamePuzzleMiss::for_play(123)?, 1)?);
+    assert!(crate::queue_store::admit_practice_miss(&tx, &card, crate::queue_store::PracticeMiss::for_play(123)?, 1)?);
     tx.commit()?;
     let now = chrono::Utc::now().timestamp();
     let dataset = crate::db::dataset(&db)?;
@@ -1810,7 +1805,7 @@ fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> R
     }, now)?.unwrap();
     let old_play = full_line_store::for_review(&db, study.attempt)?.unwrap();
     let tx = db.transaction()?;
-    assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, crate::queue_store::GamePuzzleMiss::for_play(124)?, 2)?);
+    assert!(crate::queue_store::admit_practice_miss(&tx, &card, crate::queue_store::PracticeMiss::for_play(124)?, 2)?);
     publish(&tx, "versioned", 7, Some(day.parse()?), PuzzleTheme::MateInOne, "g6h6", MATE_FEN,
         vec![first.clone(),alternate], false)?;
     assert!(!crate::catalog::study_available(&tx, &card)?);
@@ -1827,10 +1822,10 @@ fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> R
         request: "00000000-0000-0000-0000-000000000099".to_owned(), practice: true,
     })?;
     let reply = crate::review::move_full_line_at(&mut db, crate::full_line::Move {
-        dataset: dataset.clone(), play: started.play, step: 0, played: Some(first.moves[0].clone()),
+        dataset: dataset.clone(), play: started.play, step: 0, played: None,
     }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card },
     chrono::Utc::now().timestamp())?;
-    assert!(matches!(reply.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::Scheduled)));
+    assert!(matches!(reply.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::ReviewQueued)));
     assert!(crate::catalog::study_available(&db, &card)?);
     assert_eq!(full_line_store::published_version(&db, &card)?.as_deref(), Some(published.as_str()));
     let schedule = |db: &Connection| -> Result<(i64, f32)> {
@@ -1844,7 +1839,7 @@ fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> R
     )?;
     assert!(matches!(old.view.result.unwrap().rating, crate::learning::Rating::Again));
     assert_eq!(schedule(&db)?, before, "An older Study board cannot grade the replacement");
-    assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 0);
+    assert_eq!(db.query_row("SELECT obligation FROM queue_pending WHERE card_id=?1", [&card], |row| row.get::<_,i64>(0))?, -started.play);
     Ok(())
 }
 

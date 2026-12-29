@@ -110,7 +110,9 @@ Unrelated notes remain available. Grading restores access without reopening
 the editor.
 
 Study returns a positive opaque attempt id and a boolean practice flag
-from the retained request association. The browser checks this flag against
+from the stored purpose set by the issuing operation. Schema 125 backfills
+purpose once from the previous request association. Request identifiers
+only address resumption. The browser checks this flag against
 the caller and journals commands separately per dataset and mode. Commands
 must echo the issued mode. Disclosure checks use the addressed attempt and
 receipt for that revision, including closed attempts. A mismatched mode
@@ -128,7 +130,19 @@ graduation. Expiring observations cannot reactivate a pair. Calendar days
 order recency independently from these source-specific counters.
 A miss resets the interval and saves a random 3–15 distinct other-card
 requirement. The ten-card frequency limit still applies. Corrections are
-ungraded. Manual practice changes no schedules.
+ungraded. Manual practice uses the issued pair identity and first joint verdict. Two
+correct guesses leave Learning and Queue untouched. A miss or confirmed
+surrender (surrender=true instead of a move) records Again on that pair
+alone in the same transaction as progress, receipt and one dirty marker.
+Queue drops any prepared offer for that pair before clearing its marker and
+checks spacing before offering it again, including practice-only candidates.
+A blind overlapping Daily comparison blocks manual disclosure and grading.
+After Daily grading, correction, Continue and receipt replay cannot reassess
+or clear a newer manual miss. Retained receipts keep their original effects. New manual Again receipts
+save accepted_again=true. When disclosure becomes unavailable, exact replay
+or resume of that assessment returns only dataset, attempt id, command
+revision and status accepted_again_withheld. Refresh resumes the owed
+correction once the overlap clears. No earlier ungraded receipt confirms Again.
 
 Schema 116 adds comparison storage and a nullable Study cursor during stopped
 migration from 115. Upgrading from 114 first installs the schema 115 opening

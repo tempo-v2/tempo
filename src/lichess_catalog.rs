@@ -504,4 +504,60 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn pack_first_learns_and_practice_only_grades_misses() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let files = tempfile::tempdir()?;
+        let file = files.path().join("pack.db");
+        artifact(&file, "e7e5", 0, 20)?;
+        let mut db = db::Database::init(&files.path().join("tempo.db"))?;
+        let pack = import(&mut db, &file)?;
+        let dataset = db::dataset(&db)?;
+        let launch = |db: &mut Connection, n, practice| -> Result<i64> {
+            let request = serde_json::json!({
+                "dataset":dataset,"request": format!("00000000-0000-0000-0000-{n:012}"),
+                "revision":pack.artifact,"puzzle":"00000","practice":practice,
+            });
+            Ok(lichess_play::start(db, serde_json::from_value(request)?)?.play)
+        };
+        let answer = |db: &mut Connection, play, correct: bool| -> Result<_> {
+            let reply = review::move_full_line(db, Move {
+                dataset:dataset.clone(), play, step:0, played:correct.then(|| "e7e5".to_owned()),
+            }, FullLineSurface::Tactics {first_card:lichess_play::first_card})?;
+            Ok(serde_json::to_value(reply.view.result.unwrap())?)
+        };
+        let first = launch(&mut db, 1, false)?;
+        assert!(answer(&mut db, first, true)?["due_day"].is_string());
+        let card = lichess_play::first_card("00000").id;
+        let initial = db::learning_snapshot(&db, &card)?;
+        assert!(initial.is_some());
+        let miss = launch(&mut db, 2, true)?;
+        let result = answer(&mut db, miss, false)?;
+        assert_eq!(result["game_study"], "review_queued");
+        let writes = db.total_changes();
+        assert_eq!(answer(&mut db, miss, false)?, result);
+        assert_eq!(writes, db.total_changes());
+        let failed = db::learning_snapshot(&db, &card)?;
+        assert_ne!(initial, failed);
+        let pending = |db: &Connection| db.query_row(
+            "SELECT obligation FROM queue_pending WHERE card_id=?1", [&card], |r| r.get::<_, i64>(0));
+        assert_eq!(pending(&db)?, -miss);
+        let repeat = launch(&mut db, 3, true)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {table_name: "learning" | "queue_pending" | "prepared_queue" |
+                "game_puzzle_tactics_grade" | "game_puzzle_drills" | "game_puzzle_collection", ..} => Authorization::Deny,
+            AuthAction::Insert {table_name} | AuthAction::Update {table_name,..} | AuthAction::Delete {table_name}
+                if !matches!(table_name, "lichess_plays" | "lichess_moves") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let solved = answer(&mut db, repeat, true)?;
+        assert_eq!(solved["rating"], "Good");
+        assert!(solved["due_day"].is_null() && solved["game_study"].is_null());
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(pending(&db)?, -miss);
+        assert_eq!(db::learning_snapshot(&db, &card)?, failed);
+        Ok(())
+    }
 }

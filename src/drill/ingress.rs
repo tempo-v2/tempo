@@ -55,12 +55,13 @@ pub(crate) async fn start(
     let ids = input
         .repertoire_ids
         .unwrap_or_else(|| input.repertoire_id.into_iter().collect());
-    if input
+    if (input.general && (input.dataset.is_none() || input.line.is_some()))
+        || input
         .line
         .as_ref()
         .is_some_and(|line| input.dataset.is_none() || line.is_empty() || line.len() > 128)
         || input.dataset.as_ref().is_some_and(|dataset| {
-            dataset.is_empty() || dataset.len() > 64 || ids.len() != 1 || ids[0].len() > 128
+            dataset.is_empty() || dataset.len() > 64 || (!input.general && (ids.len() != 1 || ids[0].len() > 128))
         })
     {
         return Err(ApiError(anyhow::anyhow!(
@@ -72,10 +73,11 @@ pub(crate) async fn start(
         color: input.color,
         scope: Scope::new(ids).map_err(ApiError)?,
         line: input.line,
-        dataset: input.dataset,
+        // Legacy general launches omitted both general and dataset.
+        filterable: input.general || input.dataset.is_none(),
     };
     service
-        .execute(admission, source)
+        .execute(admission, source, input.dataset)
         .await
         .map(crate::json_view::json_view)
         .map_err(ApiError)

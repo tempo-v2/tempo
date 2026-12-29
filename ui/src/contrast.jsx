@@ -79,6 +79,12 @@ function Position({ look, pair, side, held, locked, submit, highlights }) {
 
 // One immutable, unresolved decision per activity in this tab. On reload,
 // Current (or practice replay) settles revisions that already advanced.
+function acceptedAgain(result, dataset) {
+  return result?.dataset === dataset && result.status === "accepted_again_withheld" &&
+    Number.isSafeInteger(result.id) && result.id > 0 && [0, 1].includes(result.revision) &&
+    result.contrast === undefined;
+}
+
 export function ContrastExercise({ analysisControls, view, held = false, onView, onFinish, onRefresh, onLeave }) {
   const { dataset, contrast: pair } = view;
   const look = usePracticeLook(["comparison", dataset, pair.practice, pair.id]);
@@ -100,9 +106,11 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
     try {
       sessionStorage.setItem(key, JSON.stringify(command));
       const result = await commandAttempt("study/contrast", command);
-      if (result?.dataset !== dataset || (command.finish ? result.contrast !== null :
-        result.contrast?.id !== pair.id || result.contrast.revision !== command.revision + 1)) throw new Error(incomplete);
-      if (!command.finish) decodeContrast(result, dataset, pair.practice);
+      const paused = pair.practice && !command.finish && acceptedAgain(result, dataset) &&
+        result.id === command.id && result.revision === command.revision;
+      if (!paused && (result?.dataset !== dataset || (command.finish ? result.contrast !== null :
+        result.contrast?.id !== pair.id || result.contrast.revision !== command.revision + 1))) throw new Error(incomplete);
+      if (!paused && !command.finish) decodeContrast(result, dataset, pair.practice);
       if (!active.current) return;
       try { sessionStorage.removeItem(key); } catch { /* A newer Current also settles it. */ }
       if (command.finish) onFinish();
@@ -146,6 +154,10 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
         ? <button disabled={held} onClick={() => send(failure.command)}>Retry comparison</button>
         : <button disabled={held} onClick={onRefresh}>Refresh comparison</button>}</p>}
     {analysisControls?.(() => submit({surrender:true}),pending || Boolean(failure))}
+    {blind && pair.practice && <button disabled={held || pending || Boolean(failure)}
+      onClick={() => {
+        if (window.confirm("Give up? This counts as a miss for this pair. Play the corrections to continue.")) submit({ surrender: true });
+      }}>Give up</button>}
     <div className="contrast-positions">
       {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
@@ -187,7 +199,15 @@ export function PracticePair({ start, onClose }) {
         const result = await commandAttempt("study/contrast/practice", start);
         if (!active) return;
         if (result?.dataset === start.dataset && result.contrast === null) return leave();
-        setView(decodeContrast(result, start.dataset, true));
+        if (acceptedAgain(result, start.dataset)) {
+          const key = "tempo.contrast." + start.dataset + ".practice";
+          try {
+            const saved = JSON.parse(sessionStorage.getItem(key));
+            if (saved?.practice === true && saved.dataset === start.dataset && saved.id === result.id &&
+                saved.revision === result.revision) sessionStorage.removeItem(key);
+          } catch { /* The receipt remains authoritative. */ }
+          setView(result);
+        } else setView(decodeContrast(result, start.dataset, true));
       } catch (failure) {
         if (active) setError(failure);
       }
@@ -197,8 +217,11 @@ export function PracticePair({ start, onClose }) {
   }, [start, attempt]);
   return <section aria-label="Practise this pair">
     <h1>Contrast training</h1>
-    <p>Practice only · Your review schedule stays the same.</p>
-    {view ? <ContrastExercise view={view} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
+    <p>A miss schedules this pair for review. Getting both right leaves your schedule unchanged.</p>
+    {acceptedAgain(view, start.dataset) ? <section aria-label="Comparison paused">
+      <p role="status">Miss recorded for this pair. Finish active Study to see the corrections.</p>
+      <button onClick={refresh}>Refresh comparison</button>
+    </section> : view ? <ContrastExercise view={view} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
       error ? <p role="alert">{error.message} <button onClick={refresh}>Retry practice</button></p>
       : <p role="status">Opening comparison…</p>}
     {error && <button onClick={leave}>Back to comparison</button>}

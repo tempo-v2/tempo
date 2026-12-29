@@ -155,8 +155,8 @@ fn bury_game_miss(scenario: GameMissBury) -> Result<()> {
     tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now, due))?;
     let tactics_play = 1;
     let obligation = -tactics_play;
-    let miss = queue_store::GamePuzzleMiss::for_play(tactics_play)?;
-    assert!(queue_store::admit_game_puzzle_miss(&tx, &card, miss, now)?);
+    let miss = queue_store::PracticeMiss::for_play(tactics_play)?;
+    assert!(queue_store::admit_practice_miss(&tx, &card, miss, now)?);
     tx.commit()?;
     let learning = db::learning_snapshot(&db, &card)?;
 
@@ -1320,7 +1320,7 @@ fn removed_game_puzzles_can_finish_tactics_without_study_effects() -> Result<()>
         let receipt = settle(&mut db)?;
         assert_eq!(receipt["result"]["rating"], if solved { "Good" } else { "Again" });
         assert_eq!(
-            receipt["result"]["game_study"], if removed { "unavailable" } else { "review_queued" },
+            receipt["result"]["game_study"], if solved { json!(null) } else if removed { json!("unavailable") } else { json!("review_queued") },
             "Permanent removal must block the Study effect of a completed Tactics puzzle",
         );
         let writes = db.total_changes();
@@ -1441,9 +1441,9 @@ fn retained_removed_game_puzzle_keeps_ready_daily_due_and_exact_tactics_receipt(
     };
     let receipt = settle(&mut db)?;
     assert_eq!(receipt["result"]["rating"], "Good");
-    assert_eq!(receipt["result"]["game_study"], "unavailable");
+    assert!(receipt["result"]["game_study"].is_null(), "Correct practice cannot attempt a Study effect");
     assert!(receipt["solution"].is_object());
-    assert_eq!(read_projection(&db)?, projection, "Unavailable Tactics settlement must preserve ready Daily Due");
+    assert_eq!(read_projection(&db)?, projection, "Correct practice must preserve ready Daily Due");
     assert_eq!(db::learning_snapshot(&db, &card)?, learning);
     let writes = db.total_changes();
     assert_eq!(settle(&mut db)?, receipt);
