@@ -102,7 +102,7 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
         AND game NOT IN (SELECT game_id FROM retired_material_game)
         AND NOT EXISTS(SELECT 1 FROM trend_wait w WHERE w.game=trend_game.game);",
     )?;
-    super::install_schema_124(&tx)?;
+    super::install_schema_125(&tx)?;
     check(&tx)?;
     super::install_review_layout(&tx)?;
     super::install_defaults_layout(&tx)?;

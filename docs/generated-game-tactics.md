@@ -570,7 +570,7 @@ Catalog owns training availability and Queue owns invalidation. Review analysis,
 Study attempts and Learning history are never inputs to the collection decision.
 The existing detector job budgets, single writer and retry identities apply.
 
-## Tactical trends (schemas 119 and 124)
+## Tactical trends (schemas 119 and 125)
 
 Games records performance independently of exercise collection, Study,
 holds and grading. Qualification supplies a typed outcome, played move,
@@ -598,7 +598,7 @@ archive turn reapplies one result through the same revision and sequence
 checks. It clears that receipt only when the projection or a superseding
 revision commits.
 
-Schema 124 adds a bounded scan receipt to each game repair marker. A failed
+Schema 125 adds a bounded scan receipt to each game repair marker. A failed
 date update schedules a fresh Games chronology lookup. A failed scan also
 retains the exact mate and material completion signals and the union of its
 material candidate plies. The receipt holds at most 1,024 plies in 5 KiB.

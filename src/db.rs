@@ -64,12 +64,13 @@ const REVIEW_SCHEMA: i32 = 120;
 const DEFAULTS_SCHEMA: i32 = 121;
 const IMPACT_SCHEMA: i32 = 122;
 const EXCHANGE_SCHEMA: i32 = 123;
-pub(crate) const SCHEMA: i32 = 124;
+const DRILL_SCHEMA: i32 = 124;
+pub(crate) const SCHEMA: i32 = 125;
 const DRILL_LAYOUT: &str = "CREATE TABLE game_puzzle_drills(play INTEGER PRIMARY KEY REFERENCES lichess_plays(id)) STRICT";
 
 fn check_drill_layout(db: &Connection) -> Result<()> {
     let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='game_puzzle_drills'", [], |r| r.get(0))?;
-    ensure!(sql == DRILL_LAYOUT, "Unexpected game puzzle drill layout");
+    ensure!(layout_tokens(&sql) == layout_tokens(DRILL_LAYOUT), "Unexpected game puzzle drill layout");
     Ok(())
 }
 const EXCHANGE_LAYOUT: &str = include_str!("db/exchange.sql");
@@ -363,7 +364,7 @@ pub(crate) fn install_prepared_opening_content(db: &Connection) -> Result<()> {
 }
 
 // Stopped migration and fresh creation both run in the caller's transaction.
-fn install_schema_124(db: &Connection) -> Result<()> {
+fn install_schema_125(db: &Connection) -> Result<()> {
     trend_upgrade::install_repair_receipts(db)?;
     db.execute_batch("ALTER TABLE opening_pattern_evidence ADD COLUMN matched_positions TEXT NOT NULL DEFAULT '[]';")?;
     db.execute_batch(include_str!("retire_inline_opening_labels.sql"))?;
@@ -1332,11 +1333,11 @@ impl Database {
         if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
         if version >= IMPACT_SCHEMA { install_impact_layout(&db)?; }
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
-        if version >= SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
+        if version >= DRILL_SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             if version >= SCHEMA {
-                install_schema_124(&db)?;
+                install_schema_125(&db)?;
             }
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
         }
@@ -1451,14 +1452,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | DRILL_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | DRILL_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -4119,7 +4120,7 @@ fn integrity_migrates_legacy_repair_conservatively() -> Result<()> {
     drop(db);
     Database::migrate_empty_or_current(&path)?;
     let mut db = Database::init(&path)?;
-    assert_eq!(Database::version(&db)?, 124);
+    assert_eq!(Database::version(&db)?, 125);
     let tx = db.transaction()?;
     crate::games::trends::redate(&tx)?;
     for mates in [true, false] {
@@ -4142,7 +4143,7 @@ fn integrity_preserves_schema_121_defaults() -> Result<()> {
     drop(db);
     Database::migrate_games(&path)?;
     let db = Database::init(&path)?;
-    assert_eq!(Database::version(&db)?, 124);
+    assert_eq!(Database::version(&db)?, 125);
     assert_eq!(db.query_row("SELECT revision FROM coverage_defaults", [], |r| r.get::<_,i64>(0))?, 17);
     Ok(())
 }
@@ -4220,7 +4221,7 @@ fn integrity_upgrades_live_impact_and_preserves_coverage() -> Result<()> {
     Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
     Database::migrate_empty_or_current(&path)?;
     let db = Database::init(&path)?;
-    assert_eq!(Database::version(&db)?, 124);
+    assert_eq!(Database::version(&db)?, 125);
     assert_eq!(dataset(&db)?, identity);
     db.prepare("SELECT scan FROM trend_repair")?;
     db.prepare("SELECT matched_positions FROM opening_pattern_evidence")?;
@@ -4290,7 +4291,7 @@ fn integrity_exchange_predecessor_retains_projection() -> Result<()> {
     drop(prior);
     Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
     let current = Database::init(&path)?;
-    assert_eq!(Database::version(&current)?, 124);
+    assert_eq!(Database::version(&current)?, 125);
     assert_eq!(dataset(&current)?, identity);
     check_exchange_layout(&current)?;
     trend_upgrade::check(&current)?;
@@ -4385,6 +4386,7 @@ fn integrity_drill_predecessor_preserves_play() -> Result<()> {
     tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
     tx.commit()?;
     let identity = dataset(&prior)?;
+    assert!(prior.prepare("SELECT scan FROM trend_repair").is_err());
     drop(prior);
     Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
     let current = Database::init(&path)?;
