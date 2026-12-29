@@ -1027,6 +1027,7 @@ test("Visible Study card analysis conceals issued answers and restores the same 
   hold = null;
   basis = "blind";
   await hint();
+  assert.equal(reads, 2, "the superseded read retains its slot until it settles");
   await act(async () => stale.resolve(reply(allowed)));
   concealed();
   assert.match(screen.document.body.textContent, /protected Study answer/);
@@ -1035,8 +1036,9 @@ test("Visible Study card analysis conceals issued answers and restores the same 
   await screen.until(answer, "released answer after missed hint");
   await screen.click("Paste PGN");
   await screen.paste("1...e5");
+  const beforeImport = engines;
   await screen.click("Import PGN branches");
-  await screen.until(() => engines, "Stockfish on the draft");
+  await screen.until(() => engines > beforeImport, "Stockfish on the draft");
   const previous = engines;
   const count = reads;
   await act(async () => poll());

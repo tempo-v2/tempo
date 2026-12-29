@@ -497,7 +497,7 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
   const route = useMemo(() => ({ fen: line.route.fen, moves: moves.slice(0, ply) }), [line.route.fen, moves, ply]);
   const game = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: authorized && !editing });
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: authorized && !editing, pauseEngine: !authorized });
   const next = authored && !stale && line.route.moves[ply] && route.moves.every((move, i) => move === line.route.moves[i])
     ? [line.route.moves[ply]] : [];
   function explore(uci) {
