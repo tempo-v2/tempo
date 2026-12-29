@@ -4,7 +4,7 @@ use super::{
     exchanges, fen, forks,
     limit::{Limit, ProofBudget},
     line_tactics::{self, Geometry, Kind},
-    mates, parse_move, strict_position, uci,
+    mates, parse_move, position_id, route_crosses_positions, strict_position, uci,
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Move, Position, Role, Square, attacks};
@@ -103,6 +103,62 @@ pub(crate) struct Evidence {
     pub contrast: Option<Contrast>,
     pub frames: Vec<Frame>,
     pub moves: Vec<String>,
+}
+
+impl Evidence {
+    /// Only the delivered frames and variations expose moves. A king flight
+    /// is a reply even if playback ends on the board that offers it.
+    pub(crate) fn shows_move_from(
+        &self,
+        positions: &[String],
+        limit: &ProofBudget<'_>,
+    ) -> Result<bool> {
+        if positions.is_empty() {
+            return Ok(false);
+        }
+        for frame in &self.frames {
+            ensure!(limit.visit());
+            // The Mate pattern repeats the first defender frame's net.
+            if (frame.relative_ply < self.moves.len()
+                || frame
+                    .net
+                    .as_ref()
+                    .is_some_and(|net| !net.flights.is_empty()))
+                && positions.contains(&position_id(&strict_position(&frame.fen)?))
+            {
+                return Ok(true);
+            }
+        }
+        let start = &self.frames.first().context("Missing initial frame")?.fen;
+        let crosses = |moves| {
+            route_crosses_positions(
+                &super::Route {
+                    fen: start.clone(),
+                    moves,
+                },
+                positions,
+                &|| {
+                    ensure!(limit.visit());
+                    Ok(())
+                },
+            )
+        };
+        if let Pattern::WinningExchange { sequence, .. } = &self.pattern
+            && crosses(sequence.clone())?
+        {
+            return Ok(true);
+        }
+        match &self.contrast {
+            Some(
+                Contrast::EscapesMate { tried, defense, .. }
+                | Contrast::Recapture { tried, defense }
+                | Contrast::AllowsMate { tried, defense },
+            ) => crosses(vec![tried.clone(), defense.clone()]),
+            Some(Contrast::CheaperExchange { sequence, .. }) => crosses(sequence.clone()),
+            // The trial alone starts on the already checked initial frame.
+            Some(Contrast::Stalemate { .. }) | None => Ok(false),
+        }
+    }
 }
 
 fn net(board: &Chess) -> Result<KingNet> {

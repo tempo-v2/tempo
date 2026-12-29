@@ -107,7 +107,7 @@ impl Read {
             self.0,
             reader.deadline(),
             optional_read::VM_BUDGET,
-            move |db, stopped| {
+            move |db, _| {
                 let tx = db.transaction().map_err(|_| Unavailable)?;
                 let miss = capture(&tx, kind, activity, &address).map_err(|e| {
                     if e.is::<study::Conflict>() {
@@ -118,19 +118,15 @@ impl Read {
                 })?;
                 // Unlike the active Study correction, a retained Practice
                 // decision may overlap a subsequent blind Study exercise.
-                if let (Kind::TacticsPlay, Some(input)) = (kind, &miss) {
-                    crate::study_disclosure::check_tactic_route(&tx, &input.route, stopped)
-                        .map_err(|e| {
-                            if e.is::<crate::study_disclosure::OpeningAnswerWithheld>() {
-                                e
-                            } else {
-                                Unavailable.into()
-                            }
-                        })?;
-                }
-                Ok((address, miss))
+                let withheld = if matches!(kind, Kind::TacticsPlay) && miss.is_some() {
+                    crate::study_disclosure::withheld_opening_positions(&tx)
+                        .map_err(|_| Unavailable)?
+                } else {
+                    Vec::new()
+                };
+                Ok((address, miss, withheld))
             },
-            move |(address, miss), deadline, cancelled| {
+            move |(address, miss, withheld), deadline, cancelled| {
                 let limit = ProofBudget::new(deadline, &cancelled);
                 let evidence = match miss {
                     Some(input) => {
@@ -139,6 +135,14 @@ impl Read {
                     }
                     None => None,
                 };
+                if let Some(facts) = &evidence {
+                    ensure!(
+                        !facts
+                            .shows_move_from(&withheld, &limit)
+                            .map_err(|_| Unavailable)?,
+                        crate::study_disclosure::OpeningAnswerWithheld
+                    );
+                }
                 let view = evidence.map(|facts| View {
                     version: 1,
                     dataset: address.dataset,
