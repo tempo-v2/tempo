@@ -112,7 +112,18 @@ competing report wins publication, the caller makes one fresh read of the
 winner under the original deadline and checks its own compared positions.
 A missing winner or exhausted deadline yields unavailable. A saved
 report survives withholding and reads resume after settlement without a
-write. Replay and the named-line departure remain available.
+write. Played-move replay stays available. Game receipts and replay carry
+the line length and omit the saved moves and departure verdict. This
+projection also applies to old receipts without rewriting stored records.
+
+A separate read with departure=true checks the addressed finished game's
+issued line through the first departure or the last matched move, up to
+64 plies. A match with a blind position withholds only this note. The list
+checks each of up to 51 lines independently and keeps the name, revision
+and game choices available even when the moves cannot be shown. An open
+editor retains its draft privately until the same revision and moves are
+authorized again. The list and note subscribe to Study changes and recheck
+every three seconds while visible. Neither read starts a review.
 
 Engine status checks its own six selected moments and the positions
 before each move in returned mate, material and engine lines. The reader
@@ -173,8 +184,8 @@ A visible finished game rechecks both reports independently by dataset, game and
 revision three seconds after each delivery. A Study change hint or visibility
 loss clears the report and cancels its delivery. Returning to the page or
 receiving a hint while visible requests fresh authorization. There is one
-in-flight delivery and one timer per report. Invalidating a report clears
-its suggested continuation. Leaving the game removes the listener,
+in-flight delivery and one timer per report. A refusal clears only the continuation
+supplied by that report. Leaving the game removes the listener,
 timer and channel. A late response cannot restore a withheld verdict.
 
 

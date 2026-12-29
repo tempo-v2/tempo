@@ -212,6 +212,23 @@ fn persist(db: &Connection, game: &Game) -> Result<()> {
     db.execute("INSERT INTO spar_games VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload", (&game.id, game.revision, serde_json::to_string(game)?))?;
     Ok(())
 }
+// The issued line remains on the server. Replaying a prior command grants
+// no new permission to see its unplayed replies or post-game assessment.
+fn game_delivery(mut value: Value) -> Value {
+    if let Some(line) = value.get_mut("line").and_then(Value::as_object_mut) {
+        if let Some(moves) = line.get("moves").and_then(Value::as_array) {
+            let length = moves.len();
+            line.entry("move_count").or_insert(json!(length));
+            line.insert("moves".into(), json!([]));
+        }
+        value["departure"] = Value::Null;
+        if !value["result"].is_null() {
+            value["free"] = Value::Null;
+        }
+    }
+    value
+}
+
 fn receipt(db: &Connection, command: &Command) -> Result<Option<Value>> {
     let row: Option<(String, String)> = db
         .query_row(
@@ -225,7 +242,7 @@ fn receipt(db: &Connection, command: &Command) -> Result<Option<Value>> {
             saved == serde_json::to_string(command)?,
             "Conflicting request"
         );
-        Ok(serde_json::from_str(&response)?)
+        Ok(game_delivery(serde_json::from_str(&response)?))
     })
     .transpose()
 }
@@ -408,6 +425,7 @@ fn apply_authorized(db: &mut Connection, command: Command, selected: Option<Mode
                 json!(game)
             }
         };
+        response = game_delivery(response);
         response["request"] = json!(command.request);
         response["dataset"] = json!(command.dataset);
         tx.execute(
@@ -432,11 +450,15 @@ pub(crate) struct Browse {
     #[serde(default)]
     game: Option<String>,
     #[serde(default)]
+    departure: bool,
+    #[serde(default)]
     line_after: String,
     #[serde(default)]
     game_after: String,
 }
-fn browse(db: &Connection, query: Browse) -> Result<Value> {
+type ProtectedPositions = fn(&Connection) -> Result<Vec<String>>;
+
+fn browse(db: &Connection, query: Browse, protected: ProtectedPositions, stopped: &dyn Fn() -> bool) -> Result<Value> {
     ensure!(db::dataset(db)? == query.dataset, "Stale dataset");
     ensure!(
         matches!(query.color.as_str(), "white" | "black")
@@ -446,8 +468,29 @@ fn browse(db: &Connection, query: Browse) -> Result<Value> {
         "Invalid Spar address"
     );
     if let Some(id) = query.game {
-        return Ok(json!(game(db, &id)?));
+        let saved = report_game(db, &id)?;
+        if !query.departure {
+            return Ok(game_delivery(json!(saved)));
+        }
+        ensure!(saved.result.is_some(), "Game still active");
+        let length = saved.departure.map_or(saved.route.moves.len(), |ply| ply.saturating_add(1));
+        let prefix = Route {
+            fen: saved.route.fen.clone(),
+            moves: saved.line.moves.iter().take(length).cloned().collect(),
+        };
+        let hidden = protected(db)?;
+        ensure!(!chess::route_crosses_positions(&prefix, &hidden, &|| {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            Ok(())
+        })?, crate::opening_disclosure::OpeningAnswerWithheld);
+        let expected = saved.departure.map(|ply| {
+            ensure!(ply < saved.route.moves.len(), crate::optional_read::Unavailable);
+            saved.line.moves.get(ply).ok_or_else(|| anyhow::anyhow!(crate::optional_read::Unavailable))
+        }).transpose()?;
+        return Ok(json!({"game":saved.id,"revision":saved.revision,
+            "departure":saved.departure,"expected":expected}));
     }
+    let hidden = protected(db).ok();
     let mut lines =
         db.prepare("SELECT payload FROM spar_lines WHERE color=?1 AND id>?2 ORDER BY id LIMIT 51")?;
     let lines = lines
@@ -455,16 +498,31 @@ fn browse(db: &Connection, query: Browse) -> Result<Value> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let lines = lines
         .iter()
-        .map(|s| serde_json::from_str::<Line>(s))
-        .collect::<serde_json::Result<Vec<_>>>()?;
+        .map(|s| -> Result<Value> {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            let line: Line = serde_json::from_str(s)?;
+            let mut value = json!(line);
+            let route = Route { fen: String::new(), moves: line.moves };
+            if let Some(positions) = &hidden
+                && !chess::route_crosses_positions(&route, positions, &|| {
+                    ensure!(!stopped(), crate::optional_read::Unavailable);
+                    Ok(())
+                })? {
+                return Ok(value);
+            }
+            value["moves"] = json!([]);
+            value["withheld"] = json!(true);
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut games = db.prepare("SELECT id,json_extract(payload,'$.line.name'),json_extract(payload,'$.result') FROM spar_games WHERE id>?1 ORDER BY id LIMIT 51")?;
     let games = games.query_map([&query.game_after],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"result":r.get::<_,Option<String>>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"lines":lines,"games":games}))
 }
 
-pub(crate) async fn read(path: PathBuf, query: Browse) -> crate::http_result::ViewResult {
-    crate::optional_read::read(crate::optional_read::Reader::Spar, path, move |db| {
-        browse(db, query)
+pub(crate) async fn read(path: PathBuf, query: Browse, protected: ProtectedPositions) -> crate::http_result::ViewResult {
+    crate::optional_read::read_until(crate::optional_read::Reader::Spar, path, move |db, stopped| {
+        db::Database::with_read_snapshot(db, |tx| browse(tx, query, protected, stopped))
     })
     .await
     .map(crate::json_view::json_view)
@@ -933,7 +991,9 @@ mod tests {
             assert_eq!(apply(&mut db, save.clone(), None)?, accepted);
             let started = apply(&mut db, command(&dataset, &format!("game-{color}"),
                 Action::Start { line: format!("line-{color}"), color: color.into(), line_revision: 1 }), None)?;
-            assert_eq!(started["line"]["moves"], json!(prefix));
+            assert_eq!(started["line"]["moves"], json!([]));
+            assert_eq!(started["line"]["move_count"], prefix.len());
+            assert_eq!(game(&db, &format!("game-{color}"))?.line.moves, prefix);
             assert_eq!(started["route"]["moves"], if color == "black" { json!(["e2e4"]) } else { json!([]) });
             let mut wrong = save.clone();
             wrong.request = format!("wrong-{color}");
@@ -1136,7 +1196,8 @@ mod tests {
             },
         );
         let accepted = apply(&mut db, move_command.clone(), None)?;
-        assert_eq!(accepted["departure"], 1);
+        assert!(accepted["departure"].is_null());
+        assert_eq!(game(&db, "game")?.departure, Some(1));
         assert_eq!(accepted["free"], true);
         assert_eq!(accepted["timing"][1]["status"], "unknown");
         assert_eq!(accepted["line"]["name"], "King pawn");

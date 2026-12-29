@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use crate::study_disclosure::withheld_opening_positions as spar_protected_positions;
+
 pub(crate) fn authorize_spar_report(
     db: &rusqlite::Connection,
     positions: &[String],

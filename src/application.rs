@@ -288,7 +288,11 @@ async fn spar_report(
         .await
         .map(crate::json_view::json_view)
 }
-owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
+async fn spar_read(database: PathBuf, query: crate::spar::Browse) -> ViewResult {
+    crate::spar::read(database, query, opening_reads::spar_protected_positions).await
+}
+
+owned_operation!(SparRead { database: PathBuf }, spar_read, (query: crate::spar::Browse) -> ViewResult);
 pub(super) struct SparCommand {
     pub(super) commands: crate::spar::CommandStore,
     pub(super) review: crate::spar::review::Offer,

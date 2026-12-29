@@ -86,6 +86,24 @@ function scoreLabel(score) {
   return `${score.white > 0 ? "+" : ""}${(score.white / 100).toFixed(2)}`;
 }
 
+function NamedDeparture({ game, dataset, onReplay }) {
+  const [note, setNote] = useState(null);
+  useEffect(() => visibleOpeningReport(async signal => {
+    try {
+      const value = await readView(query(dataset, game.line.color, {game:game.id, departure:true}), signal);
+      if (!signal.aborted && value.game === game.id && value.revision === game.revision) setNote(value);
+    } catch (error) {
+      if (!signal.aborted) setNote({unavailable:true, withheld:error.code === "opening_answer_withheld"});
+    }
+  }, 3000, () => setNote(null)).stop, [dataset, game.id, game.revision, game.line.color]);
+  if (!note) return null;
+  if (note.unavailable) return <p>{note.withheld ? "Finish the active Study exercise to view the named line." : "Departure unavailable."}</p>;
+  const ply = note.departure;
+  return <p>Named-line departure {ply === null ? "None" : <button onClick={()=>onReplay(ply)}>
+    Played {play(position(game.route, ply), game.route.moves[ply]).san}, expected {play(position(game.route, ply), note.expected).san} · Review ply {ply+1}
+  </button>}</p>;
+}
+
 function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
   const [review, setReview] = useState(null);
   const [attempt, setAttempt] = useState(0);
@@ -150,7 +168,7 @@ function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
   const grouped = new Map(moments.map(moment=>[moment.ply,moment]));
   const additionalMates=[];
   for (const mate of exactMates ?? []) {
-    const proof={status:"complete",distance:1,missed:true,routes:mate.solutions.map(move=>[move])};
+    const proof={source:"exact",status:"complete",distance:1,missed:true,routes:mate.solutions.map(move=>[move])};
     if (grouped.has(mate.ply)) grouped.set(mate.ply,{...grouped.get(mate.ply),mate:proof});
     else if(grouped.size<6)grouped.set(mate.ply,{ply:mate.ply,learner:true,played:mate.played,mate:proof});
     else additionalMates.push(mate);
@@ -193,7 +211,8 @@ function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
         {moment.mate?.missed && <p>Qualified alternatives {moment.mate.routes.map(route=>san(moment.ply,route[0])).join(", ")}</p>}
         <button onClick={()=>onReplay(moment.ply)}>Review position</button>
         {(moment.material?.finding?.moves || moment.mate?.routes?.[0] || moment.evaluation?.illustration || moment.evaluation?.continuation)?.length>0 &&
-          <button onClick={()=>onReplay(moment.ply,moment.material?.finding?.moves ?? moment.mate?.routes?.[0] ?? moment.evaluation?.illustration ?? moment.evaluation?.continuation)}>Review continuation</button>}
+          <button onClick={()=>onReplay(moment.ply,moment.material?.finding?.moves ?? moment.mate?.routes?.[0] ?? moment.evaluation?.illustration ?? moment.evaluation?.continuation,
+            !moment.material?.finding?.moves && moment.mate?.source === "exact" ? "exact" : "engine")}>Review continuation</button>}
       </article>)}</div>:null;
     })}
     {additionalMates.length>0&&<details><summary>{additionalMates.length} more exact mate-in-one misses</summary>
@@ -230,8 +249,8 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
   const [game, setGame] = useState(null);
   const [ply, setPly] = useState(null);
   const [reviewRoute, setReviewRoute] = useState(null);
-  const concealContinuation = useEffectEvent(() => {
-    if (!reviewRoute) return;
+  const concealContinuation = useEffectEvent(source => {
+    if (reviewRoute?.source !== source) return;
     setReviewRoute(null);
     setPly(null);
     setAnalysisOpen(false);
@@ -264,6 +283,9 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     line.repertoire === draft.repertoire && line.name === draft.name.trim() &&
     line.moves.length === routeMoves.length && line.moves.every((move, index) => routeMoves[index] === move));
   const selectedLine = visibleLines.find(line=>line.id===selected);
+  const editHidden = draft?.revision > 0 && !visibleLines.some(line =>
+    !line.withheld && line.id===draft.id && line.revision===draft.revision &&
+    JSON.stringify(line.moves)===JSON.stringify(draft.moves));
   const route = reviewRoute ?? game?.route ?? { fen: "", moves: [] };
   const displayedPly = ply ?? route.moves.length;
   const board = position(route, displayedPly);
@@ -280,26 +302,26 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     return () => {
       mounted.current = false;
       abort.abort();
-      for (const delivery of [listDelivery, resumeDelivery, evidenceDelivery]) delivery.current?.abort();
+      for (const delivery of [resumeDelivery, evidenceDelivery]) delivery.current?.abort();
     };
   }, []);
-  async function refresh() {
-    if (!dataset || !mounted.current) return;
-    listDelivery.current?.abort();
-    const abort = new AbortController();
-    listDelivery.current = abort;
-    try {
-      const value = await readView(query(dataset, color, { line_after:lineAfter, game_after:gameAfter }), abort.signal);
-      if (!abort.signal.aborted && view.current.dataset === dataset && view.current.color === color) setCatalog(value);
-    } catch (e) {
-      if (!abort.signal.aborted && mounted.current) setError(e.message);
-    }
-  }
+  function refresh() { listDelivery.current?.invalidate(); }
   useEffect(() => {
-    if (!dataset) return;
-    void refresh();
-    return () => listDelivery.current?.abort();
-  }, [dataset, color, lineAfter, gameAfter]);
+    if (!dataset || game) return;
+    const clear = () => setCatalog(previous => ({...previous,
+      lines:previous.lines.map(line=>({...line,moves:[],withheld:true}))}));
+    clear();
+    const delivery = visibleOpeningReport(async signal => {
+      try {
+        const value = await readView(query(dataset, color, {line_after:lineAfter,game_after:gameAfter}), signal);
+        if (!signal.aborted) setCatalog(value);
+      } catch (error) {
+        if (!signal.aborted) { clear(); setError(error.message); }
+      }
+    }, 3000, clear);
+    listDelivery.current = delivery;
+    return () => { delivery.stop(); listDelivery.current = null; };
+  }, [dataset, color, lineAfter, gameAfter, Boolean(game)]);
   useEffect(() => {
     if (!journal) return;
     try { setPending(JSON.parse(sessionStorage.getItem(journal))); } catch {}
@@ -468,7 +490,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     setPicker(false); setRouteBasis(null); setDraft(line); setText(line.moves.join(" "));
   }
   let preview = null;
-  if (draft) {
+  if (draft && !editHidden) {
     try { preview = position({ fen:"", moves:text.trim().split(/\s+/).filter(Boolean) }); } catch {}
   }
   function move(movement) {
@@ -489,13 +511,13 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         if (result?.game !== address.game || result.revision !== address.revision) throw new Error("Report unavailable");
         if (current()) setReport({...address, report:result});
       } catch (error) {
-        if (current()) concealContinuation();
+        if (current()) concealContinuation("exact");
         if (current()) setReport({...address, report:error.code === "opening_answer_withheld" ? {withheld:true} : {failed:true}});
       } finally {
         if (current()) setReportBusy(false);
       }
     }, 3000, () => {
-      concealContinuation();
+      concealContinuation("exact");
       setReport(null);
       setReportBusy(!document.hidden);
     });
@@ -532,7 +554,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         </select></label>
         {visibleLines.length === 51 && <button onClick={()=>{setLineAfter(visibleLines.at(-1).id);setSelected("");}}>More lines</button>}
         <button disabled={!selectedLine || busy || Boolean(pending)} onClick={()=>send({kind:"start",line:selectedLine.id,color,line_revision:selectedLine.revision})}>Start game</button>
-        <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
+        <button disabled={!selectedLine || selectedLine.withheld} onClick={()=>edit(selectedLine)}>Edit line</button>
       </>}
       {!draft && lineAfter && <button onClick={()=>{setLineAfter("");setSelected("");}}>First lines</button>}
       {!draft && <details>
@@ -540,7 +562,8 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         <button onClick={()=>{ edit(blank(color)); chooseRouteMoves([]); setPicker(true); }}>Choose repertoire line</button>
         <button onClick={()=>edit(blank(color))}>Create custom line</button>
       </details>}
-      {draft && <div>
+      {editHidden && <p role="status">Checking access to the saved line. <button onClick={()=>setDraft(null)}>Cancel</button></p>}
+      {draft && !editHidden && <div>
         {existingLine ? <p>This line is already saved. <button className="primary" disabled={busy || Boolean(pending)}
           onClick={() => { setSelected(existingLine.id); setDraft(null); }}>Use existing Spar line</button></p> : <>
           <p>{draft.name.trim() && draft.repertoire ? "Save this line for computer games, then choose Start game." : "Enter a name and choose a repertoire to enable saving."}</p>
@@ -572,9 +595,9 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     </>}
     {game && <>
       {!game.result && <p className="spar-guidance">{game.free ? "Continue with any legal move." : <>
-        Rehearse from memory. A different move starts free play. <strong>{game.route.moves.length} of {game.line.moves.length} half-moves played.</strong>
+        Rehearse from memory. A different move starts free play. <strong>{game.route.moves.length} of {game.line.move_count ?? game.line.moves.length} half-moves played.</strong>
       </>}</p>}
-      <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")} · {game.free ? "Free play" : "Named line"}</p>
+      <p>{game.result ?? (learnerTurn ? "Your move" : opponentStatus === "retrying" ? "Maia is busy. Retrying automatically…" : "Waiting for Maia…")}{!game.result && (game.free ? " · Free play" : " · Named line")}</p>
       <div className="spar-game-board"><ChessBoard game={board} identity={game.id} orientation={game.line.color} learnerColor={game.line.color} lastMove={moveSquares(route.moves[displayedPly - 1])} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/></div>
       {!game.result && <>
         {learnerTurn && game.draw_claim && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"claim_draw",game:game.id,revision:game.revision})}>Claim draw</button>}
@@ -589,15 +612,14 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         <button onClick={()=>setPly(Math.min(route.moves.length,(ply??route.moves.length)+1))}>Next</button>
         <button onClick={()=>setAnalysisOpen(value=>!value)}>{analysisOpen?"Close analysis":"Analyze position"}</button>
         {analysisOpen && <PositionAnalysis dataset={dataset} game={board} route={{...route,moves:route.moves.slice(0,ply??route.moves.length)}}/>}
-        <p>Named-line departure {game.departure===null ? "None" : <button onClick={()=>{setReviewRoute(null);setPly(game.departure);setAnalysisOpen(false);}}>
-          Played {play(position(game.route, game.departure), game.route.moves[game.departure]).san}, expected {game.line.moves?.[game.departure] ? play(position(game.route, game.departure), game.line.moves[game.departure]).san : "saved reply unavailable"} · Review ply {game.departure+1}
-        </button>}</p>
+        <NamedDeparture key={JSON.stringify([dataset,game.id,game.revision])} dataset={dataset} game={game}
+          onReplay={index=>{setReviewRoute(null);setPly(index);setAnalysisOpen(false);}}/>
         {reportBusy && <p role="status">Preparing report…</p>}
         {report?.withheld && <p role="status">Finish the active Study exercise to view the repertoire report.</p>}
         {report?.failed && <><p>Report unavailable.</p><button onClick={()=>reportDelivery.current?.invalidate()}>Retry report</button></>}
-        <GameReview conceal={concealContinuation} key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}
-          onReplay={(ply,continuation)=>{
-            setReviewRoute(continuation?{...game.route,moves:[...game.route.moves.slice(0,ply),...continuation]}:null);
+        <GameReview conceal={()=>concealContinuation("engine")} key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}
+          onReplay={(ply,continuation,source)=>{
+            setReviewRoute(continuation?{...game.route,source,moves:[...game.route.moves.slice(0,ply),...continuation]}:null);
             setPly(ply);setAnalysisOpen(true);
           }}/>
         {report && !report.failed && !report.withheld && <>
@@ -607,7 +629,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
 
         </>}
       </>}
-      <button disabled={busy || Boolean(pending)} onClick={()=>{setGame(null);setPly(null);setReviewRoute(null);void refresh();}}>Saved games</button>
+      <button disabled={busy || Boolean(pending)} onClick={()=>{setGame(null);setPly(null);setReviewRoute(null);}}>Saved games</button>
     </>}
   </section>;
 }

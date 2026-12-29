@@ -127,7 +127,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
             expected:game.line.moves[game.departure]});
         }
         if (url.searchParams.has("game") && failLatest) throw new Error("Saved game unavailable");
-        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
+        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [protectedChoices ? {...savedLine,moves:[],withheld:true} : savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
       }
       const receipt = value => Response.json({...value,request:body.request,dataset:"profile"});
       if (body.kind === "save_line") {
@@ -254,6 +254,16 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("Use existing Spar line");
     assert.equal(calls.filter(call=>call.body?.kind==="save_line").length,2);
     assert.equal(button("Start game").disabled,false);
+    await click("Edit line");
+    const lineText = () => Array.from(document.querySelectorAll("input")).find(input=>input.value==="e2e4");
+    assert.ok(lineText());
+    protectedChoices=true;
+    await act(async()=>{await selectionAttempt("study/next",{});});
+    assert.ok(!lineText(), "protected named moves must disappear from an open editor");
+    protectedChoices=false;
+    await act(async()=>{await commandAttempt("study/opening-line",{});});
+    assert.ok(lineText(), "same-revision Spar edit resumes after settlement");
+    await click("Cancel");
     await click("Choose repertoire line");
     assert.ok(document.body.textContent.includes("public name sentinel"));
     const choices = document.querySelector('option[value="fixture"]').parentNode;
