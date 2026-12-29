@@ -664,7 +664,7 @@ budget. An unavailable proof supplies no new credit. No teaching decision
 requires this proof. If a separate exchange variation is unavailable,
 keep the other scores and request only that move in the paced worker.
 
-## Tactical dashboard and impact (schema 121)
+## Tactical dashboard and impact (schema 122)
 
 Tactics opens Dashboard unless a saved puzzle or game puzzle was explicitly
 requested. Games and Tactics mount the same trend report. The initial 90-day
@@ -698,8 +698,9 @@ Rates use all dated games in the window. Keep missing scores distinct from
 zero, and show both evaluation and analysis coverage. These estimates describe
 positions, not personal win probabilities or losses caused by a tactic.
 
-Migration installs an empty rebuildable comparison table atomically without
-rewriting accepted facts or grading history. The optional runner takes one
+Migration to schema 122 atomically installs an empty, rebuildable comparison
+table and preserves the Coverage settings saved in schema 121, accepted
+facts and grading history. The optional runner takes one
 turn every 15 seconds, walking first misses since 2026-09-01 newest first in
 indexed pages of at most 128. It retains a seek cursor between turns, restarting
 at the newest after exhaustion or restart. Skip verified comparisons and saved
