@@ -761,3 +761,18 @@ An overlapping protected route returns only withheld status and dataset.
 Surrender applies to the active prompt only after explicit confirmation.
 Reading fails independently of accepted grading. Retry the read without
 resending the answer. Optional analysis tools run only in the visible workspace.
+
+Library retains the issued address when Study analysis supplies an authoring
+draft. This includes an existing repertoire destination and a parked draft.
+Authorize the original decision before displaying its moves or dependent
+controls. A saved Study draft from an older release can lack that address.
+So can a saved Browser draft from before that release distinguished targeted
+Study edits from independent authoring. Keep those drafts parked until the
+same dataset reports that it has no protected position. New independent
+Browser drafts carry an explicit empty address. Pending save recovery does
+not depend on a display decision.
+
+A visible report retires its display on invalidation. A client timeout can
+finish the UI wait while a fetch or JSON read is still settling. Hold that
+subscription's delivery slot until settlement, then combine pending hints
+into one visible refresh. Closing the subscription prevents a new delivery.
