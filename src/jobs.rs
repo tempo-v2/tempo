@@ -2655,6 +2655,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn provider_fixture_reads_fragmented_headers() -> Result<()> {
+        use std::{io::Write, net::{TcpListener, TcpStream}};
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.write_all(b"GET /empty ")?;
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            client.write_all(b"HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        });
+        let request = fixture_get(listener, Instant::now() + Duration::from_secs(3), b"GET /empty ");
+        let sent = finish.join().expect("fixture client panicked");
+        request?;
+        sent?;
+        Ok(())
+    }
+
     fn fixture_get(
         listener: std::net::TcpListener,
         deadline: Instant,
