@@ -1,3 +1,4 @@
+import { CoverageDefaults } from "./coverage_defaults.jsx";
 import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { pieceGlideRange } from "./piece_glide.js";
@@ -43,6 +44,7 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
     <TimingSetting label="Opening move pause" description="Wait before each automatic opening move in Study and Drill."
       range={openingPause} value={openingPlayback.delay} save={openingPlayback.save}
       saving={openingPlayback.saving} readError={openingPlayback.readError} reload={openingPlayback.reload} />
+    <CoverageDefaults />
     <InstallationSettings />
     <ExplorerSettings focus={openExplorer} />
   </section>;

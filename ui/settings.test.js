@@ -462,3 +462,55 @@ test("mounted retention Setting saves a single global percent and fences a stale
     delete globalThis.IS_REACT_ACT_ENVIRONMENT; delete globalThis.window; delete globalThis.document;
   }
 });
+
+test("mounted Settings adds, edits and removes a legal Coverage default", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const commands = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path.startsWith("/api/openings/repertoires")) return Response.json([{ id: "a", color: "white", example_line: "Aggressive" }]);
+    if (path.startsWith("/api/coverage/variants/")) return Response.json({ dataset: "profile", variants: [] });
+    if (path !== "/api/settings/coverage-defaults") return Response.json({});
+    const change = request?.body && JSON.parse(request.body);
+    if (change) commands.push(change);
+    return Response.json({ dataset: "profile", revision: commands.length, rules: change?.rule ? [change.rule] : [] });
+  });
+  const section = () => document.querySelector('[aria-labelledby="coverage-defaults"]');
+  const click = text => act(async () => [...section().querySelectorAll("button")].find(el => el.textContent === text).click());
+  const type = text => act(async () => {
+    const field = section().querySelector("input");
+    field.value = text;
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const submit = () => act(async () => section().querySelector("form").dispatchEvent(
+    new window.Event("submit", { bubbles: true, cancelable: true })));
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    }))));
+    await click("Manage defaults");
+    await act(async () => {
+      const select = section().querySelector("select");
+      select.querySelector('[value="a/white"]').selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await type("1.e5");
+    await submit();
+    assert.equal(commands.length, 0);
+    await type("1.e4");
+    await submit();
+    assert.deepEqual(commands[0], { dataset: "profile", revision: 0, index: null,
+      rule: { color: "white", moves: ["e2e4"], target: "a", variant: null } });
+    await click("Edit");
+    await type("1. e4 c5 2.Nf3");
+    await submit();
+    assert.deepEqual(commands[1].rule.moves, ["e2e4", "c7c5", "g1f3"]);
+    await click("Remove");
+    assert.deepEqual(commands[2], { dataset: "profile", revision: 2, index: 0, rule: null });
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

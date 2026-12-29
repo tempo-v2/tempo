@@ -73,6 +73,7 @@ async function mountPriorityGaps(t, {
     const scoped = scopedRequest?.(url, body, request?.signal);
     if (scoped) return scoped;
     switch (url.pathname) {
+      case "/api/settings/coverage-defaults": return reply({ dataset: "profile", revision: 0, rules: [] });
       case "/api/context": return reply({ dataset: "profile" });
       case "/api/coverage/priority":
         if (!body) return list(fixture, url, request.signal);
@@ -2144,4 +2145,67 @@ for (const mode of ["priority", "scan"]) for (const withheld of [false, true]) t
   const editorPaste = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), "restored editor paste");
   await act(async () => nestedButton(editorPaste.closest('section[aria-label="Edit repertoire line"]'), "Import PGN branches").click());
   assert.equal(imported.at(-1).pgn, "3. d4");
+});
+
+const e4Rule = { color: "white", moves: ["e2e4"], target: "a", variant: null };
+
+for (const [label, destination, rules, expected] of [
+  ["ambiguous line", null, [e4Rule], "a"],
+  ["unique existing match", "b", [e4Rule], "b"],
+  ["longest line", null, [e4Rule, { ...e4Rule, target: "b", moves: ["e2e4", "c7c5"] }], "b"],
+  ["ineligible specific default", null, [e4Rule, { ...e4Rule, target: "gone", moves: ["e2e4", "c7c5"] }], "a"],
+  ["other side and different opening", null, [{ ...e4Rule, color: "black" }, { ...e4Rule, moves: ["d2d4"] }], ""],
+  ["unavailable settings", "b", null, "b"],
+]) {
+  test("coverage defaults through Priority preview and save: " + label, async t => {
+    let preview, saved;
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => {
+        fixture.gaps[0].destination = destination;
+        fixture.summary[0].targets[0].name = "Renamed book";
+        return Response.json(fixture);
+      },
+      scopedRequest: url => url.pathname === "/api/settings/coverage-defaults"
+        ? rules ? Response.json({ dataset: "profile", revision: 1, rules }) : new Response("", { status: 503 })
+        : undefined,
+      preview: body => { preview = body; return Response.json(previewResult); },
+      save: request => { saved = JSON.parse(request.body); return Response.json(saveReceipt); },
+    });
+    await screen.click(/^e4 c5$/);
+    const confirm = await screen.waitFor(/^Confirm Nf3 and next$/);
+    assert.equal(confirm.disabled, !expected);
+    if (!expected) return;
+    if (destination) assert.match(screen.document.body.textContent, /Existing repertoire match/);
+    else assert.match(screen.document.body.textContent, /Default for 1.e4/);
+    await screen.click(/^Confirm Nf3 and next$/);
+    await screen.until(() => saved, "saved command");
+    assert.equal(preview.priority_repertoire, expected);
+    assert.equal(saved.draft.priority_repertoire, expected);
+  });
+}
+
+test("coverage defaults shortcut shortens a recorded line and preserves a manual choice", async t => {
+  const late = deferred();
+  let change;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: (url, body) => {
+      if (url.pathname !== "/api/settings/coverage-defaults") return;
+      if (!body) return late.response;
+      change = body;
+      return Response.json({ dataset: "profile", revision: 2, rules: [body.rule] });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await act(async () => late.resolve({ dataset: "profile", revision: 1, rules: [e4Rule] }));
+  await screen.click(/^Make default for this line$/);
+  const select = screen.document.querySelector(".coverage-default-shortcut select");
+  await act(async () => {
+    select.querySelector('[value="1"]').selected = true;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await screen.click(/^Replace default · My White book$/);
+  assert.deepEqual(change, { dataset: "profile", revision: 1, index: 0, rule: { ...e4Rule, target: "b" } });
+  assert.match(screen.document.body.textContent, /Saved default for 1.e4/);
 });
