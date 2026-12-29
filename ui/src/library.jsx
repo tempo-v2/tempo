@@ -282,9 +282,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const catalogDataset = contextVerified && !libraryProfileChanged ? dataset : null;
   const scopedRepertoire = catalogDataset && selectedRepertoire?.dataset === catalogDataset ? selectedRepertoire : null;
   const list = useList(scopedRepertoire ? repertoireLinesPath(scopedRepertoire, catalogDataset) : null, catalogDataset, () => {
-    setSavedAnalysisProof(null);
+    // A Study notification invalidates permission to display the saved line.
+    // Keep the private draft mounted until the addressed read settles.
+    setSavedAnalysisProof(proof => proof && { ...proof });
     setSavedAnalysisCheck(null);
-    concealSavedView(undefined, false, true);
+    concealSavedView(undefined, true, true);
   });
   const [draftDataset, setDraftDataset] = useState(fromGame?.dataset ?? null);
   const matchingDraftDataset = !draftDataset || dataset === draftDataset;
@@ -472,9 +474,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       if (retryAnalysis) {
         setSavedAnalysisCheck({ line: activeSavedAnalysis, error: list.error.message });
       }
-      concealSavedView(selectedRepertoire, retryAnalysis);
+      const keepEditor = retainedAnalysis && selectedEdit === activeSavedAnalysis;
+      if (keepEditor && !retryAnalysis) setSavedAnalysisCheck(null);
+      concealSavedView(selectedRepertoire, retryAnalysis || keepEditor);
     }
-  }, [canUseLibrary, catalogChanged, list.disclosureChange, list.error, selectedRepertoire, retainedAnalysis, activeSavedAnalysis]);
+  }, [canUseLibrary, catalogChanged, list.disclosureChange, list.error, selectedRepertoire, retainedAnalysis, activeSavedAnalysis, selectedEdit]);
   useEffect(() => {
     const hide = () => {
       if (document.hidden) {
@@ -975,7 +979,8 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   }, [desktop, opening, ply]);
   function savedAnalysisStatus() {
     if (savedAnalysisAuthorized) return null;
-    const message = contextFailure || savedAnalysisCheck?.error;
+    const message = contextFailure || savedAnalysisCheck?.error ||
+      (list.error?.code === "opening_answer_withheld" && list.error.message);
     return <section aria-label="Saved line authorization">
       <p role={message ? "alert" : "status"}>{message || "Checking the saved line…"}</p>
       {contextFailure && <button onClick={() => setContextAttempt(value => value + 1)}>Retry profile check</button>}
