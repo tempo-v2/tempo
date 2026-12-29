@@ -143,7 +143,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
             let mut text = String::new();
             BufReader::new(&mut stream).read_line(&mut text).await.unwrap();
             let request: wire::EngineRequest = serde_json::from_str(&text).unwrap();
-            let wire::EngineMode::CompareReplies { moves } = request.mode else { panic!("unexpected engine mode") };
+            let wire::EngineMode::CompareReplies { moves, .. } = request.mode else { panic!("unexpected engine mode") };
             let score = wire::Score::Centipawns { white: 0 };
             let lines = moves.iter().map(|movement| wire::ReplyLine {
                 first_move: movement.clone(), score, variation: variation(&request.fen, movement).unwrap(),

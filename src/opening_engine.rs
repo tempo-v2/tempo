@@ -477,9 +477,9 @@ pub async fn compare_replies(
         endpoint,
         wire::EngineRequest {
             fen,
-            mode: wire::EngineMode::CompareReplies { moves },
+            mode: wire::EngineMode::CompareReplies { moves, remaining_ms: 0 },
         },
-        deadline.min(Instant::now() + Duration::from_secs(5)),
+        deadline.min(Instant::now() + Duration::from_millis(u64::from(wire::REPLY_COMPARISON_MAX_MILLIS))),
     )
     .await
     .unwrap_or_else(|failure| match failure {

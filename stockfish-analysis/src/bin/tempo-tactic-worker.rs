@@ -472,10 +472,14 @@ async fn serve_engine(
             drop(reader);
             return progressive_roots(stream, engine, admission, request.fen, accepted_at).await;
         }
-        EngineMode::CompareReplies { moves } => {
-            let deadline = accepted_at + Duration::from_secs(5);
-            let result =
-                compare_replies(engine, admission, request.fen, moves, &mut reader, deadline).await;
+        EngineMode::CompareReplies { moves, remaining_ms } => {
+            let budget = Duration::from_millis(u64::from((*remaining_ms).min(wire::REPLY_COMPARISON_MAX_MILLIS)));
+            let deadline = accepted_at + budget;
+            let result = if deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
+                wire::ReplyComparison::Unavailable
+            } else {
+                compare_replies(engine, admission, request.fen, moves, &mut reader, deadline).await
+            };
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &result)).await??;
             return Ok(());
@@ -712,7 +716,7 @@ async fn compare_replies(
         return ReplyComparison::Busy;
     };
     let result = engine
-        .analyze_until(
+        .analyze_before(
             Request {
                 fen,
                 options: Options {
@@ -720,8 +724,9 @@ async fn compare_replies(
                     depth: wire::REPLY_COMPARISON_DEPTH,
                 },
             },
+            (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
             async {
-                let _ = timeout_at(deadline, reader.read_u8()).await;
+                let _ = reader.read_u8().await;
             },
         )
         .await;
