@@ -176,15 +176,7 @@ pub(crate) fn apply_repertoire_rename(
     input: (String, String, catalog::RenameRepertoire),
 ) -> Result<catalog::RenameResult> {
     let tx = db.transaction()?;
-    let (result, accepted) = catalog::rename_repertoire_in(&tx, input)?;
-    if let Some(name) = accepted {
-        crate::opening_line::refresh_issued_repertoire_label(
-            &tx,
-            &name.repertoire,
-            &name.color,
-            &name.name,
-        )?;
-    }
+    let result = catalog::rename_repertoire_in(&tx, input)?;
     tx.commit()?;
     Ok(result)
 }

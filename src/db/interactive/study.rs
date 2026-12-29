@@ -431,7 +431,7 @@ mod name_deadline_witness {
         let actual: Value = serde_json::from_slice(&encoded)?;
         assert_eq!(actual["opening"]["run"], run);
         assert_eq!(actual["opening"]["revision"], revision);
-        assert_eq!(actual["opening"]["repertoire_label"], "Fixture");
+        assert!(actual["opening"].get("repertoire_label").is_none());
         assert_eq!(
             reads, 0,
             "Current must not consult optional Catalog name text"

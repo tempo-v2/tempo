@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
-use rusqlite::{Connection, OptionalExtension, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use super::daily_reads::RouteReadBudgetExceeded;
@@ -97,48 +97,22 @@ pub(crate) fn current_line(db: &Connection, line: &str, version: &str) -> Result
     Ok(route.is_some_and(|route| chess::id(&[&route]) == version))
 }
 
-const MAX_REPERTOIRE_LABEL_BYTES: usize = 4096;
-
-pub(crate) fn bounded_label(label: &str) -> Option<&str> {
-    (label.len() <= MAX_REPERTOIRE_LABEL_BYTES && !label.trim().is_empty()).then_some(label)
-}
-
-pub(crate) fn decode_label(value: ValueRef<'_>) -> Option<String> {
-    let ValueRef::Text(bytes) = value else {
-        return None;
-    };
-    if bytes.len() > MAX_REPERTOIRE_LABEL_BYTES {
-        return None;
-    }
-    bounded_label(std::str::from_utf8(bytes).ok()?).map(str::to_owned)
-}
-
-pub(crate) struct CurrentTarget {
-    pub(crate) label: Option<String>,
-}
-
-/// Validate the exact published reply and its issued position. Study can
-/// receive the label in the required lookup; Queue omits that projection.
+/// Validate exactly the published reply and its issued position.
 pub(crate) fn current_target(
-    db: &Connection, template: &Prepared, reply: &Reply, include_label: bool,
-) -> Result<Option<CurrentTarget>> {
-    let label = if include_label { "published.study_label" } else { "NULL" };
-    let sql = format!(
-        "SELECT CASE WHEN octet_length(c.fen)<=256 THEN c.fen END, {label}
+    db: &Connection, template: &Prepared, reply: &Reply,
+) -> Result<bool> {
+    let sql = "SELECT CASE WHEN octet_length(c.fen)<=256 THEN c.fen END
          FROM active_cards c
          CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
          WHERE c.id=?1 AND c.kind='opening' AND c.repertoire_id=?2 AND c.color=?3
-           AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6"
-    );
-    let row = db.prepare_cached(&sql)?.query_row(
+           AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6";
+    let row = db.prepare_cached(sql)?.query_row(
         (&reply.card, &template.repertoire, &template.color, &reply.position, &reply.version, reply.epoch),
-        |row| Ok((row.get_ref(0)?.as_str().ok().map(str::to_owned), decode_label(row.get_ref(1)?))),
-    ).optional()?;
-    Ok(row.and_then(|(fen, label)| {
-        let board = chess::position(fen.as_deref()?).ok()?;
-        (chess::position_id(&board) == reply.position
-            && chess::color_name(board.turn()) == template.color)
-            .then_some(CurrentTarget { label })
+        |row| Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned)),
+    ).optional()?.flatten();
+    Ok(row.as_deref().and_then(|fen| chess::position(fen).ok()).is_some_and(|board| {
+        chess::position_id(&board) == reply.position
+            && chess::color_name(board.turn()) == template.color
     }))
 }
 

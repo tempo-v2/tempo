@@ -5278,11 +5278,11 @@ mod preview_tests {
             let issued: Value = post("next", json!({"after":null,"dataset":dataset}))
                 .await?.error_for_status()?.json().await?;
             let run = issued["opening"]["run"].as_i64().expect("issued opening");
-            assert_eq!(issued["opening"]["repertoire_label"], "Fixture");
+            assert!(issued["opening"].get("repertoire_label").is_none());
             assert_eq!(label_read(&dataset, run).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, issued);
             let after_issued = name_reads.load(Ordering::Relaxed);
-            assert_eq!(after_issued, 0, "issuance reads the mandatory published Catalog head");
+            assert_eq!(after_issued, 0, "issuance must not read names");
             deny_name.store(true, Ordering::Relaxed);
             assert_eq!(post("next", json!({"after":null,"dataset":dataset})).await?
                 .error_for_status()?.json::<Value>().await?, issued);
@@ -5325,8 +5325,7 @@ mod preview_tests {
 
             let lock = Database::open(&database)?;
             lock.execute("UPDATE repertoire_choices SET example_line=CAST(X'80' AS TEXT)", [])?;
-            let mut stored_view = accepted["view"].clone();
-            stored_view["opening"]["repertoire_label"] = json!("Fixture");
+            let stored_view = accepted["view"].clone();
             assert_eq!(current().await?.error_for_status()?.json::<Value>().await?, stored_view);
             lock.execute("UPDATE repertoire_choices SET example_line='Fixture'", [])?;
             lock.execute_batch("BEGIN EXCLUSIVE")?;
@@ -5345,11 +5344,8 @@ mod preview_tests {
                 "code":"view_unavailable", "error":"This view is temporarily unavailable."
             }));
             lock.execute_batch("ROLLBACK")?;
-            let mut resumed = current().await?.error_for_status()?.json::<Value>().await?;
-            assert_eq!(
-                resumed["opening"].as_object_mut().unwrap().remove("repertoire_label"),
-                Some(json!("Fixture"))
-            );
+            let resumed = current().await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(label_read(&dataset, run).await?.error_for_status()?.json::<Value>().await?, "Fixture");
             assert_eq!(resumed, accepted["view"]);
             let revision = accepted["view"]["opening"]["revision"].as_i64().expect("accepted revision");
             post("opening-line", json!({

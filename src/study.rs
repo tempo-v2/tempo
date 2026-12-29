@@ -279,8 +279,6 @@ pub struct OpeningFeedback {
 
 #[derive(Serialize)]
 pub struct OpeningLineView {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) repertoire_label: Option<String>,
     pub run: i64,
     pub revision: i64,
     pub phase: Phase,

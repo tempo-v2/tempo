@@ -7,7 +7,7 @@
 use crate::{
     chess, db,
     learning::{self, Rating},
-    opening_catalog::study_content::{self, MAX_TARGETS, Prepared, bounded_label, decode_label},
+    opening_catalog::study_content::{self, MAX_TARGETS, Prepared},
     opening_learning_store,
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
@@ -123,7 +123,6 @@ struct Run {
     state: session::State,
     assessment: Option<i64>,
     settled: bool,
-    repertoire_label: Option<String>,
 }
 
 fn rating(correct: bool) -> Rating {
@@ -214,18 +213,6 @@ fn singleton_context(db: &Connection, card: &str) -> Result<Option<SingletonCont
     .map_err(Into::into)
 }
 
-/// Validate only the scheduled reply address. The compiled route already owns
-/// the learner and opponent moves and the complete authored answer sets.
-fn scheduled_label(
-    db: &Connection,
-    template: &Prepared,
-    reply: &study_content::Reply,
-) -> Result<Option<String>> {
-    study_content::current_target(db, template, reply, true)?
-        .map(|target| target.label)
-        .ok_or_else(|| ContextUnavailable.into())
-}
-
 fn hydrate(
     db: &Connection,
     card: &str,
@@ -233,7 +220,7 @@ fn hydrate(
     targets: Vec<(usize, String)>,
     context_version: String,
     source: Option<(String, String)>,
-) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
+) -> Result<(Exercise, Option<chess::Route>)> {
     ensure!(
         (1..=MAX_TARGETS).contains(&targets.len())
             && targets.first().is_some_and(|(_, first)| first == card)
@@ -243,14 +230,13 @@ fn hydrate(
         ContextUnavailable
     );
     let first_ply = template.steps.first().map(|step| step.ply);
-    let mut label = None;
     for (ply, card) in &targets {
         ensure!(template.contains(*ply, card), ContextUnavailable);
         let reply = template
             .step(*ply)
             .and_then(|step| step.reply.as_ref())
             .ok_or(ContextUnavailable)?;
-        label = scheduled_label(db, &template, reply)?;
+        ensure!(study_content::current_target(db, &template, reply)?, ContextUnavailable);
     }
     let cards: Vec<_> = template.steps.iter()
         .filter_map(|step| step.reply.as_ref().map(|reply| reply.card.as_str()))
@@ -312,7 +298,6 @@ fn hydrate(
             content,
         },
         template.arrival,
-        label,
     ))
 }
 
@@ -322,7 +307,7 @@ fn hydrate(
 fn hydrate_predecessor(
     db: &Connection,
     card: &str,
-) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
+) -> Result<(Exercise, Option<chess::Route>)> {
     let (repertoire, color, position): (String, String, String) = db
         .query_row(
             "SELECT repertoire_id,color,position_id FROM active_cards WHERE id=?1 AND kind='opening'",
@@ -406,7 +391,7 @@ pub(crate) fn start_pass(
     ensure!(work > 0 && !has_current(db)?, Conflict::Attempt);
     // Validation is fallible before any writes. The same issue path consumes
     // each published pass, including a pass containing a single target.
-    let (mut exercise, arrival, repertoire_label) = match pass {
+    let (mut exercise, arrival) = match pass {
         Some(pass) => {
             ensure!(
                 study_content::current_line(db, &pass.line, &pass.version)?,
@@ -461,9 +446,9 @@ pub(crate) fn start_pass(
     );
     let attempt = insert_attempt(db, target)?;
     db.execute(
-        "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        (work, card, attempt, &day, encoded, serde_json::to_string(&state)?, &repertoire_label),
+        "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        (work, card, attempt, &day, encoded, serde_json::to_string(&state)?),
     )?;
     let id = db.last_insert_rowid();
     if exercise.source.is_some() {
@@ -482,23 +467,15 @@ pub(crate) fn start_pass(
             state,
             assessment: None,
             settled: false,
-            repertoire_label,
         },
         arrival,
         false,
     )
 }
 
-fn load(db: &Connection, include_label: bool) -> Result<Option<Run>> {
-    // Current and resumed Next use the stored label in the same addressed
-    // run row. Actions do not read the presentation field.
-    let sql = if include_label {
-        "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled,r.issued_repertoire_label
-         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1"
-    } else {
-        "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled,NULL
-         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1"
-    };
+fn load(db: &Connection) -> Result<Option<Run>> {
+    let sql = "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled
+         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1";
     let row = db
         .query_row(sql, [], |r| {
             Ok((
@@ -511,7 +488,6 @@ fn load(db: &Connection, include_label: bool) -> Result<Option<Run>> {
                 r.get::<_, String>(6)?,
                 r.get(7)?,
                 r.get(8)?,
-                decode_label(r.get_ref(9)?),
             ))
         })
         .optional()?;
@@ -526,7 +502,6 @@ fn load(db: &Connection, include_label: bool) -> Result<Option<Run>> {
             state,
             assessment,
             settled,
-            repertoire_label,
         )| {
             Ok(Run {
                 id,
@@ -538,35 +513,10 @@ fn load(db: &Connection, include_label: bool) -> Result<Option<Run>> {
                 state: serde_json::from_str(&state)?,
                 assessment,
                 settled,
-                repertoire_label,
             })
         },
     )
     .transpose()
-}
-
-/// Refresh presentation for the addressed current run in the accepting rename transaction.
-pub(crate) fn refresh_issued_repertoire_label(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    name: &str,
-) -> Result<()> {
-    ensure!(
-        !db.is_autocommit(),
-        "Opening label refresh requires the accepting transaction"
-    );
-    if repertoire.len() > 256 || !matches!(color, "white" | "black") {
-        return Ok(());
-    }
-    db.execute(
-        "UPDATE opening_session_run SET issued_repertoire_label=?3
-         WHERE id=(SELECT run FROM opening_session_current WHERE singleton=1)
-           AND json_extract(exercise,'$.repertoire')=?1 AND json_extract(exercise,'$.color')=?2
-           AND issued_repertoire_label IS NOT ?3",
-        (repertoire, color, bounded_label(name)),
-    )?;
-    Ok(())
 }
 
 fn feedback_phase(phase: Phase) -> bool {
@@ -628,7 +578,6 @@ fn project(
         activity: Activity::OpeningLine {
             result: (),
             opening: OpeningLineView {
-                repertoire_label: run.repertoire_label,
                 run: run.id,
                 revision: state.revision,
                 phase: state.phase,
@@ -682,7 +631,7 @@ pub fn disclosed_step(
     if step.dataset.len() > 128 || db::dataset(db)? != step.dataset {
         return Ok(None);
     }
-    let Some(run) = load(db, false)? else {
+    let Some(run) = load(db)? else {
         return Ok(None);
     };
     let state = &run.state;
@@ -765,7 +714,7 @@ pub(crate) fn card_controls(
     expected: Option<(i64, i64)>,
     now: i64,
 ) -> Result<Option<crate::study::IssuedCard>> {
-    let Some(run) = load(db, false)? else {
+    let Some(run) = load(db)? else {
         return Ok(None);
     };
     if expected.is_some_and(|address| address != (run.id, run.state.revision)) {
@@ -885,7 +834,7 @@ pub(crate) fn blind_positions(
 }
 
 pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {
-    let mut issued = load(db, false)?
+    let mut issued = load(db)?
         .filter(|issued| issued.id == run)
         .ok_or(Conflict::Attempt)?;
     issued
@@ -954,7 +903,7 @@ pub fn current(db: &Connection) -> Result<Option<Review>> {
 }
 
 pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
-    let Some(mut run) = load(db, true)? else {
+    let Some(mut run) = load(db)? else {
         return Ok(None);
     };
     if matches!(
@@ -1101,7 +1050,7 @@ pub(crate) fn next_target(db: &Connection, input: &Command, now: i64) -> Result<
     if replay(db, input)?.is_some() {
         return Ok(None);
     }
-    let Some(run) = load(db, false)? else {
+    let Some(run) = load(db)? else {
         return Ok(None);
     };
     let next = run.state.index + 1;
@@ -1137,7 +1086,7 @@ pub fn apply(
     if let Some(reply) = replay(db, &input)? {
         return Ok(Transition::Replay(reply));
     }
-    let mut run = load(db, false)?
+    let mut run = load(db)?
         .filter(|run| run.id == input.run && run.state.revision == input.revision)
         .ok_or(Conflict::Attempt)?;
     let mut action: Action =
@@ -1508,7 +1457,7 @@ pub(crate) fn glyph_move(
 }
 
 pub(crate) fn mistake_address(db: &Connection, step: &StepQuery) -> Result<Option<([String; 4], String)>> {
-    let Some(run) = load(db, false)? else { return Ok(None) };
+    let Some(run) = load(db)? else { return Ok(None) };
     let state = &run.state;
     if step.dataset != db::dataset(db)? || step.run != run.id || step.revision != state.revision
         || state.phase != Phase::Correction || !state.feedback.as_ref().is_some_and(|f| !f.correct) {

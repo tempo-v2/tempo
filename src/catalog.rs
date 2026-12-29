@@ -247,28 +247,22 @@ pub enum RenameResult {
     Unavailable,
 }
 
-pub(crate) struct AcceptedRepertoireName {
-    pub(crate) repertoire: String,
-    pub(crate) color: String,
-    pub(crate) name: String,
-}
-
 pub(crate) fn rename_repertoire_in(
     tx: &Connection,
     (id, color, input): (String, String, RenameRepertoire),
-) -> Result<(RenameResult, Option<AcceptedRepertoireName>)> {
+) -> Result<RenameResult> {
     ensure!(
         !tx.is_autocommit(),
         "Rename requires an application transaction"
     );
     let Ok(name) = name(&input.name) else {
-        return Ok((RenameResult::Invalid, None));
+        return Ok(RenameResult::Invalid);
     };
     if input.request.len() != 32 || !input.request.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok((RenameResult::Invalid, None));
+        return Ok(RenameResult::Invalid);
     }
     if crate::db::dataset(tx)? != input.dataset {
-        return Ok((RenameResult::Unavailable, None));
+        return Ok(RenameResult::Unavailable);
     }
     let receipt: Option<(String, String, String, i64)> = tx.query_row(
         "SELECT repertoire_id,color,name,revision FROM repertoire_name_receipts WHERE request=?1",
@@ -281,27 +275,21 @@ pub(crate) fn rename_repertoire_in(
             || saved_name != name
             || revision - 1 != input.revision
         {
-            return Ok((RenameResult::Invalid, None));
+            return Ok(RenameResult::Invalid);
         }
-        return Ok((
-            RenameResult::Saved {
-                name: saved_name,
-                revision,
-            },
-            None,
-        ));
+        return Ok(RenameResult::Saved {
+            name: saved_name,
+            revision,
+        });
     }
     let Some(current) = repertoire(tx, &id, &color)? else {
-        return Ok((RenameResult::Unavailable, None));
+        return Ok(RenameResult::Unavailable);
     };
     if current.name_revision != input.revision {
-        return Ok((
-            RenameResult::Changed {
-                name: current.example_line,
-                revision: current.name_revision,
-            },
-            None,
-        ));
+        return Ok(RenameResult::Changed {
+            name: current.example_line,
+            revision: current.name_revision,
+        });
     }
     let revision = current.name_revision + 1;
     tx.execute(
@@ -312,17 +300,10 @@ pub(crate) fn rename_repertoire_in(
         "INSERT INTO repertoire_name_receipts(request,repertoire_id,color,name,revision) VALUES(?1,?2,?3,?4,?5)",
         (&input.request, &id, &color, name, revision),
     )?;
-    Ok((
-        RenameResult::Saved {
-            name: name.into(),
-            revision,
-        },
-        Some(AcceptedRepertoireName {
-            repertoire: id,
-            color,
-            name: name.into(),
-        }),
-    ))
+    Ok(RenameResult::Saved {
+        name: name.into(),
+        revision,
+    })
 }
 
 const STUDY_REPERTOIRE_LABEL: &str =

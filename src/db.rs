@@ -3415,7 +3415,7 @@ mod tests {
             )
         };
         let predecessor_tx = db.transaction()?;
-        let (result, _) = catalog::rename_repertoire_in(&predecessor_tx, rename())?;
+        let result = catalog::rename_repertoire_in(&predecessor_tx, rename())?;
         predecessor_tx.commit()?;
         let accepted = serde_json::to_value(result)?;
         assert_eq!(

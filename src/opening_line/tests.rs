@@ -969,7 +969,7 @@ fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
 fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() -> Result<()> {
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     let mut f = Fixture::new()?;
@@ -997,8 +997,6 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         )?;
         let forbidden_reads = Arc::new(AtomicUsize::new(0));
         let observed = forbidden_reads.clone();
-        let action_only = Arc::new(AtomicBool::new(false));
-        let action = action_only.clone();
         f.db.flush_prepared_statement_cache();
         f.db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
             AuthAction::Read {
@@ -1011,14 +1009,14 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
             AuthAction::Read {
                 table_name: "current_opening_catalog_reply",
                 column_name: "study_label",
-            } if action.load(Ordering::Relaxed) => {
+            } => {
                 observed.fetch_add(1, Ordering::Relaxed);
                 Authorization::Deny
             }
             AuthAction::Read {
                 table_name: "opening_session_run",
                 column_name: "issued_repertoire_label",
-            } if action.load(Ordering::Relaxed) => {
+            } => {
                 observed.fetch_add(1, Ordering::Relaxed);
                 Authorization::Deny
             }
@@ -1026,7 +1024,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         }));
         let issued = f.start(id)?;
         assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
-        assert_eq!(issued["opening"]["repertoire_label"], label);
+        assert!(issued["opening"].get("repertoire_label").is_none());
         let run = issued["opening"]["run"].as_i64().unwrap();
         let exercise: String = f.db.query_row(
             "SELECT exercise FROM opening_session_run WHERE id=?1",
@@ -1070,9 +1068,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         );
         assert_eq!(f.db.total_changes(), writes);
         let command = f.input(&issued, json!({"kind":"play","movement":movement}));
-        action_only.store(true, Ordering::Relaxed);
         let accepted = f.command(command.clone())?.reply;
-        action_only.store(false, Ordering::Relaxed);
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         assert!(
             accepted["view"]["opening"]
@@ -1089,30 +1085,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         let accepted_bytes = receipt(&f.db)?;
 
         let writes = f.db.total_changes();
-        {
-            let tx = f.db.transaction_with_behavior(Immediate)?;
-            refresh_issued_repertoire_label(&tx, id, "white", "Wrong color")?;
-            refresh_issued_repertoire_label(&tx, "other", "black", "Wrong repertoire")?;
-            refresh_issued_repertoire_label(&tx, id, "black", label)?;
-            tx.commit()?;
-        }
-        assert_eq!(f.db.total_changes(), writes);
-        for name in ["Renamed", label] {
-            let tx = f.db.transaction_with_behavior(Immediate)?;
-            refresh_issued_repertoire_label(&tx, id, "black", name)?;
-            tx.commit()?;
-            let current = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
-            assert_eq!(current["opening"]["repertoire_label"], name);
-            let mut expected = accepted["view"].clone();
-            expected["opening"]["repertoire_label"] = json!(name);
-            assert_eq!(current, expected);
-            assert_eq!(receipt(&f.db)?, accepted_bytes);
-        }
-
-        let writes = f.db.total_changes();
-        action_only.store(true, Ordering::Relaxed);
         assert_eq!(f.command(command)?.reply, accepted);
-        action_only.store(false, Ordering::Relaxed);
         assert_eq!(f.db.total_changes(), writes);
         assert_eq!(forbidden_reads.load(Ordering::Relaxed), 0);
         f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
@@ -1125,6 +1098,13 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
             catalog::repertoire_label(&f.db, &repertoire, &color)?.as_deref(),
             Some(label)
         );
+        for name in ["Renamed", label] {
+            f.db.execute("UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id=?2 AND color=?3",
+                         (name, &repertoire, &color))?;
+            assert_eq!(catalog::repertoire_label(&f.db, &repertoire, &color)?.as_deref(), Some(name));
+            assert_eq!(serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?, accepted["view"]);
+            assert_eq!(receipt(&f.db)?, accepted_bytes);
+        }
         f.send(&accepted["view"], json!({"kind":"leave"}))?;
     }
     assert_eq!(f.assessments()?, 2);
@@ -1180,7 +1160,7 @@ fn prepared_opening_and_receipt_do_not_depend_on_card_titles() -> Result<()> {
             after: None,
         };
         let issued = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
-        assert_eq!(issued["opening"]["repertoire_label"], "Repertoire heading");
+        assert!(issued["opening"].get("repertoire_label").is_none());
         assert_eq!(issued["opening"]["role"], "teach");
         assert_eq!(issued["title"], "");
         let run = issued["opening"]["run"].as_i64().unwrap();
