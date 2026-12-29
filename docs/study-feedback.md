@@ -236,12 +236,15 @@ response header with the reader, failure stage, elapsed time, sampled SQL
 steps, SQLite error code when available, and observed slot occupancy. The
 browser bases retry decisions on the existing HTTP status and response code.
 
-The opening heading displays the addressed repertoire name carried by Current
-or Next before input. The board uses the issued practice color. A view without an
-inline name may read the optional label for that visible run. It defaults to
-**Opening line** and keeps input available while that read is pending or fails.
-For an accepted command, the browser keeps the name already displayed for the
-same run. Fresh Current reads reflect a renamed repertoire.
+The board uses the issued practice color and accepts input while its
+heading shows **Opening line**. Only the visible, uncovered board requests
+the optional repertoire name for its dataset and run from
+`GET /api/study/opening-label`. That read reflects the saved Catalog name.
+The board refreshes it on return to visibility and ignores obsolete replies.
+A failed lookup leaves the generic heading. Current, Next and command
+delivery have no role in resolving names. The board ignores inline names in
+retained views and receipts.
+
 The Study page also reads Queue counts. Count polling is
 visible-only, every 15 seconds, refreshed on focus and accepted commands; reads
 are aborted on unmount. **Add more** is a separate Queue command with its own
