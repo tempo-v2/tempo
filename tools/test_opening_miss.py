@@ -32,6 +32,19 @@ def delivery(payload, kind, next_version=5):
 
 
 class JournalTests(unittest.TestCase):
+    def test_known_acceptance_without_details_waits_for_receipt_before_chaining(self):
+        payload = command(1)
+        tempo = client.LocalTempo("http://127.0.0.1:9000")
+        for code in ("opening_answer_withheld", "view_unavailable"):
+            with patch.object(tempo, "request", return_value={
+                "delivery": "replayed", "request_id": payload["request_id"],
+                "dataset": payload["dataset"], "receipt": None, "code": code,
+            }) as post, patch.object(client.time, "sleep"):
+                with self.assertRaisesRegex(client.ClientError, "accepted"):
+                    client.submit(tempo, payload)
+                post.assert_called_once_with(client.MISSES, payload)
+
+
     def test_prepare_keeps_its_dataset_for_archive_reads_and_stops_on_mismatch(self):
         tempo = client.LocalTempo("http://127.0.0.1:9000")
 

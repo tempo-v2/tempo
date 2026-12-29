@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[tokio::test]
 async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Result<()> {
     let mut failures = Vec::new();
-    for deep in [false, true] {
+    for (deep, prefix) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("reports.sqlite");
         let mut db = db::Database::init(&path)?;
@@ -18,7 +18,7 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         let game = archive(
             &db,
             "Other",
-            if deep {
+            if deep || prefix {
                 "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"
             } else {
                 "1. d4 d5 2. c4 e6"
@@ -33,6 +33,36 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         )?;
         let now = chrono::Utc::now().timestamp();
         let answer = if deep { "f1c4" } else { "e2e4" };
+        let card: String = db.query_row(
+            "SELECT id FROM cards WHERE answers=json_array(?1)",
+            [answer],
+            |r| r.get(0),
+        )?;
+        let request = "12345678-1234-1234-1234-000000000001";
+        let manual = json!({"dataset": dataset, "card_id":card,"request_id":request,
+            "source":{"kind":"manual","event_id":"87654321-1234-1234-1234-000000000001"}});
+        let mut fresh = manual.clone();
+        fresh["request_id"] = json!("12345678-1234-1234-1234-000000000002");
+        fresh["source"]["event_id"] = json!("87654321-1234-1234-1234-000000000002");
+        let command = crate::opening_miss::preview(
+            &mut db,
+            serde_json::from_value(manual.clone())?,
+        )?["command"]
+            .clone();
+        let apply: crate::opening_miss::Command = serde_json::from_value(command.clone())?;
+        let crate::opening_miss::Prepared::Apply(apply) = apply.prepare(&mut db)? else {
+            panic!("fresh event")
+        };
+        let accepted_miss = apply.accept(&mut db)?;
+        assert_eq!(accepted_miss["receipt"]["target"]["expected_uci"], answer);
+        db.execute_batch("INSERT INTO book_miss_preparations VALUES('prior');
+          INSERT INTO book_miss_run(singleton,run,phase,as_of,first_day,last_day,authoring,cutoff,future_after)
+          VALUES(1,'prior','done',0,'2026-12-01','2026-12-29',0,0,0)")?;
+        db.execute(
+            "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,detail)
+            VALUES('prior','backfill',1,?1,'2026-12-03','again',?2)",
+            (&game, json!({"target": command["target"]}).to_string()),
+        )?;
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?1 FROM cards WHERE answers=json_array(?2)",
             (now - 86400, answer),
@@ -81,8 +111,25 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         let (_, prior) = get(&review).await?;
         let (_, report) = get(&feedback).await?;
         let (_, rows) = get(&patterns).await?;
-        let san = if deep { "Bc4" } else { "e4" };
+        let san = if deep || prefix { "Bc4" } else { "e4" };
         assert_eq!(prior["prepared"][0], san);
+        let backfill = format!("{base}/openings/book-backfill?dataset={dataset}");
+        let receipt = format!("{base}/openings/misses/receipts/{request}?dataset={dataset}");
+        let post = async |path: &str, input: &Value| -> Result<(u16, Value)> {
+            let response = client
+                .post(format!("{base}/openings/{path}"))
+                .json(input)
+                .send()
+                .await?;
+            Ok((response.status().as_u16(), response.json().await?))
+        };
+        let page = get(&backfill).await?;
+        assert_eq!(
+            page.1["items"][0]["detail"]["target"]["expected_uci"],
+            answer
+        );
+        let prior_receipt = get(&receipt).await?;
+        assert_eq!(prior_receipt.1["receipt"], accepted_miss["receipt"]);
         assert_eq!(
             report["report"]["decisions"][if deep { 2 } else { 0 }]["expected"]["uci"],
             answer
@@ -116,6 +163,27 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         assert_eq!(v["opening"]["role"], "scheduled");
         assert!(v["opening"]["guide"].is_null());
         let current = get(&format!("{base}/study")).await?;
+        let hidden = get(&backfill).await?;
+        assert_eq!(hidden.0, 200);
+        assert_eq!(hidden.1["counts"], page.1["counts"]);
+        if !hidden.1["items"][0]["detail"].is_null() {
+            failures.push((san, "backfill", hidden.0));
+        }
+        for (name, (status, body)) in [
+            ("preview", post("misses/preview", &fresh).await?),
+            ("known event", post("misses/preview", &manual).await?),
+            ("receipt", get(&receipt).await?),
+        ] {
+            if status != 409 || body["code"] != "opening_answer_withheld" {
+                failures.push((san, name, status));
+            }
+        }
+        let (status, replayed) = post("misses", &command).await?;
+        assert_eq!(replayed["delivery"], "replayed");
+        assert_eq!(replayed["request_id"], request);
+        if !replayed["receipt"].is_null() {
+            failures.push((san, "apply replay", status));
+        }
         let cached = format!("{review}&known_basis={}", prior["basis"].as_str().unwrap());
         let generation = format!(
             "{feedback}&known_result={}",
@@ -146,6 +214,12 @@ async fn scheduled_answers_are_withheld_across_reports_and_cache_hits() -> Resul
         for url in [&review, &feedback, &patterns, &detail] {
             assert_eq!(get(url).await?.0, 200);
         }
+        assert_eq!(get(&receipt).await?, prior_receipt);
+        assert_eq!(get(&backfill).await?, page);
+        assert_eq!(
+            post("misses", &command).await?.1["receipt"],
+            accepted_miss["receipt"]
+        );
         server.abort();
         writer.close();
     }
