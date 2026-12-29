@@ -168,7 +168,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       if (path.startsWith("/api/tactics/game-puzzles?")) {
         const params = new URLSearchParams(path.split("?")[1]);
         assert.ok(!params.has("filter"));
-        if (params.has("after") && params.has("piece")) {
+        if (params.has("after") && params.get("piece") === "rook") {
           return Response.json({ code: "stale_puzzle_cursor" }, { status: 409 });
         }
         const motifs = ["Hanging piece", "Mate in 1", "Skewer"];
@@ -612,6 +612,29 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(requests.filter(request => request.path === "/api/tactics/plays/73").length, 3);
     assert.equal(requests.filter(request => request.path === "/api/tactics/game-puzzles/start").length, 0,
       "restoring an accepted play never creates a new Start");
+
+    // Start was accepted but the tab closed before saving its play pointer.
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    globals.indexedDB.clear();
+    const drill = new URLSearchParams({ dataset, motif: "Mate in 1", piece: "queen",
+      from: "2021-12-01", through: "2022-02-01" }).toString();
+    const intent = { dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision,
+      practice: true, misses_only: true, request: crypto.randomUUID() };
+    globals.indexedDB.seed(["game-puzzles", dataset, "start", intent.request],
+      { kind: "start", entry: { ...firstPuzzle, drill }, intent });
+    requests.splice(0);
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    assert.deepEqual(requests.filter(r => r.path.endsWith("/start")).map(r => r.body), [intent]);
+    await click("Reveal answer");
+    assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
+    await click("Next puzzle");
+    assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
+    assert.equal(requests.at(-1).body.misses_only, true);
 
     // Start IDs from the v1 journal remain immutable and recover independently.
     // A held, unrelated pending Start cannot block a selected exact target or

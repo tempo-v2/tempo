@@ -331,6 +331,18 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     setPages([null]);
   }
 
+  function restoreDrill(entry) {
+    if (typeof entry.drill !== "string") return;
+    const query = new URLSearchParams(entry.drill);
+    if (query.get("dataset") !== dataset || !query.get("motif")) return;
+    setTheme(query.get("motif"));
+    setBlind(false);
+    setPiece(query.get("piece") || "");
+    setFrom(query.get("from") || "");
+    setThrough(query.get("through") || "");
+    setPages([query.get("after")]);
+  }
+
   function remember(view, entry) {
     try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
     setPlay({ view, entry });
@@ -503,6 +515,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
             await deliverPuzzleCommand(scope, step.value.command, accepted => {
               if (!signal.aborted && mounted.current && selection.current === generation &&
                   !requested.current && !hasSelection.current) {
+                restoreDrill(step.value.command.entry);
                 remember(accepted, step.value.command.entry);
                 hasSelection.current = true;
                 selection.current++;
@@ -543,17 +556,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
-        if (typeof saved.entry.drill === "string") {
-          const query = new URLSearchParams(saved.entry.drill);
-          if (query.get("dataset") === dataset && query.get("motif")) {
-            setTheme(query.get("motif"));
-            setBlind(false);
-            setPiece(query.get("piece") || "");
-            setFrom(query.get("from") || "");
-            setThrough(query.get("through") || "");
-            setPages([query.get("after")]);
-          }
-        }
+        restoreDrill(saved.entry);
         await loadPlay(saved.play, saved.entry, signal, generation);
         if (!signal.aborted && selection.current === generation) setRestoreIssue(null);
       }
