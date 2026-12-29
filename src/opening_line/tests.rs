@@ -1771,6 +1771,28 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         "opening_answer_withheld"
     );
     assert_eq!(writes, changes(writer.clone()).await?);
+    // A damaged archival projection must not erase acceptance or be parsed
+    // on the writer, even when its first byte is invalid JSON.
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        ("!".repeat(crate::optional_read::MAX_JSON + 1), run),
+    )?;
+    assert_eq!(
+        commands.execute(play()).await?,
+        json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
+    );
+    assert_eq!(writes, changes(writer.clone()).await?);
+    writer.study(|db| {
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "opening_session_receipt" | "opening_command_archive",
+                column_name: "reply",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        Ok(())
+    }).await?;
     let mut oversized = accepted.clone();
     oversized["view"]["title"] = json!("x".repeat(crate::optional_read::MAX_JSON));
     db.execute(
