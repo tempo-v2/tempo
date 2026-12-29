@@ -782,3 +782,23 @@ across navigation. Returning to the same address waits for the previous
 fetch and decoding within the new read's one-second budget. A different
 revision is independent. Only the outstanding delivery is retained, never
 a previous answer or authorization.
+
+### Confirmed commands with unavailable detail
+
+After verifying an exact Study replay, or committing a pack or game puzzle
+Start, a withheld or unavailable projection returns HTTP 200. The response
+contains only the dataset, `accepted: true`, the reason in `code` and the
+address below. The reason is `opening_answer_withheld` or `view_unavailable`.
+Independent detail requests can still receive a refusal.
+
+| Command | Address |
+|---|---|
+| Answer | attempt |
+| Study puzzle move | play and step |
+| Answer or puzzle correction | activity and step |
+| Pack or game puzzle Start | request and play |
+
+Only a match confirms the pending command. Keep an unresolved intent on
+transport failure or a malformed receipt. Load Study through Current and
+Practice through the confirmed play. A failed read cannot justify a new
+grade or another Start.
