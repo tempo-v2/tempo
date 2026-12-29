@@ -44,7 +44,13 @@ replies and their continuation lines remain hidden.
   acceptance updates the displayed name from the result and a recovered
   receipt triggers an addressed name refresh. An older page response preserves
   a newer name revision for the same repertoire and color. Disposable reads
-  cancel on hide, query change or unmount and have no polling. Pending name
+  cancel on hide, query change or unmount. Repertoire choices and names do
+  not poll. While visible, the selected saved-line list and personal puzzle
+  list recheck every five seconds and on Study notifications or return.
+  Invalidation conceals stale rows immediately. Combine notifications and
+  wait for the previous fetch and decoding to settle before refreshing the
+  same list. Keep later pages only while their disclosure basis matches.
+  Pending name
   saves retain the exact request in the current browser profile until a
   conclusive response. Unreadable journal data is retained, and the affected
   rename or line edit reports unavailable with an explicit recheck. A known
