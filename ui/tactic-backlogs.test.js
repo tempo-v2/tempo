@@ -416,6 +416,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Drill Mate in 1");
     assert.equal(requests.at(-1).body.misses_only, true);
     assert.equal(requests.at(-1).body.puzzle, firstPuzzle.puzzle);
+    await act(async () => root.render(null));
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      sounds, openGame: (...args) => opened.push(args),
+    }))));
+    await flush();
+    await click("From your games");
+    assert.match(document.body.textContent, /Motif drill/);
     await click("Reveal answer");
     assert.ok(button("View source game"));
     assert.doesNotMatch(document.body.textContent, /Found in game|Missed in game/);
