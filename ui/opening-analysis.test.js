@@ -73,6 +73,7 @@ test("mounted Masters results remain available before profile confirmation and w
       return stall(request.signal);
     }
     if (path === "/api/openings/maia") return Promise.resolve(Response.json({ kind: "unavailable" }));
+    if (path === "/api/openings/consistency/disclosure") return Promise.resolve(Response.json({ dataset: "A", disclosure_basis: "open" }));
     if (path === "/api/openings/similar-moves") return Promise.resolve(Response.json({ status: "ranked", moves: [] }));
     return masters;
   });
@@ -94,7 +95,7 @@ test("mounted Masters results remain available before profile confirmation and w
     await act(async () => releaseMasters(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] })));
     await act(async () => root.render(createElement(Analysis, { ...props, dataset: "A" })));
     await settleSources();
-    assert.deepEqual(paths.slice(-2), ["/api/openings/similar-moves", "/api/openings/explorer"]);
+    assert.deepEqual(paths.slice(3), ["/api/openings/consistency/disclosure", "/api/openings/explorer", "/api/openings/similar-moves"]);
     assert.match(document.body.textContent, /16 games/);
     assert.match(document.body.textContent, /White \/ Draw \/ Black: 56\.3% \/ 31\.3% \/ 12\.5%/);
   } finally {
@@ -725,6 +726,7 @@ test("visible Maia and Similar moves retry independently until ready and retire 
       if (human === 6) return Response.json({ kind: "ready", probabilities: { e2e4: 1 } });
       return Response.json({ kind: "busy" });
     }
+    if (path === "/api/openings/consistency/disclosure") return Response.json({ dataset: props.dataset, disclosure_basis: "open" });
     if (path === "/api/openings/similar-moves") {
       similar++;
       if (similar === 1) return Response.json({}, { status: 503 });

@@ -700,8 +700,6 @@ mod tests {
                 | (Some("daily_available_insert"), "prepared_queue", "active" | "card_id" | "due_at" | "kind" | "tactic_source")
                 | (Some("opening_catalog_card_insert"), "cards", "color" | "id" | "kind" | "opening_retired" | "position_id" | "quarantined" | "repertoire_id")
                 | (Some("opening_catalog_card_insert"), "coverage_revision", "repertoire" | "revision")
-                | (Some("opening_catalog_card_insert"), "opening_catalog_study_name", "color" | "label" | "repertoire")
-                | (Some("opening_catalog_study_name"), "repertoire_choices", "color" | "example_line" | "repertoire_id")
                 | (Some("opening_study_branches_changed_replies"), "coverage_revision", "revision")
                 | (Some("opening_study_branches_changed_replies") | Some("opening_study_branches_new_replies"), "opening_study_branch_basis", "source")
                 | (Some("prepare_card"), "cards", "id" | "kind" | "opening_retired" | "quarantined" | "source_game_id" | "source_ply" | "tactic_captured")

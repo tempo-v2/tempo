@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::DRILL_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -123,6 +123,7 @@ impl Database {
             super::check_defaults_layout(&db)?;
             super::check_impact_layout(&db)?;
             super::check_exchange_layout(&db)?;
+            super::check_drill_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -146,34 +147,39 @@ impl Database {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         let prior = Self::version(&db)?;
-        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA) {
+        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::DRILL_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(Self::version(&tx)? == prior);
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
+            super::install_schema_125(&tx)?;
             super::trend_upgrade::check(&tx)?;
             if prior == super::TREND_SCHEMA {
                 super::install_review_layout(&tx)?;
             } else {
                 super::check_review_layout(&tx)?;
             }
-            if prior >= super::DEFAULTS_SCHEMA {
-                super::check_defaults_layout(&tx)?;
-            } else {
+            if prior < super::DEFAULTS_SCHEMA {
                 super::install_defaults_layout(&tx)?;
-            }
-            if prior >= super::IMPACT_SCHEMA {
-                super::check_impact_layout(&tx)?;
             } else {
+                super::check_defaults_layout(&tx)?;
+            }
+            if prior < super::IMPACT_SCHEMA {
                 super::install_impact_layout(&tx)?;
-            }
-            if prior == super::EXCHANGE_SCHEMA {
-                super::check_exchange_layout(&tx)?;
             } else {
-                super::install_exchange_layout(&tx)?;
+                super::check_impact_layout(&tx)?;
             }
-            tx.execute_batch(super::DRILL_LAYOUT)?;
+            if prior < super::EXCHANGE_SCHEMA {
+                super::install_exchange_layout(&tx)?;
+            } else {
+                super::check_exchange_layout(&tx)?;
+            }
+            if prior < super::DRILL_SCHEMA {
+                tx.execute_batch(super::DRILL_LAYOUT)?;
+            } else {
+                super::check_drill_layout(&tx)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -195,6 +201,7 @@ impl Database {
             super::check_defaults_layout(&db)?;
             super::check_impact_layout(&db)?;
             super::check_exchange_layout(&db)?;
+            super::check_drill_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(

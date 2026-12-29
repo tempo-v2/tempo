@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { readView, visibleRead } from "./api.js";
+import { visibleRead, readWorkspaceView } from "./api.js";
+import { issuedAnalysisPath, useWorkspaceDisclosure } from "./analysis_source.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { AnalyzeLine } from "./edit_opening.jsx";
@@ -136,7 +137,12 @@ export function useCardAnalysis(card, dataset, stale) {
   };
 }
 
-export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved, showLichess }) {
+export function CardAnalysis(props) {
+  const { dataset, kind, id, revision } = props.opened.ref;
+  return <IssuedAnalysis key={JSON.stringify([dataset, kind, id, revision])} {...props} />;
+}
+
+function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved, showLichess }) {
   const [view, setView] = useState(null);
   const [retry, setRetry] = useState(0);
   const [side, setSide] = useState(0);
@@ -144,45 +150,53 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
   const [removal, setRemoval] = useState(null);
   const [saving, setSaving] = useState(false);
   const { dataset, kind, id, revision } = opened.ref;
-  useLayoutEffect(() => {
-    const hide = () => {
-      if (document.hidden) setView(null);
-    };
-    document.addEventListener("visibilitychange", hide);
-    return () => document.removeEventListener("visibilitychange", hide);
-  }, []);
+  const disclosure = useWorkspaceDisclosure(!removal);
+  const path = issuedAnalysisPath(opened.ref);
+  const [checked, setChecked] = useState(kind !== "tactic");
+  // Recovery of a pending removal does not depend on a disclosure observation.
   useEffect(() => {
-    if (removal) return;
-    const query = new URLSearchParams({ dataset, kind, id });
-    if (kind === "opening") query.set("revision", revision);
-    return visibleRead(
-      async (signal) => {
-        setIssue(null);
-        try {
-          if (kind === "tactic") {
-            const saved = await pendingCardAction(dataset, "manage").catch(() => null);
-            if (signal.aborted || document.hidden) return;
-            if (saved?.dataset === dataset && saved.action.kind === "remove_tactic" && same(saved.analysisRef, opened.ref)) {
-              setRemoval(saved);
-              setIssue(new Error("Retry to confirm the saved puzzle removal."));
-              return;
-            }
-          }
-          const result = await readView("study/card-analysis?" + query, signal);
-          if (signal.aborted || document.hidden) return;
-          if (result?.dataset !== dataset || (!result.withheld && !result.boards?.length))
-            throw new Error("This exercise is unavailable.");
-          setView(result);
-        } catch (error) {
-          if (!signal.aborted) setIssue(error);
-        }
-      },
-      undefined,
-      { refreshOnReturn: true },
-    );
-  }, [opened, retry, removal]);
-  const board = view?.boards?.[side];
-  const editor = board?.editor;
+    if (checked) return;
+    return visibleRead(async signal => {
+      const saved = await pendingCardAction(dataset, "manage").catch(() => null);
+      if (signal.aborted || document.hidden) return;
+      if (saved?.dataset === dataset && saved.action.kind === "remove_tactic" && same(saved.analysisRef, opened.ref)) {
+        setRemoval(saved);
+        setIssue(new Error("Retry to confirm the saved puzzle removal."));
+      }
+      setChecked(true);
+    });
+  }, [checked, opened]);
+  useEffect(() => {
+    if (!checked || removal || disclosure === null) return;
+    return visibleRead(async signal => {
+      setIssue(null);
+      try {
+        const result = await readWorkspaceView(path, signal);
+        if (signal.aborted || document.hidden) return;
+        if (result?.dataset !== dataset || (!result.withheld && (!result.boards?.length || !result.boards.every(board => board?.route?.moves))))
+          throw new Error("This exercise is unavailable.");
+        if (!result.withheld) setSide(index => result.boards[index] ? index : 0);
+        // Keep the suspended workspace mounted. Only a fresh addressed response
+        // can expose it, and only the same issued route can reuse its draft.
+        setView(previous => ({
+          disclosure,
+          withheld: result.withheld,
+          positions: result.withheld ? previous?.positions : result.boards.map((board, index) => {
+            const key = JSON.stringify([index, board.route.fen, board.route.moves, board.color, board.ply, board.repertoire_id]);
+            const prior = previous?.positions?.[index];
+            return { key, board: prior?.key === key ? { ...board, route: prior.board.route } : board };
+          }),
+        }));
+      } catch (error) {
+        if (!signal.aborted && !document.hidden) setIssue(error);
+      }
+    });
+  }, [checked, dataset, path, retry, removal, disclosure]);
+  const current = !document.hidden && !removal && view?.disclosure === disclosure ? view : null;
+  const position = view?.positions?.[side];
+  const board = position?.board;
+  const authorized = Boolean(current && !current.withheld && board);
+  const editor = authorized && board.editor;
   async function remove() {
     if (
       !removal &&
@@ -205,33 +219,33 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
       setSaving(false);
     }
   }
-  if (!board || removal)
-    return (
-      <section aria-label="Card analysis">
-        <button disabled={saving} onClick={close}>
-          Back to Study
-        </button>
-        {view?.withheld ? (
-          <p>
-            This line would reveal a protected Study answer.{" "}
-            {opened.surrender ? (
-              <button onClick={opened.surrender}>Give up and analyze</button>
-            ) : (
-              "Finish the active exercise first."
-            )}
-          </p>
-        ) : issue ? (
-          <p role="alert">
-            {issue.message}{" "}
-            <button disabled={saving} onClick={removal ? remove : () => setRetry((n) => n + 1)}>
-              Retry
-            </button>
-          </p>
-        ) : (
-          <p role="status">{saving ? "Removing puzzle…" : "Opening analysis…"}</p>
-        )}
-      </section>
-    );
+  const status = !authorized && (
+    <section aria-label="Card analysis">
+      <button disabled={saving} onClick={close}>
+        Back to Study
+      </button>
+      {current?.withheld ? (
+        <p>
+          This line would reveal a protected Study answer.{" "}
+          {opened.surrender ? (
+            <button onClick={opened.surrender}>Give up and analyze</button>
+          ) : (
+            "Finish the active exercise first."
+          )}
+        </p>
+      ) : issue ? (
+        <p role="alert">
+          {issue.message}{" "}
+          <button disabled={saving} onClick={removal ? remove : () => setRetry((n) => n + 1)}>
+            Retry
+          </button>
+        </p>
+      ) : (
+        <p role="status">{saving ? "Removing puzzle…" : "Opening analysis…"}</p>
+      )}
+    </section>
+  );
+  if (!board) return status;
   const line = {
     ...board,
     dataset,
@@ -240,49 +254,54 @@ export function CardAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRe
     start_at: 0,
     name: editor?.title ?? "Study",
   };
+  const author = onAuthor && (route => onAuthor({ ...route, analysisRef: opened.ref }));
   return (
-    <section aria-label="Study card analysis">
-      {issue && <p role="alert">{issue.message}</p>}
-      {!editor && (
-        <p role="status">
-          This issued position is available for exploration. The original card is unavailable for editing.
-        </p>
-      )}
-      <div className="controls">
-        {view.boards.length > 1 &&
-          view.boards.map((_, index) => (
-            <button key={index} aria-pressed={index === side} onClick={() => setSide(index)}>
-              Position {index === 0 ? "A" : "B"}
+    <section aria-label={authorized ? "Study card analysis" : undefined}>
+      {status}
+      {authorized && <>
+        {issue && <p role="alert">{issue.message}</p>}
+        {!editor && (
+          <p role="status">
+            This issued position is available for exploration. The original card is unavailable for editing.
+          </p>
+        )}
+        <div className="controls">
+          {current.positions.length > 1 &&
+            current.positions.map((_, index) => (
+              <button key={index} aria-pressed={index === side} onClick={() => setSide(index)}>
+                Position {index === 0 ? "A" : "B"}
+              </button>
+            ))}
+          {showLichess && <LichessAnalysis route={board.route} color={board.color} />}
+          {editor?.editable && (
+            <button onClick={() => onEditCard({ ...editor, dataset, fromAnalysis: true })}>Edit</button>
+          )}
+          {editor && (
+            <button
+              onClick={
+                editor.kind === "opening"
+                  ? () => onEditCard({ ...editor, dataset, fromAnalysis: true, kind: "delete_opening" })
+                  : remove
+              }
+            >
+              {editor.editable ? "Delete" : "Remove from Study"}
             </button>
-          ))}
-        {showLichess && <LichessAnalysis route={board.route} color={board.color} />}
-        {editor?.editable && (
-          <button onClick={() => onEditCard({ ...editor, dataset, fromAnalysis: true })}>Edit</button>
-        )}
-        {editor && (
-          <button
-            onClick={
-              editor.kind === "opening"
-                ? () => onEditCard({ ...editor, dataset, fromAnalysis: true, kind: "delete_opening" })
-                : remove
-            }
-          >
-            {editor.editable ? "Delete" : "Remove from Study"}
-          </button>
-        )}
-      </div>
+          )}
+        </div>
+      </>}
       <AnalyzeLine
-        key={line.id}
+        key={position.key}
+        authorized={authorized}
         line={line}
         startPly={board.ply}
         sounds={sounds}
         backLabel="Back to Study"
         onBack={close}
         authored={Boolean(board.repertoire_id)}
-        onAuthor={board.repertoire_id ? onAuthor : onAuthor && (route =>
-          onAuthor({ ...route, dataset, color: board.color, source: "study" }))}
+        onAuthor={board.repertoire_id ? author : author && (route =>
+          author({ ...route, dataset, color: board.color, source: "study" }))}
         allowEndExercise={false}
-        onAuthorComparison={onAuthor}
+        onAuthorComparison={author}
       />
     </section>
   );

@@ -95,6 +95,7 @@ pub enum Decision {
         route: MissRoute,
     },
     NoMiss {
+        matched_plies: usize,
         reason: &'static str,
         ply: Option<usize>,
     },
@@ -347,8 +348,10 @@ impl Book {
             chess::color_name(learner).into(),
             chess::position_id(&board),
         );
+        let mut matched_plies = 0;
         let Some(&root) = self.roots.get(&key) else {
             return Ok(Decision::NoMiss {
+                matched_plies,
                 reason: "no_book",
                 ply: None,
             });
@@ -363,6 +366,7 @@ impl Book {
             let Some(edge) = edges.get(&played) else {
                 if board.turn() != learner {
                     return Ok(Decision::NoMiss {
+                        matched_plies,
                         reason: "opponent_departure",
                         ply: Some(ply),
                     });
@@ -384,6 +388,7 @@ impl Book {
                         }
                         Owner::Unavailable => {
                             return Ok(Decision::NoMiss {
+                                matched_plies,
                                 reason: "unavailable_reply",
                                 ply: Some(ply),
                             });
@@ -392,15 +397,18 @@ impl Book {
                     }
                 }
                 return Ok(Decision::NoMiss {
+                    matched_plies,
                     reason: "ambiguous_departure",
                     ply: Some(ply),
                 });
             };
+            matched_plies += 1;
             node = edge.next;
             let movement = chess::parse_move(&board, &played)?;
             board.play_unchecked(movement);
         }
         Ok(Decision::NoMiss {
+            matched_plies,
             reason: "followed_book",
             ply: None,
         })
@@ -466,14 +474,16 @@ mod tests {
             check(&book, &["e2e4", "c7c5", "g1f3", "b8c6"])?,
             Decision::NoMiss {
                 reason: "ambiguous_departure",
-                ply: Some(1)
+                ply: Some(1),
+                ..
             }
         ));
         assert!(matches!(
             check(&book, &["d2d4", "d7d5", "e2e4", "e7e5"])?,
             Decision::NoMiss {
                 reason: "opponent_departure",
-                ply: Some(0)
+                ply: Some(0),
+                ..
             }
         ));
         let Decision::Miss { target, ply, .. } = check(&book, &["e2e4", "e7e5", "g1f3", "g8f6"])?

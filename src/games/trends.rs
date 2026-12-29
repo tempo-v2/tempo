@@ -1,9 +1,11 @@
 //! Games owns occurrence identity, sequence starts and calendar projections.
 //! All changes to a fact go through delete + insert so both aggregate deltas fire.
+use super::report_positions::{Address, Report};
 use anyhow::{Result, ensure};
 use chrono::{Days, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 pub(crate) mod impact;
@@ -61,18 +63,69 @@ pub(crate) fn date_refresh_due(db: &Connection) -> Result<bool> {
     )?)
 }
 
+// One receipt per game. OR and set union mirror the idempotent scan
+// transitions. No observation is inferred from a later completion signal.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ScanRepair {
+    legacy_loss: bool,
+    mates: bool,
+    material: bool,
+    plies: BTreeSet<usize>,
+}
+
+impl ScanRepair {
+    fn decode(payload: Option<String>) -> Result<Self> {
+        let Some(payload) = payload else {
+            return Ok(Self { legacy_loss: true, ..Self::default() });
+        };
+        let repair: Self = serde_json::from_str(&payload)?;
+        ensure!(repair.plies.last().is_none_or(|ply| *ply < 1024));
+        Ok(repair)
+    }
+
+    fn save(&self, tx: &Transaction<'_>, game: &str) -> Result<()> {
+        tx.execute(
+            "INSERT INTO trend_repair(game,scan) VALUES(?1,?2)
+             ON CONFLICT(game) DO UPDATE SET scan=excluded.scan",
+            params![game, serde_json::to_string(self)?],
+        )?;
+        Ok(())
+    }
+}
+
+fn retain_scan(tx: &Transaction<'_>, game: &str, mates: bool, material: bool, plies: &[usize]) -> Result<()> {
+    let previous = tx.query_row("SELECT scan FROM trend_repair WHERE game=?1",
+        [game], |r| r.get::<_, Option<String>>(0)).optional()?;
+    let mut receipt = previous.map(ScanRepair::decode).transpose()?.unwrap_or_default();
+    receipt.mates |= mates;
+    receipt.material |= material;
+    receipt.plies.extend(plies.iter().copied());
+    receipt.save(tx, game)
+}
+
 pub(crate) fn redate(tx: &Transaction<'_>) -> Result<()> {
-    if let Some(game) = tx
-        .query_row("SELECT game FROM trend_repair LIMIT 1", [], |r| {
-            r.get::<_, String>(0)
+    if let Some((game, payload)) = tx
+        .query_row("SELECT game,scan FROM trend_repair LIMIT 1", [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })
         .optional()?
     {
         // Recovery always uses Games' current chronology. A changed day
         // transfers the freshness fence to trend_redate in this transaction.
         date(tx, &game, super::archived_source_day(tx, &game)?)?;
-        incomplete(tx, &game)?;
-        tx.execute("DELETE FROM trend_repair WHERE game=?1", [game])?;
+        let mut receipt = ScanRepair::decode(payload)?;
+        if receipt.legacy_loss {
+            incomplete(tx, &game)?;
+        }
+        let page: Vec<_> = (0..40).map_while(|_| receipt.plies.pop_first()).collect();
+        let last = receipt.plies.is_empty();
+        apply_scan(tx, &game, last && receipt.mates, last && receipt.material, &page)?;
+        if last {
+            tx.execute("DELETE FROM trend_repair WHERE game=?1", [game])?;
+        } else {
+            receipt.save(tx, &game)?;
+        }
         return Ok(());
     }
     // A verdict repair is a single addressed replacement. Keep the receipt
@@ -153,47 +206,48 @@ pub(crate) fn scan(
     if crate::db::Database::version(tx)? < 119 {
         return Ok(());
     }
-    optional_game(tx, game, || {
-        if !mates {
-            let mut insert = tx.prepare(
-                "INSERT OR IGNORE INTO trend_wait SELECT ?1,?2 WHERE NOT EXISTS
-                (SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2 AND revision>=2)",
-            )?;
-            let mut reopened = false;
-            for ply in plies {
-                reopened |= insert.execute(params![game, ply])? != 0;
-            }
-            if reopened {
-                tx.execute(
-                    "UPDATE trend_game SET complete=0 WHERE game=?1 AND complete=1",
-                    [game],
-                )?;
-            }
-        }
-        if finished {
-            tx.execute(
-                "UPDATE trend_game SET mates=mates OR ?2,material=material OR NOT ?2 WHERE game=?1",
-                params![game, mates],
-            )?;
-            complete(tx, game)?;
-        }
-        Ok(())
-    })
+    let plies: Vec<_> = plies.take(41).collect();
+    ensure!(plies.len() <= 40 && plies.iter().all(|ply| *ply < 1024));
+    let plies = if mates { &[][..] } else { &plies[..] };
+    let (mate_end, material_end) = (mates && finished, !mates && finished);
+    optional(
+        tx,
+        game,
+        || apply_scan(tx, game, mate_end, material_end, plies),
+        || retain_scan(tx, game, mate_end, material_end, plies),
+    )
 }
 
-fn optional_game(
+fn apply_scan(
     tx: &Transaction<'_>,
     game: &str,
-    write: impl FnOnce() -> Result<()>,
+    mate_end: bool,
+    material_end: bool,
+    plies: &[usize],
 ) -> Result<()> {
-    optional(tx, game, write, || {
-        // Persist the invalidation even if trend_game itself is unavailable.
-        tx.execute(
-            "INSERT OR IGNORE INTO trend_repair(game) VALUES(?1)",
-            [game],
+    if !plies.is_empty() {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO trend_wait SELECT ?1,?2 WHERE NOT EXISTS
+            (SELECT 1 FROM trend_fact WHERE game=?1 AND ply=?2 AND revision>=2)",
         )?;
-        Ok(())
-    })
+        let mut reopened = false;
+        for ply in plies {
+            reopened |= insert.execute(params![game, ply])? != 0;
+        }
+        if reopened {
+            tx.execute("UPDATE trend_game SET complete=0 WHERE game=?1 AND complete=1", [game])?;
+        }
+    }
+    if mate_end || material_end {
+        // Intake itself can be waiting for repair. A zero-row update must
+        // retain the completion rather than silently losing it.
+        ensure!(tx.execute(
+            "UPDATE trend_game SET mates=mates OR ?2,material=material OR ?3 WHERE game=?1",
+            params![game, mate_end, material_end],
+        )? == 1, "Missing tactical history date");
+        complete(tx, game)?;
+    }
+    Ok(())
 }
 
 fn optional(
@@ -216,7 +270,12 @@ pub(crate) fn intake_date(tx: &Transaction<'_>, game: &str, day: Option<NaiveDat
     if crate::db::Database::version(tx)? < 119 {
         return Ok(());
     }
-    optional_game(tx, game, || date(tx, game, day))
+    optional(
+        tx,
+        game,
+        || date(tx, game, day),
+        || retain_scan(tx, game, false, false, &[]),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,9 +593,36 @@ pub(crate) struct Page {
     cursor: Option<String>,
     revision: i64,
 }
-pub(crate) fn opportunities(db: &mut Connection, q: Page) -> Result<Value> {
-    let tx = db.transaction()?;
-    let revision = basis(&tx, &q.dataset)?;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Opportunities {
+    dataset: String,
+    revision: i64,
+    items: Vec<Opportunity>,
+    next: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Opportunity {
+    game: String,
+    ply: usize,
+    day: String,
+    motif: String,
+    outcome: String,
+    played: String,
+    solution: String,
+    white: String,
+    black: String,
+}
+
+impl Report for Opportunities {
+    fn addresses(&self) -> impl Iterator<Item = Address<'_>> {
+        self.items.iter().map(|row| Address::root(&row.game, row.ply))
+    }
+}
+
+pub(crate) fn opportunities(tx: &Connection, q: Page) -> Result<Opportunities> {
+    let revision = basis(tx, &q.dataset)?;
     ensure!(revision == q.revision, RevisionChanged);
     ensure!(
         (0..=4000)
@@ -560,22 +646,27 @@ pub(crate) fn opportunities(db: &mut Connection, q: Page) -> Result<Value> {
         FROM trend_fact f INDEXED BY {index} CROSS JOIN games g ON g.id=f.game
         WHERE f.first=1 AND f.day BETWEEN ?1 AND ?2 AND (f.day,f.game,f.ply)<(?3,?4,?5) {predicate}
         ORDER BY f.day DESC,f.game DESC,f.ply DESC LIMIT 26"))?
-        .query_map(params![q.start.to_string(),q.end.to_string(),day,game,ply,q.motif,q.outcome],|r|{
-            let s=|i|r.get::<_,String>(i);
-            Ok(json!({"game":s(0)?,"ply":r.get::<_,i64>(1)?,"day":s(2)?,"motif":s(3)?,"outcome":s(4)?,"played":s(5)?,"solution":s(6)?,"white":s(7)?,"black":s(8)?}))
+        .query_map(params![q.start.to_string(),q.end.to_string(),day,game,ply,q.motif,q.outcome], |r| {
+            Ok(Opportunity {
+                game: r.get(0)?,
+                ply: r.get(1)?,
+                day: r.get(2)?,
+                motif: r.get(3)?,
+                outcome: r.get(4)?,
+                played: r.get(5)?,
+                solution: r.get(6)?,
+                white: r.get(7)?,
+                black: r.get(8)?,
+            })
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let next = if rows.len() > 25 {
         rows.pop();
         let last = &rows[24];
-        Some(serde_json::to_string(&(
-            &last["day"],
-            &last["game"],
-            &last["ply"],
-        ))?)
+        Some(serde_json::to_string(&(&last.day, &last.game, last.ply))?)
     } else {
         None
     };
-    Ok(json!({"dataset":q.dataset,"revision":revision,"items":rows,"next":next}))
+    Ok(Opportunities { dataset: q.dataset, revision, items: rows, next })
 }
 
 #[derive(Debug)]
@@ -773,13 +864,13 @@ mod tests {
             revision,
         };
         let first = opportunities(&mut reader, page(rev, None))?;
-        assert_eq!(first["items"].as_array().unwrap().len(), 25);
+        assert_eq!(first.items.len(), 25);
         let last = opportunities(
             &mut reader,
-            page(rev, Some(first["next"].as_str().unwrap().into())),
+            page(rev, Some(first.next.unwrap())),
         )?;
-        assert_eq!(last["items"].as_array().unwrap().len(), 1);
-        assert_eq!(last["items"][0]["ply"], 0);
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items[0].ply, 0);
         assert!(
             opportunities(&mut reader, page(rev + 1, None))
                 .unwrap_err()
@@ -873,6 +964,78 @@ mod correction_tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+    #[test]
+    fn integrity_transient_completion_is_not_permanent_loss() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&files.path().join("end.db"))?;
+        let tx = db.transaction()?;
+        crate::games::test_puzzle_game(&tx, "a", Some("2026.09.01"))?;
+        assert!(crate::game_pipeline::refresh_eligibility(&tx, "a", true)?.1);
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER fail_end BEFORE UPDATE OF mates ON trend_game
+                BEGIN SELECT RAISE(ABORT,'completion unavailable'); END;",
+        )?;
+        scan(&tx, "a", true, true, std::iter::empty())?;
+        tx.commit()?;
+        assert!(date_refresh_due(&db)?);
+        db.execute_batch("DROP TRIGGER fail_end")?;
+        let tx = db.transaction()?;
+        redate(&tx)?;
+        for _ in 0..2 {
+            scan(&tx, "a", true, true, std::iter::empty())?;
+            scan(&tx, "a", false, true, std::iter::empty())?;
+        }
+        tx.commit()?;
+        assert!(!date_refresh_due(&db)?);
+        assert!(db.prepare("SELECT 1 FROM trend_game WHERE mates AND material AND complete AND NOT failed")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn integrity_replays_scan_evidence() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("scan.db");
+        let mut db = crate::db::Database::init(&path)?;
+        let tx = db.transaction()?;
+        crate::games::test_puzzle_game(&tx, "a", Some("2026.09.01"))?;
+        assert!(crate::game_pipeline::refresh_eligibility(&tx, "a", true)?.1);
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER fail_wait BEFORE INSERT ON trend_wait
+                BEGIN SELECT RAISE(ABORT,'wait unavailable'); END;
+             CREATE TEMP TRIGGER fail_end BEFORE UPDATE OF mates ON trend_game
+                BEGIN SELECT RAISE(ABORT,'completion unavailable'); END;",
+        )?;
+        scan(&tx, "a", false, false, (0..80).step_by(2))?;
+        scan(&tx, "a", false, true, [78, 80].into_iter())?;
+        scan(&tx, "a", true, true, std::iter::empty())?;
+        tx.commit()?;
+        assert!(date_refresh_due(&db)?);
+        drop(db);
+        let mut db = crate::db::Database::init(&path)?;
+        let tx = db.transaction()?;
+        record_live(&tx, "a", 0, 2, "e1e8", None)?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(date_refresh_due(&db)?, "only one page may settle per turn");
+        let tx = db.transaction()?;
+        redate(&tx)?;
+        tx.commit()?;
+        assert!(!date_refresh_due(&db)?);
+        assert_eq!(db.query_row("SELECT count(*) FROM trend_wait", [], |r| r.get::<_,i64>(0))?, 40);
+        assert!(db.prepare("SELECT 1 FROM trend_game WHERE mates AND material AND NOT complete AND NOT failed")?.exists([])?);
+        let tx = db.transaction()?;
+        for ply in (2..=80).step_by(2) {
+            record_live(&tx, "a", ply, 2, "e1e8", None)?;
+        }
+        for _ in 0..2 {
+            scan(&tx, "a", true, true, std::iter::empty())?;
+            scan(&tx, "a", false, true, std::iter::empty())?;
+        }
+        tx.commit()?;
+        assert!(db.prepare("SELECT 1 FROM trend_coverage WHERE day='2026-09-01' AND games=1 AND complete=1")?.exists([])?);
+        Ok(())
+    }
+
     #[test]
     fn missing_initial_projection_is_fenced_until_repaired() -> Result<()> {
         verify_date_repair("BEFORE INSERT ON trend_game")?;

@@ -1,3 +1,4 @@
+import { selectionAttempt, commandAttempt } from "./src/api.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -26,6 +27,9 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let retainedCapped=false;
   let loseSecondStatus=true;
   let reportFails = true;
+  let withheld = false;
+  let heldReport;
+  const channels = new Set();
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
   let savedLine;
@@ -39,6 +43,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let lostMove = null;
   let failOpponent = false;
   let timingRecoveryCase = false;
+  let noteHidden = false, reportOnly = false;
   let automaticRetry = false;
   let unavailableAttempts = 0;
   const automaticRequests = [];
@@ -48,6 +53,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let game = { id:"saved", revision:0, line:{ id:"line", name:"King pawn", color:"white", moves:["d2d4"] },
     route:{ fen:"",moves:[] }, free:false, departure:null, result:null };
   const globals = {
+    BroadcastChannel: class {
+      constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+      postMessage(data) { for (const peer of channels) if (peer !== this) peer.onmessage?.({ data }); }
+      close() { channels.delete(this); }
+    },
     window, document, HTMLElement:window.HTMLElement, IS_REACT_ACT_ENVIRONMENT:true,
     requestAnimationFrame: callback => setTimeout(callback,0), cancelAnimationFrame:clearTimeout,
     getComputedStyle: window.getComputedStyle,
@@ -57,6 +67,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       const url = new URL(path,"http://tempo.test");
       const body = options.body && JSON.parse(options.body);
       calls.push({path:url.pathname,body});
+      if (["/api/study/next", "/api/study/opening-line"].includes(url.pathname)) return Response.json({});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
       if (url.pathname === "/api/openings/browse") {
         if (body.book) {
@@ -74,7 +85,12 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       if (url.pathname === "/api/spar/report") {
         await report.promise;
         if (reportFails) { reportFails = false; throw new Error("Report unavailable"); }
-        return Response.json({game:"saved",revision:2,learner:{status:"unknown"},opponent:{status:"unknown"},
+        if (heldReport) {
+          const pending = heldReport;
+          heldReport = null;
+          await pending.promise;
+        } else if (withheld || reportOnly) return Response.json({code:"opening_answer_withheld"}, {status:409});
+        return Response.json({game:"saved",revision:2,learner:{status:"no_departure"},opponent:{status:"unknown"},
           tactics:{status:"complete",missed:[]}});
       }
       if (url.pathname === "/api/spar/review") {
@@ -92,19 +108,26 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
           if(reviewGeneration===1) throw Error("admission response lost");
           return Response.json({status:"pending",generation:reviewGeneration});
         }
+        if(retainedCapped && withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
         if(reviewGeneration===2 && loseSecondStatus){loseSecondStatus=false;throw Error("status delivery failed");}
         return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:retainedCapped?"capped":!reviewGeneration?"not_started":reviewGeneration===1?"partial":"complete",
           processed:game.route.moves.length,total:retainedCapped?128:game.route.moves.length,game_plies:retainedCapped?129:game.route.moves.length,
           evaluation:{status:"complete",checked:0,eligible:0,failures:{}},
           short_mates:{status:"complete",checked:1,eligible:1},
           material_tactics:{status:reviewGeneration===1?"partial":"complete",checked:0,eligible:1,failures:{busy:1}},
-          moments:[]});
+          moments:retainedCapped ? [{ply:0,learner:true,played:"e2e4",
+            mate:{missed:true,distance:1,routes:[["d2d4"]]}}] : []});
       }
       if (url.pathname === "/api/spar/evidence") return Response.json({kind:"complete"});
       assert.equal(url.pathname,"/api/spar");
       if (!body) {
+        if (url.searchParams.has("departure")) {
+          if (noteHidden) return Response.json({code:"opening_answer_withheld"},{status:409});
+          return Response.json({game:game.id,revision:game.revision,departure:game.departure,
+            expected:game.line.moves[game.departure]});
+        }
         if (url.searchParams.has("game") && failLatest) throw new Error("Saved game unavailable");
-        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
+        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [protectedChoices ? {...savedLine,moves:[],withheld:true} : savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
       }
       const receipt = value => Response.json({...value,request:body.request,dataset:"profile"});
       if (body.kind === "save_line") {
@@ -231,11 +254,28 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("Use existing Spar line");
     assert.equal(calls.filter(call=>call.body?.kind==="save_line").length,2);
     assert.equal(button("Start game").disabled,false);
+    await click("Edit line");
+    const lineText = () => Array.from(document.querySelectorAll("input")).find(input=>input.value==="e2e4");
+    assert.ok(lineText());
+    protectedChoices=true;
+    await act(async()=>{await selectionAttempt("study/next",{});});
+    assert.ok(!lineText(), "protected named moves must disappear from an open editor");
+    protectedChoices=false;
+    await act(async()=>{await commandAttempt("study/opening-line",{});});
+    assert.ok(lineText(), "same-revision Spar edit resumes after settlement");
+    await click("Cancel");
     await click("Choose repertoire line");
     assert.ok(document.body.textContent.includes("public name sentinel"));
     const choices = document.querySelector('option[value="fixture"]').parentNode;
     Object.defineProperty(choices, "value", {value:"fixture", configurable:true});
     await act(async()=>choices.dispatchEvent(new window.Event("change",{bubbles:true})));
+    assert.ok(button("e4"));
+    protectedChoices = true;
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(Boolean(button("e4")), false, "visible route picker revokes saved replies");
+    assert.ok(document.body.textContent.includes("public name sentinel"));
+    protectedChoices = false;
+    await act(async () => { await commandAttempt("study/opening-line", {}); });
     await click("e4");
     assert.ok(calls.some(call=>call.body?.projection==="prefix" && call.body.book.id==="fixture" && call.body.moves.join(" ")==="e2e4"));
     assert.ok(document.body.textContent.includes("e4"));
@@ -293,6 +333,27 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.equal(calls.length, readsBeforeDeparture, "departure review uses saved game values");
     await click("Retry report");
     assert.ok(document.body.textContent.includes("Mate-in-one check"));
+    assert.match(document.body.textContent, /Learner repertoire · No identified departure/);
+    const changeStudy = async blind => {
+      withheld = blind;
+      await act(async () => { for (const channel of channels) channel.onmessage?.(); });
+    };
+    noteHidden=true;
+    await changeStudy(false);
+    assert.equal(Boolean(button(note)), false, "the named line needs its own current authorization");
+    assert.match(document.body.textContent, /No identified departure/);
+    noteHidden=false;
+    const stale = heldReport = Promise.withResolvers();
+    await changeStudy(false);
+    assert.equal(heldReport, null, "invalidation reauthorizes the visible game");
+    await changeStudy(true);
+    await act(async () => stale.resolve());
+    assert.doesNotMatch(document.body.textContent, /No identified departure/);
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.ok(button(note), "game replay remains available");
+    assert.match(document.body.textContent, /Key moments/, "independent engine report remains available");
+    await changeStudy(false);
+    assert.match(document.body.textContent, /Learner repertoire · No identified departure/);
     assert.ok(document.body.textContent.includes("No eligible moves"));
     for(let i=0;i<60 && busyAdmissions<4;i++)await act(async()=>new Promise(resolve=>setTimeout(resolve,100)));
     assert.equal(busyAdmissions,4);
@@ -312,6 +373,28 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("King pawn · "+game.result);
     assert.ok(document.body.textContent.includes("first 128 of 129 plies reviewed"));
     assert.equal(button("Retry analysis"),undefined);
+    assert.equal(calls.filter(call=>call.path==="/api/spar/review" && call.body).length,beforeCold);
+    assert.match(document.body.textContent, /Qualified alternatives d4/);
+    await click("Review continuation");
+    assert.ok(button("Return to game replay"));
+    reportOnly=true;
+    await act(async()=>new Promise(resolve=>setTimeout(resolve,3300)));
+    assert.match(document.body.textContent,/Finish the active Study exercise/);
+    assert.match(document.body.textContent,/Qualified alternatives d4/);
+    assert.ok(button("Return to game replay"), "an authorized engine continuation survives repertoire refusal");
+    reportOnly=false;
+    noteHidden=true;
+    await changeStudy(true);
+    assert.equal(Boolean(button(note)), false, "the expected named move stays hidden");
+    noteHidden=false;
+    await changeStudy(false);
+    assert.ok(button(note));
+    await changeStudy(true);
+    assert.doesNotMatch(document.body.textContent, /Qualified alternatives|Missed mate/);
+    assert.equal(button("Return to game replay"), undefined);
+    assert.ok(button(note));
+    await changeStudy(false);
+    assert.match(document.body.textContent, /Qualified alternatives d4/);
     assert.equal(calls.filter(call=>call.path==="/api/spar/review" && call.body).length,beforeCold);
     retainedCapped=false;
     // A detached command may settle after another mount has already recovered

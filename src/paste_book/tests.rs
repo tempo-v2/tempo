@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::Database;
+use crate::{application::paste_preview as read, study_disclosure::withheld_opening_positions};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 fn input(db: &Connection, color: &str, pgn: &str) -> Result<Input> {
@@ -13,13 +14,7 @@ fn input(db: &Connection, color: &str, pgn: &str) -> Result<Input> {
     })
 }
 
-fn save(
-    db: &Connection,
-    color: &str,
-    name: &str,
-    pgn: &str,
-    book: Option<&str>,
-) -> Result<String> {
+fn save(db: &Connection, color: &str, name: &str, pgn: &str, book: Option<&str>) -> Result<String> {
     catalog::save_opening(
         db,
         &catalog::OpeningInput {
@@ -169,12 +164,27 @@ fn cold_rejoin_uses_position_edges_without_named_witnesses() -> Result<()> {
     );
     let reader = restricted()?;
     let game = input(&db, "white", "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bg2")?;
-    let Lookup::Cold(basis, game) = snapshot(&reader, path.clone(), game, None, &|| false)?
+    let Lookup::Cold(basis, game) = snapshot(
+        &reader,
+        path.clone(),
+        game,
+        None,
+        withheld_opening_positions,
+        &|| false,
+    )?
     else {
         panic!("expected cold preparation")
     };
     let ready = prepare(&reader, basis, &|| false)?;
-    let Lookup::Complete(view) = snapshot(&reader, path, game, Some(ready), &|| false)? else {
+    let Lookup::Complete(view) = snapshot(
+        &reader,
+        path,
+        game,
+        Some(ready),
+        withheld_opening_positions,
+        &|| false,
+    )?
+    else {
         panic!("expected prepared result")
     };
     assert_eq!(view.kind, Kind::Covered);
@@ -299,7 +309,10 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     drop(held);
     assert_eq!(first["answers"], json!([]));
     assert_eq!(first["kind"], "miss");
-    db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",[&base])?;
+    db.execute(
+        "INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Classical')",
+        [&base],
+    )?;
     opening_variants::insert_line(
         &db,
         "linked",
@@ -339,8 +352,7 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     }
     assert!(serde_json::from_value::<Practice>(json!({"revision":"1","ply":1})).is_err());
     assert!(
-        serde_json::from_value::<Practice>(json!({"revision":"1","ply":1,"movement":null}))
-            .is_ok()
+        serde_json::from_value::<Practice>(json!({"revision":"1","ply":1,"movement":null})).is_ok()
     );
     let gap = lookup("1. e4 c5 2. Nf3").await?;
     assert_eq!(gap["kind"], "gap");
@@ -394,13 +406,20 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     changed.dataset.push('x');
     let start = Instant::now();
     let cutoff = start + Duration::from_secs(4);
-    let lookup_error = read_with_clock(path.clone(), changed, start, |_| cutoff)
-        .await
-        .unwrap_err();
+    let lookup_error = read_with_clock(
+        path.clone(),
+        changed,
+        start,
+        withheld_opening_positions,
+        |_| cutoff,
+    )
+    .await
+    .unwrap_err();
     let preparation_error = read_with_clock(
         path.clone(),
         input(&db, "black", "1. e4 e5")?,
         start,
+        withheld_opening_positions,
         |reader| {
             if matches!(reader, Reader::PasteBranches) {
                 cutoff

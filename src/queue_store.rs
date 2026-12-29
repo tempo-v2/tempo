@@ -377,7 +377,6 @@ fn save_repeat(
     draw: u8,
 ) -> Result<()> {
     seed_card(db, card, true)?;
-    let successor = daily_store::order::before_tactic_retry(db, &daily_store::day_at(now)?, card)?;
     db.execute(
         "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
          SELECT p.card_id,p.kind,p.availability_version,s.selected+?4,?3,?2
@@ -387,9 +386,6 @@ fn save_repeat(
              obligation=excluded.obligation",
         params![card, attempt, now, draw],
     )?;
-    if let Some(revision) = successor {
-        daily_store::order::retain_retry_successor(db, revision)?;
-    }
     Ok(())
 }
 
@@ -1179,7 +1175,7 @@ fn game_offer_current(
     };
     if pass.focus != daily_store::focus::active_request(db, day)?
         || !daily_store::game_openings::continuation_current(&pass, member.game.as_ref().expect("Game member"))
-        || crate::opening_catalog::study_content::current_target(db, &prepared, reply, false)?.is_none()
+        || !crate::opening_catalog::study_content::current_target(db, &prepared, reply)?
         || !crate::opening_catalog::study_content::current_line(db, &pass.line, &pass.version)?
         || !opening_pass_allowed(db, &pass, member)? {
         return Ok(false);

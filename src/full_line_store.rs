@@ -771,6 +771,7 @@ pub fn replay_move(
         let route = load(db, play)?.route;
         let before = chess::board_at(&route, step.try_into()?)?;
         return Ok(Some(MoveReply {
+            replayed: true,
             view: serde_json::from_str(&reply)?,
             before_fen: chess::fen(&before),
         }));
@@ -1031,12 +1032,12 @@ pub(crate) fn game_exercise(
 
 pub(crate) fn settled_feedback_address(
     db: &Connection, play: i64,
-) -> Result<Option<(String, String, String)>> {
+) -> Result<Option<(String, String, String, String)>> {
     Ok(db.query_row(
-        "SELECT p.puzzle,p.version,coalesce(p.branch,json_extract(v.moves,'$[0]'))
+        "SELECT p.puzzle,p.version,coalesce(p.branch,json_extract(v.moves,'$[0]')),v.fen
          FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version)
          WHERE p.id=?1 AND p.result IS NOT NULL AND p.mode IN ('study','practice')",
-        [play], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        [play], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?)
 }
 

@@ -63,7 +63,7 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
     }
     throw new Error(path);
   });
-  await act(async()=>root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
+  await act(async()=>root.render(createElement(Component,{dataset:"demo",sounds:{play(){},cancel(){}}})));
   const tap = label => act(async()=>[...document.querySelectorAll("button")].find(b=>b.textContent===label).click());
   await tap("Review a game");
   const field=document.querySelector("textarea");
@@ -82,7 +82,14 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   await tap("Try again");
   await tap("Reveal answer");
   assert.match(document.body.textContent,/In book e4/);
+  await tap("Try again");
   withheld = true;
+  await tap("Reveal answer");
+  assert.match(document.body.textContent, /unavailable/i);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  withheld = false;
+  await tap("Reveal answer");
+  assert.match(document.body.textContent, /In book e4/);
   await act(async () => {
     Object.defineProperty(document, "hidden", {value:true, configurable:true});
     document.dispatchEvent(new window.Event("visibilitychange"));
@@ -90,13 +97,14 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
     document.dispatchEvent(new window.Event("visibilitychange"));
   });
   assert.doesNotMatch(document.body.textContent, /In book e4/);
-  await tap("Reveal answer");
-  assert.match(document.body.textContent, /unavailable/i);
+  assert.equal([...document.querySelectorAll("button")].some(b => b.textContent === "Reveal answer"), false);
+  assert.ok(document.querySelector('[aria-label="Game moves"]'));
+  assert.match(document.body.textContent, /Checking report/);
   assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release());
-  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(4).fill("/api/games/preview")]);
-  assert.deepEqual(attempts, ["d2d4","e2e4",null,null]);
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(5).fill("/api/games/preview")]);
+  assert.deepEqual(attempts, ["d2d4","e2e4",null,null,null]);
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
   // Two knight cycles leave a claimable draw, but White continued with e4.

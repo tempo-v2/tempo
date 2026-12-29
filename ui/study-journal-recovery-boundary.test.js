@@ -8,15 +8,14 @@ import { parseHTML } from "linkedom";
 import { Chess } from "chess.js";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { installBoardGeometry } from "./board-fixture.js";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 // Transactional, asynchronous IndexedDB double. Hold the predecessor marker
 // request so the mounted Study consumer can be covered before it is admitted.
-function indexedDbFixture(kind) {
+function indexedDbFixture(kind, hold = true) {
   const stores = new Map();
   const held = Promise.withResolvers();
   let release, fail;
-  let hold = true;
   let heldCount = 0;
   let openArmed = false;
   const releases = [];
@@ -345,3 +344,113 @@ for (const [kind, mode] of [["answer","drag-cancel"],["answer","cover"],["answer
     for (const [key,descriptor] of Object.entries(original)) descriptor ? Object.defineProperty(globalThis,key,descriptor) : delete globalThis[key];
   }
 });
+
+for (const endpoint of ["answer", "puzzle-move", "answer-correction", "puzzle-correction"]) {
+  test(`mounted Study accepted ${endpoint} retries only Current after an addressed receipt`, async t => {
+    const puzzle = endpoint.startsWith("puzzle");
+    const correction = endpoint.endsWith("correction");
+    const fixture = indexedDbFixture(puzzle ? "puzzle" : "answer", false);
+    const { document, window } = parseHTML("<html><body><main></main></body></html>");
+    window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true });
+    t.after(installBoardGeometry(window));
+    const saved = new Map();
+    const storage = { getItem: key => saved.get(key) ?? null, setItem: (key,value) => saved.set(key,value),
+      removeItem: key => saved.delete(key) };
+    const globals = { window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+      requestAnimationFrame: callback => setTimeout(callback,0), cancelAnimationFrame: clearTimeout,
+      getComputedStyle: () => ({ getPropertyValue: () => "" }), ResizeObserver: class { observe() {} disconnect() {} },
+      localStorage: storage, sessionStorage: storage, indexedDB: fixture.indexedDB, IDBKeyRange: fixture.IDBKeyRange };
+    for (const [key,value] of Object.entries(globals)) {
+      const previous = Object.getOwnPropertyDescriptor(globalThis,key);
+      Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+      t.after(() => previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key]);
+    }
+    const { outputFiles: [bundle] } = await build({ stdin: {
+      contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)) }, bundle: true, platform: "node", format: "cjs",
+      external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false });
+    const module = { exports: {} };
+    new Function("require","module","exports",bundle.text)(createRequire(import.meta.url),module,module.exports);
+    const { Study, Notifications } = module.exports;
+    const root = createRoot(document.querySelector("main"));
+    const game = new Chess();
+    const fen = game.fen(), dataset = "A", played = "e2e4", attempt = 19, play = 7;
+    const address = correction ? {activity:puzzle ? play : attempt, step:0} : puzzle ? {play, step:0} : {attempt};
+    const card = { dataset, attempt, kind:"tactic", activity_mode:"single_answer", color:"white", fen, legal:[played], result:null };
+    const guide = {step:0,fen,guide:played,last_move:null};
+    const active = puzzle ? {...card, activity_mode:"full_line", puzzle:{dataset, play, puzzle:"test", mode:"study",
+      color:"white", fen, step:0, last_move:null, legal:game.moves({verbose:true}).map(move => move.lan),
+      solution:null, result:null, ...correction && {legal:[], result:{rating:"Again"}, correction:guide,
+        solution:{fen,moves:[played]}}}} : correction ? {...card, result:{rating:"Again", display_move:played,
+          answers:[played], correction:guide}} : card;
+    let reads, commands, title, reports;
+    t.mock.method(globalThis,"fetch",async (path,options) => {
+      if (path === "/api/study") {
+        reads++;
+        if (reads === 2) return Response.json({error:"Interrupted Current"}, {status:500});
+        return Response.json(reads === 1 ? {...active,feedback_title:title} : {...card,dataset:"B",attempt:20});
+      }
+      if (path === "/api/context") return Response.json({dataset});
+      if (path.startsWith("/api/tactics/plays/")) reports++;
+      if (!options?.body) return Response.json(null);
+      commands.push([path,JSON.parse(options.body)]);
+      if (title === "Background") return Response.json({dataset,accepted:true,code:"opening_answer_withheld",
+        ...puzzle ? {play:6,step:0} : {attempt:18}});
+      const wrong = title === "Mate" ? {dataset:"B"} : title === "Changed" ?
+        correction ? {activity:99} : puzzle ? {play:99} : {attempt:99} : {step:2,attempt:99};
+      return Response.json({dataset,...address,accepted:true,code:title ? "opening_answer_withheld" : "view_unavailable",
+        ...commands.length === 1 && wrong});
+    });
+    const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
+    const retry = () => [...document.querySelectorAll("button")].find(button => /^Retry( correction)?$/.test(button.textContent));
+    const until = async predicate => {
+      for (let n=0;n<150 && !predicate();n++) await act(() => new Promise(resolve => setTimeout(resolve,10)));
+      assert.ok(predicate(), document.body.textContent);
+    };
+    try {
+      const render = () => act(async () => root.render(createElement(Notifications,null,
+        createElement(Study,{key:String(title),sounds:{play(){},cancel(){}}}))));
+      for (title of ["Mate", "Changed", undefined, ...(correction ? [] : ["Startup"])]) {
+        reads = reports = 0;
+        commands = [];
+        const startup = title === "Startup";
+        if (startup) {
+          if (puzzle) saved.set("tempo.lichess.v1.study", JSON.stringify({kind:"move",intent:{dataset,play,step:0,played}}));
+          else saved.set("tempo.pending-answer.v2", JSON.stringify({dataset,attempt,played}));
+        }
+        await render();
+        if (!startup) {
+          await until(() => board()?.getAttribute("aria-disabled") === "false");
+          await act(async () => playBoardMove(window,board(),played));
+        }
+        await until(retry);
+        assert.equal(reads,1,"a mismatched receipt cannot acknowledge the command");
+        if (!correction) assert.equal(fixture.pending().length,1);
+        await act(async () => retry().click());
+        await until(() => reads === 2 && retry());
+        assert.equal(board(),null,"accepted replay hides the old exercise even when Current fails");
+        assert.deepEqual(fixture.pending(),[]);
+        await act(async () => retry().click());
+        await until(() => reads === 3 && board()?.getAttribute("aria-disabled") === "false");
+        assert.equal(reports,0);
+        assert.deepEqual(commands,Array(2).fill(["/api/study/" + endpoint,{dataset,...address,played}]));
+      }
+      if (!correction) {
+        title = "Background";
+        reads = reports = 0;
+        commands = [];
+        for (const profile of ["A","other"]) {
+          if (puzzle) fixture.seed(["study",profile,"move",6,0,"reveal"],
+            {kind:"move",intent:{dataset:profile,play:6,step:0,played:null}});
+          else fixture.seed([profile,18,"reveal"], {version:1,dataset:profile,attempt:18,action:{kind:"reveal"}});
+        }
+        await render();
+        await until(() => fixture.pending().length === 1 && board()?.getAttribute("aria-disabled") === "false");
+        assert.equal((fixture.pending()[0].intent ?? fixture.pending()[0]).dataset,"other");
+        assert.equal(reads,1,"a background receipt leaves the unrelated current card alone");
+        assert.equal(reports,0);
+        assert.deepEqual(commands,[["/api/study/" + endpoint,{dataset,played:null,...puzzle ? {play:6,step:0} : {attempt:18}}]]);
+      }
+    } finally { await act(async () => root.unmount()); }
+  });
+}

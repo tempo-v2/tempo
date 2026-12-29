@@ -1,3 +1,8 @@
+mod disclosure;
+
+fn read(db: &mut Connection, query: Query) -> Result<Value> {
+    super::read(&db.transaction()?, &[], query)
+}
 use super::*;
 
 fn save_main_line(db: &Connection) -> Result<String> {
@@ -428,13 +433,13 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<105001)
         INSERT INTO opening_pattern_evidence
         SELECT 'unrelated','black','study',n,'other','2026-12-04','','miss','other',
-               'other','','e4','d4','','',NULL FROM seq",
+               'other','','e4','d4','','',NULL,'[]' FROM seq",
     )?;
     db.execute(
         "WITH RECURSIVE seq(n) AS (
         VALUES(2) UNION ALL SELECT n+1 FROM seq WHERE n<105002)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'study',n,?3,?4,'','miss','earlier','earlier','','e4','d4','','',NULL
+        SELECT ?1,?2,'study',n,?3,?4,'','miss','earlier','earlier','','e4','d4','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -531,7 +536,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         "WITH RECURSIVE seq(n) AS (
         VALUES(100) UNION ALL SELECT n+1 FROM seq WHERE n<105100)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'games',n,?3,?4,'lichess','miss',?5,'other-source','','e4','d4','','',NULL
+        SELECT ?1,?2,'games',n,?3,?4,'lichess','miss',?5,'other-source','','e4','d4','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -554,7 +559,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         "WITH RECURSIVE seq(n) AS (
         VALUES(106000) UNION ALL SELECT n+1 FROM seq WHERE n<211000)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'study',n,?3,?4,'','none',?5,'same-position','','Nf3','Nf3','','',NULL
+        SELECT ?1,?2,'study',n,?3,?4,'','none',?5,'same-position','','Nf3','Nf3','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -763,7 +768,8 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
     );
     assert_eq!(rows[2].expected, "O-O");
     let replay = crate::game_opening_review::read(
-        &mut db::Database::read(&path)?,
+        &db::Database::read(&path)?.transaction()?,
+        &[],
         crate::game_feedback::Pair {
             game: setup_game,
             repertoire: transposed.repertoire.clone(),
@@ -840,7 +846,8 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
     assert_eq!((rows[1].played.as_str(), rows[1].ply), ("Nf6", Some(6)));
 
     let replay = crate::game_opening_review::read(
-        &mut db::Database::read(&path)?,
+        &db::Database::read(&path)?.transaction()?,
+        &[],
         crate::game_feedback::Pair {
             game: setup_departure,
             repertoire: scope.repertoire.clone(),
@@ -875,59 +882,69 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("patterns.sqlite");
-    let mut db = db::Database::init(&path)?;
-    let scope = Scope {
-        dataset: db::dataset(&db)?,
-        repertoire: "a".repeat(64),
-        color: "white".into(),
-    };
-    let mut blocker = db::Database::init(&path)?;
-    let lock = blocker.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    let entered = std::cell::Cell::new(false);
-    let blocked = write_before(
-        &mut db,
-        Instant::now() + Duration::from_secs(1),
-        &scope,
-        |_| {
-            entered.set(true);
-            Ok(())
-        },
-    );
-    assert!(blocked.is_err());
-    assert!(!entered.get());
-    drop(lock);
-
-    let deadline = Instant::now() + Duration::from_millis(30);
-    let expired = write_before(&mut db, deadline, &scope, |tx| {
-        entered.set(true);
-        tx.execute("INSERT INTO opening_pattern_progress VALUES ('fixture','white','games','fixture',0,0,'ready')", [])?;
-        thread::sleep(
-            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+#[tokio::test]
+async fn opening_patterns_writer_respects_deadline_and_keeps_shared_lock_budget() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("patterns.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let mut blocker = db::Database::open(&path)?;
+        let reader = db::Database::read(&path)?;
+        db.busy_timeout(Duration::from_secs(2))?;
+        let (sent, entered) = std::sync::mpsc::channel();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "opening_pattern_progress" {
+                let _ = sent.send(());
+                thread::sleep(Duration::from_millis(40));
+            }
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let (_stop, shutdown) = watch::channel(false);
+        let attempt = |deadline| {
+            turn(
+                &reader,
+                &writer,
+                &scope,
+                Source::Study,
+                &mut BookCache(None),
+                &shutdown,
+                deadline,
+            )
+        };
+        let lock = blocker.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Instant::now();
+        assert!(attempt(now + TURN).unwrap_err().is::<writer::Unavailable>());
+        assert!(now.elapsed() < Duration::from_secs(1));
+        assert!(entered.try_recv().is_err());
+        drop(lock);
+        assert!(
+            attempt(Instant::now() + Duration::from_millis(20))
+                .unwrap_err()
+                .is::<writer::Unavailable>()
         );
-        Ok(())
-    });
-    assert!(entered.get());
-    assert!(
-        expired
-            .unwrap_err()
-            .is::<crate::optional_read::Unavailable>()
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM opening_pattern_progress", [], |row| {
-            row.get::<_, i64>(0)
-        })?,
-        0
-    );
-    assert_eq!(
-        db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
-        2000
-    );
-    Ok(())
+        entered.try_recv()?;
+        assert_eq!(
+            reader.query_row("SELECT count(*) FROM opening_pattern_progress", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+        writer.background_until(Instant::now() + TURN, |db| {
+            assert!(db.is_autocommit());
+            assert_eq!(
+                db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?,
+                2000
+            );
+            Ok(())
+        })
+    })
+    .await?
 }
 
 #[tokio::test]
@@ -948,7 +965,7 @@ async fn opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis
     let seed_expired = |db: &Connection, scope: &Scope| -> Result<()> {
         db.execute(
             "INSERT INTO opening_pattern_evidence
-             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL,'[]')",
             (&scope.repertoire, &scope.color),
         )?;
         Ok(())
@@ -1004,4 +1021,175 @@ async fn opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis
         (0, 1)
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn optional_writer_patterns_expire_with_study_waiting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("turn.sqlite");
+    let mut db = db::Database::init(&path)?;
+    let dataset = db::dataset(&db)?;
+    let scope = Scope {
+        dataset: dataset.clone(),
+        repertoire: save_main_line(&db)?,
+        color: "white".into(),
+    };
+    let now = chrono::Utc::now().timestamp();
+    db.execute(
+        r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+           VALUES('a','tactic','a','white',?1,'a','["e2e4"]')"#,
+        [chess::fen(&chess::position("")?)],
+    )?;
+    db.execute("INSERT INTO learning VALUES('a',1,1,?1,?1)", [now - 86400])?;
+    while !crate::queue_store::seed_batch(&mut db)? {}
+    crate::daily_store::prepare_test_day(&mut db, now)?;
+
+    let (entered, mut start) = tokio::sync::mpsc::channel(1);
+    let (release, held) = std::sync::mpsc::channel();
+    db.update_hook(Some(move |_, _: &str, table: &str, _| {
+        if table == "opening_pattern_progress" {
+            let _ = entered.try_send(());
+            let _ = held.recv_timeout(Duration::from_secs(2));
+        }
+    }));
+    let writer = writer::Writer::start(db, None)?;
+    let reader = db::Database::read(&path)?;
+    let report = writer.clone();
+    let publication = tokio::task::spawn_blocking(move || {
+        let (_stop, shutdown) = watch::channel(false);
+        turn(
+            &reader,
+            &report,
+            &scope,
+            Source::Study,
+            &mut BookCache(None),
+            &shutdown,
+            Instant::now() + TURN,
+        )
+    });
+    let wait = Duration::from_secs(1);
+    assert_eq!(tokio::time::timeout(wait, start.recv()).await?, Some(()));
+    let next = db::interactive::study::next(writer.clone());
+    let study = tokio::spawn(async move {
+        next.execute((
+            crate::study::Next {
+                after: None,
+                dataset: Some(dataset),
+            },
+            None,
+            None,
+        ))
+        .await
+    });
+    tokio::time::timeout(wait, async {
+        while writer.queued_study() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(!study.is_finished());
+    release.send(())?;
+    let result = publication.await?;
+    assert!(tokio::time::timeout(wait, study).await???.is_some());
+    let read = db::Database::read(&path)?;
+    assert_eq!(
+        read.query_row("SELECT count(*) FROM opening_pattern_progress", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
+    assert!(result.unwrap_err().is::<writer::Unavailable>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shutdown.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let planned = basis(&db, &scope, Source::Study)?;
+        assert!(publish(
+            &db,
+            &scope,
+            Source::Study,
+            &planned,
+            planned.through,
+            "ready",
+            &[]
+        )?);
+        db.execute(
+            "INSERT INTO opening_pattern_evidence
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL,'[]')",
+            (&scope.repertoire, &scope.color),
+        )?;
+        let shutdown = writer::report_tests::cancel_on_write(&db, "opening_pattern_evidence");
+        let writer = writer::Writer::start(db, None)?;
+        let read = db::Database::read(&path)?;
+        let result = turn(
+            &read,
+            &writer,
+            &scope,
+            Source::Study,
+            &mut BookCache(None),
+            &shutdown,
+            Instant::now() + TURN,
+        );
+        assert!(*shutdown.borrow());
+        assert_eq!(
+            read.query_row("SELECT count(*) FROM opening_pattern_evidence", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            1
+        );
+        assert!(result.unwrap_err().is::<writer::Unavailable>());
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn retained_worker_recaptures_routes_after_edit() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("retained-book.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let game = archive(&db, "Opponent", "1. e4 c5 2. Nc3")?;
+        let editor = db::Database::open(&path)?;
+        let reader = db::Database::read(&path)?;
+        let writer = writer::Writer::start(db, None)?;
+        let (_keep, shutdown) = watch::channel(false);
+        let mut cache = BookCache(None);
+        let mut prepare = || -> Result<(String, String)> {
+            assert!(turn(&reader, &writer, &scope, Source::Games,
+                &mut cache, &shutdown, Instant::now() + TURN)?);
+            let current = basis(&reader, &scope, Source::Games)?;
+            Ok(reader.query_row(
+                "SELECT kind,played FROM opening_pattern_evidence
+                 WHERE reference=?1 AND basis=?2",
+                (&game, current.revision), |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        assert_eq!(prepare()?, ("gap".into(), "c5".into()));
+        catalog::save_opening(&editor, &catalog::OpeningInput {
+            name: "Sicilian".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 c5 2. Nf3 *")?.main,
+            start_at: 0,
+        }, Some(&scope.repertoire))?;
+        assert_eq!(prepare()?, ("miss".into(), "Nc3".into()));
+        Ok(())
+    }).await?
 }

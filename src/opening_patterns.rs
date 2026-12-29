@@ -89,6 +89,7 @@ impl Source {
 
 #[derive(Clone, Eq, PartialEq)]
 struct Basis {
+    line_revision: Option<i64>,
     revision: String,
     through: i64,
 }
@@ -96,21 +97,25 @@ struct Basis {
 fn basis(db: &Connection, scope: &Scope, source: Source) -> Result<Basis> {
     if source == Source::Study {
         return Ok(Basis {
+            line_revision: None,
             revision: "issued-opening-play-v1".into(),
             through: opening_line::pattern_high_water(db, &scope.repertoire, &scope.color)?,
         });
     }
+    let (revision, line_revision) = game_revision(db, scope)?;
     Ok(Basis {
-        revision: game_revision(db, scope)?,
+        revision,
+        line_revision: Some(line_revision),
         through: games::pattern_high_water(db)?,
     })
 }
 
-fn game_revision(db: &Connection, scope: &Scope) -> Result<String> {
+fn game_revision(db: &Connection, scope: &Scope) -> Result<(String, i64)> {
     let revision = catalog::game_review_revision(db, &scope.repertoire, &scope.color)?;
     let replies = catalog::authored_reply_revision(db, &scope.repertoire)?;
     let archive = games::pattern_revision(db)?;
-    Ok(format!("{revision}/{replies}/{archive}"))
+    // Older evidence cannot prove which replies a first departure confirms.
+    Ok((format!("prefix-v2/{revision}/{replies}/{archive}"), revision))
 }
 
 struct Progress {
@@ -149,6 +154,7 @@ fn status<'a>(saved: Option<&'a Progress>, revision: &str, through: Option<i64>)
 
 #[derive(Default)]
 struct Evidence {
+    matched_positions: Vec<String>,
     occurrence: i64,
     day: String,
     provider: String,
@@ -173,27 +179,24 @@ fn date_floor(today: NaiveDate, days: u8) -> String {
     (today - Days::new(u64::from(days) - 1)).to_string()
 }
 
-struct BookCache(Option<(Scope, String, PatternBook)>);
+struct BookCache(Option<(Scope, i64, PatternBook)>);
 
 impl BookCache {
     fn get(
         &mut self,
         db: &Connection,
         scope: &Scope,
-        revision: &str,
+        opening_revision: i64,
         stop: &dyn Fn() -> bool,
     ) -> Result<&PatternBook> {
-        let opening_revision = revision
-            .split_once('/')
-            .map_or(revision, |(opening, _)| opening);
         if self
             .0
             .as_ref()
-            .is_none_or(|(saved, rev, _)| saved != scope || rev != opening_revision)
+            .is_none_or(|(saved, rev, _)| saved != scope || *rev != opening_revision)
         {
             let book =
                 PatternBook::capture_for_patterns(db, &scope.repertoire, &scope.color, stop)?;
-            self.0 = Some((scope.clone(), opening_revision.into(), book));
+            self.0 = Some((scope.clone(), opening_revision, book));
         }
         Ok(&self.0.as_ref().expect("book captured").2)
     }
@@ -230,9 +233,20 @@ fn game_page(
             ..Evidence::default()
         };
         let (mainline, learner) = games::book_game(db, &row.reference)?;
-        if let BookOutcome::Observed(found) = book.observe(&mainline, learner, stop)?
-            && found.actionable
-        {
+        // Even a game without a ranked mistake contributes to the evaluated total.
+        let finding = match book.observe(&mainline, learner, &[], stop)? {
+            BookOutcome::Unmatched => None,
+            BookOutcome::Followed(positions) => {
+                row.matched_positions = positions;
+                None
+            }
+            BookOutcome::Observed(mut found) => {
+                row.matched_positions = std::mem::take(&mut found.matched_positions);
+                row.position.clone_from(&found.position);
+                found.actionable.then_some(found)
+            }
+        };
+        if let Some(found) = finding {
             let authored = catalog::authored_reply_position(
                 db,
                 &scope.repertoire,
@@ -250,7 +264,6 @@ fn game_page(
             if let Some(version) = version {
                 row.kind = found.kind;
                 row.pattern = chess::id(&[found.kind, &found.position, version]);
-                row.position = found.position;
                 row.fen = found.fen;
                 row.expected = if found.kind == "miss" {
                     found.expected_san.join(", ")
@@ -299,30 +312,6 @@ fn study_page(
     Ok((next, evidence))
 }
 
-fn write_before<T>(
-    db: &mut Connection,
-    deadline: Instant,
-    scope: &Scope,
-    work: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    use crate::optional_read::Unavailable;
-    ensure!(Instant::now() < deadline, Unavailable);
-    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-    db.busy_timeout(Duration::ZERO)?;
-    db.progress_handler(100, Some(move || Instant::now() >= deadline));
-    let result = (|| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        scope.verify(&tx)?;
-        let output = work(&tx)?;
-        ensure!(Instant::now() < deadline, Unavailable);
-        tx.commit()?;
-        Ok(output)
-    })();
-    db.progress_handler(0, None::<fn() -> bool>);
-    db.busy_timeout(Duration::from_millis(wait))?;
-    result
-}
-
 fn publish(
     db: &Connection,
     scope: &Scope,
@@ -338,7 +327,7 @@ fn publish(
     {
         let mut insert = db.prepare_cached(
             "INSERT OR REPLACE INTO opening_pattern_evidence VALUES
-             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         )?;
         for row in rows {
             insert.execute(params![
@@ -357,7 +346,8 @@ fn publish(
                 row.played,
                 row.reference,
                 row.label,
-                row.ply
+                row.ply,
+                serde_json::to_string(&row.matched_positions)?
             ])?;
         }
     }
@@ -454,13 +444,12 @@ fn turn(
         }
         drop(tx);
         let scope = scope.clone();
-        return writer.recovery_until(deadline, shutdown, move |db| {
-            write_before(db, deadline, &scope, |tx| {
-                if basis(tx, &scope, source)? != current {
-                    return Ok(false);
-                }
-                reclaim(tx, &scope, source, &current)
-            })
+        return writer.publish_optional(deadline, shutdown, move |tx| {
+            scope.verify(tx)?;
+            if basis(tx, &scope, source)? != current {
+                return Ok(false);
+            }
+            reclaim(tx, &scope, source, &current)
         });
     }
     let cursor = saved
@@ -469,7 +458,8 @@ fn turn(
     let floor = date_floor(Local::now().date_naive(), 90);
     let result = (|| match source {
         Source::Games => {
-            let book = cache.get(&tx, scope, &current.revision, &stop)?;
+            let revision = current.line_revision.ok_or_else(|| anyhow::anyhow!("Missing line revision"))?;
+            let book = cache.get(&tx, scope, revision, &stop)?;
             game_page(&tx, scope, book, cursor, current.through, &floor, &stop)
         }
         Source::Study => study_page(&tx, scope, cursor, current.through, &floor),
@@ -491,10 +481,9 @@ fn turn(
         }
     };
     let scope = scope.clone();
-    let published = writer.recovery_until(deadline, shutdown, move |db| {
-        write_before(db, deadline, &scope, |tx| {
-            publish(tx, &scope, source, &current, next, state, &rows)
-        })
+    let published = writer.publish_optional(deadline, shutdown, move |tx| {
+        scope.verify(tx)?;
+        publish(tx, &scope, source, &current, next, state, &rows)
     })?;
     Ok(published && state != "unavailable")
 }
@@ -629,7 +618,7 @@ struct Pattern {
     last_seen: String,
 }
 
-pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
+pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Query) -> Result<Value> {
     let Query {
         scope,
         days,
@@ -646,19 +635,18 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
             && pattern.as_deref().is_none_or(|id| key(id, 64)),
         "Invalid opening patterns filters"
     );
-    let tx = db.transaction()?;
-    scope.verify(&tx)?;
+    scope.verify(tx)?;
     let game_snapshot = (|| -> Result<_> {
         Ok((
-            game_revision(&tx, &scope)?,
-            progress(&tx, &scope, Source::Games)?,
+            game_revision(tx, &scope)?.0,
+            progress(tx, &scope, Source::Games)?,
         ))
     })()
     .ok();
     let study_snapshot = (|| -> Result<_> {
         Ok((
-            basis(&tx, &scope, Source::Study)?,
-            progress(&tx, &scope, Source::Study)?,
+            basis(tx, &scope, Source::Study)?,
+            progress(tx, &scope, Source::Study)?,
         ))
     })()
     .ok();
@@ -739,14 +727,40 @@ pub(crate) fn read(db: &mut Connection, query: Query) -> Result<Value> {
             "pattern,kind,expected,played,0 AS game,day",
         )
     };
-    let selected = format!("WITH selected AS NOT MATERIALIZED (
-        SELECT {game_columns} FROM opening_pattern_evidence INDEXED BY {game_index} WHERE repertoire=?1 AND color=?2
-          AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
-          AND kind!='none' AND {provider_clause} {match_clause}
-        UNION ALL
-        SELECT {study_columns} FROM opening_pattern_evidence INDEXED BY {study_index} WHERE repertoire=?1 AND color=?2
-          AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 AND kind!='none' {match_clause}
-        )");
+    let population = |totals: bool| {
+        // The partial ranking indexes omit correct Study plays and followed games.
+        // A detail has no evaluated total and covers only its contributing mistakes.
+        let (games, study, filter) = if totals {
+            (if provider.is_some() { "opening_pattern_provider_window" } else { "opening_pattern_window" },
+             "opening_pattern_window", "")
+        } else {
+            (game_index, study_index, "AND kind!='none'")
+        };
+        format!("WITH selected AS NOT MATERIALIZED (
+            SELECT position,matched_positions,{game_columns} FROM opening_pattern_evidence INDEXED BY {games} WHERE repertoire=?1 AND color=?2
+              AND source='games' AND basis=?5 AND day BETWEEN ?3 AND ?4
+              {filter} AND {provider_clause} {match_clause}
+            UNION ALL
+            SELECT position,matched_positions,{study_columns} FROM opening_pattern_evidence INDEXED BY {study} WHERE repertoire=?1 AND color=?2
+              AND source='study' AND basis=?6 AND day BETWEEN ?3 AND ?4 {filter} {match_clause}
+            )")
+    };
+    if !withheld.is_empty() {
+        let selected = population(pattern.is_none());
+        let protected = serde_json::to_string(withheld)?;
+        let mut inputs = bounds.to_vec();
+        inputs.push(&protected);
+        let affected: bool = tx.query_row(
+            &format!("{selected} SELECT EXISTS(
+                SELECT 1 FROM selected WHERE position IN (SELECT value FROM json_each(?10))
+                    OR EXISTS(SELECT 1 FROM json_each(selected.matched_positions)
+                              WHERE value IN (SELECT value FROM json_each(?10))))"),
+            inputs.as_slice(),
+            |row| row.get(0),
+        )?;
+        ensure!(!affected, crate::opening_disclosure::OpeningAnswerWithheld);
+    }
+    let selected = population(false);
     if pattern.is_some() {
         let mut statement = tx.prepare(&format!(
             "{selected}

@@ -1,3 +1,5 @@
+mod legacy;
+
 use super::*;
 
 fn request(db: &mut Connection, pair: Pair, input: Request) -> Result<Status> {
@@ -59,7 +61,8 @@ fn deadline() -> Instant {
 fn get(db: &mut Connection, pair: &Pair) -> Result<View> {
     let dataset = db::dataset(db)?;
     read(
-        db,
+        &db.transaction()?,
+        &[],
         pair.clone(),
         ReadQuery {
             dataset,
@@ -122,7 +125,7 @@ fn finish_batches(
     }
 }
 
-fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
+pub(crate) fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
     let job = start(db, pair)?;
     let file = format!("fixture-{job}");
     let bytes = seal(db, pair, job, &file)?;
@@ -442,7 +445,9 @@ fn conflicted_unusable_and_legacy_observations_have_no_denominator() -> Result<(
         (&pair.game, &pair.repertoire),
     )?;
     let legacy = get(&mut db, &pair)?;
-    assert!(legacy.status.legacy_only && legacy.report.is_none());
+    assert_eq!(legacy.status.state, State::NotCompared);
+    assert!(legacy.report.is_none());
+    assert!(serde_json::to_value(&legacy)?.get("legacy_only").is_none());
     let report = complete(&mut db, &pair)?.report.unwrap();
     assert_eq!(
         (report.followed, report.differed, report.unassessed),

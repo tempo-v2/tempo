@@ -190,62 +190,121 @@ pub(super) async fn analyze_threat(
     }
 }
 
+async fn similarity_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let reader = crate::optional_read::Reader::RepertoireSimilarity;
+    admitted_read_input(request, reader, reader.deadline()).await
+}
+
 pub(super) async fn browse_similar_moves(
-    axum::extract::State(app): axum::extract::State<application::BrowseSimilarMoves>,
-    axum::Json(request): axum::Json<crate::repertoire_similarity::BrowseRequest>,
-) -> crate::http_result::ViewResult {
-    app.call(request).await
+    State(app): State<application::BrowseSimilarMoves>,
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) = similarity_input(request).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn opening_position_reply(
     State(app): State<application::OpeningPositionReply>,
-    Json(input): Json<crate::repertoire_similarity::PositionReplyRequest>,
-) -> ViewResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) = similarity_input(request).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 use crate::repertoire_consistency;
 
+pub(super) async fn repertoire_review_disclosure(
+    State(app): State<application::RepertoireReviewDisclosure>,
+) -> ViewResult {
+    app.call().await
+}
+
+async fn comparison_body<T: serde::de::DeserializeOwned>(
+    request: Request,
+    deadline: tokio::time::Instant,
+) -> Result<T, Response> {
+    let parsed = tokio::time::timeout_at(deadline, Json::<T>::from_request(request, &())).await;
+    // A ready body can win the timeout poll even after suspension.
+    match parsed {
+        Ok(result) if tokio::time::Instant::now() < deadline => {
+            result.map(|Json(input)| input).map_err(IntoResponse::into_response)
+        }
+        _ => Err(ApiError(crate::optional_read::Unavailable.into()).into_response()),
+    }
+}
+
+async fn review_read_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    reader: crate::optional_read::Reader,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let deadline = std::time::Instant::now() + repertoire_consistency::READ_TIME;
+    admitted_read_input(request, reader, deadline).await
+}
+
+async fn admitted_read_input<T: serde::de::DeserializeOwned>(
+    request: Request,
+    reader: crate::optional_read::Reader,
+    deadline: std::time::Instant,
+) -> Result<(crate::optional_read::Admission, T), Response> {
+    let admission = crate::optional_read::Admission::new(reader, deadline)
+        .map_err(|error| ApiError(error).into_response())?;
+    Ok((admission, comparison_body(request, deadline.into()).await?))
+}
+
 pub(super) async fn repertoire_review_scan(
     State(app): State<application::RepertoireReviewScan>,
-    Json(request): Json<repertoire_consistency::ScanRequest>,
-) -> ViewResult {
-    app.call(request).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewScan).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_offers(
     State(app): State<application::RepertoireReviewOffers>,
-    Json(request): Json<repertoire_consistency::OffersRequest>,
-) -> ViewResult {
-    app.call(request).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewOffers).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_routes(
     State(app): State<application::RepertoireReviewRoutes>,
-    Json(address): Json<repertoire_consistency::Address>,
-) -> ViewResult {
-    app.call(address).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewRoutes).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_engine(
     State(app): State<application::RepertoireReviewEngine>,
-    Json(address): Json<repertoire_consistency::Address>,
-) -> ViewResult {
-    app.call(address).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = repertoire_consistency::ComparisonTurn::reserve()?;
+    let input = comparison_body(request, admission.deadline).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_reply_comparison(
     State(app): State<application::RepertoireReplyComparison>,
-    Json(input): Json<repertoire_consistency::CompareTargets>,
-) -> ViewResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = repertoire_consistency::ComparisonTurn::reserve()?;
+    let input = comparison_body(request, admission.deadline).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_preview(
     State(app): State<application::RepertoireReviewPreview>,
-    Json(edit): Json<repertoire_consistency::Edit>,
-) -> ViewResult {
-    app.call(edit).await
+    request: Request,
+) -> Result<Response, Response> {
+    let (admission, input) =
+        review_read_input(request, crate::optional_read::Reader::RepertoireReviewPreview).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn repertoire_review_save(

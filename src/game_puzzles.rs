@@ -653,6 +653,13 @@ pub(crate) struct Start {
     misses_only: bool,
 }
 
+impl Start {
+    pub(crate) fn request(&self) -> &str {
+        &self.request
+    }
+}
+
+
 pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
     ensure!(
         input.practice

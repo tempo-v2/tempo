@@ -18,7 +18,7 @@ const importFormats = {
   lichess_pgn: "Lichess PGN",
 };
 
-export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
+export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, withheld = false }) {
   const { notify } = useNotifications();
   const dialog = useRef(null);
   const lastNotifiedRequest = useRef(null);
@@ -68,10 +68,11 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
   const settingsLocked = busy || Boolean(pending);
 
   useLayoutEffect(() => {
+    if (withheld) return;
     const element = dialog.current;
     element.showModal();
     return () => element.close();
-  }, []);
+  }, [withheld]);
 
   useLayoutEffect(() => {
     if (!settingsLocked && !reading) editor.current?.focus({ preventScroll: true });
@@ -100,7 +101,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
           retainedDraft.current = editable;
           setError(editable.message);
           setVerification(editable.verification);
-          if (editable.verification) optionsPanel.current.open = true;
+          if (editable.verification && optionsPanel.current) optionsPanel.current.open = true;
         }
       }
     } catch (failure) {
@@ -109,7 +110,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
   }), [loadRetry, solverDraft]);
 
   useEffect(() => {
-    if (settingsLocked || !hasPgn || tooLarge) return;
+    if (withheld || settingsLocked || !hasPgn || tooLarge || detection) return;
     const controller = new AbortController();
     preview.current = controller;
     const timer = setTimeout(async () => {
@@ -137,7 +138,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
       controller.abort();
       if (preview.current === controller) preview.current = null;
     };
-  }, [input, url, hasPgn, tooLarge, settingsLocked, previewRetry]);
+  }, [input, url, hasPgn, tooLarge, settingsLocked, previewRetry, withheld, detection]);
 
   useEffect(() => () => fileRead.current?.abort(), []);
 
@@ -241,11 +242,13 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
           return receipt;
         });
       }
-      if (result?.request !== command.request || !result.id || result.puzzle?.id !== result.id) {
+      const validDetail = result?.withheld === true ? result.puzzle === undefined : result?.puzzle?.id === result?.id;
+      if (result?.request !== command.request || typeof result.id !== "string" || !result.id || !validDetail) {
         throw new Error("The save response could not be confirmed. Retry the same capture.");
       }
-      setSaved(result.puzzle);
-      onSaved?.(result.puzzle);
+      const accepted = { id: result.id };
+      setSaved(accepted);
+      onSaved?.(accepted);
       if (lastNotifiedRequest.current !== command.request) {
         lastNotifiedRequest.current = command.request;
         notify("Puzzle saved");
@@ -280,7 +283,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
           if (!keep) setDataset(null);
           if (failure.verification) {
             setVerification(failure.verification);
-            optionsPanel.current.open = true;
+            if (optionsPanel.current) optionsPanel.current.open = true;
           }
         } catch (journalFailure) {
           setError(journalFailure.message);
@@ -294,6 +297,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft }) {
     }
   }
 
+  if (withheld) return null;
   return <dialog ref={dialog} className="tactic-capture" aria-labelledby="capture-title" onCancel={(event) => {
     event.preventDefault();
     void dismiss();

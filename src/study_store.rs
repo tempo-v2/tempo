@@ -445,13 +445,9 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
     if let Some(saved) = accepted {
         let receipt: AnswerReceipt = serde_json::from_str(&saved)?;
         receipt.verify(&fen, submission.as_deref(), &input.action)?;
-        return Ok(AnswerState::Replayed(accepted_view(
-            db,
-            input.attempt,
-            receipt,
-            &fen,
-            submission.as_deref(),
-        )?));
+        let mut view = accepted_view(db, input.attempt, receipt, &fen, submission.as_deref())?;
+        view.replay_fen = Some(fen);
+        return Ok(AnswerState::Replayed(view));
     }
     ensure!(state(db)? == Some(input.attempt), Conflict::Attempt);
     let action = input.action.canonical(&fen)?;

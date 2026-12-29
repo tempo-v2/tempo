@@ -1252,6 +1252,146 @@
         Ok(())
     }
 
+    fn issued_due_tactic(path: &std::path::Path) -> Result<(Connection, Review)> {
+        let mut db = db::Database::init(path)?;
+        let now = Utc::now().timestamp();
+        for id in ["a", "b"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))",
+                (id, chess::fen(&chess::position("")?)),
+            )?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (id, now - 86_400))?;
+        }
+        test_day(&mut db)?;
+        let first = next_at(&mut db, Next { after: None, dataset: None }, now)?.context("first due")?;
+        assert_eq!(study_store::test_attempt_card(&db, first.attempt)?, "a");
+        assert_eq!(daily_store::order::head(&db, &daily_store::day_at(now)?)?.context("second due")?.card, "b");
+        Ok((db, first))
+    }
+
+    #[test]
+    fn tactic_answer_without_successor_reads() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        for stale in [false, true] {
+            for good in [true, false] {
+                let files = tempfile::tempdir()?;
+                let (mut db, first) = issued_due_tactic(&files.path().join("answer.sqlite3"))?;
+                if stale {
+                    db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+                }
+                db.flush_prepared_statement_cache();
+                db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                    // Order invalidation may advance the singleton revision only.
+                    AuthAction::Update { table_name: "study_order_state", column_name: "revision" } => Authorization::Allow,
+                    AuthAction::Read { table_name: "study_order_entry", .. }
+                    | AuthAction::Insert { table_name: "study_order_state" | "study_order_entry" }
+                    | AuthAction::Delete { table_name: "study_order_state" | "study_order_entry" }
+                    | AuthAction::Update { table_name: "study_order_state" | "study_order_entry", .. } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                assert!(db.prepare("SELECT card FROM study_order_entry").is_err());
+                let command = || AnswerIntentV1 {
+                    dataset: first.dataset.clone(), attempt: first.attempt,
+                    action: if good { AnswerAction::Play("e2e4".into()) } else { AnswerAction::Reveal },
+                };
+                let receipt = serde_json::to_value(answer(&mut db, command())?)?;
+                assert_eq!(receipt["rating"], if good { "Good" } else { "Again" });
+                let changes = db.total_changes();
+                assert_eq!(serde_json::to_value(answer(&mut db, command())?)?, receipt);
+                assert_eq!(db.total_changes(), changes);
+                assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_, u8>(0))?, u8::from(!good));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tactic_answer_without_successor_rewrite_http() -> Result<()> {
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+
+        async fn post<S>(mut routes: S, command: &Value) -> Result<Value>
+        where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
+            let request = Request::post("/api/study/answer")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(command.to_string()))?;
+            let reply = routes.call(request).await?;
+            let status = reply.status();
+            let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+            assert_eq!(status, StatusCode::OK, "{bytes:?}");
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("answer.sqlite3");
+        let (db, first) = issued_due_tactic(&path)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER veto_retention BEFORE UPDATE OF size,complete,basis ON study_order_state
+             WHEN new.size=new.cursor+1 AND new.complete=0 AND new.basis=new.revision
+             BEGIN SELECT RAISE(ABORT,'successor retention forbidden'); END;",
+        )?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = std::sync::Arc::new(crate::application::Runtime::new(path.clone(), writer.clone(), None));
+        let routes = crate::router(files.path(), 0, app);
+        let command = json!({"dataset":first.dataset,"attempt":first.attempt,"played":null});
+        let receipt = post(routes.clone(), &command).await?;
+        assert_eq!(receipt["rating"], "Again");
+        let changes = writer.foreground(|db| Ok(db.total_changes())).await?;
+        assert_eq!(post(routes, &command).await?, receipt);
+        assert_eq!(writer.foreground(|db| Ok(db.total_changes())).await?, changes);
+        writer.close();
+        let db = db::Database::read(&path)?;
+        let (obligation, draw): (i64, u8) = db.query_row(
+            "SELECT obligation,available_after-selected FROM queue_pending CROSS JOIN queue_state WHERE card_id='a'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(obligation, first.attempt);
+        assert!((5..=20).contains(&draw));
+        Ok(())
+    }
+
+    #[test]
+    fn tactic_answer_requires_invalidation_and_recovers_after_restart() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("answer.sqlite3");
+        let (mut db, first) = issued_due_tactic(&path)?;
+        let command = || AnswerIntentV1 {
+            dataset: first.dataset.clone(), attempt: first.attempt, action: AnswerAction::Reveal,
+        };
+        db.execute_batch(
+            "CREATE TEMP TRIGGER veto_invalidation BEFORE UPDATE OF revision ON study_order_state
+             WHEN new.revision<>old.revision
+             BEGIN SELECT RAISE(ABORT,'dirty marker failed'); END;",
+        )?;
+        let failure = answer(&mut db, command()).err().context("expected rollback")?;
+        assert!(format!("{failure:#}").contains("dirty marker failed"));
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        assert!(db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM attempts WHERE result IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM queue_pending)
+                AND NOT EXISTS(SELECT 1 FROM tactic_correction)
+                AND EXISTS(SELECT 1 FROM queue_issued WHERE card_id='a')
+                AND (SELECT count(*) FROM learning WHERE last_at=due_at)=2",
+            [], |row| row.get::<_, bool>(0),
+        )?);
+        let receipt = serde_json::to_value(answer(&mut db, command())?)?;
+        assert_eq!(receipt["rating"], "Again");
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        let changes = db.total_changes();
+        assert_eq!(serde_json::to_value(answer(&mut db, command())?)?, receipt);
+        assert_eq!(db.total_changes(), changes);
+        complete_test_correction(&mut db, &first.dataset, first.attempt)?;
+        let continuation = || Next { after: Some(first.attempt), dataset: Some(first.dataset.clone()) };
+        assert!(matches!(next(&mut db, continuation()), Err(error) if error.is::<Preparing>()));
+        daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
+        let second = next(&mut db, continuation())?.context("rebuilt successor")?;
+        assert_eq!(study_store::test_attempt_card(&db, second.attempt)?, "b");
+        Ok(())
+    }
+
     #[test]
     fn accepted_again_survives_a_missing_daily_plan_and_places_once() -> Result<()> {
         let files = tempfile::tempdir()?;
@@ -1574,6 +1714,21 @@
         )?;
 
         // An independent practice request cannot settle a Daily handoff.
+        let pair = comparison_pair();
+        let request = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
+        let crate::contrast::Practice::Start(start) =
+            crate::contrast::practice(&db, request, Ok(vec![]))?
+        else {
+            unreachable!()
+        };
+        crate::contrast::start(&db, start, &pair)?;
+        assert_eq!(status.execute(step(revision)).await?, b"false");
+        crate::contrast::issue(&db, &pair)?;
+        assert_eq!(status.execute(step(revision)).await?, b"true");
+        Ok(())
+    }
+
+    fn comparison_pair() -> crate::contrast_content::Pair {
         use crate::contrast_content::{Board, Pair};
         let board = |fen: &str, answer: &str| Board {
             position: crate::chess::position_id(&crate::chess::position(fen).unwrap()),
@@ -1585,7 +1740,7 @@
             epoch: 1,
             reset: 1,
         };
-        let pair = Pair {
+        Pair {
             id: "pair".into(),
             evidence: String::new(),
             color: "white".into(),
@@ -1599,17 +1754,104 @@
                     "b1c3",
                 ),
             ],
-        };
-        let request = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
-        let crate::contrast::Practice::Start(start) =
-            crate::contrast::practice(&db, request, Ok(vec![]))?
-        else {
-            unreachable!()
-        };
-        crate::contrast::start(&db, start, &pair)?;
-        assert_eq!(status.execute(step(revision)).await?, b"false");
-        crate::contrast::issue(&db, &pair)?;
-        assert_eq!(status.execute(step(revision)).await?, b"true");
+        }
+    }
+
+    #[tokio::test]
+    async fn contrast_practice_view_http_is_read_only() -> Result<()> {
+        use crate::contrast;
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+
+        async fn dispatch<S>(mut routes: S, request: Request<Body>) -> Result<axum::response::Response>
+        where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
+            Ok(routes.call(request).await?)
+        }
+
+        async fn view<S>(mut routes: S, db: &Connection, input: &Value, expected: StatusCode) -> Result<Value>
+        where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
+            let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+            let before = version()?;
+            let request = Request::post("/api/study/contrast/practice/view")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(input.to_string()))?;
+            let reply = routes.call(request).await?;
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+            let status = reply.status();
+            let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+            assert_eq!(status, expected, "{bytes:?}");
+            assert_eq!(version()?, before, "view committed changes");
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("practice.sqlite3");
+        let db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let input = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
+        let writer = crate::writer::Writer::start(db::Database::open(&path)?, None)?;
+        writer.close();
+        let app = std::sync::Arc::new(crate::application::Runtime::new(path, writer, None));
+        let routes = crate::router(files.path(), 0, app);
+        // A client that never completes its body occupies the sole physical lane.
+        use std::time::Duration;
+        use tokio::time::{Instant, timeout};
+        let before = db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            std::future::pending::<std::io::Result<axum::body::Bytes>>().await
+        }));
+        let request = Request::post("/api/study/contrast/practice/view")
+            .header("host", "127.0.0.1:0").header("content-type", "application/json")
+            .body(body)?;
+        let start = Instant::now();
+        let mut stalled = Box::pin(dispatch(routes.clone(), request));
+        tokio::select! {
+            _ = &mut stalled => panic!("incomplete body resolved before extraction"),
+            ready = reading => ready?,
+        }
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let busy = timeout(Duration::from_millis(150), view(routes.clone(), &db, &input, unavailable)).await??;
+        assert_eq!(busy["code"], "view_unavailable");
+        let expired = timeout(Duration::from_millis(500), stalled).await??;
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert_eq!(expired.status(), unavailable);
+        assert_eq!(expired.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(expired.into_body(), 16_384).await?;
+        assert_eq!(serde_json::from_slice::<Value>(&bytes)?["code"], "view_unavailable");
+        assert_eq!(db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?, before);
+        let oversized = Request::post("/api/study/contrast/practice/view")
+            .header("host", "127.0.0.1:0").header("content-type", "application/json")
+            .body(Body::from(" ".repeat(8193)))?;
+        let rejected = dispatch(routes.clone(), oversized).await?;
+        assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(rejected.headers()["cache-control"], "no-store");
+        let conflict = StatusCode::CONFLICT;
+        assert_eq!(view(routes.clone(), &db, &input, conflict).await?["code"], "stale_contrast");
+        let contrast::Practice::Start(start) = contrast::practice(&db, input.clone(), Ok(vec![]))?
+        else { panic!("view created an attempt") };
+        let pair = comparison_pair();
+        let prompt = contrast::start(&db, start, &pair)?;
+        assert_eq!(view(routes.clone(), &db, &input, StatusCode::OK).await?, prompt);
+        let mut mismatch = input.clone();
+        mismatch["address"] = Value::Null;
+        assert_eq!(view(routes.clone(), &db, &mismatch, conflict).await?["code"], "stale_contrast");
+        let id = &prompt["contrast"]["id"];
+        for side in 0..2usize {
+            let board = pair.boards.iter().find(|b| prompt["contrast"]["boards"][side]["fen"] == b.fen).unwrap();
+            let command = json!({"dataset":dataset,"practice":true,"id":id,"revision":side,
+                                 "side":side,"movement":board.answer});
+            let (reply, _) = contrast::command(&db, command, Ok(vec![]))?;
+            assert_eq!(view(routes.clone(), &db, &input, StatusCode::OK).await?, reply);
+        }
+        contrast::issue(&db, &pair)?;
+        let hidden = view(routes.clone(), &db, &input, conflict).await?;
+        assert_eq!(hidden["code"], "opening_answer_withheld");
+        assert!(hidden.get("contrast").is_none());
+        let finish = json!({"dataset":dataset,"id":id,"practice":true,"revision":2,"finish":true});
+        let (closed, _) = contrast::command(&db, finish, Ok(vec![]))?;
+        assert_eq!(view(routes, &db, &input, StatusCode::OK).await?, closed);
         Ok(())
     }
 

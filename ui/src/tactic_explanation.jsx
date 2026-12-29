@@ -1,27 +1,39 @@
 import React, { useEffect, useState } from "react";
-import { readViewWithRetry, visibleRead } from "./api.js";
+import { readWorkspaceViewWithRetry, visibleOpeningReport, visibleRead } from "./api.js";
 import { decodeLesson, presentLessonFrame } from "./tactic_lesson.js";
 
 const empty = { shapes: [], panel: null };
 
-// A single delivery covers the demonstrated suffix. Seeking and correcting
-// select frames locally and never start work for a different decision.
+// Seeking and correcting select frames locally. A retained Practice lesson
+// may disclose defenses absent from the play, so it needs its own authorization.
 export function useTacticExplanation(address, visible, displayedPly, displayedFen) {
   const [saved, setSaved] = useState(null);
   const [options, setOptions] = useState(null);
   const key = address && JSON.stringify([address.dataset, address.kind, address.activity,
     address.missPly, address.fen, address.moves.slice(0, 12)]);
   const active = visible && key;
+  const practice = address?.kind === "tactics-play";
+  const reused = !practice && saved?.key === active;
   useEffect(() => {
-    if (!active || saved?.key === active) return;
+    if (!active || reused) return;
     const [dataset, kind, id, ply] = JSON.parse(active);
-    return visibleRead(async signal => {
+    const load = async signal => {
       try {
-        const value = await readViewWithRetry(`tactics/explanations/${kind}/${id}?dataset=${encodeURIComponent(dataset)}&miss_ply=${ply}`, signal);
+        const value = await readWorkspaceViewWithRetry(`tactics/explanations/${kind}/${id}?dataset=${encodeURIComponent(dataset)}&miss_ply=${ply}`,
+          signal, "tactics/explanations/" + kind);
         if (!signal.aborted) setSaved({ key: active, lesson: decodeLesson(value, active) });
-      } catch { /* Correction and review are already available. */ }
-    });
-  }, [active, saved?.key]);
+      } catch {
+        if (!signal.aborted) setSaved(null);
+      }
+    };
+    if (!practice) return visibleRead(load);
+    const clear = () => setSaved(null);
+    const report = visibleOpeningReport(load, 5000, clear);
+    return () => {
+      report.stop();
+      clear();
+    };
+  }, [active, practice, reused]);
 
   if (!active || saved?.key !== active || !saved.lesson) return empty;
   const { lesson } = saved;

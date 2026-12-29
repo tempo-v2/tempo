@@ -477,9 +477,9 @@ pub async fn compare_replies(
         endpoint,
         wire::EngineRequest {
             fen,
-            mode: wire::EngineMode::CompareReplies { moves },
+            mode: wire::EngineMode::CompareReplies { moves, remaining_ms: 0 },
         },
-        deadline.min(Instant::now() + Duration::from_secs(5)),
+        deadline.min(Instant::now() + Duration::from_millis(u64::from(wire::REPLY_COMPARISON_MAX_MILLIS))),
     )
     .await
     .unwrap_or_else(|failure| match failure {
@@ -691,6 +691,9 @@ async fn forward_admitted<T: serde::de::DeserializeOwned>(
             wire::EngineMode::QuickRoots { remaining_ms }
             | wire::EngineMode::QuickRootPair { remaining_ms, .. } => {
                 Some((remaining_ms, wire::QUICK_MAX_MILLIS))
+            }
+            wire::EngineMode::CompareReplies { remaining_ms, .. } => {
+                Some((remaining_ms, wire::REPLY_COMPARISON_MAX_MILLIS))
             }
             wire::EngineMode::ThreatPair { remaining_ms, .. } => {
                 Some((remaining_ms, wire::THREAT_MAX_MILLIS))

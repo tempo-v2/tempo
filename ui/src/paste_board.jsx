@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { readWorkspaceView } from "./api.js";
 import { play, position } from "./board.jsx";
 import { score } from "./opening_analysis.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
@@ -13,7 +13,7 @@ function arrow(move, brush) {
   return { orig: move.slice(0, 2), dest: move.slice(2, 4), brush };
 }
 
-export function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit }) {
+export function ReviewBoard({ dataset, color, route, sounds, history, book, start, hit, withheld, onWithheld }) {
   const miss = !hit && book.kind === "miss";
   const gap = !hit && book.kind === "gap";
   const [blind, hide] = useState(miss || Boolean(hit));
@@ -27,7 +27,7 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
   const game = useMemo(() => position(path), [path]);
   const timeline = useMemo(() => branch === route.moves ? history :
     position({ fen: route.fen, moves: branch }).history({ verbose: true }), [branch, route, history]);
-  const active = analysisOpen && !blind && !save;
+  const active = !withheld && analysisOpen && !blind && !save;
   const analysis = useWorkspaceAnalysis({ game, route: path, book: null, dataset, active });
   const [revealed, reveal] = useState([]);
   const checking = useRef(null);
@@ -35,18 +35,19 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
   useLayoutEffect(() => {
     if (!miss) return;
     function conceal() {
-      if (!document.hidden) return;
+      if (!document.hidden && !withheld) return;
       checking.current?.abort();
       checking.current = null;
       reveal([]); hide(true); analyze(false); say("");
       setBranch(route.moves); seek(start);
     }
+    conceal();
     document.addEventListener("visibilitychange", conceal);
     return () => {
       document.removeEventListener("visibilitychange", conceal);
       checking.current?.abort();
     };
-  }, [miss, route, start]);
+  }, [miss, route, start, withheld]);
 
   async function practice(movement, openAnalysis = false) {
     if (document.hidden || checking.current) return;
@@ -54,10 +55,11 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
     checking.current = controller;
     say("Checking repertoire…");
     try {
-      const result = await api("games/preview", { dataset, color, ...route,
-        practice: { revision: book.revision, ply: start, movement } },
-        AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]), { requireJson: true });
+      const data = { dataset, color, ...route,
+        practice: { revision: book.revision, ply: start, movement } };
+      const result = await readWorkspaceView("games/preview", controller.signal, { data, timeoutMs: 6000 });
       if (controller.signal.aborted || document.hidden) return;
+      if (result.withheld) return onWithheld();
       if (result.kind !== "miss" || result.revision !== book.revision || result.ply !== start) {
         throw new Error("Unavailable");
       }
@@ -109,7 +111,8 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
     : analysis.arrows;
   const margin = hit?.secondScore && Number.isFinite(hit.bestScore?.white) && Number.isFinite(hit.secondScore.white)
     ? Math.abs(hit.bestScore.white - hit.secondScore.white) : null;
-  return <AnalysisWorkspace label="Game review" board={<WorkspaceBoard
+  return <>
+    {!withheld && <AnalysisWorkspace label="Game review" board={<WorkspaceBoard
     game={game} orientation={color} learnerColor={color} identity={JSON.stringify([start, branch, blind, attempt])}
     history={blind ? history.slice(0, start) : timeline} ply={ply} seek={blind ? () => {} : seek}
     onMove={move} onRejectedMove={() => sounds.play("illegal")} threatActive={active}
@@ -132,7 +135,8 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
           {hit && <button onClick={() => setSave("card")}>Create card</button>}</>}
       <button onClick={() => { if (blind && miss) return void practice(null, true); hide(false); say(""); analyze(!analysisOpen); }}>{active ? "Hide analysis" : "Analyze"}</button>
     </div>
-    {save && <PasteSave mode={save} dataset={dataset} fen={route.fen} moves={prefix} color={color}
+    </AnalysisWorkspace>}
+    {save && <PasteSave mode={save} withheld={withheld} dataset={dataset} fen={route.fen} moves={prefix} color={color}
       line={suggested} onClose={() => setSave(null)} />}
-  </AnalysisWorkspace>;
+  </>;
 }

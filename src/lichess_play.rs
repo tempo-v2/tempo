@@ -16,6 +16,13 @@ pub struct Start {
     request: String,
     practice: bool,
 }
+
+impl Start {
+    pub(crate) fn request(&self) -> &str {
+        &self.request
+    }
+}
+
 pub fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
     ensure!(
         input.request.len() == 36

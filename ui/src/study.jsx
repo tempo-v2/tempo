@@ -587,6 +587,17 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     await adoptView(view, resolvedDecision);
     if (view === null && mounted.current) await refreshDataset();
   }
+  // An accepted replay may have no displayable view. Retire the old board
+  // before Current can fail, and leave only that read available for retry.
+  function resumeAccepted(active) {
+    if (!mounted.current || shownCard.current !== active || !hasCurrentDataset(active.dataset)) return;
+    setSubmitted(null);
+    showCard(null);
+    return refreshOpening(studyDecision(active));
+  }
+  function onAcceptedWithoutView() {
+    if (shownCard.current === card && hasCurrentDataset(card.dataset)) void run(() => resumeAccepted(card));
+  }
   async function requestNext(payload, failedNext) {
     const previous = failedNext?.nextRecovery;
     const retries = previous ? previous.retries + 1 : 0;
@@ -742,6 +753,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
         throw error;
       }
       if (!mounted.current) return;
+      if (!openingIntent && view?.accepted === true) return resumeAccepted(active);
       refreshStudySummaries();
       if (active.activity_mode === "opening_line" && view === null) {
         setQueuedNext({ leave: openingIntent });
@@ -1046,7 +1058,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const singleCorrection = card?.result?.correction;
   const correctingSingle = Boolean(singleCorrection?.guide);
   const correctiveMove = useCorrectionMove({ dataset: card?.dataset, activity: card?.attempt, correction: singleCorrection,
-    endpoint: "study/answer-correction", onView: correction => showCard({...card, result: {...card.result, correction}}) });
+    onWithheld: onAcceptedWithoutView, endpoint: "study/answer-correction", onView: correction => showCard({...card, result: {...card.result, correction}}) });
   const singleOutcome = correctingSingle ? "wrong" : singleCorrection ? "corrected" : card?.result?.rating === "Good" ? "correct" : null;
   const singleCue = useLearningFeedback(singleOutcome ? `${attemptKey}/${singleCorrection?.step ?? ""}` : null,
     singleOutcome, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset) || correctiveMove.pending);
@@ -1089,6 +1101,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       }
       const result = await deliverAnswer(saved, card.fen, invalidateDataset);
       if (!mounted.current) return;
+      if (result?.accepted === true) return resumeAccepted(card);
       if (!result) {
         setSubmitted(null);
         await refreshOpening(studyDecision(card));
@@ -1132,12 +1145,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     } else if (view === undefined || view === settledOpeningLeave) {
       await refreshOpening(studyDecision(active));
     } else {
-      // The receipt is exact and addresses the same run. Keep its displayed name
-      // from the mounted view even when the optional label read is unavailable.
-      const { repertoire_label } = active.opening;
-      await adoptView(repertoire_label
-        ? { ...view, opening: { ...view.opening, repertoire_label } }
-        : view);
+      await adoptView(view);
     }
   }
 
@@ -1401,7 +1409,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const canAnalyze = showLichessAnalysis && !studyCovered && !staleDataset;
   if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard analysisControls={analysisControls} key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback} allowDemonstration
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
-    onRefresh={() => run(refreshOpening)}
+    onAcceptedWithoutView={onAcceptedWithoutView} onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
     heading={heading} cardActions={cardActions}
     onSolved={() => {

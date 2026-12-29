@@ -36,6 +36,8 @@ struct Setup {
 
 const PROFILE: &str = "spar-review-history-all-roots-v1";
 const MAX_PLIES: usize = 128;
+// Evaluation, mate, material and metadata each fit one companion frame.
+const OBSERVATION_BYTES: usize = 4 * wire::LIMIT;
 const LOSS_CP: i64 = 100;
 const MAX_MOMENTS: usize = 6;
 const FINALIZE_RESERVE: Duration = Duration::from_secs(3);
@@ -175,8 +177,9 @@ impl Observation {
 
 // Zero-based ply 8 is 5.White. Departure is the index of the first
 // unscripted move, whereas an exhausted line ends after its final ply.
+const OPENING_EXCLUSION: usize = 8;
 fn cutoff(game: &Game) -> usize {
-    8.max(game.departure.unwrap_or(game.line.moves.len()))
+    OPENING_EXCLUSION.max(game.departure.unwrap_or(game.line.moves.len()))
 }
 
 fn compare(
@@ -742,20 +745,33 @@ fn address(db: &Connection, input: &Address) -> Result<Game> {
         !input.game.is_empty() && input.game.len() <= 128,
         "Invalid game address"
     );
-    let payload: String = db.query_row(
-        "SELECT json_object('id',id,'revision',revision,'route',payload->'route',
+    let payload: Option<String> = db.query_row(
+        "SELECT CASE WHEN octet_length(payload)<=?2 THEN json_object('id',id,'revision',revision,'route',payload->'route',
          'line',json_object('color',payload->>'$.line.color','moves',payload->'$.line.moves'),
-         'departure',payload->'departure','result',payload->'result') FROM spar_games WHERE id=?1",
-        [&input.game],
+         'departure',payload->'departure','result',payload->'result') END FROM spar_games WHERE id=?1",
+        (&input.game, optional_read::MAX_JSON),
         |row| row.get(0),
     )?;
-    Ok(serde_json::from_str(&payload)?)
+    Ok(serde_json::from_str(&payload.ok_or(optional_read::Unavailable)?)?)
+}
+
+fn observation(db: &Connection, game: &str, ply: usize) -> Result<Option<Observation>> {
+    let saved = db.query_row(
+        "SELECT CASE WHEN octet_length(payload)<=?4 THEN payload END
+         FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
+        (game, ply, PROFILE, OBSERVATION_BYTES),
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?;
+    saved.map(|value| Ok(serde_json::from_str(&value.ok_or(optional_read::Unavailable)?)?)).transpose()
 }
 
 fn observations(db: &Connection, game: &Game) -> Result<Vec<Observation>> {
-    let mut query = db.prepare("SELECT payload FROM spar_review_observations WHERE game=?1 AND profile=?2 ORDER BY ply LIMIT 128")?;
-    let rows = query.query_map((&game.id, PROFILE), |row| row.get::<_, String>(0))?;
-    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    let mut query = db.prepare(
+        "SELECT CASE WHEN octet_length(payload)<=?3 THEN payload END
+         FROM spar_review_observations WHERE game=?1 AND profile=?2 ORDER BY ply LIMIT 128",
+    )?;
+    let rows = query.query_map((&game.id, PROFILE, OBSERVATION_BYTES), |row| row.get::<_, Option<String>>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?.ok_or(optional_read::Unavailable)?)?)).collect()
 }
 
 fn run_state(db: &Connection, game: &Game) -> Result<Option<(i64, String, String)>> {
@@ -768,7 +784,11 @@ fn run_state(db: &Connection, game: &Game) -> Result<Option<(i64, String, String
         .optional()?)
 }
 
-fn report(db: &Connection, input: &Address) -> Result<Value> {
+fn report(
+    db: &Connection,
+    input: &Address,
+    authorize: impl FnOnce(&Game, &[&Observation]) -> Result<()>,
+) -> Result<Value> {
     let game = address(db, input)?;
     ensure!(game.result.is_some(), "Game still active");
     let run = run_state(db, &game)?;
@@ -941,6 +961,7 @@ fn report(db: &Connection, input: &Address) -> Result<Value> {
         }
     }
     chosen.sort_by_key(|item| item.ply);
+    authorize(&game, &chosen)?;
     for item in chosen {
         let mut moment = json!(item);
         moment["converted"] = json!(converted(item));
@@ -975,22 +996,7 @@ async fn report_write<T: Send + 'static>(
     deadline: tokio::time::Instant,
     apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let end = deadline.into_std();
-    writer
-        .submit_before(
-            true,
-            end.min(Instant::now() + Duration::from_secs(2)),
-            None,
-            move |db| {
-                writer::bounded_transaction(
-                    db,
-                    end.min(Instant::now() + Duration::from_millis(250)),
-                    apply,
-                )
-            },
-        )?
-        .wait()
-        .await
+    writer.optional_transaction(deadline.into_std(), apply).await
 }
 
 async fn save(
@@ -1011,9 +1017,7 @@ async fn save(
                 ensure!(current.revision == revision && run_state(tx, &current)? == Some((generation, PROCESS.clone(), "pending".into())), "Stale generation");
             }
             let mut observation = observation;
-            if let Some(prior) = tx.query_row("SELECT payload FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
-                (&current.id, observation.ply, PROFILE), |row| row.get::<_,String>(0)).optional()? {
-                let prior: Observation = serde_json::from_str(&prior)?;
+            if let Some(prior) = self::observation(tx, &current.id, observation.ply)? {
                 if !matches!(prior.evaluation, Evaluation::Unavailable { .. }) {
                     let previous = prior.evaluation;
                     if !matches!(&observation.evaluation,Evaluation::Complete{continuation_depth:Some(_),..}) {
@@ -1024,10 +1028,12 @@ async fn save(
                 if preserve_material || prior.material.settled() || (matches!(prior.material,Material::Pending{..}) &&
                     matches!(observation.material,Material::Unavailable{..})) { observation.material=prior.material; }
             }
+            let payload = serde_json::to_string(&observation)?;
+            ensure!(payload.len() <= OBSERVATION_BYTES, optional_read::Unavailable);
             tx.execute("INSERT INTO spar_review_observations VALUES (?1,?2,?3,?4,?5,?6,?7)
                 ON CONFLICT(game,ply,profile) DO UPDATE SET payload=excluded.payload,complete=excluded.complete
                 WHERE position=excluded.position AND played=excluded.played",
-                (&current.id, observation.ply, PROFILE, &observation.position, &observation.played, serde_json::to_string(&observation)?,observation.complete()))?;
+                (&current.id, observation.ply, PROFILE, &observation.position, &observation.played, payload,observation.complete()))?;
             Ok(())
     }).await
 }
@@ -1099,6 +1105,11 @@ impl Offer {
 }
 
 #[cfg(test)]
+pub(super) fn finished_wait_available() -> bool {
+    FINISHED_WAIT.available_permits() == 1
+}
+
+#[cfg(test)]
 pub(super) async fn hold_finished_wait() -> tokio::sync::OwnedSemaphorePermit {
     FINISHED_WAIT.clone().acquire_owned().await.expect("test finished queue")
 }
@@ -1136,9 +1147,7 @@ async fn start_admitted(
         optional_read::project_before(Reader::SparReport, path, deadline.into_std().min(Instant::now() + optional_read::DEADLINE), optional_read::VM_BUDGET, move |db, _| {
             let game = self::address(db, &query)?;
             let (observed,prior)=if let Some(ply)=ply {
-                let saved:Option<String>=db.query_row("SELECT payload FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
-                    (&game.id,ply,PROFILE),|row|row.get(0)).optional()?;
-                (saved.map(|payload|serde_json::from_str(&payload)).transpose()?.into_iter().collect(),None)
+                (observation(db, &game.id, ply)?.into_iter().collect(), None)
             } else { (observations(db,&game)?,run_state(db,&game)?) };
             Ok((game,observed,prior))
         }, |v,_,_| Ok(v))
@@ -1357,12 +1366,77 @@ async fn start_admitted(
     ))
 }
 
-pub(crate) async fn status(path: PathBuf, input: Address) -> crate::http_result::ViewResult {
-    optional_read::read_value(Reader::SparReport, path, move |db, _| {
-        db::Database::with_read_snapshot(db, |tx| report(tx, &input))
+// Scope disclosure to the moments actually returned. Every alternative
+// starts at its own game ply. Subsequent proof moves can disclose later
+// positions even when the root is unrelated to the issued exercise.
+fn moment_positions(
+    game: &Game,
+    chosen: &[&Observation],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    let mut positions = Vec::new();
+    let mut board = chess::position(&game.route.fen)?;
+    // Once the named line can extend beyond the fixed opening exclusion,
+    // even an empty report can identify its departure via eligible counts.
+    if game.line.moves.len() > OPENING_EXCLUSION {
+        let end = game.departure.map_or(game.line.moves.len(), |ply| ply.saturating_add(1));
+        ensure!(end <= 64, optional_read::Unavailable);
+        let mut prefix = board.clone();
+        for movement in game.route.moves.iter().take(end) {
+            ensure!(!stopped(), optional_read::Unavailable);
+            positions.push(chess::position_id(&prefix));
+            prefix.play_unchecked(chess::parse_move(&prefix, movement)?);
+        }
+    }
+    let mut cursor = 0;
+    for item in chosen {
+        ensure!(item.ply < MAX_PLIES && game.route.moves.get(item.ply) == Some(&item.played),
+            optional_read::Unavailable);
+        while cursor < item.ply {
+            ensure!(!stopped(), optional_read::Unavailable);
+            board.play_unchecked(chess::parse_move(&board, &game.route.moves[cursor])?);
+            cursor += 1;
+        }
+        ensure!(positions.len() < chess::MAX_PLIES && item.position == chess::position_id(&board), optional_read::Unavailable);
+        positions.push(item.position.clone());
+        let mut visit = |moves: &[String]| -> Result<()> {
+            ensure!(!stopped() && moves.len() <= chess::MAX_PLIES, optional_read::Unavailable);
+            let mut branch = board.clone();
+            for movement in moves.iter().take(moves.len().saturating_sub(1)) {
+                ensure!(!stopped() && positions.len() < chess::MAX_PLIES, optional_read::Unavailable);
+                branch.play_unchecked(chess::parse_move(&branch, movement)?);
+                positions.push(chess::position_id(&branch));
+            }
+            Ok(())
+        };
+        if let Evaluation::Complete { continuation, illustration, .. } = &item.evaluation {
+            visit(continuation)?;
+            if let Some(line) = illustration { visit(line)?; }
+        }
+        if let Mate::Complete { routes, .. } = &item.mate {
+            for line in routes { visit(line)?; }
+        }
+        if let Material::Complete { finding: Some(finding), .. } = &item.material {
+            visit(&finding.moves)?;
+        }
+    }
+    Ok(positions)
+}
+
+pub(crate) async fn status(
+    path: PathBuf,
+    input: Address,
+    authorize: super::ReportAuthorization,
+) -> crate::http_result::ViewResult {
+    optional_read::read_until(Reader::SparReport, path, move |db, stopped| {
+        db::Database::with_read_snapshot(db, |tx| report(tx, &input, |game, chosen| {
+            let positions = moment_positions(game, chosen, stopped)?;
+            if positions.is_empty() { return Ok(()); }
+            authorize(tx, &positions)
+        }))
     })
     .await
-    .map(|value| axum::response::IntoResponse::into_response(axum::Json(value)))
+    .map(crate::json_view::json_view)
     .map_err(crate::http_result::ApiError)
 }
 
@@ -1474,6 +1548,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_review_observation_is_unavailable() -> Result<()> {
+        let _lock = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("observation-size.sqlite");
+        let db = db::Database::init(&path)?;
+        let mut game = fixture("white", 0, None);
+        game.route.moves.push("e2e4".into());
+        let address = Address { dataset: db::dataset(&db)?, game: game.id.clone() };
+        db.execute("INSERT INTO spar_games VALUES (?1,0,?2)", (&game.id, serde_json::to_string(&game)?))?;
+        let item = Observation {
+            ply: 0, position: String::new(), played: "e2e4".into(), learner: true,
+            evaluation: Evaluation::Ineligible, mate: Mate::Ineligible, material: Material::Ineligible,
+        };
+        let mut payload = serde_json::to_value(item)?;
+        payload["padding"] = json!("é".repeat(1024 * 1024));
+        db.execute(
+            "INSERT INTO spar_review_observations VALUES (?1,0,?2,'','e2e4',?3,1)",
+            (&game.id, PROFILE, serde_json::to_string(&payload)?),
+        )?;
+        let result = status(path, address, crate::db::interactive::opening_reads::authorize_spar_report).await;
+        assert!(matches!(result, Err(e) if e.0.is::<optional_read::Unavailable>()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_writer_late_spar_review_preserves_pending_generation() -> Result<()> {
+        let _lock = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("finish.sqlite");
+        let db = db::Database::init(&path)?;
+        let game = fixture("white", 0, None);
+        let address = Address {
+            dataset: db::dataset(&db)?,
+            game: game.id.clone(),
+        };
+        db.execute(
+            "INSERT INTO spar_games VALUES (?1,0,?2)",
+            (&game.id, serde_json::to_string(&game)?),
+        )?;
+        db.execute(
+            "INSERT INTO spar_review_runs VALUES (?1,?2,0,1,?3,'pending')",
+            (&game.id, PROFILE, PROCESS.as_str()),
+        )?;
+        let (sent, entered) = std::sync::mpsc::channel();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "spar_review_runs" {
+                let _ = sent.send(());
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let result = finish(
+            &writer,
+            address,
+            0,
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        entered.try_recv()?;
+        let read = db::Database::read(&path)?;
+        assert_eq!(
+            run_state(&read, &game)?,
+            Some((1, PROCESS.clone(), "pending".into()))
+        );
+        assert!(result.unwrap_err().is::<writer::Unavailable>());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn report_write_expires_while_waiting_for_the_real_writer() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = db::Database::init(&dir.path().join("deadline.sqlite"))?;
@@ -1570,7 +1714,7 @@ mod tests {
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await?;
-        let view = report(&db::Database::read(&path)?, &addr)?;
+        let view = report(&db::Database::read(&path)?, &addr, |_, _| Ok(()))?;
         assert_eq!(view["status"], "capped");
         assert_eq!(view["processed"], MAX_PLIES);
         assert_eq!(view["evaluation"]["status"], "partial");
@@ -1674,7 +1818,7 @@ mod tests {
             dataset: dataset.clone(),
             game: game.id.clone(),
         };
-        assert_eq!(report(&db, &input)?["status"], "not_started");
+        assert_eq!(report(&db, &input, |_, _| Ok(()))?["status"], "not_started");
         let writer = writer::Writer::start(db, None)?;
         let started = start(
             path.clone(),
@@ -1695,7 +1839,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let db = db::Database::read(&path)?;
-                view = report(&db, &input)?;
+                view = report(&db, &input, |_, _| Ok(()))?;
                 if view["status"] != "pending" {
                     break;
                 }
@@ -1776,7 +1920,7 @@ mod tests {
         .await?;
         peer.abort();
         let db = db::Database::read(&path)?;
-        assert_eq!(report(&db, &input)?["evaluation"]["checked"], 1);
+        assert_eq!(report(&db, &input, |_, _| Ok(()))?["evaluation"]["checked"], 1);
         let current = generation + 1;
         let request = |expected| Start {
             dataset: dataset.clone(),
@@ -1793,7 +1937,7 @@ mod tests {
             .map_err(|e| e.0)?
             .0;
         assert_eq!(stale["generation"], current);
-        assert_eq!(report(&db, &input)?["status"], "interrupted");
+        assert_eq!(report(&db, &input, |_, _| Ok(()))?["status"], "interrupted");
         writer
             .submit(true, {
                 let game = game.id.clone();
@@ -1904,7 +2048,7 @@ mod tests {
                 }
             })
             .await?;
-            let view = report(&db::Database::read(&path)?, &input)?;
+            let view = report(&db::Database::read(&path)?, &input, |_, _| Ok(()))?;
             assert_eq!(view["status"], expected, "{view}");
             retry = view["generation"].as_i64();
             if expected == "partial" {

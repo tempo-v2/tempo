@@ -247,28 +247,22 @@ pub enum RenameResult {
     Unavailable,
 }
 
-pub(crate) struct AcceptedRepertoireName {
-    pub(crate) repertoire: String,
-    pub(crate) color: String,
-    pub(crate) name: String,
-}
-
 pub(crate) fn rename_repertoire_in(
     tx: &Connection,
     (id, color, input): (String, String, RenameRepertoire),
-) -> Result<(RenameResult, Option<AcceptedRepertoireName>)> {
+) -> Result<RenameResult> {
     ensure!(
         !tx.is_autocommit(),
         "Rename requires an application transaction"
     );
     let Ok(name) = name(&input.name) else {
-        return Ok((RenameResult::Invalid, None));
+        return Ok(RenameResult::Invalid);
     };
     if input.request.len() != 32 || !input.request.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Ok((RenameResult::Invalid, None));
+        return Ok(RenameResult::Invalid);
     }
     if crate::db::dataset(tx)? != input.dataset {
-        return Ok((RenameResult::Unavailable, None));
+        return Ok(RenameResult::Unavailable);
     }
     let receipt: Option<(String, String, String, i64)> = tx.query_row(
         "SELECT repertoire_id,color,name,revision FROM repertoire_name_receipts WHERE request=?1",
@@ -281,27 +275,21 @@ pub(crate) fn rename_repertoire_in(
             || saved_name != name
             || revision - 1 != input.revision
         {
-            return Ok((RenameResult::Invalid, None));
+            return Ok(RenameResult::Invalid);
         }
-        return Ok((
-            RenameResult::Saved {
-                name: saved_name,
-                revision,
-            },
-            None,
-        ));
+        return Ok(RenameResult::Saved {
+            name: saved_name,
+            revision,
+        });
     }
     let Some(current) = repertoire(tx, &id, &color)? else {
-        return Ok((RenameResult::Unavailable, None));
+        return Ok(RenameResult::Unavailable);
     };
     if current.name_revision != input.revision {
-        return Ok((
-            RenameResult::Changed {
-                name: current.example_line,
-                revision: current.name_revision,
-            },
-            None,
-        ));
+        return Ok(RenameResult::Changed {
+            name: current.example_line,
+            revision: current.name_revision,
+        });
     }
     let revision = current.name_revision + 1;
     tx.execute(
@@ -312,17 +300,10 @@ pub(crate) fn rename_repertoire_in(
         "INSERT INTO repertoire_name_receipts(request,repertoire_id,color,name,revision) VALUES(?1,?2,?3,?4,?5)",
         (&input.request, &id, &color, name, revision),
     )?;
-    Ok((
-        RenameResult::Saved {
-            name: name.into(),
-            revision,
-        },
-        Some(AcceptedRepertoireName {
-            repertoire: id,
-            color,
-            name: name.into(),
-        }),
-    ))
+    Ok(RenameResult::Saved {
+        name: name.into(),
+        revision,
+    })
 }
 
 const STUDY_REPERTOIRE_LABEL: &str =
@@ -683,6 +664,16 @@ const ACTIVE_MISS_TARGET_SQL: &str =
 
 fn valid_miss_identity(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_MISS_ID_BYTES && !value.chars().any(char::is_control)
+}
+
+impl MissTarget {
+    pub(crate) fn valid_retained_values(&self) -> bool {
+        [&self.card_id, &self.repertoire_id, &self.answer_version]
+            .into_iter().all(|value| valid_miss_identity(value))
+            && matches!(self.color.as_str(), "white" | "black")
+            && chess::is_position_id(&self.position_id)
+            && chess::is_standard_uci(&self.expected_uci)
+    }
 }
 
 pub fn active_miss_target(db: &Connection, id: &str) -> Result<Option<MissTarget>> {
@@ -1979,18 +1970,22 @@ pub(crate) fn game_material_recipe(
 
 #[cfg(test)]
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    tactics_page(db, after, "tactic_listed", "")
+    tactics_page(db, after, "tactic_listed", ">", "")
 }
 
 pub(crate) fn personal_tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    tactics_page(db, after, "tactic_personal_listed", "AND game_id IS NULL")
+    tactics_page(db, after, "tactic_personal_listed", ">", "AND game_id IS NULL")
 }
 
-fn tactics_page(db: &Connection, after: &str, index: &str, predicate: &str) -> Result<Vec<Tactic>> {
+pub(crate) fn personal_preview(db: &Connection, id: &str) -> Result<Vec<Tactic>> {
+    tactics_page(db, id, "tactic_personal_listed", "=", "AND game_id IS NULL")
+}
+
+fn tactics_page(db: &Connection, after: &str, index: &str, comparison: &str, predicate: &str) -> Result<Vec<Tactic>> {
     let mut q = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
              SELECT id,name,route,game_id,game_ply,source_url
-             FROM tactics INDEXED BY {index} WHERE id>?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
+             FROM tactics INDEXED BY {index} WHERE id{comparison}?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
          )
          SELECT page.id,page.name,
                 CASE WHEN v.fen IS NULL THEN page.route
@@ -3206,7 +3201,7 @@ mod tests {
     #[test]
     fn opening_label_seeks_only_a_bounded_covering_index() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        for source in [51, 52, 53, crate::db::SCHEMA] {
+        for source in [51, 52, 53, 120, 121, crate::db::SCHEMA] {
             let database = directory.path().join(format!("labels-{source}.sqlite3"));
             let db = if source == crate::db::SCHEMA {
                 crate::db::Database::init(&database)?
@@ -3241,15 +3236,12 @@ mod tests {
             }
             let db = crate::db::Database::read(&database)?;
             assert_eq!(crate::db::Database::version(&db)?, crate::db::SCHEMA);
-            let published = |id: &str| -> rusqlite::Result<Option<String>> {
-                db.query_row(
-                    "SELECT study_label FROM opening_catalog_head WHERE repertoire=?1 AND color='black'",
-                    [id],
-                    |row| row.get(0),
-                )
-            };
-            assert_eq!(published("a")?.as_ref(), Some(&permitted));
-            assert_eq!(published("b")?, None);
+            let projections: i64 = db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type IN ('view','trigger')
+                 AND (sql LIKE '%study_label%' OR sql LIKE '%issued_repertoire_label%')",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(projections, 0, "historical display columns must be inert");
             assert_eq!(repertoire_label(&db, "a", "black")?, Some(permitted));
             assert_eq!(repertoire_label(&db, "b", "black")?, None);
             assert_eq!(

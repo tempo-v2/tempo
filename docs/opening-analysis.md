@@ -324,6 +324,19 @@ threat search.
 
 ## Position evidence and comparison
 
+Visible saved editors and Similar positions share a disclosure check.
+A Study change or hidden tab retires displayed saved moves, nested lines
+and comparison variations. While visible, recheck the dataset and disclosure
+basis five seconds after each check. A changed basis requires fresh addressed
+reads. Retain unsaved drafts behind their original identity and restore only
+authorized content. Do not replay an edit, save or engine comparison.
+Stop observation after the last consumer leaves.
+
+Similar moves and the original reply share one slot claimed before JSON
+extraction, a 2 KiB request limit and a 2 MiB response limit. The deadline
+covers receipt through encoding. Cancellation retains the physical slot
+until the reader finishes.
+
 The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. All five sources start enabled for each visible analysis operation. Source controls apply to that operation. Browse restores the route, cursor, repertoire and orientation independently of the source controls. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.
 
 Opening comparison begins with the current repertoire. The comparison selector pages same-color repertoires using the current dataset. The explicit nearby request reads only one selected repertoire's published position snapshot. It uses the existing two-million-step SQL limit, 250 ms deadline, zero admission wait, one physical reader and 16,384-reply cap. It returns up to ten distinct positions ranked by the existing distance threshold and resolves only those positions and the current reply to published card versions. The lookup and its published reply addresses share one read transaction. An alternate repertoire uses a separate addressed lookup for the original published reply. Empty results and unavailable evidence leave the draft available.

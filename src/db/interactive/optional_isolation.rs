@@ -29,7 +29,8 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     crate::daily_store::prepare_test_day(&mut db, now)?;
     let writer = Writer::start(db, None)?;
     let next = study::next(writer.clone());
-    let answer = study::answer(writer.clone());
+    let answer_writer = writer.clone();
+    let answer_path = path.clone();
     let current = study::current(path.clone());
     let issue = |after| {
         (
@@ -78,7 +79,7 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     })
     .await?;
     let input = intent();
-    let acceptance = tokio::spawn(async move { answer.execute(input).await });
+    let acceptance = tokio::spawn(study::answer(answer_writer, answer_path, input));
     timeout(wait, async {
         while writer.queued_study() == 0 {
             tokio::task::yield_now().await;
@@ -89,7 +90,7 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     assert_eq!(view["attempt"], attempt);
     release.send(())?;
     gate.wait().await?;
-    let receipt = serde_json::to_value(acceptance.await??)?;
+    let receipt: serde_json::Value = serde_json::from_slice(&acceptance.await??)?;
     assert_eq!(receipt["rating"], "Good");
     assert!(optional.await??, "Study must precede older optional work");
 
@@ -115,9 +116,9 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
             .await
     });
     let started = running.await?;
-    let replay = study::answer(writer.clone());
-    let retried = timeout(wait, replay.execute(intent())).await??;
-    assert_eq!(receipt, serde_json::to_value(retried)?);
+    let replay = study::answer(writer.clone(), path.clone(), intent());
+    let retried = timeout(wait, replay).await??;
+    assert_eq!(receipt, serde_json::from_slice::<serde_json::Value>(&retried)?);
     assert!(expensive.await?.is_err());
     eprintln!(
         "Interrupted optional SQL and delivered Answer replay in {:?}",
@@ -148,5 +149,34 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
         )?,
         0
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tactic_receipt_limits_encoded_json_in_the_projection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("writer.sqlite3");
+    let db = crate::Database::init(&path)?;
+    let dataset = crate::db::dataset(&db)?;
+    // A valid, authorized payload fits as raw text but exceeds the limit
+    // after JSON escaping. Returning an unencoded value would bypass it.
+    let reply = "\n".repeat(crate::optional_read::MAX_JSON / 2);
+    let result = super::practice::authorize(
+        path.clone(), dataset.clone(), reply, |_, _, _| Ok(()),
+    ).await;
+    assert!(matches!(result, Err(error) if error.is::<crate::optional_read::Unavailable>()));
+
+    // A failed projection still acknowledges the exact committed step.
+    let held = super::practice::deliver(
+        path.clone(), dataset.clone(),
+        super::practice::Address::Move { play: 17, step: 2 },
+        "x".repeat(crate::optional_read::MAX_JSON), |_, _, _| Ok(()),
+    ).await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&held)?,
+        serde_json::json!({"accepted":true,"dataset":dataset,"play":17,"step":2,"code":"view_unavailable"})
+    );
+    let shown = super::practice::authorize(path, dataset, "visible", |_, _, _| Ok(())).await?;
+    assert_eq!(shown, br#""visible""#);
     Ok(())
 }

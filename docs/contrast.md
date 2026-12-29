@@ -55,7 +55,10 @@ publication before its payload is decoded. Every reply counts, including
 duplicate positions and unintroduced answers. The shared game verification book
 uses a 32 MiB capture budget under the same deadline. Linked route resolution
 allows 128 scopes, 250,000 plies and 100,000 reply reads. Writer admission and
-work share 500 ms within the turn, with 50 ms for each transaction. Publication
+work share 500 ms within the turn. Each optional transaction waits behind
+ordinary work and gets zero SQLite lock wait and at most 25 ms before commit.
+Store checks shutdown and expiry during SQL and at commit for staging,
+publication, cleanup, head recovery and Queue projection. Publication
 checks dataset, local day, repertoire, archive, introduction, reset and Study watermarks
 before switching generations. Both capture and publication read only
 repertoire IDs for each colour, with a 50-address limit and one lookahead.
@@ -108,6 +111,16 @@ Until both guesses are graded, Daily Study hides Last tactic note and closes
 an open note if its position matches either issued board, ignoring move clocks.
 Unrelated notes remain available. Grading restores access without reopening
 the editor.
+
+Visible graded manual practice rechecks the original address with POST
+`/api/study/contrast/practice/view` on Study changes, return to visibility
+and five seconds after each read. This endpoint only resumes a retained
+request. It cannot issue, grade or write. A missing or mismatched identity
+returns 409, a withheld pair returns 409 opening_answer_withheld and a
+closed pair returns null in the contrast field. Hide obsolete answers,
+retain unresolved commands and restore only a matching authorized pair.
+One optional slot reserved before JSON extraction has no queue, an 8 KiB input limit, a 250 ms total deadline,
+two million SQLite steps and a 2 MiB reply limit.
 
 Study returns a positive opaque attempt id and a boolean practice flag
 from the retained request association. The browser checks this flag against

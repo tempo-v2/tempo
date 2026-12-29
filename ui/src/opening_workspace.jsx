@@ -3,7 +3,7 @@ import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState }
 import { Chess } from "chess.js";
 import { AnalysisBoard, MoveSteps, position, play } from "./board.jsx";
 import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
-import { analysisRead, useAnalysisSource } from "./analysis_source.js";
+import { analysisRead, useAnalysisSource, useWorkspaceDisclosure } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
 import { useArrowLimit } from "./arrow_limit.js";
 import { AUTHORING_ATTEMPT_MS, disposableAttempt, readViewWithRetry } from "./api.js";
@@ -15,12 +15,12 @@ export function moveLabel(move) {
   return move.before.split(" ").at(-1) + (move.color === "w" ? ". " : "… ") + move.san;
 }
 
-export function useWorkspaceAnalysis({ game, route, book, dataset, active = true, allRepertoires, allRatedMoves }) {
+export function useWorkspaceAnalysis({ game, route, book, dataset, active = true, pauseEngine = false, allRepertoires, allRatedMoves }) {
   const [staleSources, setStaleSources] = useState({});
   const [arrowMeasure, setArrowMeasure] = useState("stockfish");
   const data = useOpeningAnalysis({ game, route, book, dataset, staleSources,
     onScopedDatasetChanged: (source, scope) => setStaleSources(prior => ({ ...prior, [source]: scope })),
-    active, allRepertoires, allRatedMoves });
+    active, pauseEngine, allRepertoires, allRatedMoves });
   const measure = active ? arrowMeasure : "off";
   const side = game.turn() === "w" ? "white" : "black";
   const fen = game.fen();
@@ -218,7 +218,7 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
   const route = useMemo(() => ({ fen, moves: moves.slice(0, ply) }), [fen, moves, ply]);
   const game = useMemo(() => position(route), [route]);
   const history = useMemo(() => position({ fen, moves }).history({ verbose: true }), [fen, moves]);
-  const analysis = useWorkspaceAnalysis({ game, route, book, dataset, active: active && authorized });
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset, active: active && authorized, pauseEngine: active && !authorized });
   function selectBranch(branch, imported = [], cursor = branch.length) {
     const combined = [...new Map([moves, ...variations, ...imported, branch]
       .filter(line => line.length).map(line => [line.join(" "), line])).values()];
@@ -315,10 +315,11 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
   const repertoire = choices.find(entry => repertoireKey(entry) === selected) ?? (selected && retainedDraft && !pages.loaded ? null : origin ?? choices[0]);
   const fen = game.fen();
   const scope = JSON.stringify([dataset, fen, repertoire?.id, color]);
-  const nearby = useAnalysisSource(JSON.stringify([scope, revision]), visible && relevant && Boolean(repertoire) && !editor, signal => findNearby(dataset, fen, repertoire, signal));
+  const disclosure = useWorkspaceDisclosure(visible && relevant && Boolean(repertoire) && !editor);
+  const nearby = useAnalysisSource(JSON.stringify([scope, revision, disclosure]), disclosure !== null, signal => findNearby(dataset, fen, repertoire, signal));
   const distinctBook = origin && repertoire && origin.id !== repertoire.id;
-  const source = useAnalysisSource(JSON.stringify([dataset, fen, origin?.id, color, revision]),
-    visible && relevant && Boolean(distinctBook && pinned?.scope === scope) && !editor, signal =>
+  const source = useAnalysisSource(JSON.stringify([dataset, fen, origin?.id, color, revision, disclosure]),
+    disclosure !== null && Boolean(distinctBook && pinned?.scope === scope), signal =>
       analysisRead("openings/consistency/reply", { dataset, fen, repertoire: origin.id, color }, 1500, signal));
   const example = pinned?.scope === scope
     ? nearby.value.nearby?.find(item => item.example.position_id === pinned.position) : null;
@@ -328,11 +329,11 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
   const ready = visible && example && (!distinctBook || ["saved", "empty"].includes(source.value.kind));
   if (ready) retained.current = { scope, example, current, movement, books: [distinctBook ? origin : repertoire, repertoire] };
   if (retained.current && (retained.current.scope !== scope || retained.current.example.example.position_id !== pinned?.position ||
-      ["withheld", "dataset_changed"].includes(nearby.value.kind) || ["withheld", "dataset_changed"].includes(source.value.kind) ||
+      nearby.value.kind === "dataset_changed" || source.value.kind === "dataset_changed" ||
       (nearby.value.kind === "ranked" && !example))) retained.current = null;
   const comparison = retained.current;
   const comparisonKey = comparison && JSON.stringify([scope, comparison.example.example.fen, comparison.example.target, comparison.current]);
-  if (retainedDraft && (["withheld", "dataset_changed"].includes(nearby.value.kind) || ["withheld", "dataset_changed"].includes(source.value.kind) ||
+  if (retainedDraft && (nearby.value.kind === "dataset_changed" || source.value.kind === "dataset_changed" ||
       (nearby.value.kind === "ranked" && pinned && !example))) {
     retainedDraft.comparison = null;
   }
@@ -428,6 +429,9 @@ function SavedMoveList({ dataset, target }) {
 
 function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, books, authorized, onExternal, retainedDraft }) {
   const [check, setCheck] = useState(false);
+  useLayoutEffect(() => {
+    if (!authorized) setCheck(false);
+  }, [authorized]);
   const [activePosition, setActivePosition] = useState(retainedDraft?.activePosition ?? null);
   useLayoutEffect(() => { if (retainedDraft) retainedDraft.activePosition = activePosition; }, [retainedDraft, activePosition]);
   const other = result.example.fen;

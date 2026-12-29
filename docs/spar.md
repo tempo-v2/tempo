@@ -37,8 +37,12 @@ for a Black learner.
 The game's stable identity is the Start request. A successful command returns
 its request, dataset and original accepted response. A revision cannot be
 applied twice. No command is assumed accepted based on a browser timeout.
-Spar uses the existing durable writer with a two-second admission bound and
-a 250 ms transaction work deadline. SQLite reads use the bounded optional
+Spar gameplay and named-line commands use the durable writer with a two-second
+admission bound and a 250 ms transaction work deadline. Evidence and legacy
+report requests share a 250 ms limit across their read and publication.
+Their optional writes wait behind ordinary work, use zero SQLite lock wait,
+and have at most 25 ms before commit. Expiry, caller loss and writer shutdown
+can veto an unfinished publication during SQL or at commit. SQLite reads use the bounded optional
 read executors and serialized response budget. HTTP command bodies are
 bounded to 16 KiB. Evidence and report requests are bounded to 2 KiB.
 Full routes are bounded by Chess's 1024-ply route limit. At the limit the
@@ -92,6 +96,66 @@ The existing Games publication path can create Study work, so Spar retains
 its own games and evidence. No archive import, Study attempt, Queue
 membership, Learning transition or puzzle publishing is part of Spar.
 
+Before returning a saved repertoire report or publishing a fresh one, Spar
+identifies the compared positions within the first 128 committed plies.
+The learner verdict covers that side through its first departure. An opponent
+membership verdict covers the exact prefix through the last comparison.
+No departure covers all compared moves. An unknown verdict confirms no
+move. Independently, every reported exact mate contributes its position,
+including when both repertoire results are unknown. Later unassessed
+positions do not block access. Application composition checks against current
+Study disclosure facts in the same read snapshot. A matching position
+withholds the report with HTTP 409 and `opening_answer_withheld`, including
+when a no-departure verdict would confirm a move. Fresh publication checks
+the same positions again inside the addressed writer transaction. When a
+competing report wins publication, the caller makes one fresh read of the
+winner under the original deadline and checks its own compared positions.
+A missing winner or exhausted deadline yields unavailable. A saved
+report survives withholding and reads resume after settlement without a
+write. Played-move replay stays available. Game receipts and replay omit
+the line length, saved moves, free-play indicator, model provenance and
+departure verdict. Only the stored game needs those facts for gameplay. This
+projection also applies to old receipts without rewriting stored records.
+
+A separate read with departure=true checks the addressed finished game's
+issued line through the first departure or the last matched move, up to
+64 plies. A match with a blind position withholds only this note. The list
+checks each of up to 51 lines independently and keeps the name, revision
+and game choices available even when the moves cannot be shown. An open
+editor retains its draft privately until the same revision and moves are
+authorized again. The list and note subscribe to Study changes and recheck
+every three seconds while visible. Neither read starts a review.
+
+When the line extends past the fixed eight-ply exclusion, the engine's
+coverage numbers can confirm the matched prefix. Check through departure
+or the last played line move even when there are no highlights.
+Engine status checks its own six selected moments and the positions
+before each move in returned mate, material and engine lines. The reader
+checks cancellation during replay and permits up to 1,024 positions across
+the selected proofs. A match withholds this status independently of the
+repertoire report. Status reads cannot start a job or mutate a game.
+
+## Retained report bounds
+
+The legacy report and the engine review status both encode the HTTP body
+under the optional reader slot, cancellation signal, deadline and 2 MiB
+JSON cap. Publication reuses the encoded legacy bytes. SQL checks byte
+length before returning any stored report or report-side game payload
+(2 MiB each), exact mate evidence (16 KiB per ply, up to 128 plies) or
+engine observation (256 KiB per ply, up to 128 plies). The observation
+limit allows four 64 KiB companion frames for the combined evaluation,
+mate, material and metadata fields. Oversized material yields unavailable
+and remains stored. No recomputation or replacement occurs on that error.
+
+The legacy endpoint normally uses one snapshot with two million SQLite
+steps. A publication conflict allows exactly one additional addressed
+snapshot with the same per-read cap, at most four million reader steps
+total. Both reads, their encodings and the single optional write share
+the original 250 ms deadline. The writer still has at most 25 ms and one
+addressed game, one insert attempt and the current disclosure authorization.
+A saved hit needs no writer. Engine status and evidence each have one
+reader budget. Evidence returns a fixed completion acknowledgment.
+
 ## UI operation scope
 
 The Spar page reads application context, the addressed Spar list and
@@ -120,6 +184,14 @@ panel is present during play. Disposable list/replay/report/model deliveries
 are aborted on scope departure. Physical model admission is retained
 until the subprocess exits.
 
+A visible finished game rechecks both reports independently by dataset, game and
+revision three seconds after each delivery. A Study change hint or visibility
+loss clears the report and cancels its delivery. Returning to the page or
+receiving a hint while visible requests fresh authorization. There is one
+in-flight delivery and one timer per report. A refusal clears only the continuation
+supplied by that report. Leaving the game removes the listener,
+timer and channel. A late response cannot restore a withheld verdict.
+
 
 ## Rich review
 
@@ -129,7 +201,11 @@ observations. The legacy repertoire comparison and exact mate-in-one report
 remain independent. The review job can be offered one already committed ply
 during play; its results are hidden until the game settles. It admits one physical background job, with no queued active-ply work and one
 finished-game wait slot bounded to six seconds. Application composition offers
-work only after the original Spar command acceptance has returned its receipt. The browser can reopen a
+work only on the first successful Spar command commit. An exact receipt
+replay returns the saved response without offering another review or taking
+a report slot. If the process exits after acceptance but before automatic
+review, the explicit finished-game review starts from saved observations.
+The browser can reopen a
 retained finished game, read its last generation and retry a partial generation.
 An exact retry names the generation to prevent duplicate starts. A process
 restart interrupts a pending generation and the next explicit start continues
@@ -191,9 +267,10 @@ budget prioritizes the least recently attempted candidates, then the largest obs
 complete material coverage when work remains. Proof deadlines begin before dispatch. The single admitted job owns one proof thread at a time, checks the absolute deadline at thread entry, and retains its slot through the thread’s return. The existing Stockfish companion retains physical search
 admission through cleanup. Manual analysis can preempt report dispatch
 through the existing explicit reservation. The client waits for cancellation acknowledgment until its request deadline. After that deadline the companion still owns its physical search permit until cleanup finishes; an intervening foreground request can receive Busy.
-Each observation or terminal marker uses an addressed background writer
-transaction, the normal two-second admission bound and 250 ms transaction
-work deadline. Each read, queue admission, and write uses the earlier of its
+Review generation claims, observations and terminal markers use the shared
+optional writer with at most two seconds for admission, zero SQLite lock wait,
+and 25 ms before commit. Store checks shutdown and expiry during SQL and at
+commit. Each read, queue admission, and write uses the earlier of its
 local limit and the remaining job budget. The last three seconds are reserved
 for recording terminal status. If finalization expires, the pending generation
 reads as interrupted once physical work exits. An unavailable dependency or

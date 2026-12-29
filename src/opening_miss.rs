@@ -42,6 +42,14 @@ pub enum Rejected {
 }
 
 impl Rejected {
+    pub(crate) fn is_code(value: &str) -> bool {
+        use Rejected::*;
+        [Invalid, Dataset, Conflict, TargetChanged, AuthoringChanged,
+            EligibilityChanged, LearningChanged, Missing]
+            .iter().any(|reason| reason.code() == value)
+    }
+
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::Invalid => "invalid_opening_miss",
@@ -440,12 +448,41 @@ fn verified_game(
     Ok((target, json!({"decision":decision,"origin":origin})))
 }
 
+#[cfg(test)]
 pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
+    preview_in(&db.transaction()?, input, &[], &|| Ok(()))
+}
+
+fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let target = &receipt["target"];
+    if !withheld.is_empty() {
+        ensure!(target.get("position_id").and_then(Value::as_str)
+            .is_some_and(|id| !withheld.iter().any(|position| position == id)),
+            crate::opening_disclosure::OpeningAnswerWithheld);
+        // An authored first departure confirms the earlier played prefix.
+        // A manual or per-position comparison has no such implication.
+        if let Source::AuthoredBook { game_id, ply, .. } =
+            serde_json::from_value(receipt["source"].clone())?
+        {
+            ensure!(ply < crate::chess::MAX_PLIES
+                && games::archived_prefix_visible(db, &game_id, Some(ply + 1), withheld, check)?,
+                crate::opening_disclosure::OpeningAnswerWithheld);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn disclosed_receipt(db: &Connection, dataset: &str, request: &str, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<Value> {
+    let value = receipt(db, dataset, request)?;
+    authorize_receipt(db, &value["receipt"], withheld, check)?;
+    Ok(value)
+}
+
+pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<Value> {
     ensure!(uuid(&input.request_id), Rejected::Invalid);
     input.source.validate()?;
     input.provenance.validate()?;
-    let snapshot = db.transaction()?;
-    check_dataset(&snapshot, &input.dataset)?;
+    check_dataset(snapshot, &input.dataset)?;
     let request_id = input.request_id.to_ascii_lowercase();
     // Preview never binds a request. A known semantic event may be inspected
     // even after its report or card has disappeared.
@@ -459,6 +496,7 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
         Rejected::Invalid
     );
     if let Some(delivery) = read_event(&snapshot, &input.source.event(&input.dataset, position))? {
+        authorize_receipt(snapshot, &delivery.receipt, withheld, check)?;
         return Ok(delivery.wrap(&request_id, false));
     }
     let (target, evidence) = match source {
@@ -469,7 +507,8 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
             Value::Null,
         ),
     };
-    let expected = current_expected(&snapshot, &target)?;
+    ensure!(!withheld.contains(&target.position_id), crate::opening_disclosure::OpeningAnswerWithheld);
+    let expected = current_expected(snapshot, &target)?;
     let planning =
         crate::opening_priority::preview_status(&snapshot, &target.card_id, expected.reply_epoch)
             .unwrap_or(Value::Null);

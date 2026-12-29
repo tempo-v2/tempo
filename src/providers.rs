@@ -18,13 +18,28 @@ impl std::fmt::Display for Stopping {
 }
 impl std::error::Error for Stopping {}
 
+#[cfg(test)]
+thread_local! {
+    // Isolate a failed client constructor to the calling worker thread.
+    pub(crate) static CLIENT_FAILURES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 pub struct Feed {
-    client: Client,
+    client: tokio::sync::OnceCell<Client>,
     stop: watch::Receiver<bool>,
 }
 
 impl Feed {
-    pub fn new(stop: watch::Receiver<bool>) -> Result<Self> {
+    pub fn new(stop: watch::Receiver<bool>) -> Self {
+        Self { client: tokio::sync::OnceCell::new(), stop }
+    }
+
+    async fn build_client() -> Result<Client> {
+        #[cfg(test)]
+        if let Some(count) = CLIENT_FAILURES.get() {
+            CLIENT_FAILURES.set(Some(count + 1));
+            anyhow::bail!("injected provider client failure");
+        }
         let client = Client::builder()
             // Keep DNS on the Games runtime too. Blocking system DNS could
             // outlive a cancelled request and hold that runtime open.
@@ -32,12 +47,11 @@ impl Feed {
             .user_agent("Tempo/0.2 chess game archive importer")
             .connect_timeout(Duration::from_secs(12))
             .build()?;
-        Ok(Self { client, stop })
+        Ok(client)
     }
 
-    fn text(&self, request: RequestBuilder, deadline: Instant, limit: usize) -> Result<String> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "Provider turn timed out.");
+    fn text(&self, request: impl FnOnce(&Client) -> RequestBuilder, deadline: Instant, limit: usize) -> Result<String> {
+        ensure!(Instant::now() < deadline, "Provider turn timed out.");
         let mut stop = self.stop.clone();
         // Both headers and the complete body are disposable until Games stages
         // a window. Drop the request on shutdown and leave its cursor unchanged.
@@ -46,7 +60,11 @@ impl Feed {
                 biased;
                 _ = stop.wait_for(|stopping| *stopping) => Err(Stopping.into()),
                 result = async {
-                    let mut response = request.timeout(remaining).send().await?.error_for_status()?;
+                    // A failed build belongs to this remote turn. Cache only a usable client.
+                    let client = self.client.get_or_try_init(Self::build_client).await?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!remaining.is_zero(), "Provider turn timed out.");
+                    let mut response = request(client).timeout(remaining).send().await?.error_for_status()?;
                     let mut body = Vec::new();
                     while let Some(chunk) = response.chunk().await? {
                         ensure!(chunk.len() <= limit - body.len(),
@@ -72,7 +90,7 @@ impl Window {
 
     pub fn retrieve(&self, feed: &Feed, deadline: Instant) -> Result<Vec<u8>> {
         let pgn = feed.text(
-            feed.client
+            |client| client
                 .get(self.0.as_str())
                 .header("Accept", "application/x-chess-pgn"),
             deadline, MAX_DOWNLOAD,
@@ -160,7 +178,7 @@ impl Provider {
             Backend::ChessCom => Ok(0),
             Backend::Lichess => {
                 let text = feed.text(
-                    feed.client
+                    |client| client
                         .get(format!("https://lichess.org/api/user/{user}")),
                     deadline, MAX_METADATA,
                 )?;
@@ -179,7 +197,7 @@ impl Provider {
     ) -> Result<Vec<Window>> {
         let urls = if matches!(self.0, Backend::ChessCom) {
             let root = format!("https://api.chess.com/pub/player/{user}/games/");
-            let list = feed.text(feed.client.get(format!("{root}archives")), deadline, MAX_METADATA)?;
+            let list = feed.text(|client| client.get(format!("{root}archives")), deadline, MAX_METADATA)?;
             archive_windows(&root, &list, from, through, deadline)?
         } else {
             let mut month = month_start(from)?;
@@ -275,7 +293,7 @@ mod tests {
             .build()?;
         let _entered = runtime.enter();
         let (_shutdown, stop) = watch::channel(false);
-        let feed = Feed::new(stop)?;
+        let feed = Feed::new(stop);
         let result = Window(endpoint).retrieve(&feed, Instant::now() + Duration::from_millis(100));
         server.join().expect("fixture server panicked")?;
         assert!(result.is_err());

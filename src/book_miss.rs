@@ -239,51 +239,213 @@ fn header(db: &Connection) -> Result<Value> {
         } else {
             &run.phase
         };
-    let mut counts = json!({"backfill":{},"future":{}});
-    let mut stmt =
-        db.prepare("SELECT cohort,result,count FROM book_miss_counts WHERE run=?1 AND count>0")?;
-    let mut rows = stmt.query([&run.id])?;
-    while let Some(row) = rows.next()? {
-        let cohort: String = row.get(0)?;
-        let result: String = row.get(1)?;
-        counts[&cohort][&result] = json!(row.get::<_, i64>(2)?);
-    }
     Ok(json!({"run":run.id,"state":phase,"as_of":run.as_of,
         "first_day":run.first_day,"last_day":run.last_day,
         "archive_cutoff":run.cutoff,"scanned":run.scanned,"unknown_date":run.unknown_date,
-        "outside_window":run.outside_window,"automatic_enabled":enabled(db)?,"counts":counts}))
+        "outside_window":run.outside_window,"automatic_enabled":enabled(db)?}))
 }
 
-pub fn status(db: &Connection, input: StatusQuery) -> Result<Value> {
-    let tx = db.unchecked_transaction()?;
-    check_dataset(&tx, &input.dataset)?;
-    let mut reply = header(&tx)?;
+fn verdict_free(result: &str) -> bool {
+    matches!(result, "outside_window" | "unknown_date" | "indeterminate_activation_day" | "no_book")
+}
+
+// The saved chronology predates match depths. All five keys, including
+// nullable values, were already emitted by the first backfill writer.
+fn valid_origin(origin: &Value, unknown_date: bool) -> bool {
+    let Some(fields) = origin.as_object() else { return false };
+    if fields.len() != 5 || !["origin","source_url","source_date","source_time","precision"]
+        .iter().all(|key| fields.contains_key(*key)) {
+        return false;
+    }
+    let date = &origin["source_date"];
+    let time = &origin["source_time"];
+    let url = &origin["source_url"];
+    let precision = &origin["precision"];
+    let utc = origin["origin"] == "pgn_utc_date";
+    (url.is_null() || url.as_str().is_some_and(|s| s.len() <= 2048))
+        && (utc || matches!(origin["origin"].as_str(), Some("archive_display" | "pgn_date")))
+        && if unknown_date {
+            origin["origin"] == "archive_display" && date.is_null() && time.is_null() && precision.is_null()
+        } else {
+            date.as_str().is_some_and(|s| s.parse::<NaiveDate>().is_ok())
+                && if time.is_null() {
+                    precision == "date"
+                } else {
+                    utc && precision == "second" && time.as_str().is_some_and(|s| s.parse::<NaiveTime>().is_ok())
+                }
+        }
+}
+
+fn valid_priority(value: &Value) -> bool {
+    value.as_object().is_some_and(|priority| {
+        value["goal_id"].as_i64().is_some_and(|id| id > 0)
+            && matches!(value["intent"].as_str(), Some("recorded" | "joined_existing"))
+            && priority.iter().all(|(key, field)| match key.as_str() {
+                "goal_id" | "intent" => true,
+                "mode" => field == "game_study",
+                _ => false,
+            })
+    })
+}
+
+// Require exactly the fields written at preparation, plus the terminal
+// evidence for this outcome. An existing receipt found at preparation
+// has no priority attachment. One encountered during apply does.
+fn valid_miss_fields(result: &str, detail: &Value, count: usize) -> bool {
+    let Some(played) = detail["played_uci"].as_str() else { return false };
+    if !crate::chess::is_standard_uci(played) || detail["target"]["expected_uci"] == played {
+        return false;
+    }
+    let Some(effect @ ("again" | "introduction_priority")) = detail["planned_effect"].as_str() else {
+        return false;
+    };
+    let receipt = detail["receipt_request"].as_str().is_some_and(uuid);
+    match result {
+        "selected_again" => count == 5 && effect == "again",
+        "selected_introduction" => count == 5 && effect == "introduction_priority",
+        "needs_review" => count == 6 && detail["conflict"].as_str().is_some_and(opening_miss::Rejected::is_code),
+        "already_processed" => receipt && (count == 6 || count == 7 && valid_priority(&detail["priority"])),
+        "again" | "introduction_priority" => count == 7 && receipt && valid_priority(&detail["priority"]),
+        _ => false,
+    }
+}
+
+fn item_visible(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    result: &str,
+    detail: &Value,
+    withheld: &[String],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    // Check the retained shape before either disclosing it or using it as
+    // authority. A settled exercise does not repair an invalid report.
+    let Some(fields) = detail.as_object() else {
+        return Ok(false);
+    };
+    if !valid_origin(&detail["origin"], result == "unknown_date") {
+        return Ok(false);
+    }
+    let plies = match result {
+        "followed_book" => {
+            if !fields.contains_key("ply") || !detail["ply"].is_null() || fields.keys().any(|k| !matches!(k.as_str(), "origin" | "ply" | "matched_plies")) {
+                return Ok(false);
+            }
+            match fields.get("matched_plies") {
+                None => None, // Legacy reports have no exact stopping point.
+                Some(value) => {
+                    let Some(n) = value.as_u64().filter(|n| (1..=crate::chess::MAX_PLIES as u64).contains(n)) else {
+                        return Ok(false);
+                    };
+                    Some(n as usize)
+                }
+            }
+        }
+        reason if verdict_free(reason) => {
+            return Ok(if reason == "no_book" {
+                fields.len() == 2 && fields.contains_key("ply") && detail["ply"].is_null()
+            } else {
+                fields.len() == 1
+            });
+        }
+        _ => {
+            let Some(ply) = detail["ply"].as_u64().filter(|p| *p < crate::chess::MAX_PLIES as u64) else {
+                return Ok(false);
+            };
+            match result {
+                "opponent_departure" | "ambiguous_departure" | "unavailable_reply" => {
+                    if fields.keys().any(|key| !matches!(key.as_str(), "origin" | "ply")) {
+                        return Ok(false);
+                    }
+                }
+                "again" | "already_processed" | "introduction_priority" | "selected_again"
+                | "selected_introduction" | "needs_review" => {
+                    let Ok(target) = crate::catalog::MissTarget::deserialize(&detail["target"]) else {
+                        return Ok(false);
+                    };
+                    if !valid_miss_fields(result, detail, fields.len())
+                        || !target.valid_retained_values()
+                        || withheld.contains(&target.position_id)
+                    {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+            Some(ply as usize + 1)
+        }
+    };
+    games::archived_prefix_visible(tx, game, plies, withheld, check)
+}
+
+pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<Value> {
+    check_dataset(tx, &input.dataset)?;
+    let mut reply = header(tx)?;
     let Some(id) = reply["run"].as_str() else {
         return Ok(reply);
     };
     let mut stmt = tx.prepare(
-        "SELECT ordinal,game_id,cohort,day,played_at,result,detail FROM book_miss_item
+        "SELECT ordinal,game_id,cohort,day,played_at,result,
+                CASE WHEN octet_length(detail)<=32768 THEN detail END
+         FROM book_miss_item
          WHERE run=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 33",
     )?;
     let mut rows = stmt.query(params![id, input.after.max(0)])?;
-    let mut items = Vec::new();
+    let mut items = Vec::<Value>::new();
+    let mut next = Value::Null;
+    let mut incomplete = [false; 2];
     while let Some(row) = rows.next()? {
-        let detail: String = row.get(6)?;
-        items.push(
-            json!({"ordinal":row.get::<_,i64>(0)?,"game_id":row.get::<_,String>(1)?,
-            "cohort":row.get::<_,String>(2)?,"day":row.get::<_,String>(3)?,
-            "played_at":row.get::<_,Option<i64>>(4)?,"result":row.get::<_,String>(5)?,
-            "detail":serde_json::from_str::<Value>(&detail)?}),
-        );
+        check()?;
+        if items.len() == 32 {
+            next = items[31]["ordinal"].clone();
+            break;
+        }
+        let ordinal: i64 = row.get(0)?;
+        let game: String = row.get(1)?;
+        let result: String = row.get(5)?;
+        let cohort: String = row.get(2)?;
+        let detail = row.get_ref(6)?.as_str().ok()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let visible = detail.as_ref().map(|d| item_visible(tx, &game, &result, d, withheld, check))
+            .transpose()?.unwrap_or(false);
+        if !visible {
+            incomplete[usize::from(cohort == FUTURE)] = true;
+            items.push(json!({"ordinal":ordinal, "withheld":true}));
+            continue;
+        };
+        items.push(json!({"ordinal":ordinal,"game_id":game,
+            "cohort":cohort,"day":row.get::<_,String>(3)?,
+            "played_at":row.get::<_,Option<i64>>(4)?,"result":result,"detail":detail}));
     }
-    let more = items.len() > 32;
-    items.truncate(32);
-    reply["next_after"] = if more {
-        items.last().unwrap()["ordinal"].clone()
-    } else {
-        Value::Null
-    };
-    reply["items"] = json!(items);
+
+    // A singleton aggregate can identify a hidden verdict, even on a different page.
+    // Publish verdict counts only for a cohort fully authorized on this page.
+    let mut counts = json!({"backfill":{},"future":{}});
+    let mut sizes = [0_i64; 2];
+    let mut stmt =
+        tx.prepare("SELECT cohort,result,count FROM book_miss_counts WHERE run=?1 AND count>0")?;
+    let mut rows = stmt.query([id])?;
+    while let Some(row) = rows.next()? {
+        let cohort: String = row.get(0)?;
+        let result: String = row.get(1)?;
+        let count: i64 = row.get(2)?;
+        sizes[usize::from(cohort == FUTURE)] += count;
+        counts[&cohort][&result] = json!(count);
+    }
+    for (index, cohort) in [BACKFILL, FUTURE].into_iter().enumerate() {
+        let totals = counts[cohort].as_object_mut().unwrap();
+        let visible = items.iter().filter(|item| item["cohort"] == cohort).count();
+        if incomplete[index] || (!withheld.is_empty() && sizes[index] != visible as i64) {
+            let before = totals.len();
+            totals.retain(|result, _| verdict_free(result));
+            if incomplete[index] || totals.len() != before {
+                reply["counts_withheld"] = json!(true);
+            }
+        }
+    }
+    reply["counts"] = counts;
+    reply["next_after"] = next;
+    reply["items"] = Value::Array(items);
     Ok(reply)
 }
 
@@ -391,7 +553,10 @@ impl Item {
         let decision = current.evaluate(&mainline, learner, stopping)?;
         item.evaluated = true;
         match decision {
-            Decision::NoMiss { reason, ply } => {
+            Decision::NoMiss { reason, ply, matched_plies } => {
+                if reason == "followed_book" {
+                    item.detail["matched_plies"] = json!(matched_plies);
+                }
                 item.result = reason;
                 item.detail["ply"] = json!(ply);
             }
@@ -700,55 +865,34 @@ fn refresh_departures(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Res
         updates.push((row, departure));
     }
     tx.commit()?;
-    let deadline = turn.deadline;
-    let shutdown = turn.shutdown.clone();
-    turn.write(move |db| {
-        let stopping = || Instant::now() >= deadline || *shutdown.borrow();
-        publish_refresh(db, revision, cursor, last, &updates, &stopping)
+    turn.writer.publish_optional(turn.deadline, turn.shutdown, move |tx| {
+        publish_refresh(tx, revision, cursor, last, &updates)
     })
 }
 
 fn publish_refresh(
-    db: &mut Connection,
+    tx: &rusqlite::Transaction<'_>,
     revision: i64,
     cursor: (i64, i64),
     last: i64,
     updates: &[(i64, Option<VerifiedDeparture>)],
-    stopping: &dyn Fn() -> bool,
 ) -> Result<bool> {
-    if stopping() {
+    if revision != authoring(tx)? || cursor != refresh_cursor(tx)? {
         return Ok(false);
     }
-    // A claimed optional job must not spend the writer's ordinary busy timeout
-    // waiting for an external SQLite writer. Restore the connection policy
-    // before returning it to durable command processing.
-    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-    db.busy_timeout(Duration::ZERO)?;
-    let result = (|| {
-        let tx = db.transaction_with_behavior(Immediate)?;
-        if revision != authoring(&tx)? || cursor != refresh_cursor(&tx)? {
-            return Ok(false);
-        }
-        for (row, departure) in updates {
-            let result = departure.as_ref();
-            tx.execute("UPDATE book_miss_item SET verified_book=?2,verified_card=?3,verified_position=?4,
-                verified_version=?5,verified_ply=?6,verified_move=?7,verified_source_day=?8 WHERE rowid=?1",
-                params![row,result.map(|d| d.book),result.map(|d| &d.target.card_id),result.map(|d| &d.target.position_id),
-                    result.map(|d| &d.target.answer_version),result.map(|d| d.ply),result.map(|d| &d.played),
-                    result.map(|d| &d.source_day)])?;
-        }
-        tx.execute(
-            "UPDATE game_departure_refresh SET book=?1,after_row=?2 WHERE singleton=1",
-            (revision, last),
-        )?;
-        if stopping() {
-            return Ok(false);
-        }
-        tx.commit()?;
-        Ok(true)
-    })();
-    db.busy_timeout(Duration::from_millis(wait))?;
-    result
+    for (row, departure) in updates {
+        let result = departure.as_ref();
+        tx.execute("UPDATE book_miss_item SET verified_book=?2,verified_card=?3,verified_position=?4,
+            verified_version=?5,verified_ply=?6,verified_move=?7,verified_source_day=?8 WHERE rowid=?1",
+            params![row,result.map(|d| d.book),result.map(|d| &d.target.card_id),result.map(|d| &d.target.position_id),
+                result.map(|d| &d.target.answer_version),result.map(|d| d.ply),result.map(|d| &d.played),
+                result.map(|d| &d.source_day)])?;
+    }
+    tx.execute(
+        "UPDATE game_departure_refresh SET book=?1,after_row=?2 WHERE singleton=1",
+        (revision, last),
+    )?;
+    Ok(true)
 }
 
 fn prepare_page(
@@ -1011,7 +1155,7 @@ fn record_item(
 mod tests {
     use super::*;
 
-    fn study_fixture(db: &mut Connection, now: i64, allowance: i64) -> Result<Vec<String>> {
+    pub(super) fn study_fixture(db: &mut Connection, now: i64, allowance: i64) -> Result<Vec<String>> {
         use crate::{catalog, chess};
         catalog::save_opening(
             db,
@@ -1046,7 +1190,7 @@ mod tests {
         archive_pgn(db, now, &format!("1. e4 e5 2. Nf3 Nc6 3. {movement}"))
     }
 
-    fn archive_pgn(db: &Connection, now: i64, moves: &str) -> Result<games::Acceptance> {
+    pub(super) fn archive_pgn(db: &Connection, now: i64, moves: &str) -> Result<games::Acceptance> {
         let date = crate::learning::day_at(now - 86400)?.replace('-', ".");
         let pgn = format!(
             "[White \"Learner\"]\n[Black \"Peer\"]\n[Date \"{date}\"]\n[Result \"1-0\"]\n\n{moves} 1-0\n",
@@ -2129,55 +2273,99 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("publication.sqlite3");
-        let mut db = db::Database::init(&path)?;
-        let revision = authoring(&db)?;
-        let cursor = refresh_cursor(&db)?;
-        let mut competing = db::Database::open(&path)?;
-        let lock = competing.transaction_with_behavior(Immediate)?;
-        let now = Instant::now();
-        let error = publish_refresh(&mut db, revision, cursor, 1, &[], &|| false).unwrap_err();
-        assert!(matches!(
-            error.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::DatabaseBusy
-        ));
-        assert!(now.elapsed() < Duration::from_secs(1));
-        drop(lock);
-        assert_eq!(
-            db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
-            2_000
-        );
-        let calls = std::cell::Cell::new(0);
-        let stopping = || {
-            calls.set(calls.get() + 1);
-            calls.get() > 1
-        };
-        assert!(!publish_refresh(
-            &mut db,
-            revision,
-            cursor,
-            1,
-            &[],
-            &stopping
-        )?);
-        assert_eq!(refresh_cursor(&db)?, cursor);
-        assert!(!publish_refresh(
-            &mut db,
-            revision - 1,
-            cursor,
-            1,
-            &[],
-            &|| false
-        )?);
-        assert_eq!(refresh_cursor(&db)?, cursor);
-        assert!(publish_refresh(&mut db, revision, cursor, 1, &[], &|| {
-            false
-        })?);
-        assert_eq!(refresh_cursor(&db)?, (revision, 1));
-        Ok(())
+    #[tokio::test]
+    async fn optional_writer_late_cue_preserves_cursor() -> Result<()> {
+        tokio::task::spawn_blocking(|| -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("cue.sqlite");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            study_fixture(&mut db, now, 1)?;
+            let games::Acceptance::Added(game) = imported_game(&db, now, "Bc4")? else {
+                panic!("expected new game");
+            };
+            db.execute(
+                "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,detail)
+                 VALUES ('forward-test','future',1,?1,'2026-11-20','unknown_date','{}')",
+                [game],
+            )?;
+            let prior = refresh_cursor(&db)?;
+            let (sent, reached) = std::sync::mpsc::channel();
+            db.update_hook(Some(move |_, _: &str, table: &str, _| {
+                if table == "game_departure_refresh" {
+                    let _ = sent.send(());
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+            }));
+            let writer = Writer::start(db, None)?;
+            let read = db::Database::read(&path)?;
+            let (_stop, shutdown) = watch::channel(false);
+            let turn = Turn {
+                writer: &writer,
+                shutdown: &shutdown,
+                deadline: Instant::now() + Duration::from_secs(2),
+            };
+            let result = refresh_departures(&read, &mut Cache::default(), &turn);
+            reached.try_recv()?;
+            assert_eq!(refresh_cursor(&read)?, prior);
+            assert!(result.unwrap_err().is::<crate::writer::Unavailable>());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry() -> Result<()> {
+        tokio::task::spawn_blocking(|| -> Result<()> {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("publication.sqlite3");
+            let db = db::Database::init(&path)?;
+            let revision = authoring(&db)?;
+            let cursor = refresh_cursor(&db)?;
+            let mut competing = db::Database::open(&path)?;
+            let writer = Writer::start(db, None)?;
+            let (_stop, shutdown) = watch::channel(false);
+            let attempt = |book, delay| {
+                writer.publish_optional(
+                    Instant::now() + Duration::from_secs(2),
+                    &shutdown,
+                    move |tx| {
+                        let result = publish_refresh(tx, book, cursor, 1, &[])?;
+                        if delay {
+                            std::thread::sleep(Duration::from_millis(75));
+                        }
+                        Ok(result)
+                    },
+                )
+            };
+            let lock = competing.transaction_with_behavior(Immediate)?;
+            let now = Instant::now();
+            assert!(
+                attempt(revision, false)
+                    .unwrap_err()
+                    .is::<crate::writer::Unavailable>()
+            );
+            assert!(now.elapsed() < Duration::from_secs(1));
+            drop(lock);
+            assert!(
+                attempt(revision, true)
+                    .unwrap_err()
+                    .is::<crate::writer::Unavailable>()
+            );
+            assert_eq!(refresh_cursor(&competing)?, cursor);
+            assert!(!attempt(revision - 1, false)?);
+            assert_eq!(refresh_cursor(&competing)?, cursor);
+            assert!(attempt(revision, false)?);
+            assert_eq!(refresh_cursor(&competing)?, (revision, 1));
+            writer.background_until(Instant::now() + Duration::from_secs(2), |db| {
+                assert_eq!(
+                    db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
+                    2_000
+                );
+                Ok(())
+            })
+        })
+        .await?
     }
 
     #[test]
@@ -2212,3 +2400,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod disclosure;

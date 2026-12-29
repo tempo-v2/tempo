@@ -193,7 +193,7 @@ pub(crate) fn move_full_line_at(
     };
     let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
-    Ok(full_line::MoveReply { view, before_fen })
+    Ok(full_line::MoveReply { view, before_fen, replayed: false })
 }
 
 fn settle_game_puzzle(
@@ -410,6 +410,7 @@ fn opening_assessment(
     Ok(repeat)
 }
 
+#[cfg(test)]
 pub fn opening_command(
     db: &mut Connection,
     input: opening_line::Command,
@@ -417,19 +418,38 @@ pub fn opening_command(
     opening_command_at(db, input, Utc::now().timestamp())
 }
 
+#[cfg(test)]
 pub fn opening_command_at(
     db: &mut Connection,
     input: opening_line::Command,
     now: i64,
 ) -> Result<serde_json::Value> {
+    match accept_opening(db, input, now)? {
+        OpeningAcceptance::Fresh(reply) => Ok(reply),
+        OpeningAcceptance::Replay(command) => opening_line::retained_reply(db, &command),
+    }
+}
+
+pub(crate) enum OpeningAcceptance {
+    Fresh(serde_json::Value),
+    Replay(opening_line::Command),
+}
+
+/// The writer authenticates the immutable command before the delivery layer
+/// can ask for an optional historical board.
+pub(crate) fn accept_opening(
+    db: &mut Connection,
+    input: opening_line::Command,
+    now: i64,
+) -> Result<OpeningAcceptance> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
         Some(queue_store::advance_opening_pass(&tx, &card, now)?)
     } else {
         None
     };
-    let reply = match opening_line::apply(&tx, input, now, next_work)? {
-        opening_line::Transition::Replay(reply) => reply,
+    let acceptance = match opening_line::apply(&tx, input, now, next_work)? {
+        opening_line::Transition::Replay(command) => OpeningAcceptance::Replay(command),
         opening_line::Transition::Pending(pending) => {
             let repeat = pending
                 .assessment
@@ -440,11 +460,11 @@ pub fn opening_command_at(
             if let Some((work, completed)) = applied.finished {
                 queue_store::finish(&tx, work, completed, now)?;
             }
-            applied.reply
+            OpeningAcceptance::Fresh(applied.reply)
         }
     };
     tx.commit()?;
-    Ok(reply)
+    Ok(acceptance)
 }
 
 pub(crate) fn contrast_command(

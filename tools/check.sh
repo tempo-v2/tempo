@@ -44,6 +44,55 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary paste_review::tests::retained_report_respects_current_blind_positions
+    check_boundary db::interactive::tactic_feedback::retained::retained_tactic_details_and_retries_wait_for_matching_study_settlement
+    check_boundary opening_line::tests::historical_opening_receipt_obeys_current_disclosure
+    check_boundary db::interactive::tactic_feedback::retained::ordinary_tactic_disclosure_needs_only_active_position_facts
+    check_boundary paste_review::tests::paste_delivery_keeps_reader_through_projection
+    check_boundary db::interactive::optional_isolation::tactic_receipt_limits_encoded_json_in_the_projection
+    check_boundary db::interactive::queries::tests::pack_resume_admits_the_full_interactive_budget
+    check_boundary study_disclosure::tactical_reports::blind_tactic_withholds_only_matching_game_reports
+    check_boundary game_feedback::tests::legacy::blind_feedback_status_ignores_predecessor_verdict
+    check_boundary game_feedback::tests::legacy::predecessor_observations_cannot_gate_compare_or_replay
+    check_boundary book_miss::disclosure::backfill_isolates_invalid_retained_rows
+    check_boundary book_miss::disclosure::backfill_disclosure_checks_retained_verdicts_and_matched_prefixes
+    check_boundary book_miss::disclosure::backfill_disclosure_bounds_matched_depth_and_lookahead
+    check_boundary opening_patterns::tests::retained_worker_recaptures_routes_after_edit
+    check_boundary opening_patterns::tests::disclosure::retained_book_receipt_protects_earlier_confirmed_moves
+    check_boundary spar::tests::oversized_retained_report_leaves_replay_and_study_available
+    check_boundary spar::tests::oversized_spar_evidence_rejects_before_republication
+    check_boundary spar::review::tests::oversized_review_observation_is_unavailable
+    check_boundary spar::tests::spar_publication_authorizes_the_retained_winner
+    check_boundary opening_patterns::tests::disclosure::singleton_totals_protect_followed_games_and_correct_plays
+    check_boundary opening_patterns::tests::disclosure::scheduled_answers_are_withheld_across_reports_and_cache_hits
+    check_boundary opening_line::tests::study_is_independent_of_inline_label_columns
+    check_boundary review::tests::tactic_answer_requires_invalidation_and_recovers_after_restart
+    check_boundary review::tests::tactic_answer_without_successor_reads
+    check_boundary review::tests::tactic_answer_without_successor_rewrite_http
+    check_boundary jobs::tests::local_upload_survives_provider_client_failure
+    check_boundary jobs::tests::provider_client_failure_retries_same_window
+    check_boundary catalog::tests::opening_label_seeks_only_a_bounded_covering_index
+    check_boundary spar::tests::blind_tactic_protects_spar_mates_and_engine_moments
+    check_boundary spar::tests::blind_repertoire_hides_saved_and_fresh_spar_reports_until_settlement
+    check_boundary spar::tests::spar_report_ignores_positions_after_comparison_ends
+    check_boundary db::integrity_accepts_equivalent_index_layout
+    check_boundary db::integrity_rejects_incomplete_trigger
+    check_boundary db::integrity_upgrades_live_impact_and_preserves_coverage
+    check_boundary db::integrity_impact_accepts_layout_spacing_but_rejects_weakened_constraint
+    check_boundary db::integrity_missing_impact_rolls_back_upgrade
+    check_boundary db::integrity_preserves_schema_121_defaults
+    check_boundary db::integrity_migrates_legacy_repair_conservatively
+    check_boundary games::trends::recovery_tests::integrity_replays_scan_evidence
+    check_boundary games::trends::recovery_tests::integrity_transient_completion_is_not_permanent_loss
+    check_boundary opening_patterns::tests::optional_writer_patterns_expire_with_study_waiting
+    check_boundary opening_patterns::tests::optional_writer_patterns_shutdown_preserves_expired_evidence
+    check_boundary opening_study_branches::tests::optional_writer_shutdown_preserves_head
+    check_boundary contrast_discovery::tests::optional_writer_shutdown_preserves_head
+    check_boundary book_miss::tests::optional_writer_late_cue_preserves_cursor
+    check_boundary book_miss::tests::optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry
+    check_boundary spar::tests::optional_writer_late_spar_reports_preserve_game
+    check_boundary spar::review::tests::optional_writer_late_spar_review_preserves_pending_generation
+    check_boundary writer::report_tests::settings_rollback_reports_uncommitted_changes
     check_boundary db::exchange_upgrade_preserves_impact_schema
     check_boundary exchange_verification::competing_cards_follow_daily_cutoff_and_pending_changes
     check_boundary exchange_verification::complete_search_requires_payoff_and_exact_answers
@@ -102,6 +151,7 @@ case "${1:-develop}" in
     check_boundary db::tactic_storage::contrast_upgrade::retained_full_line_never_inherits_capture_credit
     check_boundary db::tactic_storage::contrast_upgrade::comparison_install_requires_head_and_replay_requires_layout
     check_boundary db::tactic_storage::contrast_upgrade::schema_116_pending_answers_survive_capture_grants
+    check_boundary jobs::tests::provider_fixture_reads_fragmented_headers
     check_boundary jobs::tests::empty_provider_window_advances_only_the_saved_cursor
     check_boundary tactic_capture::tests::promotion_preserves_confirmation_across_earlier_answers
     check_boundary jobs::tests::provider_inventory_limits_preserve_checkpoint
@@ -115,6 +165,17 @@ case "${1:-develop}" in
     check_boundary db::tactic_storage::contrast_upgrade::schema_115_pending_answers_survive_contrast_upgrade
     check_boundary contrast_discovery::tests::contrast_regression_timeout_still_prepares_existing_pair
     check_boundary contrast_discovery::tests::contrast_regression_graduated_pair_reopens_for_same_day_game
+    check_boundary review::tests::contrast_practice_view_http_is_read_only
+    check_boundary db::integrity_exchange_predecessor_retains_projection
+    check_boundary db::integrity_exchange_layout_checks_effects
+    check_boundary db::integrity_drill_layout_effects
+    check_boundary db::integrity_drill_migration_rejects_missing_table
+    check_boundary db::integrity_drill_predecessor_preserves_play
+    check_boundary db::motif_drill_upgrade_keeps_ordinary_practice
+    check_boundary game_puzzles::tests::drill_miss_survives_restart_and_a_correct_drill
+    check_boundary repertoire_consistency::tests::comparison_bounds_incomplete_bodies_before_dispatch
+    check_boundary repertoire_consistency::tests::comparison_forwards_remaining_budget
+    check_boundary tests::comparison_worker_obeys_remaining_budget -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary contrast::tests::surrender_preserves_played_side_and_requires_real_correction
     check_boundary study_card_actions::tests::analysis_requires_acceptance_and_preserves_correction
     check_boundary study_card_actions::tests::analysis_uses_the_accepted_solution_for_single_answers
@@ -229,7 +290,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
     check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
-    check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
+    check_boundary daily_store::tests::first_game_tactic_answer_preserves_good_order_and_rebuilds_after_again
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary optional_read::tests::cold_setup_is_budgeted_before_opening_patterns
     check_boundary optional_read::tests::setup_checks_cancellation_on_reused_connections
@@ -465,6 +526,11 @@ case "${1:-develop}" in
     check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
     check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
     check_boundary db::interactive::tactic_explanation::tests::optional_delivery_never_gates_answer_or_correction
+    check_boundary db::interactive::tactic_explanation::tests::trial_defense_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::winning_exchange_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::cheaper_exchange_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::final_king_flight_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::empty_lesson_respects_blind_study
     check_boundary game_tactic_feedback::tests::archived_markup_cannot_gate_comparisons
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
@@ -861,7 +927,7 @@ case "${1:-develop}" in
     check_boundary paste_review::tests::background_completes_after_browser_exits_and_worker_returns
     check_boundary tests::review_slot_is_independent_of_live_analysis -p tempo-stockfish-analysis --bin tempo-tactic-worker
     time npm --prefix ui test -- paste-review.test.js paste-save.test.js
-    time npm --prefix ui test -- tactic-explanation.test.js contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    time npm --prefix ui test -- tactic-explanation.test.js contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-disclosure.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

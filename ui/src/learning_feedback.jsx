@@ -41,7 +41,7 @@ export function useLearningFeedback(identity, kind, held) {
 }
 
 
-export function useCorrectionMove({ dataset, activity, correction, endpoint, onView }) {
+export function useCorrectionMove({ dataset, activity, correction, endpoint, onView, onWithheld }) {
   const [delivery, setDelivery] = useState(null);
   const active = useRef(null);
   const identity = JSON.stringify([dataset, activity, correction?.step]);
@@ -56,6 +56,14 @@ export function useCorrectionMove({ dataset, activity, correction, endpoint, onV
     setDelivery({ identity, played, error: null });
     try {
       const result = await commandAttempt(endpoint, { dataset, activity, step: correction.step, played });
+      if (result?.accepted === true) {
+        if (!onWithheld || !["opening_answer_withheld", "view_unavailable"].includes(result.code) ||
+            result.dataset !== dataset || result.activity !== activity || result.step !== correction.step) {
+          throw new Error("The correction reply was incomplete. Retry.");
+        }
+        if (mounted.current && latest.current === identity) onWithheld();
+        return;
+      }
       const board = new Chess(correction.fen);
       if (!result || !Number.isSafeInteger(result.step) || result.step <= correction.step || result.step > correction.step + 2 ||
           !Array.isArray(result.playback?.moves) || result.playback.moves[0] !== played ||

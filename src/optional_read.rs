@@ -19,7 +19,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_millis(250);
 const REQUIRED_DEADLINE: Duration = Duration::from_millis(750);
 pub(crate) const VM_BUDGET: u32 = 2_000_000;
 const CLOCK_CHECK_INTERVAL: u32 = 1_000;
-const MAX_JSON: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_JSON: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct Unavailable;
 
@@ -59,7 +59,9 @@ pub enum Reader {
     VariantSave,
     CurrentStudy,
     OpeningLabel,
+    OpeningReceipt,
     OpeningHandoff,
+    ContrastPracticeView,
     RepertoireSimilarity,
     RepertoireChoice,
     FeedbackRepertoires,
@@ -77,11 +79,13 @@ pub enum Reader {
     BookMissSettings,
     GameSyncSettings,
     CaptureReceipt,
+    TacticReceipt,
     Drill,
     DrillPosition,
     GameDeparture,
     CoverageDefaultsSettings,
     OpeningPlaybackSettings,
+    RepertoireReviewDisclosure,
     RepertoireReviewScan,
     RepertoireReviewOffers,
     RepertoireReviewRoutes,
@@ -213,6 +217,7 @@ impl Reader {
             | OpeningMissReceipt
             | OpeningHandoff
             | StudyAddition
+            | TacticReceipt
             | CaptureReceipt => &COMMAND_READS,
             Counts
             | GamesStatus
@@ -254,12 +259,14 @@ impl Reader {
     }
 
     pub(crate) fn deadline(self) -> Instant {
-        Instant::now()
-            + if self.is_interactive() {
-                REQUIRED_DEADLINE
-            } else {
-                DEADLINE
-            }
+        let now = Instant::now();
+        #[cfg(test)]
+        let _ = READ_BUDGET.try_with(|probe| probe.borrow_mut().0 = Some((self, now)));
+        now + if self.is_interactive() {
+            REQUIRED_DEADLINE
+        } else {
+            DEADLINE
+        }
     }
 
     pub(super) fn slot(self) -> &'static Semaphore {
@@ -458,6 +465,11 @@ impl ReadTrace {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static READ_BUDGET: RefCell<(Option<(Reader, Instant)>, Option<(Reader, Instant)>)>;
+}
+
 pub(crate) struct Admission {
     reader: Reader,
     delivery: SemaphorePermit<'static>,
@@ -468,6 +480,8 @@ pub(crate) struct Admission {
 
 impl Admission {
     fn enqueue(reader: Reader, deadline: Instant) -> Result<Self> {
+        #[cfg(test)]
+        let _ = READ_BUDGET.try_with(|probe| probe.borrow_mut().1 = Some((reader, deadline)));
         let trace = ReadTrace::new(reader);
         let permits = if reader.is_interactive() { 1 } else { 2 };
         let delivery = DELIVERIES[reader as usize]
@@ -859,7 +873,7 @@ mod tests {
         let admission = Admission::enqueue(reader, reader.deadline())?;
         let trace = admission.trace.clone().unwrap();
         let report = admission.project(path.clone(), 5_000,
-            move |db, _| crate::opening_patterns::read(db, query), |value, _, _| Ok(value)).await?;
+            move |db, _| crate::opening_patterns::read(&db.transaction()?, &[], query), |value, _, _| Ok(value)).await?;
         assert_eq!(report["rows"], serde_json::json!([]));
         let measured = trace.snapshot("test", false);
         assert!(measured.setup_steps > 0 && measured.setup_steps < READ_SETUP_STEPS);

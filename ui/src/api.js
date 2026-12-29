@@ -41,7 +41,17 @@ const SELECTION_ATTEMPT_MS = 3000;
 // Authored commands can consume the server's ten-second request budget.
 export const AUTHORING_ATTEMPT_MS = 15000;
 
-async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal) {
+// Application routes that can change which opening moves are protected.
+const disclosureCommands = new Set([
+  "study/next", "study/opening-line", "study/contrast", "study/contrast/practice",
+  "study/answer", "study/puzzle-move", "study/card-action", "study/opening-focus",
+]);
+
+// One report poll may retry or read several times. Its UI deadline and
+// invalidation fence are independent of when fetch and body decoding finish.
+const reportReads = new WeakMap();
+
+async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal, pending, onSettled) {
   parentSignal?.throwIfAborted();
   const controller = new AbortController();
   const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
@@ -52,10 +62,25 @@ async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, pa
     signal.addEventListener("abort", stop, { once: true });
   });
   try {
-    return await Promise.race([api(path, data, signal, { requireJson }), expired]);
+    const delivery = api(path, data, signal, { requireJson });
+    if (pending || onSettled) {
+      pending?.add(delivery);
+      const release = () => {
+        pending?.delete(delivery);
+        onSettled?.();
+      };
+      delivery.then(release, release);
+    }
+    return await Promise.race([delivery, expired]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
+    if (data !== undefined && disclosureCommands.has(path.split("?")[0])) {
+      // Even an uncertain delivery can have committed. Send no attempt data.
+      const channel = openingChannel();
+      try { channel?.postMessage(null); } catch { /* Visible reports also poll. */ }
+      channel?.close();
+    }
   }
 }
 
@@ -70,7 +95,11 @@ export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
 }
 
 export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
-  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal);
+  return deliverView(path, data, signal, timeoutMs);
+}
+
+function deliverView(path, data, signal, timeoutMs, onSettled) {
+  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal, reportReads.get(signal), onSettled);
 }
 
 export function fileText(event, setter, setError, signal, maxMiB = 64) {
@@ -89,15 +118,58 @@ export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);
 }
 
+// A workspace read can outlive its last reader. Pages and changing prefixes
+// share their operation's key. Admission and delivery use one attempt budget.
+// Keep only the physical delivery slot, never an old authorization or result.
+// Each mounted waiter leaves immediately on cancellation, even during a burst.
+const workspaceReads = new Map();
+export async function readWorkspaceView(path, signal, { key = path, data, timeoutMs = 1000 } = {}) {
+  signal.throwIfAborted();
+  const deadline = performance.now() + timeoutMs;
+  // The monotonic clock may pause during system sleep.
+  const wallDeadline = Date.now() + timeoutMs;
+  let remaining = timeoutMs;
+  while (workspaceReads.has(key)) {
+    const waiting = workspaceReads.get(key);
+    await new Promise(resolve => {
+      const timer = setTimeout(wake, Math.ceil(remaining));
+      function wake() {
+        clearTimeout(timer);
+        waiting.delete(wake);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      }
+      waiting.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+    signal.throwIfAborted();
+    remaining = Math.min(deadline - performance.now(), wallDeadline - Date.now());
+    if (remaining <= 0) throw new DOMException("The request timed out. Try again.", "TimeoutError");
+  }
+  const waiting = new Set();
+  workspaceReads.set(key, waiting);
+  // The UI timeout may win the race before fetch or JSON decoding settles.
+  return deliverView(path, data, signal, remaining, () => {
+    workspaceReads.delete(key);
+    for (const wake of waiting) wake();
+  });
+}
+
+export function readWorkspaceViewWithRetry(path, signal, key) {
+  return retryView(() => readWorkspaceView(path, signal, { key }), signal);
+}
+
 export function readViewWithRetry(path, signal) {
   return retryView(() => readView(path, signal), signal);
 }
 
 // Only retry disposable reads with a transient delivery failure.
 export async function retryView(deliver, signal) {
+  let failure;
   try {
     return await deliver();
   } catch (error) {
+    failure = error;
     const unavailable = error.status === 503 && error.code === "view_unavailable";
     if (signal?.aborted || globalThis.document?.hidden ||
         (!unavailable && error.name !== "TimeoutError")) throw error;
@@ -114,6 +186,7 @@ export async function retryView(deliver, signal) {
   });
   signal?.throwIfAborted();
   if (globalThis.document?.hidden) throw new DOMException("View is hidden.", "AbortError");
+  if (reportReads.get(signal)?.size) throw failure;
   return deliver();
 }
 
@@ -149,5 +222,61 @@ export function visibleRead(load, refreshMs, { refreshOnReturn = false } = {}) {
     clearTimeout(timer);
     request?.abort();
     document.removeEventListener("visibilitychange", refresh);
+  };
+}
+
+// A hint only invalidates. Only a new addressed server read can authorize reuse.
+function openingChannel() {
+  try { return new BroadcastChannel("tempo-opening-disclosure"); }
+  catch { return null; }
+}
+
+export function subscribeOpeningDisclosure(invalidate) {
+  const channel = openingChannel();
+  if (channel) channel.onmessage = invalidate;
+  return () => channel?.close();
+}
+
+export function visibleOpeningReport(load, interval, clear) {
+  let request;
+  let timer;
+  let active = true;
+  async function poll() {
+    if (!active || document.hidden || request) return;
+    const current = new AbortController();
+    request = current;
+    const pending = new Set();
+    reportReads.set(current.signal, pending);
+    try {
+      await load(current.signal);
+    } finally {
+      if (pending.size) await Promise.allSettled(pending);
+      reportReads.delete(current.signal);
+      request = null;
+      if (active && !document.hidden) {
+        if (current.signal.aborted) void poll();
+        else timer = setTimeout(poll, interval);
+      }
+    }
+  }
+  function invalidate() {
+    if (!active) return;
+    clearTimeout(timer);
+    request?.abort();
+    clear();
+    void poll();
+  }
+  const unsubscribe = subscribeOpeningDisclosure(invalidate);
+  document.addEventListener("visibilitychange", invalidate);
+  void poll();
+  return {
+    invalidate,
+    stop() {
+      active = false;
+      clearTimeout(timer);
+      request?.abort();
+      unsubscribe();
+      document.removeEventListener("visibilitychange", invalidate);
+    },
   };
 }

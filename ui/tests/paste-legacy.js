@@ -31,7 +31,7 @@ test("a confirmed fresh Start ignores denied legacy cleanup without reconnecting
   assert.deepEqual(JSON.parse(storage.get(journal)),{browser,review,command});
   const complete = /Analysis complete.*2 of 2 checked/.test(text());
   await act(async()=>t.mock.timers.tick(15000));
-  assert.deepEqual({complete,calls,accesses},{complete:true,calls:["start"],accesses:[]});
+  assert.deepEqual({complete,calls,accesses},{complete:true,calls:["start","status"],accesses:[]});
 });
 
 function legacyCheckpoint(expires) {

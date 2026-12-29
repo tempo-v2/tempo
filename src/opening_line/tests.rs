@@ -121,8 +121,8 @@ impl Fixture {
     fn command(&mut self, input: Value) -> Result<Applied> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         let applied = match apply(&tx, serde_json::from_value(input)?, self.now, None)? {
-            Transition::Replay(reply) => Applied {
-                reply,
+            Transition::Replay(command) => Applied {
+                reply: retained_reply(&tx, &command)?,
                 finished: None,
             },
             Transition::Pending(pending) => {
@@ -969,7 +969,7 @@ fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
 fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() -> Result<()> {
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     let mut f = Fixture::new()?;
@@ -997,8 +997,6 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         )?;
         let forbidden_reads = Arc::new(AtomicUsize::new(0));
         let observed = forbidden_reads.clone();
-        let action_only = Arc::new(AtomicBool::new(false));
-        let action = action_only.clone();
         f.db.flush_prepared_statement_cache();
         f.db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
             AuthAction::Read {
@@ -1011,14 +1009,14 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
             AuthAction::Read {
                 table_name: "current_opening_catalog_reply",
                 column_name: "study_label",
-            } if action.load(Ordering::Relaxed) => {
+            } => {
                 observed.fetch_add(1, Ordering::Relaxed);
                 Authorization::Deny
             }
             AuthAction::Read {
                 table_name: "opening_session_run",
                 column_name: "issued_repertoire_label",
-            } if action.load(Ordering::Relaxed) => {
+            } => {
                 observed.fetch_add(1, Ordering::Relaxed);
                 Authorization::Deny
             }
@@ -1026,7 +1024,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         }));
         let issued = f.start(id)?;
         assert_eq!(issued["opening"]["arrival"]["moves"], json!(["e2e4"]));
-        assert_eq!(issued["opening"]["repertoire_label"], label);
+        assert!(issued["opening"].get("repertoire_label").is_none());
         let run = issued["opening"]["run"].as_i64().unwrap();
         let exercise: String = f.db.query_row(
             "SELECT exercise FROM opening_session_run WHERE id=?1",
@@ -1070,9 +1068,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         );
         assert_eq!(f.db.total_changes(), writes);
         let command = f.input(&issued, json!({"kind":"play","movement":movement}));
-        action_only.store(true, Ordering::Relaxed);
         let accepted = f.command(command.clone())?.reply;
-        action_only.store(false, Ordering::Relaxed);
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         assert!(
             accepted["view"]["opening"]
@@ -1089,30 +1085,7 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
         let accepted_bytes = receipt(&f.db)?;
 
         let writes = f.db.total_changes();
-        {
-            let tx = f.db.transaction_with_behavior(Immediate)?;
-            refresh_issued_repertoire_label(&tx, id, "white", "Wrong color")?;
-            refresh_issued_repertoire_label(&tx, "other", "black", "Wrong repertoire")?;
-            refresh_issued_repertoire_label(&tx, id, "black", label)?;
-            tx.commit()?;
-        }
-        assert_eq!(f.db.total_changes(), writes);
-        for name in ["Renamed", label] {
-            let tx = f.db.transaction_with_behavior(Immediate)?;
-            refresh_issued_repertoire_label(&tx, id, "black", name)?;
-            tx.commit()?;
-            let current = serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?;
-            assert_eq!(current["opening"]["repertoire_label"], name);
-            let mut expected = accepted["view"].clone();
-            expected["opening"]["repertoire_label"] = json!(name);
-            assert_eq!(current, expected);
-            assert_eq!(receipt(&f.db)?, accepted_bytes);
-        }
-
-        let writes = f.db.total_changes();
-        action_only.store(true, Ordering::Relaxed);
         assert_eq!(f.command(command)?.reply, accepted);
-        action_only.store(false, Ordering::Relaxed);
         assert_eq!(f.db.total_changes(), writes);
         assert_eq!(forbidden_reads.load(Ordering::Relaxed), 0);
         f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
@@ -1125,6 +1098,13 @@ fn addressed_repertoire_label_and_answer_are_independent_at_the_same_position() 
             catalog::repertoire_label(&f.db, &repertoire, &color)?.as_deref(),
             Some(label)
         );
+        for name in ["Renamed", label] {
+            f.db.execute("UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id=?2 AND color=?3",
+                         (name, &repertoire, &color))?;
+            assert_eq!(catalog::repertoire_label(&f.db, &repertoire, &color)?.as_deref(), Some(name));
+            assert_eq!(serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?, accepted["view"]);
+            assert_eq!(receipt(&f.db)?, accepted_bytes);
+        }
         f.send(&accepted["view"], json!({"kind":"leave"}))?;
     }
     assert_eq!(f.assessments()?, 2);
@@ -1180,7 +1160,7 @@ fn prepared_opening_and_receipt_do_not_depend_on_card_titles() -> Result<()> {
             after: None,
         };
         let issued = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
-        assert_eq!(issued["opening"]["repertoire_label"], "Repertoire heading");
+        assert!(issued["opening"].get("repertoire_label").is_none());
         assert_eq!(issued["opening"]["role"], "teach");
         assert_eq!(issued["title"], "");
         let run = issued["opening"]["run"].as_i64().unwrap();
@@ -1654,5 +1634,193 @@ fn mistake_note_is_hidden_for_blind_prompts_and_changed_publication() -> Result<
     assert_eq!(save_mistake(&mut f.db, serde_json::from_value(stale)?)?["status"],"unavailable");
     assert_eq!(save_mistake(&mut f.db, serde_json::from_value(command)?)?,receipt);
     assert_eq!(f.assessments()?,1);
+    Ok(())
+}
+
+#[test]
+fn study_is_independent_of_inline_label_columns() -> Result<()> {
+    for deny_fresh in [true, false] {
+        let mut fixture = Fixture::new()?;
+        let cards = fixture.route(&["e2e4"])?;
+        fixture.db.flush_prepared_statement_cache();
+        fixture.db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "current_opening_catalog_reply", column_name: "study_label" }
+                if deny_fresh && ctx.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "opening_session_run", column_name: "issued_repertoire_label" }
+                => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let issued = fixture.start(&cards[0])?;
+        let current = serde_json::to_value(current_at(&fixture.db, fixture.now)?.unwrap())?;
+        assert_eq!(current, issued);
+        assert!(current["opening"].get("repertoire_label").is_none());
+        let accepted = fixture.play(&issued, "e2e4")?;
+        assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        let before = fixture.db.total_changes();
+        assert_eq!(fixture.play(&issued, "e2e4")?, accepted);
+        assert_eq!(fixture.db.total_changes(), before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
+    use crate::{daily_store, queue_store, review};
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("history.sqlite3");
+    let mut db = db::Database::init(&path)?;
+    let now = chrono::Utc::now().timestamp();
+    catalog::save_opening(
+        &db,
+        &catalog::OpeningInput {
+            name: "Opening".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: String::new(),
+                moves: vec!["e2e4".into()],
+            },
+        },
+        None,
+    )?;
+    while !queue_store::seed_batch(&mut db)? {}
+    daily_store::prepare_test_day(&mut db, now)?;
+    let dataset = db::dataset(&db)?;
+    let next = study::Next {
+        dataset: Some(dataset.clone()),
+        after: None,
+    };
+    let issued = serde_json::to_value(review::next_at(&mut db, next, now)?.unwrap())?;
+    let run = issued["opening"]["run"].as_i64().unwrap();
+    let command = |revision, action| Command {
+        dataset: dataset.clone(),
+        run,
+        revision,
+        action,
+    };
+    let play = || command(0, json!({"kind":"play","movement":"e2e4"}));
+    let accepted = review::opening_command_at(&mut db, play(), now)?;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["moves"][0], "e2e4");
+    review::opening_command_at(&mut db, command(1, json!({"kind":"leave"})), now)?;
+    db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+         VALUES('proof','tactic','Preview','white',?1,'root',json_array('e2e4'))",
+        [issued["fen"].as_str().unwrap()],
+    )?;
+    db.execute_batch(
+        "INSERT INTO attempts(card_id,issued_answers) VALUES('proof',json_array('e2e4'));
+         UPDATE study SET active=last_insert_rowid();",
+    )?;
+    let writer = crate::writer::Writer::start(db::Database::open(&path)?, None)?;
+    let commands = db::interactive::study::opening_line(writer.clone(), path.clone());
+    let changes = |writer: crate::writer::Writer| async move {
+        writer.study(|db| Ok(db.total_changes())).await
+    };
+    // The writer may recover the command, but must never reauthorize its
+    // projection on the physical write slot.
+    writer
+        .study(|db| {
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                AuthAction::Read {
+                    table_name: "cards" | "attempts" | "learning" | "opening_session_current",
+                    ..
+                } | AuthAction::Read {
+                    table_name: "opening_session_receipt" | "opening_command_archive",
+                    column_name: "reply",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            Ok(())
+        })
+        .await?;
+    let unavailable =
+        db::interactive::study::opening_line(writer.clone(), directory.path().join("missing"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unavailable.execute(play()).await?)?,
+        json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
+    );
+    for archive in [false, true] {
+        if archive {
+            db.execute_batch(
+                "INSERT INTO opening_command_archive SELECT run,revision,action,reply
+                 FROM opening_session_receipt WHERE revision=0;
+                 DELETE FROM opening_session_receipt WHERE revision=0;",
+            )?;
+        }
+        let writes = changes(writer.clone()).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&commands.execute(play()).await?)?,
+            json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"opening_answer_withheld"})
+        );
+        assert_eq!(writes, changes(writer.clone()).await?);
+    }
+    // The board reached by e4 does not itself reveal a black reply.
+    db.execute(
+        "UPDATE cards SET color='black',fen=?1,answers=json_array('e7e5') WHERE id='proof'",
+        [accepted["view"]["fen"].as_str().unwrap()],
+    )?;
+    let writes = changes(writer.clone()).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&commands.execute(play()).await?)?, accepted);
+    // A retained two-ply playback from the very same root does disclose it.
+    let mut playback = accepted.clone();
+    playback["view"]["opening"]["feedback"]["moves"] = json!(["e2e4", "e7e5"]);
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        (serde_json::to_string(&playback)?, run),
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&commands.execute(play()).await?)?["code"],
+        "opening_answer_withheld"
+    );
+    assert_eq!(writes, changes(writer.clone()).await?);
+    // A damaged archival projection must not erase acceptance or be parsed
+    // on the writer, even when its first byte is invalid JSON.
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        ("!".repeat(crate::optional_read::MAX_JSON + 1), run),
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&commands.execute(play()).await?)?,
+        json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
+    );
+    assert_eq!(writes, changes(writer.clone()).await?);
+    let mut oversized = accepted.clone();
+    oversized["view"]["title"] = json!("x".repeat(crate::optional_read::MAX_JSON));
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        (serde_json::to_string(&oversized)?, run),
+    )?;
+    let held = serde_json::from_slice::<Value>(&commands.execute(play()).await?)?;
+    assert_eq!(held["code"], "view_unavailable");
+    assert_eq!(held["accepted"], true);
+    assert!(held.get("view").is_none());
+    assert_eq!(writes, changes(writer.clone()).await?);
+    // Valid JSON padded past the persisted byte budget must be refused
+    // before parsing, even though re-encoding would strip the padding.
+    let mut padded = serde_json::to_string(&accepted)?;
+    padded.push_str(&" ".repeat(MAX_RECEIPT_BYTES - padded.len()));
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
+        (format!("{padded} "), run),
+    )?;
+    let held = serde_json::from_slice::<Value>(&commands.execute(play()).await?)?;
+    assert_eq!(held["code"], "view_unavailable");
+    let action = serde_json::to_string(&play().action)?;
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1,action=?2 WHERE run=?3 AND revision=0",
+        (&padded, format!("{action}{}", " ".repeat(MAX_RECEIPT_BYTES)), run),
+    )?;
+    let error = commands.execute(play()).await.unwrap_err();
+    assert!(error.is::<ContextUnavailable>());
+    db.execute(
+        "UPDATE opening_command_archive SET action=?1 WHERE run=?2 AND revision=0",
+        (&action, run),
+    )?;
+    assert_eq!(writes, changes(writer.clone()).await?);
+    db.execute("UPDATE study SET active=NULL", [])?;
+    let writes = changes(writer.clone()).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&commands.execute(play()).await?)?, accepted);
+    assert_eq!(writes, changes(writer.clone()).await?);
     Ok(())
 }
