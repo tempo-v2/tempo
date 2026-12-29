@@ -84,6 +84,7 @@ pub enum Reader {
     GameDeparture,
     CoverageDefaultsSettings,
     OpeningPlaybackSettings,
+    RepertoireReviewDisclosure,
     RepertoireReviewScan,
     RepertoireReviewOffers,
     RepertoireReviewRoutes,

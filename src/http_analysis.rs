@@ -206,6 +206,12 @@ pub(super) async fn opening_position_reply(
 
 use crate::repertoire_consistency;
 
+pub(super) async fn repertoire_review_disclosure(
+    State(app): State<application::RepertoireReviewDisclosure>,
+) -> ViewResult {
+    app.call().await
+}
+
 pub(super) async fn repertoire_review_scan(
     State(app): State<application::RepertoireReviewScan>,
     Json(request): Json<repertoire_consistency::ScanRequest>,

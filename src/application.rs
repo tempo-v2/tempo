@@ -2411,6 +2411,7 @@ impl OpeningPositionReply {
     }
 }
 
+owned_operation!(RepertoireReviewDisclosure { database: PathBuf }, crate::repertoire_consistency::disclosure, () -> ViewResult);
 owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
 owned_operation!(RepertoireReviewOffers { database: PathBuf }, crate::repertoire_consistency::offers, (request: crate::repertoire_consistency::OffersRequest) -> ViewResult);
 owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (address: crate::repertoire_consistency::Address) -> ViewResult);

@@ -2588,6 +2588,10 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/openings/edit/status", get(opening_edit_status))
         .route(
+            "/api/openings/consistency/disclosure",
+            get(http_analysis::repertoire_review_disclosure),
+        )
+        .route(
             "/api/openings/consistency/scan",
             post(http_analysis::repertoire_review_scan).layer(DefaultBodyLimit::max(2048)),
         )

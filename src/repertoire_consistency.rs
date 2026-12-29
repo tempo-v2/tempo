@@ -142,10 +142,30 @@ struct ScanPage {
 
 #[derive(Serialize)]
 struct Scan {
+    disclosure_basis: String,
     positions: usize,
     matches: usize,
     pairs: Vec<Pair>,
     next: Option<ScanPage>,
+}
+
+/// Reauthorize every visible row without repeating the authored pair search.
+pub async fn disclosure(database: PathBuf) -> ViewResult {
+    let bytes = optional_read::read_until(
+        optional_read::Reader::RepertoireReviewDisclosure,
+        database,
+        |db, _| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            Ok(json!({
+                "dataset": db::dataset(&tx)?,
+                "disclosure_basis": crate::opening_disclosure::basis(&withheld),
+            }))
+        },
+    )
+    .await
+    .map_err(ApiError)?;
+    Ok(json_view(bytes))
 }
 
 pub async fn scan(database: PathBuf, request: ScanRequest) -> ViewResult {
@@ -283,6 +303,7 @@ fn scan_authored(
         });
     }
     Ok(Scan {
+        disclosure_basis: crate::opening_disclosure::basis(withheld),
         positions: result.positions,
         matches: result.matches,
         pairs,
