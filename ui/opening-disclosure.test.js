@@ -1,3 +1,4 @@
+import { installBoardGeometry } from "./board-fixture.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -12,7 +13,7 @@ async function mountFixture() {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: {
-      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx";',
+      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx"; export { Tactics } from "./src/library.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)),
     },
     bundle: true,
@@ -175,4 +176,44 @@ test("contrast and puzzle changes invalidate reports without interpreting attemp
     assert.ok(state.reads.length > count, path);
     assert.deepEqual(state.visible(), [true, true, true, true]);
   }
+});
+
+test("Saved puzzle preview drops a captured answer and restores only the reauthorized selection", async t => {
+  const { Tactics, document, window, root, cleanup } = await mountFixture();
+  window.matchMedia = () => Object.assign(new EventTarget(), { matches: true });
+  t.after(installBoardGeometry(window));
+  globalThis.requestAnimationFrame = callback => setTimeout(() => callback(performance.now()), 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  t.after(cleanup);
+  const puzzle = { id: "capture", name: "Queen capture",
+    route: { fen: "4k3/8/8/3q4/4P3/8/8/6K1 w - - 0 1", moves: ["e4d5"] } };
+  const listeners = new Set();
+  const original = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    constructor() { listeners.add(this); }
+    close() { listeners.delete(this); }
+  };
+  t.after(() => { globalThis.BroadcastChannel = original; });
+  let blind = true;
+  const signal = () => act(async () => {
+    for (const channel of [...listeners]) channel.onmessage?.({});
+  });
+  t.mock.method(globalThis, "fetch", async path => {
+    assert.ok(path.startsWith("/api/tactics"));
+    const item = blind ? { id: puzzle.id, withheld: true } : puzzle;
+    return Response.json([item, { id: "safe", name: "Other puzzle" }]);
+  });
+  await act(async () => root.render(createElement(Tactics, {
+    sounds: { cancel() {}, play() {} }, captured: puzzle, libraryJump: { id: puzzle.id, tab: "library" }, onLibraryJump() {},
+  })));
+  assert.doesNotMatch(document.body.textContent, /Queen capture/);
+  assert.match(document.body.textContent, /Other puzzle/);
+  blind = false;
+  await signal();
+  assert.match(document.body.textContent, /Queen capture/);
+  assert.ok(document.querySelector("h2") && [...document.querySelectorAll("h2")].some(h => h.textContent === puzzle.name));
+  blind = true;
+  await signal();
+  assert.doesNotMatch(document.body.textContent, /Queen capture/);
+  assert.match(document.body.textContent, /Other puzzle/);
 });
