@@ -473,6 +473,15 @@ uses Next if delivery of the new exercise is interrupted. Visibility and
 unmount cancel disposable reads. Pending commands remain recoverable by
 their own identity when a view closes.
 
+Visible feedback reads only the addressed Study card notes. Refresh on a
+Study change, return to the tab and every five seconds while visible. No
+opening comparison or authoring request is needed. Marked details, puzzle
+editing and removal previews share the visible workspace disclosure check
+with card analysis. Conceal the old detail on invalidation and wait for its
+delivery to finish before starting the next addressed read. Reauthorize
+before restoring a draft. Neither a delayed read nor a refusal changes the
+pending command or resubmits it.
+
 ## Captured and game tactic backlogs
 
 Tactics offers **Captured** and **From your games**. They open the shared Study
