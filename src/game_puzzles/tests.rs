@@ -361,6 +361,7 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
                     | "lichess_cards" | "game_puzzle_study" | "game_puzzle_tactics_grade",
                 ..
             } if !terminal => Authorization::Deny,
+            AuthAction::Insert { table_name: "game_puzzle_drills" } if !terminal => Authorization::Allow,
             // An accepted miss may persist the addressed ungraded correction.
             AuthAction::Insert { table_name: "tactic_correction" } if terminal => Authorization::Allow,
             // SQLite prepares triggered statements before testing WHEN.
@@ -476,6 +477,18 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
     };
     assert_eq!(count(&db, "learning")?, 0, "Start is blind and ungraded");
     assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
+    let drill = json!({"dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
+        "practice":true,"misses_only":true,"request":"01234567-0123-4567-89ab-0123456789aa"});
+    let exercise = send("/api/tactics/game-puzzles/start".into(), Some(drill.clone())).await?;
+    assert_eq!(send("/api/tactics/game-puzzles/start".into(), Some(drill)).await?, exercise);
+    let answer = json!({"dataset":dataset,"play":exercise["play"],"step":0,"played":accepted});
+    let correct = send("/api/tactics/plays/move".into(), Some(answer.clone())).await?;
+    assert_eq!(correct["result"]["rating"], "Good");
+    assert!(correct["result"]["game_study"].is_null());
+    assert_eq!(send("/api/tactics/plays/move".into(), Some(answer)).await?, correct);
+    assert_eq!(count(&db, "learning")?, 0);
+    assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 0);
+    assert_eq!(count(&db, "queue_pending")?, 1);
     let two_page = send(format!("/api/tactics/game-puzzles?dataset={dataset}"), None).await?;
     let two = &two_page["rows"][0];
     let two_start = send("/api/tactics/game-puzzles/start".into(), Some(json!({
@@ -565,10 +578,12 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
     assert_eq!(crate::study_store::test_attempt_card(&db, attempt)?, legacy_card);
     assert!(study.solution.is_none());
     assert_eq!(count(&db, "queue_pending")?, 1, "Only the unrelated capture is pending");
+    settling.store(false, std::sync::atomic::Ordering::Relaxed);
     let another = send("/api/tactics/game-puzzles/start".into(), Some(json!({
         "dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
-        "practice":true,"request":"01234567-0123-4567-89ab-0123456789ad"
+        "practice":true,"misses_only":true,"request":"01234567-0123-4567-89ab-0123456789ad"
     }))).await?;
+    settling.store(true, std::sync::atomic::Ordering::Relaxed);
     let newer_miss = json!({"dataset":dataset,"play":another["play"],"step":0,"played":"f7f6"});
     let wrong = send("/api/tactics/plays/move".into(), Some(newer_miss.clone())).await?;
     assert_eq!(wrong, json!({"dataset":dataset,"play":another["play"],"step":0,
@@ -631,6 +646,7 @@ fn corrected_date_fences_game_offer(source: Option<crate::queue_store::TacticSou
     tx.commit()?;
 
     let launch = || Start {
+        misses_only: false,
         dataset: dataset.clone(), puzzle: puzzle.clone(), revision: version.clone(),
         request: "12345678-9012-3456-7890-123456789012".into(), practice: true,
     };
@@ -754,6 +770,7 @@ fn corrected_retained_date_fences_game_offer(
     assert!(schedule.is_some());
     assert!(study_binding(&db, old.key())?.is_none());
     let launch = || Start {
+        misses_only: false,
         dataset: dataset.clone(), puzzle: old.key().to_owned(), revision: old.version().to_owned(),
         request: "12345678-9012-3456-7890-123456789012".into(), practice: true,
     };
@@ -897,6 +914,7 @@ fn confirm_with_newer_miss(correct: bool) -> Result<()> {
     while !crate::queue_store::seed_batch(&mut db)? {}
     let finish = |db: &mut Connection, id, played| -> Result<_> {
         let play = start(db, Start {
+            misses_only: false,
             dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
@@ -1003,6 +1021,7 @@ fn shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_wit
 
     let finish = |db: &mut Connection, id, played| -> Result<_> {
         let play = start(db, Start {
+            misses_only: false,
             dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
@@ -1084,6 +1103,7 @@ fn retained_versions_of_one_shared_exercise_settle_without_grading_the_current_c
 
     let settle = |db: &mut Connection, id, version: &str| -> Result<FullLineOutcome> {
         let play = start(db, Start {
+            misses_only: false,
             dataset: dataset.clone(), puzzle: current.key().into(), revision: version.into(),
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
@@ -1145,6 +1165,7 @@ fn listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_d
     tx.commit()?;
     let finish = |db: &mut Connection, id, exercise: &PublishedExercise, played| -> Result<_> {
         let play = start(db, Start {
+            misses_only: false,
             dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
@@ -1263,6 +1284,7 @@ fn exhausted_intake_recovers_a_live_alias_when_the_new_canonical_version_is_unli
 
     let finish = |db: &mut Connection, id, played| -> Result<_> {
         let play = start(db, Start {
+            misses_only: false,
             dataset: dataset.clone(), puzzle: canonical.key().to_owned(), revision: canonical.version().to_owned(),
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
@@ -1454,6 +1476,7 @@ fn older_game_reenters_normal_scheduling_and_next_day_can_grade_again() -> Resul
     )?;
     let finish = |db: &mut Connection, when, id| -> Result<serde_json::Value> {
         let started = start(db, Start {
+            misses_only: false,
             dataset: dataset.clone(), puzzle: puzzle.clone(), revision: revision.clone(),
             request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
         })?;
@@ -1659,6 +1682,7 @@ fn independent_legacy_revisions_fence_game_study_and_recover_current_publication
 
         let finish = |db: &mut Connection, request, played| -> Result<_> {
             let started = start(db, Start {
+                misses_only: false,
                 dataset: dataset.clone(), puzzle: puzzle.clone(), revision: version.clone(),
                 request: format!("00000000-0000-0000-0000-{request:012}"), practice: true,
             })?;
@@ -1800,6 +1824,7 @@ fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> R
 
     // Grade the current republication before the optional worker sees it.
     let started = start(&mut db, Start {
+        misses_only: false,
         dataset: dataset.clone(), puzzle, revision: published.clone(),
         request: "00000000-0000-0000-0000-000000000099".to_owned(), practice: true,
     })?;
@@ -1822,5 +1847,49 @@ fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> R
     assert!(matches!(old.view.result.unwrap().rating, crate::learning::Rating::Again));
     assert_eq!(schedule(&db)?, before, "An older Study board cannot grade the replacement");
     assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 0);
+    Ok(())
+}
+
+#[test]
+fn drill_miss_survives_restart_and_a_correct_drill() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drill.sqlite3");
+    let mut db = crate::Database::init(&path)?;
+    let tx = db.transaction()?;
+    publish_test_mate(&tx, "drill", "2022-01-01")?;
+    tx.commit()?;
+    let dataset = crate::db::dataset(&db)?;
+    let (puzzle, revision): (String, String) = db.query_row(
+        "SELECT puzzle,version FROM game_puzzle_collection", [], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let launch = |id, misses_only| Start {
+        dataset: dataset.clone(), puzzle: puzzle.clone(), revision: revision.clone(),
+        practice: true, misses_only, request: format!("00000000-0000-0000-0000-{id:012}"),
+    };
+    let miss = start(&mut db, launch(1, true))?.play;
+    assert!(start(&mut db, launch(1, false)).is_err());
+    let solve = start(&mut db, launch(2, true))?.play;
+    drop(db);
+    let mut db = crate::Database::init(&path)?;
+    let finish = |db: &mut Connection, play, played| -> Result<serde_json::Value> {
+        let reply = crate::review::move_full_line(db, crate::full_line::Move {
+            dataset: dataset.clone(), play, step: 0, played,
+        }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card })?;
+        Ok(serde_json::to_value(reply.view.result)?)
+    };
+    let result = finish(&mut db, miss, None)?;
+    assert_eq!(result["rating"], "Again");
+    assert_eq!(result["game_study"], "review_queued");
+    assert_eq!(finish(&mut db, miss, None)?, result);
+    let state = |db: &Connection| db.query_row(
+        "SELECT stability,difficulty,due_at,(SELECT count(*) FROM queue_pending) FROM learning",
+        [], |r| Ok((r.get::<_, f32>(0)?, r.get::<_, f32>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+    );
+    let before = state(&db)?;
+    assert_eq!(before.3, 1);
+    let correct = finish(&mut db, solve, Some("f7e8".into()))?;
+    assert_eq!(correct["rating"], "Good");
+    assert!(correct["game_study"].is_null());
+    assert_eq!(state(&db)?, before);
     Ok(())
 }

@@ -65,6 +65,13 @@ const DEFAULTS_SCHEMA: i32 = 121;
 const IMPACT_SCHEMA: i32 = 122;
 const EXCHANGE_SCHEMA: i32 = 123;
 pub(crate) const SCHEMA: i32 = 124;
+const DRILL_LAYOUT: &str = "CREATE TABLE game_puzzle_drills(play INTEGER PRIMARY KEY REFERENCES lichess_plays(id)) STRICT";
+
+fn check_drill_layout(db: &Connection) -> Result<()> {
+    let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='game_puzzle_drills'", [], |r| r.get(0))?;
+    ensure!(sql == DRILL_LAYOUT, "Unexpected game puzzle drill layout");
+    Ok(())
+}
 const EXCHANGE_LAYOUT: &str = include_str!("db/exchange.sql");
 
 fn check_exchange_layout(db: &Connection) -> Result<()> {
@@ -511,6 +518,7 @@ impl Database {
             check_defaults_layout(&db)?;
             check_impact_layout(&db)?;
             check_exchange_layout(&db)?;
+            check_drill_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -706,7 +714,7 @@ impl Database {
     fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
         // Rewind schema 123 before a disposable predecessor drops the
         // enrollment table and Queue columns referenced by the projection.
-        db.execute_batch("DROP VIEW IF EXISTS queue_exchange_priority;
+        db.execute_batch("DROP TABLE IF EXISTS game_puzzle_drills; DROP VIEW IF EXISTS queue_exchange_priority;
                           DROP TABLE IF EXISTS exchange_check;
                           DROP TRIGGER IF EXISTS exchange_remove;")?;
         db.execute_batch(
@@ -1324,6 +1332,7 @@ impl Database {
         if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
         if version >= IMPACT_SCHEMA { install_impact_layout(&db)?; }
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
+        if version >= SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             if version >= SCHEMA {
@@ -4305,5 +4314,39 @@ fn integrity_exchange_layout_checks_effects() -> Result<()> {
     db.execute_batch(&original.replace("WHERE card=old.card", "WHERE 0"))?;
     drop(db);
     assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn motif_drill_upgrade_keeps_ordinary_practice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("drill.db");
+    let mut prior = Database::create(&path, EXCHANGE_SCHEMA)?;
+    let tx = prior.transaction()?;
+    let exercise = crate::full_line::PublishedExercise::from_source(
+        "game-puzzle", "retained-drill", "v1".into(),
+        crate::chess::Route { fen: "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1".into(), moves: vec!["f7e8".into()] },
+    )?;
+    crate::full_line_store::publish(&tx, &exercise)?;
+    let request = "01234567-0123-4567-89ab-0123456789ab";
+    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?.play;
+    tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [request])?;
+    tx.commit()?;
+    let identity = dataset(&prior)?;
+    check_exchange_layout(&prior)?;
+    assert!(prior.prepare("SELECT * FROM game_puzzle_drills").is_err());
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    let current = Database::init(&path)?;
+    assert_eq!(dataset(&current)?, identity);
+    check_drill_layout(&current)?;
+    assert!(crate::full_line_store::game_study_intent(&current, play)?);
+    assert!(!crate::full_line_store::is_game_drill(&current, play)?);
+    let intent = serde_json::json!({"dataset":identity,"puzzle":exercise.key(),"revision":"v1",
+        "practice":true,"request":request});
+    let mut current = current;
+    assert_eq!(crate::game_puzzles::start(&mut current, serde_json::from_value(intent)?)?.play, play);
+    assert_eq!(current.query_row("SELECT count(*) FROM game_puzzle_drills", [], |r| r.get::<_, i64>(0))?, 0);
     Ok(())
 }

@@ -55,7 +55,8 @@ function commandKey(scope, command) {
 }
 
 function sameStartIntent(left, right) {
-  return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice;
+  return left.puzzle === right.puzzle && left.revision === right.revision && left.practice === right.practice &&
+    (left.misses_only ?? false) === (right.misses_only ?? false);
 }
 
 export async function savePuzzleCommand(scope, command, guardDecision = false, signal) {

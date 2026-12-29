@@ -174,6 +174,7 @@ impl Database {
             } else {
                 super::check_exchange_layout(&tx)?;
             }
+            tx.execute_batch(super::DRILL_LAYOUT)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());

@@ -176,6 +176,11 @@ pub fn check_surface(db: &Connection, id: i64, surface: Surface) -> Result<()> {
 }
 
 /// The saved scheduling intent belongs to completion of this Tactics play.
+pub(crate) fn is_game_drill(db: &Connection, play: i64) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_drills WHERE play=?1)",
+        [play], |row| row.get(0))?)
+}
+
 pub(crate) fn game_study_intent(db: &Connection, play: i64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT game_study FROM lichess_plays WHERE id=?1 AND mode='practice'",

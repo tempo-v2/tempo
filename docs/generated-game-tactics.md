@@ -783,3 +783,15 @@ source can be checked again. Queue projects the hold as a distinct nonexpiring m
 invalidates due coverage and prepared order atomically. User holds, active
 attempts, receipts, pending obligations, Learning and game reports survive.
 A retained practice link can become unavailable before launch.
+
+### Motif drills from your games
+
+Collection uses the existing visible dataset, motif, optional dates and piece
+and one 25-row cursor page at a time. Drill starts at the first visible row.
+Next stays in the same query. The chosen action supplies misses_only on Start,
+independent of labels or ordering. Store binds it to one play and request.
+Schema 124 defaults existing plays and omitted fields to ordinary practice.
+A correct drill solution commits only play progress and replay receipts.
+Again uses the existing atomic game miss path including same-day deduplication,
+new review obligations, capture confirmation and eligibility holds. Delivery
+retries reuse the saved command. No archive scan or Study selection is needed.
