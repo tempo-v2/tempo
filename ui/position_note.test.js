@@ -191,7 +191,10 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     for (denied of [true, false]) {
       await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
       assert.equal(content().includes("Best move"), !denied);
-      assert.equal(shapes.length, denied ? 0 : 1);
+      assert.deepEqual(shapes, [], "only the verified lesson supplies board clues");
+      assert.equal(calls.at(-1), "/api/study/tactic-feedback/12?dataset=test");
+      if (denied) assert.equal(content(), "");
+      else assert.match(content(), /Best move · Nc3\+/);
     }
   } finally {
     await act(async () => root.unmount());
