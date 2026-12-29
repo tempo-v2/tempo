@@ -17,7 +17,7 @@ function removeLegacy(dataset, saved) {
 async function forgetReview(dataset, saved) {
   try {
     return await navigator.locks.request(key(dataset), { signal: AbortSignal.timeout(1000) },
-      () => removeLegacy(dataset, saved));
+      () => !read(dataset) && removeLegacy(dataset, saved));
   } catch { return false; }
 }
 
@@ -145,10 +145,15 @@ async function locked(dataset, signal, task) {
   }, task);
 }
 
+function currentReview(dataset, saved) {
+  const latest = read(dataset);
+  if (!latest || latest.cleared || latest.browser !== saved.browser || latest.review !== saved.review) throw stale();
+  return latest;
+}
+
 export function openReview(dataset, entry, signal) {
   return locked(dataset, signal, async () => {
-    const latest = read(dataset);
-    if (!latest || latest.review !== entry.review) throw stale();
+    const latest = currentReview(dataset, entry);
     const result = await deliver(dataset, latest, signal);
     if (result.state === "cleared") throw stale();
     return result;
@@ -158,11 +163,10 @@ export function openReview(dataset, entry, signal) {
 export async function clearReview(dataset, saved, signal) {
   if (!saved.review) return forgetReview(dataset, saved);
   return locked(dataset, signal, async () => {
-    let latest = read(dataset);
-    if (latest?.review !== saved.review) throw stale();
+    let latest = currentReview(dataset, saved);
     if (latest.pending) {
       if ((await deliver(dataset, latest, signal)).state === "cleared") return true;
-      latest = read(dataset);
+      latest = currentReview(dataset, saved);
     }
     await send(dataset, latest, "clear", identity(dataset, latest), signal);
     return true;
@@ -181,12 +185,17 @@ function send(dataset, prior, action, input, signal, onJournaled) {
 }
 
 export function reviewSession(dataset, saved, route, color) {
-  let previous;
-  try { previous = read(dataset)?.review; } catch { /* surfaced in syncReview */ }
-  return { dataset, saved, route, color, previous, review: crypto.randomUUID() };
+  // Resume already selected its predecessor. A legacy checkpoint observed no v2 review.
+  const session = { dataset, saved, route, color, previous: saved?.review, review: crypto.randomUUID() };
+  if (!saved) {
+    try { session.previous = read(dataset)?.review; }
+    catch (error) { session.error = error; }
+  }
+  return session;
 }
 
 export function syncReview(session, book, plan, history, signal, action, onJournaled) {
+  if (session.error) return Promise.reject(session.error);
   const { dataset, route, color, previous, saved } = session;
   return locked(dataset, signal, async () => {
     let latest = read(dataset);

@@ -40,6 +40,97 @@ function legacyCheckpoint(expires) {
     records:[{done:true},{confirm:true}],boundary:JSON.stringify(["miss",0,"v1",scanRules])});
 }
 
+function competingReview(state, address = {browser:crypto.randomUUID(),review:crypto.randomUUID()}) {
+  const {browser,review} = address;
+  const prior = {browser,review,command:crypto.randomUUID()};
+  if (state === "confirmed") return JSON.stringify(prior);
+  if (state === "cleared") return JSON.stringify({browser,review,cleared:true});
+  const body = {dataset:"demo",browser,review,command:crypto.randomUUID(),issued:Date.now()};
+  return JSON.stringify({browser,review,pending:{action:"clear",body,prior}});
+}
+
+function observeWrites(t,window) {
+  const set = t.mock.method(window.localStorage,"setItem");
+  const remove = t.mock.method(window.localStorage,"removeItem");
+  return () => set.mock.callCount() + remove.mock.callCount();
+}
+
+for (const state of ["confirmed","pending","cleared"]) {
+  test("legacy Resume cannot adopt an intervening " + state + " review", async t => {
+    const calls = [];
+    const {tap,window,storage,text} = await submitPreview(t,{},(path,options)=>{
+      calls.push(path.split("/").pop());
+      const body = JSON.parse(options.body);
+      return Response.json({...body,state:path.endsWith("/clear") ? "cleared" : "complete"});
+    });
+    const raw = legacyCheckpoint(Date.now()+50000), newer = competingReview(state);
+    storage.set(legacy,raw);
+    await tap("New game");
+    const writes = observeWrites(t,window);
+    t.mock.method(window.localStorage,"getItem",key=>{
+      if (key === legacy && !storage.has(journal)) storage.set(journal,newer);
+      return storage.get(key);
+    });
+    await tap("Resume review");
+    assert.deepEqual({calls,writes:writes()},{calls:[],writes:0});
+    assert.equal(storage.get(journal),newer);
+    assert.equal(storage.get(legacy),raw);
+    assert.match(text(),/latest review changed/);
+  });
+}
+
+test("revalidating a retained review never delivers another review's pending Clear", async t => {
+  const calls = [], serve = jobServer();
+  let revision = "v1";
+  const {tap,window,storage,text} = await submitPreview(t,{},(path,options)=>{
+    calls.push(path.split("/").pop());
+    if (path.endsWith("/clear")) return Response.json({state:"cleared",command:JSON.parse(options.body).command});
+    return serve(path,options);
+  },undefined,()=>Response.json({kind:"miss",ply:0,revision,answers:[]}));
+  await tap("White");
+  await tap("New game");
+  const {browser} = JSON.parse(storage.get(journal));
+  const newer = competingReview("pending",{browser,review:crypto.randomUUID()});
+  revision = "v2";
+  const writes = observeWrites(t,window);
+  t.mock.method(navigator.locks,"request",async (name,options,task)=>{
+    const result = await task();
+    storage.set(journal,newer);
+    return result;
+  },{times:1});
+  await tap("Resume review");
+  assert.deepEqual({calls,writes:writes()},{calls:["start","status"],writes:0});
+  assert.equal(storage.get(journal),newer);
+  assert.match(text(),/latest review changed/);
+});
+
+for (const label of ["Resume review","Clear review","legacy Clear"]) {
+  test(label + " respects a competing tombstone", async t => {
+    const calls = [];
+    const {tap,window,storage} = await submitPreview(t,{},jobServer(action=>{ calls.push(action); }));
+    const old = label === "legacy Clear";
+    if (old) storage.set(legacy,legacyCheckpoint(Date.now()+50000));
+    else await tap("White");
+    await tap("New game");
+    const address = old ? undefined : JSON.parse(storage.get(journal));
+    storage.set(journal,competingReview("cleared",address));
+    const before = new Map(storage), writes = observeWrites(t,window);
+    await tap(old ? "Clear review" : label);
+    assert.deepEqual({calls,writes:writes()},{calls:old ? [] : ["start"],writes:0});
+    assert.deepEqual(storage,before);
+  });
+}
+
+test("a denied fresh predecessor read cannot authorize Start", async t => {
+  const calls = [];
+  const {tap,window,text} = await submitPreview(t,{},jobServer(action=>{ calls.push(action); }));
+  const writes = observeWrites(t,window);
+  t.mock.method(window.localStorage,"getItem",()=>{ throw new Error("unavailable"); },{times:1});
+  await tap("White");
+  assert.deepEqual({calls,writes:writes()},{calls:[],writes:0});
+  assert.match(text(),/Allow browser storage/);
+});
+
 test("a compatible browser-only checkpoint migrates without leaking headers or extending expiry", async t => {
   let input;
   const {tap,storage} = await submitPreview(t,{},jobServer((action,body)=>{ if(action==="start") input=body; }));
