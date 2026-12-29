@@ -43,9 +43,16 @@ pub(crate) fn check_tactic_route(
     route: &crate::chess::Route,
     stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let withheld = withheld_opening_positions(db)?;
+    check_route(route, &withheld_opening_positions(db)?, stopped)
+}
+
+fn check_route(
+    route: &crate::chess::Route,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     ensure!(
-        !crate::chess::route_crosses_positions(route, &withheld, &|| {
+        !crate::chess::route_crosses_positions(route, withheld, &|| {
             ensure!(!stopped(), crate::optional_read::Unavailable);
             Ok(())
         })?,
@@ -55,7 +62,10 @@ pub(crate) fn check_tactic_route(
 }
 
 pub(crate) fn check_tactic_root(db: &Connection, fen: &str) -> Result<()> {
-    let withheld = withheld_opening_positions(db)?;
+    check_root(fen, &withheld_opening_positions(db)?)
+}
+
+fn check_root(fen: &str, withheld: &[String]) -> Result<()> {
     if !withheld.is_empty() {
         let id = crate::chess::position_id(&crate::chess::position(fen)?);
         ensure!(!withheld.contains(&id), OpeningAnswerWithheld);
@@ -81,12 +91,31 @@ pub(crate) fn check_play(
     Ok(())
 }
 
+/// A standalone correction receipt exposes one or two playback plies and
+/// optionally a guide from the resulting board. The finished play separately
+/// exposes its entire solution and remains subject to check_play.
 pub(crate) fn check_correction(
     db: &Connection,
-    kind: &str,
-    activity: i64,
+    view: &crate::study::CorrectionView,
     stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let route = crate::tactic_correction::issued_route(db, kind, activity)?;
-    check_tactic_route(db, &route, stopped)
+    let playback = view.playback.as_ref().ok_or(crate::study::Conflict::Attempt)?;
+    ensure!(
+        (1..=2).contains(&playback.moves.len()) && playback.moves.last() == view.last_move.as_ref(),
+        crate::study::Conflict::Attempt
+    );
+    let withheld = withheld_opening_positions(db)?;
+    check_route(
+        &crate::chess::Route {
+            fen: playback.before.clone(),
+            moves: playback.moves.clone(),
+        },
+        &withheld,
+        stopped,
+    )?;
+    if view.guide.is_some() {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        check_root(&view.fen, &withheld)?;
+    }
+    Ok(())
 }

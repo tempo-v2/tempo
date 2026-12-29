@@ -645,13 +645,12 @@ async fn deliver_correction(
     input: crate::tactic_correction::Command,
     kind: &'static str,
 ) -> anyhow::Result<Vec<u8>> {
-    let activity = input.activity;
     let dataset = input.dataset.clone();
     let reply = writer.study(move |db| review::correct_tactic(db, input, kind, true)).await?;
     if reply.replayed {
-        return super::practice::authorize(database, dataset, reply, move |tx, _, stopped| {
-            crate::study_disclosure::check_correction(tx, kind, activity, stopped)
-        }).await;
+        return super::practice::authorize(
+            database, dataset, reply, crate::study_disclosure::check_correction,
+        ).await;
     }
     Ok(serde_json::to_vec(&reply)?)
 }
@@ -676,9 +675,7 @@ pub(crate) async fn practice_correction(
     let address = practice::Address::Correction { activity, step: input.step };
     let dataset = input.dataset.clone();
     let reply = writer.foreground(move |db| review::correct_tactic(db, input, "puzzle", false)).await?;
-    practice::deliver(database, dataset, address, reply, move |tx, _, stopped| {
-        crate::study_disclosure::check_correction(tx, "puzzle", activity, stopped)
-    }).await
+    practice::deliver(database, dataset, address, reply, crate::study_disclosure::check_correction).await
 }
 
 #[cfg(test)]

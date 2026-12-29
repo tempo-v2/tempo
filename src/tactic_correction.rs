@@ -58,10 +58,6 @@ fn load(db: &Connection, kind: &str, id: i64) -> Result<Option<(chess::Route, us
     .transpose()
 }
 
-pub(crate) fn issued_route(db: &Connection, kind: &str, activity: i64) -> Result<chess::Route> {
-    Ok(load(db, kind, activity)?.ok_or(Conflict::Attempt)?.0)
-}
-
 fn project(route: &chess::Route, step: usize) -> Result<CorrectionView> {
     Ok(CorrectionView {
         replayed: false,
