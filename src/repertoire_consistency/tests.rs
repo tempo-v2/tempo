@@ -59,6 +59,7 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     opening(&db, "Second", "1. Nf3 Nf6 2. d4 e5 3. dxe5 *", Some(&repertoire))?;
     let input = request(&db, repertoire.clone())?;
     let report = scan_repertoire(&mut db, input, &|| false)?;
+    let before = serde_json::to_value(&report)?;
     let pair = report.pairs.into_iter().find(|pair| pair.replies.iter().any(|reply| reply.san == "e4")
         && pair.replies.iter().any(|reply| reply.san == "d4")).context("comparison fixture")?;
     let replies = load_pair(&db, &pair.address)?;
@@ -79,8 +80,28 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     assert!(filtered.pairs.iter().all(|pair| !pair.address.positions.contains(protected)));
     let result = routes(database.clone(), pair.address.clone()).await;
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
-    let result = analyze(database, None, pair.address).await;
+    let result = analyze(database.clone(), None, pair.address).await;
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
+    let dataset = db::dataset(&db)?;
+    let writer = writer::Writer::start(db, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let app = std::sync::Arc::new(crate::Runtime::new(database, writer.clone(), None));
+    let server = tokio::spawn(axum::serve(listener, crate::router(folder.path(), port, app)).into_future());
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
+    let current = async || -> Result<Value> {
+        let response = client.get(format!("http://127.0.0.1:{port}/api/openings/consistency/disclosure")).send().await?;
+        assert_eq!(response.status().as_u16(), 200);
+        Ok(response.json().await?)
+    };
+    let hidden = current().await?;
+    assert_eq!(hidden, json!({"dataset":dataset, "disclosure_basis":crate::opening_disclosure::basis(&withheld)}));
+    assert_eq!(serde_json::to_value(filtered)?["disclosure_basis"], hidden["disclosure_basis"]);
+    assert_ne!(before["disclosure_basis"], hidden["disclosure_basis"]);
+    writer.foreground(|db| crate::study_store::issue(db, None)).await?;
+    assert_eq!(current().await?, json!({"dataset":dataset, "disclosure_basis":before["disclosure_basis"]}));
+    server.abort();
+    writer.close();
     Ok(())
 }
 
