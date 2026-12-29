@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { disposableAttempt, subscribeOpeningDisclosure } from "./api.js";
+import { disposableAttempt, readWorkspaceView, subscribeOpeningDisclosure } from "./api.js";
 import { position, Replay } from "./board.jsx";
 import { moveLabel } from "./opening_workspace.jsx";
 import { playerColor, scanPlan, scanState } from "./paste_review.js";
@@ -163,7 +163,7 @@ async function comparisonPass(input, signal, deadline) {
   }
   for (let attempt = 0; ; attempt++) {
     try {
-      const result = await disposableAttempt("games/preview", input, signal, remaining());
+      const result = await readWorkspaceView("games/preview", signal, { data: input, timeoutMs: remaining() });
       remaining();
       return result;
     } catch (error) {

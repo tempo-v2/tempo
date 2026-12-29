@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, readWorkspaceView } from "./api.js";
 import { scanRules } from "./paste_review.js";
 import { decodeLegacyRecords, decodeLegacyReview } from "./paste_legacy.js";
 
@@ -113,12 +113,14 @@ async function deliver(dataset, entry, signal) {
   }
   let result;
   try {
-    // Hiding the tab cancels disposable status only. Already journaled
-    // commands may finish delivery within the original attempt budget.
-    const timeout = AbortSignal.timeout(6000);
-    const delivery = entry.pending ? timeout : AbortSignal.any([signal, timeout]);
-    const keepalive = Boolean(entry.pending) && new Blob([JSON.stringify(body)]).size <= 60 * 1024;
-    result = await api("games/review/" + action, body, delivery, { requireJson: true, keepalive });
+    if (entry.pending) {
+      // Once journaled, commands keep their original delivery budget even on hide.
+      const keepalive = new Blob([JSON.stringify(body)]).size <= 60 * 1024;
+      result = await api("games/review/" + action, body, AbortSignal.timeout(6000), { requireJson: true, keepalive });
+    } else {
+      // Abort releases the journal lock. The next status still waits for physical settlement.
+      result = await readWorkspaceView("games/review/status", signal, { data: body, timeoutMs: 6000 });
+    }
   } catch (error) {
     // A different library or predecessor server cannot settle this journal.
     const owned = { 404: "review_absent", 409: "review_conflict", 410: "review_expired", 422: "review_invalid" };

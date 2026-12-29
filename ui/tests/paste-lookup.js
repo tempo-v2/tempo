@@ -90,13 +90,16 @@ test("retained lookup recovers on return and reconnect, fences stale sides and s
   assert.ok(stale.signal.aborted);
   assert.equal(calls.length,6);
   await act(async()=>fire("pageshow"));
+  assert.equal(calls.length,6);
+  await act(async()=>stale.resolve(Response.json({kind:"unsupported"})));
   assert.equal(calls.length,7);
   await tap("Playing as white · Change side");
   assert.ok(held.signal.aborted);
   await tap("Black");
   await act(async()=>{
-    for (const delivery of [stale,held]) delivery.resolve(Response.json({kind:"unsupported"}));
     fire("online"); hide(true); hide(false); fire("pageshow");
+    assert.equal(calls.length,7);
+    held.resolve(Response.json({kind:"unsupported"}));
   });
   assert.deepEqual(calls,[...Array(7).fill("white"),"black"]);
   assert.match(text(),/Playing as black.*Analysis complete/);
@@ -117,9 +120,10 @@ test("retained comparison recovers from busy preview after reconnect without ano
     window.dispatchEvent(new window.Event("online"));
   });
   assert.ok(held.signal.aborted);
+  assert.equal(calls,2);
+  await act(async()=>held.resolve(Response.json({kind:"unsupported"})));
   assert.equal(calls,3);
   await act(async()=>{
-    held.resolve(Response.json({kind:"unsupported"}));
     await new Promise(resolve=>setTimeout(resolve,1100));
   });
   assert.equal(calls,4);
@@ -222,7 +226,7 @@ for (const initial of ["start", "status", "preview"]) test("mounted paste protec
   assert.equal(calls.filter(action => action === "start").length, 1);
 });
 
-test("Study invalidation fences a late status without overlapping deliveries or restarting analysis", async t => {
+function studyHints(t) {
   const listeners = new Set();
   const original = globalThis.BroadcastChannel;
   globalThis.BroadcastChannel = class {
@@ -231,6 +235,73 @@ test("Study invalidation fences a late status without overlapping deliveries or 
   };
   t.after(() => { globalThis.BroadcastChannel = original; });
   const signal = () => act(async () => { for (const listener of listeners) listener.onmessage?.({data:null}); });
+  return { listeners, signal };
+}
+
+for (const stage of ["fetch", "decode"]) test("Study hints wait for physical preview " + stage, async t => {
+  const { signal } = studyHints(t);
+  let release, first, previews = 0;
+  const jobs = [];
+  const {tap, text} = await submitPreview(t, {}, jobServer(action => { jobs.push(action); }), undefined, (_, request) => {
+    if (++previews > 1) return Response.json({kind:"miss", ply:0, revision:"v2", answers:[]});
+    first = request;
+    const held = new Promise(resolve => { release = resolve; });
+    return stage === "fetch" ? held.then(() => Response.json({kind:"unsupported"})) :
+      { ok:true, json:() => held.then(() => ({kind:"unsupported"})) };
+  });
+  await tap("White");
+  for (let i = 0; i < 6; i++) await signal();
+  assert.ok(first.aborted);
+  assert.equal(previews, 1);
+  assert.deepEqual(jobs, []);
+  await act(async () => release());
+  assert.equal(previews, 2);
+  assert.deepEqual(jobs, ["start"]);
+  assert.match(text(), /Repertoire miss/);
+});
+
+test("preview admission includes suspended time in the comparison deadline", async t => {
+  const { signal } = studyHints(t);
+  let now = Date.now(), release, previews = 0;
+  t.mock.method(Date, "now", () => now);
+  const {tap, text} = await submitPreview(t, {}, jobServer(), undefined, () => {
+    if (++previews === 1) return new Promise(resolve => { release = () => resolve(Response.json({kind:"unsupported"})); });
+  });
+  await tap("White");
+  await signal();
+  now += 16000;
+  await act(async () => release());
+  assert.equal(previews, 1);
+  assert.match(text(), /comparison unavailable/);
+  await tap("Retry");
+  assert.equal(previews, 2);
+  assert.match(text(), /Repertoire miss/);
+});
+
+test("aborted status decode releases the journal lock for Clear", async t => {
+  const { signal } = studyHints(t);
+  let release, locked = false;
+  const calls = [];
+  const {tap, storage} = await submitPreview(t, {}, jobServer((action, _, job) => {
+    calls.push(action);
+    if (action === "status") return { ok:true, json:() => new Promise(resolve => { release = () => resolve(job); }) };
+  }));
+  navigator.locks.request = async (_, options, task) => {
+    if (locked) throw new DOMException("busy", "TimeoutError");
+    locked = true;
+    try { return await task(); } finally { locked = false; }
+  };
+  await tap("White");
+  for (let i = 0; i < 6; i++) await signal();
+  await tap("New game");
+  await tap("Clear review");
+  assert.deepEqual(calls, ["start","status","clear"]);
+  await act(async () => release());
+  assert.equal(JSON.parse([...storage.values()][0]).cleared, true);
+});
+
+test("Study invalidation fences a late status without overlapping deliveries or restarting analysis", async t => {
+  const { signal, listeners } = studyHints(t);
   let held;
   const calls = [];
   const {tap, text} = await submitPreview(t, {}, jobServer((action, _, job, options) => {
