@@ -445,18 +445,28 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
     preview_in(&db.transaction()?, input, &[])
 }
 
-fn authorize_target(target: &Value, withheld: &[String]) -> Result<()> {
+fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String]) -> Result<()> {
+    let target = &receipt["target"];
     if !withheld.is_empty() {
         ensure!(target.get("position_id").and_then(Value::as_str)
             .is_some_and(|id| !withheld.iter().any(|position| position == id)),
             crate::opening_disclosure::OpeningAnswerWithheld);
+        // An authored first departure confirms the earlier played prefix.
+        // A manual or per-position comparison has no such implication.
+        if let Source::AuthoredBook { game_id, ply, .. } =
+            serde_json::from_value(receipt["source"].clone())?
+        {
+            ensure!(ply < crate::chess::MAX_PLIES
+                && games::archived_prefix_visible(db, &game_id, Some(ply + 1), withheld)?,
+                crate::opening_disclosure::OpeningAnswerWithheld);
+        }
     }
     Ok(())
 }
 
 pub(crate) fn disclosed_receipt(db: &Connection, dataset: &str, request: &str, withheld: &[String]) -> Result<Value> {
     let value = receipt(db, dataset, request)?;
-    authorize_target(&value["receipt"]["target"], withheld)?;
+    authorize_receipt(db, &value["receipt"], withheld)?;
     Ok(value)
 }
 
@@ -478,7 +488,7 @@ pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, w
         Rejected::Invalid
     );
     if let Some(delivery) = read_event(&snapshot, &input.source.event(&input.dataset, position))? {
-        authorize_target(&delivery.receipt["target"], withheld)?;
+        authorize_receipt(snapshot, &delivery.receipt, withheld)?;
         return Ok(delivery.wrap(&request_id, false));
     }
     let (target, evidence) = match source {

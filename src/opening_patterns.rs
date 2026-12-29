@@ -89,6 +89,7 @@ impl Source {
 
 #[derive(Clone, Eq, PartialEq)]
 struct Basis {
+    line_revision: Option<i64>,
     revision: String,
     through: i64,
 }
@@ -96,22 +97,25 @@ struct Basis {
 fn basis(db: &Connection, scope: &Scope, source: Source) -> Result<Basis> {
     if source == Source::Study {
         return Ok(Basis {
+            line_revision: None,
             revision: "issued-opening-play-v1".into(),
             through: opening_line::pattern_high_water(db, &scope.repertoire, &scope.color)?,
         });
     }
+    let (revision, line_revision) = game_revision(db, scope)?;
     Ok(Basis {
-        revision: game_revision(db, scope)?,
+        revision,
+        line_revision: Some(line_revision),
         through: games::pattern_high_water(db)?,
     })
 }
 
-fn game_revision(db: &Connection, scope: &Scope) -> Result<String> {
+fn game_revision(db: &Connection, scope: &Scope) -> Result<(String, i64)> {
     let revision = catalog::game_review_revision(db, &scope.repertoire, &scope.color)?;
     let replies = catalog::authored_reply_revision(db, &scope.repertoire)?;
     let archive = games::pattern_revision(db)?;
     // Older evidence cannot prove which replies a first departure confirms.
-    Ok(format!("prefix-v1/{revision}/{replies}/{archive}"))
+    Ok((format!("prefix-v1/{revision}/{replies}/{archive}"), revision))
 }
 
 struct Progress {
@@ -175,27 +179,24 @@ fn date_floor(today: NaiveDate, days: u8) -> String {
     (today - Days::new(u64::from(days) - 1)).to_string()
 }
 
-struct BookCache(Option<(Scope, String, PatternBook)>);
+struct BookCache(Option<(Scope, i64, PatternBook)>);
 
 impl BookCache {
     fn get(
         &mut self,
         db: &Connection,
         scope: &Scope,
-        revision: &str,
+        opening_revision: i64,
         stop: &dyn Fn() -> bool,
     ) -> Result<&PatternBook> {
-        let opening_revision = revision
-            .split_once('/')
-            .map_or(revision, |(opening, _)| opening);
         if self
             .0
             .as_ref()
-            .is_none_or(|(saved, rev, _)| saved != scope || rev != opening_revision)
+            .is_none_or(|(saved, rev, _)| saved != scope || *rev != opening_revision)
         {
             let book =
                 PatternBook::capture_for_patterns(db, &scope.repertoire, &scope.color, stop)?;
-            self.0 = Some((scope.clone(), opening_revision.into(), book));
+            self.0 = Some((scope.clone(), opening_revision, book));
         }
         Ok(&self.0.as_ref().expect("book captured").2)
     }
@@ -448,7 +449,8 @@ fn turn(
     let floor = date_floor(Local::now().date_naive(), 90);
     let result = (|| match source {
         Source::Games => {
-            let book = cache.get(&tx, scope, &current.revision, &stop)?;
+            let revision = current.line_revision.ok_or_else(|| anyhow::anyhow!("Missing line revision"))?;
+            let book = cache.get(&tx, scope, revision, &stop)?;
             game_page(&tx, scope, book, cursor, current.through, &floor, &stop)
         }
         Source::Study => study_page(&tx, scope, cursor, current.through, &floor),
@@ -627,7 +629,7 @@ pub(crate) fn read(tx: &rusqlite::Transaction<'_>, withheld: &[String], query: Q
     scope.verify(tx)?;
     let game_snapshot = (|| -> Result<_> {
         Ok((
-            game_revision(tx, &scope)?,
+            game_revision(tx, &scope)?.0,
             progress(tx, &scope, Source::Games)?,
         ))
     })()

@@ -456,6 +456,35 @@ pub fn book_game(db: &Connection, id: &str) -> Result<(Mainline, Color)> {
     Ok((Mainline::decode(&ir)?, color(&learner)?))
 }
 
+/// A first departure also confirms every earlier matched reply. The bound is
+/// the number of game plies examined, including the departure. Older followed
+/// games lack a stopping point, so check their entire canonical mainline.
+pub(crate) fn archived_prefix_visible(
+    db: &rusqlite::Connection,
+    game_id: &str,
+    plies: Option<usize>,
+    withheld: &[String],
+) -> anyhow::Result<bool> {
+    use crate::chess;
+    use pgn_reader::shakmaty::Position;
+
+    if withheld.is_empty() {
+        return Ok(true);
+    }
+    let (game, _) = book_game(db, game_id)?;
+    if plies.is_some_and(|n| n == 0 || !game.has_move(n - 1)) {
+        return Ok(false);
+    }
+    let mut board = chess::position(game.start())?;
+    for played in game.moves().take(plies.unwrap_or(chess::MAX_PLIES)) {
+        if withheld.contains(&chess::position_id(&board)) {
+            return Ok(false);
+        }
+        board.play_unchecked(chess::parse_move(&board, &played)?);
+    }
+    Ok(true)
+}
+
 /// Reconstruct the missing positions of retained capture findings during the stopped migration.
 pub(crate) fn recover_capture_positions(tx: &Transaction<'_>) -> Result<()> {
     let mut query = tx.prepare(
