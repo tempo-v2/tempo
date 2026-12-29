@@ -146,9 +146,9 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     http.mock.restore();
   }
 
-  for (const mask of [0, 1, 2, 3, 5, 9]) {
+  for (const mask of [0, 1, 2, 3, 5, 7, 9]) {
     const surrender = mask === 9;
-    const cross = mask === 5 || surrender;
+    const cross = mask >= 5;
     const manual = mask === 2 || cross;
     const id = 42; // Scope can vary independently of the numeric address.
     const boards = newBoards();
@@ -244,9 +244,9 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         default: unexpected.push(path); return Response.json(null);
       }
     });
-    const render = key => act(async () => root.render(createElement(Notifications, null,
-      manual ? createElement(RepertoireConsistency, { key }) :
-        createElement(Study, { key, sounds: { play() {}, cancel() {} }, playbackDelayMs: 0 }))));
+    const render = (key, overlayOpen = false) => act(async () => root.render(createElement(Notifications, null,
+      manual ? createElement(RepertoireConsistency, { key, overlayOpen }) :
+        createElement(Study, { key, overlayOpen, sounds: { play() {}, cancel() {} }, playbackDelayMs: 0 }))));
     await render("initial" + mask);
     if (manual) {
       const option = document.querySelector('#repertoire-review-choice option[value="italian/white"]');
@@ -329,27 +329,37 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     assert.deepEqual(look(1), issuedLook);
     const proceed = () => [...document.querySelectorAll(".contrast button")].find(b => b.textContent === "Continue");
     if (surrender) assert.match(document.body.textContent, /Given up/);
-    else if (mask !== 3) assert.match(document.body.textContent, /your reply in position/);
+    else if (!pair.passed) assert.match(document.body.textContent, /your reply in position/);
     for (const i of [0, 1]) if (!(mask & (1 << i))) {
       assert.equal(proceed(), undefined);
       await move(i, answers[i]);
       await until(() => boards[i].corrected, "corrected");
     }
     await until(() => pair.phase === "complete", "pair complete");
-    await act(() => new Promise(resolve => setTimeout(resolve, 1000)));
-    assert.equal(finished, false, "comparison must wait for Continue");
+    await act(() => new Promise(resolve => setTimeout(resolve, pair.passed ? 1000 : 1600)));
+    assert.equal(finished, false, "both verdicts stay visible during feedback");
     assert.equal(next, 0);
     assert.deepEqual([...document.querySelectorAll(".contrast .feedback p")].map(p => p.textContent),
       ["Answer: c3", "Answer: d4"]);
     assert.deepEqual([...document.querySelectorAll(".contrast .controls strong")].map(s => s.textContent),
       boards.map(b => b.correct ? "Correct" : "Corrected"));
-    assert.ok(proceed());
-    if (mask === 3) {
-      await render("completed pair");
-      await until(proceed, "completed comparison restored");
+    if (pair.passed) {
+      assert.ok(!proceed(), "a clean comparison needs no Continue button");
+      const key = manual ? "resume" + mask : "completed pair";
+      await render(key);
+      await until(() => board(1), "completed comparison restored");
+      await render(key, true);
+      await act(() => new Promise(resolve => setTimeout(resolve, 1600)));
+      assert.equal(finished, false, "Capture holds both Daily and on-demand success");
+      await render(key);
+      await act(() => new Promise(resolve => setTimeout(resolve, 1000)));
+      assert.equal(finished, false, "closing Capture restarts the pause");
+    } else {
+      assert.ok(proceed());
+      await act(async () => { proceed().click(); proceed().click(); });
     }
-    await act(async () => { proceed().click(); proceed().click(); });
-    await until(() => manual ? finished && !document.querySelector(".contrast") : next === 1, "explicit continuation");
+    await until(() => manual ? finished && !document.querySelector(".contrast") : next === 1,
+      pair.passed ? "automatic continuation" : "explicit continuation");
     assert.equal(decodeContrast(view, dataset, manual), view);
     for (const practice of [undefined, !manual, "true"]) {
       assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, practice } }, dataset, manual), /incomplete/);

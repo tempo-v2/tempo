@@ -439,11 +439,8 @@
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
-                    // SQLite checks these foreign keys when preparing the issued
-                    // attempt and the optional full-line play inserts.
-                    "study_answer_archive" => column_name == "attempt",
-                    "opening_miss_receipts" | "opening_route_miss" => column_name == "assessment",
-                    "lichess_starts" | "lichess_moves" => column_name == "play",
+                    // Ordinary issue needs neither assessment receipt children
+                    // nor full-line play child keys.
                     "metadata"
                     | "study"
                     | "attempts"
@@ -464,7 +461,7 @@
                 },
                 Insert { table_name } => matches!(
                     table_name,
-                    "attempts" | "lichess_plays" | "study_work" | "queue_issued"
+                    "attempts" | "study_work" | "queue_issued"
                 ),
                 Delete { table_name } => {
                     matches!(table_name, "daily_due" | "queue_pending" | "queue_issued")
@@ -491,6 +488,7 @@
         for query in [
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
+            "SELECT max(id) FROM main.drill_miss_receipt",
             "SELECT max(after_completion) FROM main.opening_route_miss",
             "SELECT max(after_completion) FROM main.capture_recall",
             "SELECT card_id FROM main.capture_grant_eligible LIMIT 1",

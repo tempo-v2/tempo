@@ -395,6 +395,54 @@ test("the mating net includes the king's castling destination on the issued defe
   assert.match(presentLessonFrame(lesson,2,timeline[2].fen,false).progress,/O-O/);
 });
 
+test("solved full lines get one uninterrupted visible pause independent of enrichment", async t => {
+  const { root, button, window } = mount(t);
+  const { PuzzleBoard } = await loadExport("src/puzzle_play.jsx");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advances = [];
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    requests.push([path, options?.method]);
+    return Response.json(null, { status: 503 });
+  });
+  const solved = { dataset, play: 17, puzzle: "mate", mode: "study", color: "white",
+    fen: frames(fen, moves)[3].fen, step: 3, legal: [], last_move: moves[2],
+    result: { rating: "Good" }, solution: { fen, moves } };
+  const render = (play, props = {}) => act(async () => root.render(createElement(PuzzleBoard, {
+    view: { ...solved, play }, scope: "study", sounds, onSolved: () => advances.push(play), ...props,
+  })));
+  const wait = ms => act(async () => t.mock.timers.tick(ms));
+  function visible(show) {
+    document.hidden = !show;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  }
+  await render(17);
+  await wait(1499);
+  assert.deepEqual(advances, [], "a complete result must stay visible for 1.5 seconds");
+  await act(async () => button("Review solution").click());
+  await wait(2000);
+  await act(async () => button("Close review").click());
+  await wait(1400);
+  await act(async () => visible(false));
+  await wait(2000);
+  await act(async () => visible(true));
+  await wait(1499);
+  assert.deepEqual(advances, []);
+  await wait(1);
+  await render(17);
+  await wait(2000);
+  assert.deepEqual(advances, [17]);
+  await render(18);
+  await wait(1000);
+  await render(19, { holdContinuation: true });
+  await wait(2000);
+  assert.deepEqual(advances, [17], "changing the activity cancels the former timer");
+  await render(19);
+  await wait(1500);
+  assert.deepEqual(advances, [17, 19]);
+  assert.ok(requests.every(([, method]) => method !== "POST"));
+});
+
 test("pack repeat shows the accepted Study effect and first play keeps its learning feedback",async t=>{
   const {root}=mount(t);
   const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");

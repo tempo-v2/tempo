@@ -1,6 +1,6 @@
 import { useEffectEvent, useLayoutEffect, useRef } from "react";
 
-export const successPauseMs = 800;
+export const successPauseMs = 1500;
 
 // A visible result gets a fresh feedback interval whenever a temporary hold ends.
 export function useSuccessContinuation(identity, held, advance) {

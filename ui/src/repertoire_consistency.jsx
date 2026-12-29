@@ -263,7 +263,7 @@ function usePracticeOffers(report) {
   return offers?.report === report ? offers : null;
 }
 
-export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
+export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = {}) {
   const { notify } = useNotifications();
   const repertoires = useRepertoirePages();
   const [dataset, setDataset] = useState("");
@@ -480,7 +480,7 @@ export function RepertoireConsistency({ onCreate, renderEditor } = {}) {
   }
 
   if (practice && practice.dataset === dataset && contextFresh) {
-    return <PracticePair start={practice} onClose={() => { setPractice(null); setVerified(null); setResuming(true); }} />;
+    return <PracticePair start={practice} overlayOpen={overlayOpen} onClose={() => { setPractice(null); setVerified(null); setResuming(true); }} />;
   }
   if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) {
     const targetChanged = verified?.pair === current && !sameTarget(verified.routes.targets[authorEditor.index], authorEditor.target);
