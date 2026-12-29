@@ -37,11 +37,14 @@ for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.r
              "src/chess/forks.rs", "src/chess/mates.rs", "src/chess/exchanges.rs",
              "src/chess/line_tactics.rs"]:
     source = Path(file).read_text().split("#[cfg(test)]")[0]
-    roots = set(re.findall(r'\buse\s+(\w+)::', source))
-    allowed = {"super", "anyhow", "std", "pgn_reader", "serde"}
+    allowed = "super|anyhow|std|pgn_reader|serde"
     if file == "src/tactic_lesson.rs":
-        allowed = {"crate", "serde"}
+        allowed = "serde"
         source = source.replace("use crate::chess::evidence::{Contrast, Evidence, Frame, Pattern};", "")
+    # Check every use, including bare, aliased and absolute crate imports.
+    # Only an approved path with an explicit module separator may pass.
+    if re.search(rf'\buse\b(?!\s+(?:{allowed})\s*::)', source):
+        raise SystemExit(f"{file} acquired an unapproved import")
     # Strip the exact permitted standard library paths first. This covers
     # nested imports (including groups and aliases) and fully qualified uses.
     source = source.replace("std::time::Instant", "").replace("std::iter::once", "")
@@ -54,7 +57,7 @@ for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.r
 };""", "")
     if re.search(r'\bstd\b|\buse\s*\{|\bextern\s+crate', source):
         raise SystemExit(f"{file} acquired a standard library or grouped capability")
-    if roots - allowed or re.search(r'\b(crate|rusqlite|tokio|reqwest|axum|fs|process|net|thread)::|super::super', source):
+    if re.search(r'\b(crate|rusqlite|tokio|reqwest|axum|fs|process|net|thread)\s*::|super\s*::\s*super', source):
         raise SystemExit(f"{file} must remain a pure value consumer")
 
 

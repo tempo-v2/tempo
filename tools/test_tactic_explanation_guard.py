@@ -15,6 +15,12 @@ class ExplanationGuard(unittest.TestCase):
             ('ui/src/tactic_lesson.js', 'export * from "./api.js";'),
             ('ui/src/tactic_explanation.jsx', 'const post = () => fetch("/api/study/answer");'),
             ('src/chess/evidence.rs', 'use std::{fs};'),
+            ('src/chess/evidence.rs', 'use rusqlite as sql; fn accidental() { let _ = sql::Connection::open_in_memory(); }'),
+            ('src/chess/evidence.rs', 'use ::rusqlite as sql;'),
+            ('src/chess/evidence.rs', 'use rusqlite;'),
+            ('src/chess/evidence.rs', 'use rusqlite :: Connection;'),
+            ('src/chess/evidence.rs', 'fn accidental() { let _ = rusqlite :: Connection::open_in_memory(); }'),
+            ('src/tactic_lesson.rs', 'use crate as app;'),
             ('src/chess/evidence.rs', 'use std::{net::TcpStream as Stream};'),
             ('src/tactic_lesson.rs', 'use crate::study;'),
         ]:
