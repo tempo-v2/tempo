@@ -310,11 +310,11 @@ impl FromRef<App> for SparCommand {
 
 impl SparCommand {
     pub(super) async fn call(self, command: crate::spar::Command) -> ApiResult {
-        let result = self.commands.execute(command.clone()).await?;
-        if let Some(input) = crate::spar::committed_review(&command, &result.0) {
+        let (receipt, offer) = self.commands.execute(command).await?;
+        if let Some(input) = offer {
             self.review.offer(input);
         }
-        Ok(result)
+        Ok(Json(receipt))
     }
 }
 

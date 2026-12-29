@@ -260,11 +260,11 @@ fn sample(probabilities: &BTreeMap<String, f64>, legal: &[String], draw: f64) ->
 type PrefixAuthorization = fn(&Connection, &str, &str, &[String], &str) -> Result<()>;
 
 fn apply_authorized(db: &mut Connection, command: Command, selected: Option<ModelChoice>,
-    authorize_prefix: PrefixAuthorization) -> Result<Value> {
-    writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+    authorize_prefix: PrefixAuthorization) -> Result<(Value, Option<review::Start>)> {
+    let (reply, first_commit) = writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
         validate(tx, &command)?;
         if let Some(saved) = receipt(tx, &command)? {
-            return Ok(saved);
+            return Ok((saved, false));
         }
         let mut response = match &command.action {
             Action::SaveLine { line } => {
@@ -418,8 +418,12 @@ fn apply_authorized(db: &mut Connection, command: Command, selected: Option<Mode
                 serde_json::to_string(&response)?,
             ),
         )?;
-        Ok(response)
-    })
+        Ok((response, true))
+    })?;
+    // Only a new commit can offer automatic review. Explicit review recovery
+    // addresses the saved generation independently of command replay.
+    let offer = if first_commit { committed_review(&command, &reply) } else { None };
+    Ok((reply, offer))
 }
 #[derive(Deserialize)]
 pub(crate) struct Browse {
@@ -482,7 +486,10 @@ impl CommandStore {
         Self { path, writer, authorize_prefix }
     }
 
-    pub(crate) async fn execute(self, command: Command) -> crate::http_result::ApiResult {
+    pub(crate) async fn execute(
+        self,
+        command: Command,
+    ) -> Result<(Value, Option<review::Start>), crate::http_result::ApiError> {
         let Self { path, writer, authorize_prefix } = self;
         let mut selected = None;
         if let Action::Opponent { game: id, revision } = &command.action {
@@ -510,7 +517,7 @@ impl CommandStore {
             .await
             .map_err(crate::http_result::ApiError)?;
             if let (Some(saved), _) = prepared {
-                return Ok(axum::Json(saved));
+                return Ok((saved, None));
             }
             if let (_, Some(route)) = prepared {
                 let legal =
@@ -532,23 +539,21 @@ impl CommandStore {
                     };
                     selected = Some(ModelChoice { movement, evidence });
                 } else {
-                    return Ok(axum::Json(json!({"kind":"opponent_unavailable"})));
+                    return Ok((json!({"kind":"opponent_unavailable"}), None));
                 }
             }
         }
-        Ok(axum::Json(
-            writer
-                .foreground(move |db| apply_authorized(db, command, selected, authorize_prefix))
-                .await
-                .or_else(|error| {
-                    if error.is::<writer::BeforeCommitRollback>() {
-                        Ok(json!({"kind":"rejected","error":error.root_cause().to_string()}))
-                    } else {
-                        Err(error)
-                    }
-                })
-                .map_err(crate::http_result::ApiError)?,
-        ))
+        writer
+            .foreground(move |db| apply_authorized(db, command, selected, authorize_prefix))
+            .await
+            .or_else(|error| {
+                if error.is::<writer::BeforeCommitRollback>() {
+                    Ok((json!({"kind":"rejected","error":error.root_cause().to_string()}), None))
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(crate::http_result::ApiError)
     }
 }
 
@@ -839,7 +844,7 @@ pub(crate) async fn prepare_evidence(
 mod tests {
     use super::*;
     fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
-        apply_authorized(db, command, selected, crate::db::interactive::opening_reads::authorize_spar_prefix)
+        apply_authorized(db, command, selected, crate::db::interactive::opening_reads::authorize_spar_prefix).map(|(reply, _)| reply)
     }
     fn command(dataset: &str, request: &str, action: Action) -> Command {
         Command {
@@ -1330,13 +1335,16 @@ mod tests {
             // Restoring optional admission cannot change the receipt either.
             let running_review = review::hold_slot().await;
             let replay = move_body("move-3", "opponent", 3, Some("d8h4"));
-            let restored: Value = post(replay).await?.error_for_status()?.json().await?;
+            let restored: Value = post(replay.clone()).await?.error_for_status()?.json().await?;
             let saved: String = db::Database::read(&path)?.query_row(
                 "SELECT response FROM spar_receipts WHERE request='move-3'", [], |row| row.get(0),
             )?;
             assert_eq!(restored, serde_json::from_str::<Value>(&saved)?);
             assert!(review::finished_wait_available(), "receipt replay queued a duplicate finished review");
             drop(running_review);
+            // Repeat with an idle report lane as well. The very next evidence
+            // request must still have its ordinary admission available.
+            assert_eq!(post(replay).await?.error_for_status()?.json::<Value>().await?, restored);
             let evidence: Value = client.post(format!("{endpoint}/spar/evidence")).json(&json!({"dataset":dataset,"game":"game-start","ply":0})).send().await?.error_for_status()?.json().await?;
             assert_eq!(evidence["kind"],"complete");
             let report: Value = client.post(format!("{endpoint}/spar/report")).json(&json!({"dataset":dataset,"game":"game-start"})).send().await?.error_for_status()?.json().await?;

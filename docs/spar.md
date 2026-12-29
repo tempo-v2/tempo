@@ -154,7 +154,11 @@ observations. The legacy repertoire comparison and exact mate-in-one report
 remain independent. The review job can be offered one already committed ply
 during play; its results are hidden until the game settles. It admits one physical background job, with no queued active-ply work and one
 finished-game wait slot bounded to six seconds. Application composition offers
-work only after the original Spar command acceptance has returned its receipt. The browser can reopen a
+work only on the first successful Spar command commit. An exact receipt
+replay returns the saved response without offering another review or taking
+a report slot. If the process exits after acceptance but before automatic
+review, the explicit finished-game review starts from saved observations.
+The browser can reopen a
 retained finished game, read its last generation and retry a partial generation.
 An exact retry names the generation to prevent duplicate starts. A process
 restart interrupts a pending generation and the next explicit start continues
