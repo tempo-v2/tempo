@@ -266,3 +266,45 @@ fn retained_book_receipt_protects_earlier_confirmed_moves() -> Result<()> {
     assert_eq!(opening_miss::disclosed_receipt(&tx, &dataset, request, &[])?["receipt"], receipt);
     Ok(())
 }
+
+#[test]
+fn singleton_totals_protect_followed_games_and_correct_plays() -> Result<()> {
+    let root = chess::position_id(&chess::position("")?);
+    let mut protected = Vec::new();
+    for source in [Source::Games, Source::Study] {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("singleton.sqlite"))?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        if source == Source::Games {
+            archive(&db, "Other", "1. e4")?;
+            let revision = basis(&db, &scope, source)?;
+            let book = PatternBook::capture_for_patterns(&db, &scope.repertoire, &scope.color, &|| false)?;
+            let (next, rows) = game_page(&db, &scope, &book, 0, revision.through, "0001-01-01", &|| false)?;
+            assert!(publish(&db, &scope, source, &revision, next, "ready", &rows)?);
+        } else {
+            let now = chrono::Utc::now().timestamp();
+            let prompt = start_study(&mut db, &scope, now)?;
+            let accepted = study_action(&mut db, &prompt, json!({"kind":"play","movement":"e2e4"}), now)?;
+            assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+            prepare_study_page(&db, &scope, 0)?;
+        }
+        let tx = db.transaction()?;
+        let report = |positions: &[String], provider| super::super::read(&tx, positions, query(&scope, provider, None));
+        let settled = report(&[], None)?;
+        assert_eq!(settled[source.name()]["evaluated"], 1);
+        assert_eq!(settled["rows"], json!([]));
+        assert_eq!(report(&["unrelated".into()], None)?, settled);
+        if source == Source::Games {
+            assert_eq!(report(std::slice::from_ref(&root), Some("chesscom"))?["games"]["evaluated"], 0);
+        }
+        protected.push(report(std::slice::from_ref(&root), None)
+            .is_err_and(|e| e.is::<crate::opening_disclosure::OpeningAnswerWithheld>()));
+        assert_eq!(report(&[], None)?, settled);
+    }
+    assert_eq!(protected, [true, true], "zero misses confirms a singleton answer");
+    Ok(())
+}
