@@ -6,7 +6,7 @@ use crate::http_result::{ApiError, ApiResult, ViewResult};
 use crate::command_delivery::{prepare_before, prepare_controlled_before};
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
-    job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
+    job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, coverage_defaults, opening_playback,
     opening_reply_job, queue, study, tactic_capture, tactic_import, tactic_worker_socket, uploads,
     writer,
 };
@@ -1714,6 +1714,22 @@ impl SaveGameSyncSettings {
         &self,
         settings: job_store::GameSyncSettings,
     ) -> ApiResult {
+        command_json(self.0.execute(settings).await.map_err(ApiError)?)
+    }
+}
+
+store_capability!(CoverageDefaultsSettings, Query<(), coverage_defaults::Settings>, queries::coverage_defaults_settings, database);
+
+impl CoverageDefaultsSettings {
+    pub(super) async fn read(&self) -> ViewResult {
+        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(SaveCoverageDefaultsSettings, Command<coverage_defaults::Change, coverage_defaults::Settings>, commands::save_coverage_defaults_settings, writer);
+
+impl SaveCoverageDefaultsSettings {
+    pub(super) async fn save(&self, settings: coverage_defaults::Change) -> ApiResult {
         command_json(self.0.execute(settings).await.map_err(ApiError)?)
     }
 }

@@ -1225,3 +1225,15 @@ main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
   --tempo-board-dark: #377663;
   --tempo-board-texture: url("./jade.webp");
 }
+
+.coverage-defaults form, .coverage-defaults label { display: grid; gap: .4rem; min-width: 0; }
+.coverage-defaults form { margin-top: 1rem; gap: .8rem; }
+.coverage-default-row, .coverage-default-shortcut, .coverage-defaults form > div {
+  display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; max-width: 100%;
+}
+.coverage-default-row { padding-block: .7rem; border-bottom: 1px solid var(--divider); }
+.coverage-default-row span { flex: 1 1 13rem; overflow-wrap: anywhere; }
+.coverage-default-shortcut { min-width: 0; font-size: .875rem; }
+.coverage-default-shortcut label { min-width: 0; max-width: 100%; }
+.coverage-default-shortcut select { max-width: min(24rem, 65vw); }
+.coverage-defaults :is(input, select) { min-width: 0; width: 100%; }
