@@ -4396,3 +4396,24 @@ fn integrity_drill_predecessor_preserves_play() -> Result<()> {
     trend_upgrade::check(&current)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn integrity_drill_migration_rejects_missing_table() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for version in [124, SCHEMA] {
+        let path = dir.path().join(format!("missing-{version}.sqlite"));
+        let db = Database::create(&path, version)?;
+        let identity = dataset(&db)?;
+        db.execute_batch("DROP TABLE game_puzzle_drills")?;
+        drop(db);
+        assert!(Database::migrate_tactic_storage(&path, &dir.path().join("unused")).is_err());
+        assert!(Database::migrate_games(&path).is_err());
+        let db = Database::open(&path)?;
+        assert_eq!(Database::version(&db)?, version);
+        assert_eq!(dataset(&db)?, identity);
+        assert_eq!(db.prepare("SELECT scan FROM trend_repair").is_ok(), version == SCHEMA);
+        assert!(db.prepare("SELECT * FROM game_puzzle_drills").is_err());
+    }
+    Ok(())
+}

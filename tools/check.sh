@@ -169,6 +169,7 @@ case "${1:-develop}" in
     check_boundary db::integrity_exchange_predecessor_retains_projection
     check_boundary db::integrity_exchange_layout_checks_effects
     check_boundary db::integrity_drill_layout_effects
+    check_boundary db::integrity_drill_migration_rejects_missing_table
     check_boundary db::integrity_drill_predecessor_preserves_play
     check_boundary db::motif_drill_upgrade_keeps_ordinary_practice
     check_boundary game_puzzles::tests::drill_miss_survives_restart_and_a_correct_drill
