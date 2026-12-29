@@ -73,6 +73,7 @@ async function mountPriorityGaps(t, {
     const scoped = scopedRequest?.(url, body, request?.signal);
     if (scoped) return scoped;
     switch (url.pathname) {
+      case "/api/settings/coverage-defaults": return reply({ dataset: "profile", revision: 0, rules: [] });
       case "/api/context": return reply({ dataset: "profile" });
       case "/api/coverage/priority":
         if (!body) return list(fixture, url, request.signal);
@@ -2144,4 +2145,160 @@ for (const mode of ["priority", "scan"]) for (const withheld of [false, true]) t
   const editorPaste = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), "restored editor paste");
   await act(async () => nestedButton(editorPaste.closest('section[aria-label="Edit repertoire line"]'), "Import PGN branches").click());
   assert.equal(imported.at(-1).pgn, "3. d4");
+});
+
+const e4Rule = { color: "white", moves: ["e2e4"], target: "a", variant: null };
+
+for (const [label, destination, rules, expected] of [
+  ["ambiguous line", null, [e4Rule], "a"],
+  ["unique existing match", "b", [e4Rule], "b"],
+  ["longest line", null, [e4Rule, { ...e4Rule, target: "b", moves: ["e2e4", "c7c5"] }], "b"],
+  ["ineligible specific default", null, [e4Rule, { ...e4Rule, target: "gone", moves: ["e2e4", "c7c5"] }], "a"],
+  ["other side and different opening", null, [{ ...e4Rule, color: "black" }, { ...e4Rule, moves: ["d2d4"] }], ""],
+  ["unavailable settings", "b", null, "b"],
+]) {
+  test("coverage defaults through Priority preview and save: " + label, async t => {
+    let preview, saved;
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => {
+        fixture.gaps[0].destination = destination;
+        fixture.summary[0].targets[0].name = "Renamed book";
+        return Response.json(fixture);
+      },
+      scopedRequest: url => url.pathname === "/api/settings/coverage-defaults"
+        ? rules ? Response.json({ dataset: "profile", revision: 1, rules }) : new Response("", { status: 503 })
+        : undefined,
+      preview: body => { preview = body; return Response.json(previewResult); },
+      save: request => { saved = JSON.parse(request.body); return Response.json(saveReceipt); },
+    });
+    await screen.click(/^e4 c5$/);
+    const confirm = await screen.waitFor(/^Confirm Nf3 and next$/);
+    assert.equal(confirm.disabled, !expected);
+    if (!expected) return;
+    if (destination) assert.match(screen.document.body.textContent, /Existing repertoire match/);
+    else assert.match(screen.document.body.textContent, /Default for 1.e4/);
+    await screen.click(/^Confirm Nf3 and next$/);
+    await screen.until(() => saved, "saved command");
+    assert.equal(preview.priority_repertoire, expected);
+    assert.equal(saved.draft.priority_repertoire, expected);
+  });
+}
+
+test("coverage defaults shortcut shortens a recorded line and preserves a manual choice", async t => {
+  const late = deferred();
+  let change;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: (url, body) => {
+      if (url.pathname !== "/api/settings/coverage-defaults") return;
+      if (!body) return late.response;
+      change = body;
+      return Response.json({ dataset: "profile", revision: 2, rules: [body.rule] });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await act(async () => late.resolve({ dataset: "profile", revision: 1, rules: [e4Rule] }));
+  await screen.click(/^Make default for this line$/);
+  const select = screen.document.querySelector(".coverage-default-shortcut select");
+  await act(async () => {
+    select.querySelector('[value="1"]').selected = true;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  await screen.click(/^Replace default · My White book$/);
+  assert.deepEqual(change, { dataset: "profile", revision: 1, index: 0, rule: { ...e4Rule, target: "b" } });
+  assert.match(screen.document.body.textContent, /Saved default for 1.e4/);
+});
+
+test("coverage defaults can retry an unavailable read before choosing a repertoire", async t => {
+  let reads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: url => {
+      if (url.pathname !== "/api/settings/coverage-defaults") return;
+      reads++;
+      return reads === 1 ? new Response("", { status: 503 })
+        : Response.json({ dataset: "profile", revision: 0, rules: [e4Rule] });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, true);
+  assert.ok(screen.button(/^Reload defaults$/), "empty picker needs a retry");
+  await screen.click(/^Reload defaults$/);
+  assert.equal(reads, 2);
+  assert.match(screen.document.body.textContent, /Default for 1.e4/);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/).disabled, false);
+});
+
+test("Black coverage defaults match an eligible linked destination by stable base and variant", async t => {
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      fixture.summary[0].color = "black";
+      fixture.summary[0].targets[1] = { base: "a", id: "v", name: "Linked", variant: true };
+      fixture.gaps = [{ ...fixture.gaps[0], color: "black", route: { fen: new Chess().fen(), moves: ["e2e4"] } }];
+      return Response.json({ ...fixture, total: 1 });
+    },
+    scopedRequest: url => url.pathname === "/api/settings/coverage-defaults"
+      ? Response.json({ dataset: "profile", revision: 1, rules: [{ ...e4Rule, color: "black", variant: "v" }] }) : undefined,
+  });
+  await screen.click(/^e4$/);
+  assert.match(screen.document.body.textContent, /Default for 1.e4/);
+  assert.equal(screen.document.querySelector('[aria-label="Save to repertoire"]').title, "Linked");
+});
+
+test("manual override of a coverage default survives a lost save and changed preference", async t => {
+  const saves = [];
+  let target = "a";
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: url => url.pathname === "/api/settings/coverage-defaults"
+      ? Response.json({ dataset: "profile", revision: 1, rules: [{ ...e4Rule, target }] }) : undefined,
+    preview: () => Response.json(previewResult),
+    save: request => {
+      saves.push(request.body);
+      return saves.length === 1 ? Response.json({ error: "Response lost" }, { status: 503 }) : Response.json(saveReceipt);
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  assert.match(screen.document.body.textContent, /Default for 1.e4/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(JSON.parse(saves[0]).draft.priority_repertoire, "b");
+  target = "removed";
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^Retry same save$/);
+  assert.deepEqual(saves, [saves[0], saves[0]]);
+});
+
+test("coverage defaults survive a late refresh failure after a shortcut save on the next gap", async t => {
+  const refresh = deferred();
+  let reads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      fixture.gaps[1].route.moves = ["e2e4", "c7c5", "g1f3", "d7d6"];
+      fixture.gaps[1].destinations = [0, 1];
+      return Response.json(fixture);
+    },
+    scopedRequest: (url, body) => {
+      if (url.pathname !== "/api/settings/coverage-defaults") return;
+      if (body) return Response.json({ dataset: "profile", revision: 2, rules: [body.rule] });
+      if (++reads === 1) return Response.json({ dataset: "profile", revision: 1, rules: [e4Rule] });
+      return refresh.response;
+    },
+  });
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.equal(reads, 2);
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Make default for this line$/);
+  await screen.click(/^Save default · My White book$/);
+  assert.match(screen.document.body.textContent, /Saved default for 1.e4 c5/);
+  await act(async () => refresh.resolve({}, { status: 503 }));
+  await screen.click(/^Skip$/);
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  assert.match(screen.document.body.textContent, /Default for 1.e4 c5/);
+  assert.equal(screen.document.querySelector(".priority-gap-destination select").value, "b");
+  assert.equal(reads, 2);
 });

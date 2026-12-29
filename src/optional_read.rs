@@ -80,6 +80,7 @@ pub enum Reader {
     Drill,
     DrillPosition,
     GameDeparture,
+    CoverageDefaultsSettings,
     OpeningPlaybackSettings,
     RepertoireReviewScan,
     RepertoireReviewOffers,
@@ -232,6 +233,7 @@ impl Reader {
             | BookMissSettings
             | GameSyncSettings
             | Drill
+            | CoverageDefaultsSettings
             | OpeningPlaybackSettings
             | OpeningBrowser
             | OpeningBrowserConflict
@@ -272,6 +274,7 @@ impl Reader {
             Self::Counts
                 | Self::OpeningCorrectionCount
                 | Self::OpeningLabel
+                | Self::CoverageDefaultsSettings
                 | Self::OpeningPlaybackSettings
                 | Self::GamesStatus
                 | Self::Repertoires
