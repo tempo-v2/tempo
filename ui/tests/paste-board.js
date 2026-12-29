@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Chess } from "chess.js";
+import { act, createElement } from "react";
+import { playBoardMove } from "../board-fixture.js";
+import { playerColor, scanPlan, scanState, terminalGap } from "../src/paste_review.js";
+import { mountGames } from "./paste-fixture.js";
+
+test("select only unambiguous players and skip the missed book turn", () => {
+  const game = new Chess();
+  game.loadPgn("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 *");
+  const history = game.history({verbose:true});
+  const players = {white:"Andy",black:"Other"};
+  assert.equal(playerColor(players,{lichess:"andy"}),"white");
+  assert.equal(playerColor(players,{lichess:"andy",chesscom:"other"}),null);
+  for (const [color,kind,ply,expected] of [["black","miss",1,[3,5]],["white","miss",0,[2,4]],
+    ["black","gap",0,[1,3,5]],["white","gap",2,[2,4]],["white","covered",6,[]]]) {
+    assert.deepEqual(scanPlan(history,color,{kind,ply}).turns.map(t=>t.ply),expected);
+  }
+});
+
+test("present confirmed first mistakes and endgame independently, retaining gaps", () => {
+  const end = "4k3/8/8/8/8/8/8/4K3 w - - 0 1";
+  const before = new Chess().fen();
+  const plan = scanPlan([before,before,before,end,end].map(fen=>({color:"w",before:fen,after:fen})), "white",{kind:"gap",ply:0});
+  const result = scanState(plan,[{confirm:true},null,{done:true,hit:{loss:101}},{done:true},{done:true,hit:{mate:"allowed"}}]);
+  assert.equal(result.checked,3);
+  assert.equal(result.first.ply,2);
+  assert.equal(result.first.provisional,true);
+  assert.equal(result.ending.ply,4);
+  assert.equal(result.ending.provisional,false);
+});
+
+test("mounted paste review keeps retry ungraded and discards a late evaluation", async t => {
+  const {Component, root, document, window, storage} = await mountGames(t);
+  const calls = [];
+  const attempts = [];
+  let release, repeated, withheld = false;
+  t.mock.method(globalThis,"fetch",async(path,options)=>{
+    if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
+    if (path === "/api/context") return Response.json({dataset:"demo"});
+    calls.push(path);
+    if(path==="/api/settings") return Response.json({lichess:"learner"});
+    if (repeated) {
+      if (path === "/api/games/preview-pgn") return Response.json({ white: "Learner", route: repeated });
+      if (path === "/api/games/preview") return Response.json({ ply: repeated.moves.length - (repeated.moves.at(-1) === "e2e4" ? 2 : 1), kind: "gap", answers: [] });
+      if (path === "/api/games/review/start") return Response.json({command:JSON.parse(options.body).command, state:"complete",records:[{done:true}]});
+    }
+    if(path==="/api/games/preview-pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
+    if(path==="/api/games/preview") {
+      const { practice } = JSON.parse(options.body);
+      if (practice) {
+        attempts.push(practice.movement);
+        assert.equal(practice.ply, 0);
+        assert.equal(practice.revision, "v1");
+      }
+      if (withheld) return Response.json({ kind: "unavailable" });
+      return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: practice && practice.movement !== "d2d4" ? ["e2e4"] : [] });
+    }
+    if(path==="/api/games/review/start") {
+      assert.deepEqual(JSON.parse(options.body).moves,["d2d4","d7d5","c2c4"]);
+      return new Promise(resolve=>{release=()=>resolve(Response.json({command:JSON.parse(options.body).command,state:"complete",records:[{done:true}]}));});
+    }
+    throw new Error(path);
+  });
+  await act(async()=>root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
+  const tap = label => act(async()=>[...document.querySelectorAll("button")].find(b=>b.textContent===label).click());
+  await tap("Review a game");
+  const field=document.querySelector("textarea");
+  await act(async()=>{field.value="1. d4 d5 2. c4 *";field.dispatchEvent(new window.Event("input",{bubbles:true}));});
+  await act(async()=>document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
+  assert.match(document.body.textContent,/What do you play/);
+  assert.doesNotMatch(document.body.textContent,/In book e4/);
+  const move = uci => act(async () => {
+    playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), uci);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  });
+  await move("d2d4");
+  assert.match(document.body.textContent, /Try another move/);
+  await move("e2e4");
+  assert.match(document.body.textContent, /Correct. No grade/);
+  await tap("Try again");
+  await tap("Reveal answer");
+  assert.match(document.body.textContent,/In book e4/);
+  withheld = true;
+  await act(async () => {
+    Object.defineProperty(document, "hidden", {value:true, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", {value:false, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  await tap("Reveal answer");
+  assert.match(document.body.textContent, /unavailable/i);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  await tap("New game");
+  await act(async()=>release());
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(4).fill("/api/games/preview")]);
+  assert.deepEqual(attempts, ["d2d4","e2e4",null,null]);
+  assert.doesNotMatch(document.body.textContent,/First mistake/);
+
+  // Two knight cycles leave a claimable draw, but White continued with e4.
+  for (const [cycles, canAdd] of [[2, true], [4, false]]) {
+    const game = new Chess();
+    for (let i = 0; i < cycles; i++) {
+      for (const move of ["Nf3", "Nf6", "Ng1", "Ng8"]) game.move(move);
+    }
+    if (canAdd) game.move("e4");
+    repeated = { fen: new Chess().fen(), moves: game.history({ verbose: true }).map(move => move.lan) };
+    await act(async () => {
+      const input = document.querySelector("textarea");
+      input.value = game.pgn();
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await act(async () => document.querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true })));
+    assert.match(document.body.textContent, /Extend your repertoire/);
+    assert.equal(document.body.textContent.includes("Add to repertoire"), canAdd);
+    await tap("New game");
+  }
+});
+
+test("claimable 50-move draws allow gap replies, automatic draws and mate do not", () => {
+  for (const [clock, terminal] of [[100, false], [149, false], [150, true]]) {
+    const game = new Chess(new Chess().fen().replace(" 0 1", ` ${clock} 80`));
+    assert.equal(terminalGap(game, [], 0), terminal);
+  }
+  assert.ok(terminalGap(new Chess("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), [], 0));
+  assert.ok(terminalGap(new Chess("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"), [], 0));
+});

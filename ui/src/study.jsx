@@ -1,17 +1,20 @@
 import { settleOpeningStart } from "./opening_focus.js";
 import { usePracticeLook } from "./practice_look.js";
 import { CardAnalysis, useCardAnalysis } from "./card_analysis.jsx";
-import { ContrastExercise, decodeContrast } from "./contrast.jsx";
+import { ContrastExercise } from "./contrast.jsx";
 import { MistakeSaveJournal } from "./mistake_note.jsx";
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { activityAddress, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { CardAnnotations, useCardFeedback } from "./marked_cards.jsx";
 import {
-  decodeOpeningLine, deliverOpeningAction, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard,
+  deliverOpeningAction, finishOpeningHandoff, openingActionDelivery, OpeningLineBoard,
   settledOpeningLeave,
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
+import { StudyTotals, useStudyCounts } from "./study_counts.jsx";
+import { readRequiredView, StudyReadUnavailable, watchStudyAvailability } from "./study_reads.js";
+import { decodeStudyReply, deliverAnswer } from "./study_reply.js";
 import { openingCorrectionLabel, useOpeningCorrectionCount } from "./study_opening_corrections.js";
 import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
 import { ActionMenuButton, ActionMenuSlot, FloatingActionMenu } from "./floating_actions.jsx";
@@ -19,14 +22,14 @@ import { useLearningFeedback, useCorrectionMove } from "./learning_feedback.jsx"
 import { moveShapes } from "./exercise_feedback.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
+import { deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { commandAttempt, readView, retryView, selectionAttempt, visibleRead } from "./api.js";
 import {
-  answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
-  isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
+  answerIntent, answerKey, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
+  nextOpeningAction, nextSavedAnswer, openingKey,
   saveAnswer, savedOpeningLeave, SavedStudyDecision,
 } from "./answer-journal.js";
 import { ChessBoard, play } from "./board.jsx";
@@ -86,141 +89,6 @@ function answerDecision(card, intent) {
     card.attempt === intent.attempt && !card.result;
 }
 
-function validStudyCount(value) {
-  return (Number.isSafeInteger(value) && value >= 0) ||
-    (Number.isSafeInteger(value?.at_least) && value.at_least >= 0);
-}
-
-const studyCountFields = ["new", "reviews", "captured", "games"];
-const isPartialStudyCount = value => typeof value !== "number" && value.at_least < 10_000;
-
-function formatStudyCount(value) {
-  if (value == null) return "—";
-  return typeof value === "number" ? String(value) : `${value.at_least.toLocaleString("en-US")}+`;
-}
-
-function useStudyCounts(dataset, enabled) {
-  const [snapshot, setSnapshot] = useState(null);
-  const [readState, setReadState] = useState("updating");
-  const invalidate = useRef(null);
-  useEffect(() => {
-    if (!enabled) {
-      setSnapshot(null);
-      setReadState("updating");
-      return;
-    }
-    let active = true;
-    let pending = null;
-    let dirty = false;
-    async function refresh() {
-      if (!active || pending || document.hidden) return;
-      const request = new AbortController();
-      pending = request;
-      dirty = false;
-      try {
-        const totals = await retryView(async () => {
-          try {
-            return await readView("study/counts", request.signal);
-          } catch (error) {
-            if (active && !dirty) {
-              markUnconfirmed();
-              setReadState("updating");
-            }
-            throw error;
-          }
-        }, request.signal);
-        if (active && !dirty && totals === null) {
-          // Queue has no row for the current Study day yet.
-          setSnapshot(null);
-          setReadState("empty");
-          return;
-        }
-        const valid = [...studyCountFields, "immediate"].every(field => validStudyCount(totals?.[field])) &&
-          typeof totals.dataset === "string" && Boolean(totals.dataset) &&
-          typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
-          /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
-          (totals.order_has_work == null || typeof totals.order_has_work === "boolean");
-        if (active && !dirty && valid) {
-          setReadState("ready");
-          setSnapshot(previous => {
-            const sameDay = previous?.latest.dataset === totals.dataset &&
-              previous.latest.day === totals.day;
-            const confirmed = sameDay ? { ...previous.confirmed } : {};
-            for (const field of studyCountFields) {
-              if (!isPartialStudyCount(totals[field])) confirmed[field] = totals[field];
-            }
-            return { latest: totals, confirmed, fresh: true };
-          });
-        } else if (active && !dirty) {
-          markUnconfirmed();
-          setReadState("unavailable");
-        }
-      } catch {
-        if (active && !dirty) {
-          markUnconfirmed();
-          setReadState("unavailable");
-        }
-      } finally {
-        pending = null;
-        if (dirty) refresh();
-      }
-    }
-    function markUnconfirmed() {
-      setSnapshot(previous => previous?.fresh ? { ...previous, fresh: false } : previous);
-    }
-    invalidate.current = () => {
-      setReadState("updating");
-      markUnconfirmed();
-      dirty = true;
-      refresh();
-    };
-    function onVisibility() {
-      if (document.hidden) {
-        dirty = true;
-        markUnconfirmed();
-        pending?.abort();
-      } else {
-        refresh();
-      }
-    }
-    refresh();
-    const timer = setInterval(refresh, 15_000);
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      active = false;
-      invalidate.current = null;
-      pending?.abort();
-      clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [enabled]);
-  const matching = enabled && snapshot?.latest.dataset === dataset ? snapshot : null;
-  return [matching, invalidate, readState];
-}
-
-function playableMoves(fen, incompleteReply) {
-  try {
-    return new Set(new Chess(fen).moves({ verbose: true }).map((move) => move.lan));
-  } catch {
-    throw new Error(incompleteReply);
-  }
-}
-
-function decodeResult(body, incompleteReply, playable) {
-  if (!["Good", "Again"].includes(body?.rating) ||
-      !Array.isArray(body.answers) || !body.answers.length || !body.answers.every(isMove) ||
-      !body.answers.includes(body.display_move) ||
-      (playable && body.answers.some((move) => !playable.has(move)))) {
-    throw new Error(incompleteReply);
-  }
-  if (body.correction && (body.rating !== "Again" || ![0,1].includes(body.correction.step) ||
-      body.correction.guide !== (body.correction.step === 0 ? body.display_move : null) ||
-      typeof body.correction.fen !== "string")) throw new Error(incompleteReply);
-  return body;
-}
-
 function TacticHeading({ dataset, attempt, receiptTitle, visible }) {
   const [title, setTitle] = useState(null);
   useEffect(() => {
@@ -236,138 +104,6 @@ function TacticHeading({ dataset, attempt, receiptTitle, visible }) {
     }, undefined, { refreshOnReturn: true });
   }, [dataset, attempt, receiptTitle, visible]);
   return <h2>{receiptTitle || title || "Tactic"}</h2>;
-}
-
-function decodeStudyReply(body, dataset) {
-  if (body === null) return null;
-  if (body?.activity_mode === "contrast") return decodeContrast(body, dataset);
-  if (body?.activity_mode === "opening_line") return decodeOpeningLine(body, dataset);
-  const incomplete = "The Study reply was incomplete. Retry.";
-  if (!Number.isSafeInteger(body?.attempt) || body.attempt <= 0 ||
-      typeof body.dataset !== "string" || !body.dataset || (dataset && body.dataset !== dataset) ||
-      body.kind !== "tactic" || !["white", "black"].includes(body.color) ||
-      !["single_answer", "full_line"].includes(body.activity_mode) ||
-      typeof body.fen !== "string" || !body.fen ||
-      !Array.isArray(body.legal) || !body.legal.every(isMove)) {
-    throw new Error(incomplete);
-  }
-  // The server supplies the allowed moves. Verify that the board can render
-  // those moves and the feedback from this position before replacing the card.
-  const playable = playableMoves(body.fen, incomplete);
-  const fullLine = body.activity_mode === "full_line";
-  if (fullLine ? body.result !== null : body.puzzle !== undefined) throw new Error(incomplete);
-  const puzzle = fullLine ? decodePuzzle(body.puzzle, "study", { dataset: body.dataset }) : null;
-  const result = body.result === null ? null : decodeResult(body.result, incomplete, playable);
-  if (body.legal.some((move) => !playable.has(move)) || (result === null && body.legal.length === 0)) {
-    throw new Error(incomplete);
-  }
-  return {
-    ...body,
-    puzzle,
-    result,
-  };
-}
-
-// A typed terminal reply ends this exact intent. Transport failure keeps it pending.
-async function deliverAnswer(intent, fen, onStaleDataset) {
-  let result;
-  try {
-    const body = await commandAttempt("study/answer", answerPayload(intent));
-    const incomplete = "The Answer reply was incomplete. Retry.";
-    // A mounted answer renders here. Startup replay renders from Current instead.
-    const playable = fen === undefined ? undefined : playableMoves(fen, incomplete);
-    result = decodeResult(body, incomplete, playable);
-  } catch (error) {
-    if (error.code === "refresh_required") {
-      // The server rejected this exact legacy action before grading.
-      await resolveAnswer(intent);
-      return null;
-    }
-    if (error.code === "stale_dataset") {
-      onStaleDataset?.(intent.dataset);
-      return null;
-    }
-    if (!["stale_attempt", "answer_conflict"].includes(error.code)) throw error;
-  }
-  // A failed journal cleanup can cause an exact replay. Acceptance stays authoritative.
-  void resolveAnswer(intent).catch(() => {});
-  return result;
-}
-
-function watchStudyAvailability(coverChanges, notify) {
-  document.addEventListener("visibilitychange", notify);
-  coverChanges.addEventListener("change", notify);
-  return () => {
-    document.removeEventListener("visibilitychange", notify);
-    coverChanges.removeEventListener("change", notify);
-  };
-}
-
-function waitForStudyRead(signal, availability, delay) {
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const timer = delay === undefined ? undefined : setTimeout(finish, delay);
-    const stopWatching = delay === undefined ? availability.watch(() => {
-      if (availability.visible()) finish();
-    }) : undefined;
-    function finish() {
-      signal.removeEventListener("abort", finish);
-      stopWatching?.();
-      clearTimeout(timer);
-      if (signal.aborted) reject(signal.reason);
-      else resolve();
-    }
-    signal.addEventListener("abort", finish, { once: true });
-  });
-}
-
-const requiredReadRetryDelays = [300, 900, 1800];
-const requiredReadTimeoutMs = 2000;
-
-class StudyReadUnavailable extends Error {}
-
-async function readRequiredView(path, signal, availability, consume, reconnecting) {
-  let retries = 0;
-  let retryDelay;
-  for (;;) {
-    while (!availability.visible()) await waitForStudyRead(signal, availability);
-    signal.throwIfAborted();
-    const visibility = new AbortController();
-    const visibleSignal = AbortSignal.any([signal, visibility.signal]);
-    const stopWatching = availability.watch(() => {
-      if (!availability.visible()) visibility.abort();
-    });
-    try {
-      for (;;) {
-        if (retryDelay !== undefined) {
-          await waitForStudyRead(visibleSignal, availability, retryDelay);
-          visibleSignal.throwIfAborted();
-          retries += 1;
-          retryDelay = undefined;
-        }
-        let payload;
-        try {
-          payload = await readView(path, visibleSignal, requiredReadTimeoutMs);
-        } catch (error) {
-          const unavailable = error.status === 503 && error.code === "view_unavailable";
-          const transportFailed = error.name === "TimeoutError" || error instanceof TypeError;
-          if (visibleSignal.aborted || (!unavailable && !transportFailed)) throw error;
-          if (retries === requiredReadRetryDelays.length) {
-            throw new StudyReadUnavailable("Study can’t reconnect right now.", { cause: error });
-          }
-          reconnecting();
-          retryDelay = requiredReadRetryDelays[retries];
-          continue;
-        }
-        visibleSignal.throwIfAborted();
-        return consume(payload);
-      }
-    } catch (error) {
-      if (!visibility.signal.aborted || signal.aborted) throw error;
-    } finally {
-      stopWatching();
-    }
-  }
 }
 
 const openingFocusLabelKey = "tempo.opening-focus-label";
@@ -418,14 +154,10 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts, countsReadState] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
-  const partialFields = counts ? studyCountFields.filter(field => isPartialStudyCount(counts.latest[field])) : [];
-  const displayCounts = counts && Object.fromEntries(studyCountFields.map(field => {
-    const current = counts.latest[field];
-    if (!isPartialStudyCount(current)) return [field, current];
-    return [field, counts.confirmed[field] ?? (current.at_least > 0 ? current : null)];
-  }));
-  const freshCounts = counts?.fresh ? counts.latest : null;
+  const {
+    latest: counts, fresh: freshCounts, display: displayCounts,
+    updating: countsUpdating, unavailable: countsUnavailable, invalidate: invalidateCounts,
+  } = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
   const [observedFocus, setObservedFocus] = useState(null);
   const focusBasis = useRef(null);
   const focusContextBasis = useRef(null);
@@ -433,7 +165,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     (!card || card.dataset === recoveryDataset) ? observedFocus : null;
   const generalSummary = !tacticBacklog && !staleDataset && !focus;
   const [corrections, invalidateCorrections] = useOpeningCorrectionCount(
-    recoveryDataset, counts?.latest.day, generalSummary);
+    recoveryDataset, counts?.day, generalSummary);
   function refreshStudySummaries() {
     invalidateCounts.current?.();
     invalidateCorrections.current?.();
@@ -450,8 +182,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const [focusStatusAttempt, setFocusStatusAttempt] = useState(0);
   const [focusError, setFocusError] = useState(null);
   const [stoppingFocus, setStoppingFocus] = useState(false);
-  const focusDay = counts?.latest.day;
-  const focusNewCount = counts?.latest.new;
+  const focusDay = counts?.day;
+  const focusNewCount = counts?.new;
   useEffect(() => {
     if (!recoveryDataset || staleDataset || tacticBacklog || studyCovered) return;
     return visibleRead(async signal => {
@@ -877,7 +609,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   function recordNextResult(view, dataset) {
     setResuming(false);
     if (view === null) editedReturn.current = null;
-    const day = counts?.latest.dataset === dataset ? counts.latest.day : null;
+    const day = counts?.dataset === dataset ? counts.day : null;
     setEmptyResult(view === null ? { dataset, day } : null);
   }
   async function loadNext(payload, failedNext) {
@@ -1565,12 +1297,10 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
         onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
-  const countsUpdating = countsReadState === "updating" ||
-    countsReadState === "ready" && (!counts?.fresh || partialFields.length > 0);
   const nextPreparing = retryDelay !== undefined;
   const summaryStatus = nextPreparing ? (error.code === "study_preparing" ? (error.openingAdvance ? "Preparing the next move…" : "Preparing the next card…") : "Reconnecting to Study…")
     : generalSummary && (countsUpdating || corrections.state === "updating") ? "Updating counts…"
-      : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
+      : generalSummary && countsUnavailable ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
         : null;
   const readStatus = requiredReadUnavailable
     ? <div role="alert">{error.message}{" "}
@@ -1583,21 +1313,13 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
         {!focus && <div className="study-counts">
-          {displayCounts && <div className="study-totals">
-            <span><strong>{formatStudyCount(displayCounts.new)}</strong> new</span>
-            <span className="count-separator" aria-hidden="true"> · </span>
-            <span><strong>{formatStudyCount(displayCounts.reviews)}</strong> {displayCounts.reviews === 1 ? "review" : "reviews"}</span>
-            <span className="count-separator" aria-hidden="true"> · </span>
-            <span><strong>{formatStudyCount(displayCounts.captured)}</strong> captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
-            <span className="count-separator" aria-hidden="true"> · </span>
-            <span><strong>{formatStudyCount(displayCounts.games)}</strong> game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
-          </div>}
+          {displayCounts && <StudyTotals counts={displayCounts} />}
           {generalSummary && <div className="study-opening-corrections">{openingCorrectionLabel(corrections)}
             {nextPreparing && corrections.state === "updating" && corrections.confirmed !== undefined && " (updating)"}
           </div>}
           {summaryStatus && <div className="study-count-status">{summaryStatus}</div>}
         </div>}
-        {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.latest.day} dataset={recoveryDataset}
+        {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.day} dataset={recoveryDataset}
           ready={!staleDataset && Boolean(freshCounts)}
           canSubmit={() => matchesStudyDataset(recoveryDataset) && !covered.current}
           refreshCounts={invalidateCounts} />}
