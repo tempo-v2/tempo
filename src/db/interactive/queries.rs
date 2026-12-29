@@ -302,9 +302,11 @@ impl ApplicationContextQuery {
 }
 query!(contrast_practice_view, Value, Value, ContrastPracticeView, |db, input| {
     let snapshot = db.transaction()?;
-    crate::contrast::practice_view(&snapshot, input, || {
-        crate::study_disclosure::withheld_opening_positions(&snapshot)
-    })
+    let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot);
+    match crate::contrast::practice(&snapshot, input, withheld)? {
+        crate::contrast::Practice::Resume(view) => Ok(view),
+        crate::contrast::Practice::Start(_) => Err(crate::contrast::Conflict.into()),
+    }
 });
 
 query!(capture_context, (), Value, CaptureContext, dataset_view);
