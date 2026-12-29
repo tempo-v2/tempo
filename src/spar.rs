@@ -1605,6 +1605,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_retained_report_leaves_replay_and_study_available() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-oversized.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let input = ReportRequest { dataset: dataset.clone(), game: "game".into() };
+        let Report::Fresh(mut saved, _) = report(&db, &input, &|| false, |_, _| Ok(()))? else {
+            anyhow::bail!("expected fresh comparison");
+        };
+        saved["padding"] = json!("é".repeat(1024 * 1024));
+        let payload = serde_json::to_string(&saved)?;
+        assert!(payload.len() > 2 * 1024 * 1024);
+        assert!(payload.chars().count() < 2 * 1024 * 1024);
+        db.execute("INSERT INTO spar_reports VALUES('game',2,?1)", [&payload])?;
+        let rejected = matches!(report(&db, &input, &|| false, |_, _| Ok(())), Err(e) if e.is::<crate::optional_read::Unavailable>());
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?1 FROM cards WHERE answers=json_array('e2e4')",
+            [now - 86400],
+        )?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_required_test_day(&mut db, now)?;
+        let writer = writer::Writer::start(db, None)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = std::sync::Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+        let server = tokio::spawn(axum::serve(listener, crate::router(dir.path(), port, app)).into_future());
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(4)).no_proxy().build()?;
+        let base = format!("http://127.0.0.1:{port}/api");
+        let reply = client.post(format!("{base}/spar/report"))
+            .json(&json!({"dataset":dataset,"game":"game"})).send().await?;
+        let status = reply.status().as_u16();
+        let bytes = reply.bytes().await?;
+        let replay: Value = client.get(format!("{base}/spar?dataset={dataset}&color=white&game=game"))
+            .send().await?.error_for_status()?.json().await?;
+        assert_eq!(replay["route"]["moves"], json!(["d2d4"]));
+        let next: Value = client.post(format!("{base}/study/next"))
+            .json(&json!({"dataset":dataset,"after":null})).send().await?.error_for_status()?.json().await?;
+        assert_eq!(next["opening"]["role"], "scheduled");
+        let retained: String = db::Database::read(&path)?.query_row(
+            "SELECT payload FROM spar_reports WHERE game='game'", [], |r| r.get(0))?;
+        assert!(retained == payload);
+        server.abort();
+        writer.close();
+        assert_eq!((rejected, status, bytes.len() < 1024), (true, 503, true));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes)?["code"], "view_unavailable");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn spar_publication_authorizes_the_retained_winner() -> Result<()> {
         let _lock = review::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
