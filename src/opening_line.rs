@@ -65,7 +65,7 @@ pub struct Applied {
 /// capability to invoke Learning or Queue. The coordinator accepts the
 /// assessment before finalization and settles the returned work in the same transaction.
 pub enum Transition {
-    Replay(Value),
+    Replay(Command),
     Pending(PendingTransition),
 }
 
@@ -1008,26 +1008,46 @@ fn step_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     }))
 }
 
-fn replay(db: &Connection, input: &Command) -> Result<Option<Value>> {
-    let row = db.query_row(
-        "SELECT action,reply FROM opening_session_receipt WHERE run=?1 AND revision=?2
-         UNION ALL SELECT action,reply FROM opening_command_archive WHERE run=?1 AND revision=?2 LIMIT 1",
-        (input.run,input.revision), |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)),
+// Both opening_reviews.sql and opening_session.sql limit the full receipt
+// (including the action) to 32 KiB. The migration archive has no CHECK.
+// Guard each branch before SQLite returns text, preserving current-row
+// precedence even when its payload is damaged.
+const MAX_RECEIPT_BYTES: usize = 32 * 1024;
+
+fn accepted_action(db: &Connection, input: &Command) -> Result<bool> {
+    let action = db.query_row(
+        "SELECT CASE WHEN octet_length(action)<=?3 THEN action END
+         FROM opening_session_receipt WHERE run=?1 AND revision=?2
+         UNION ALL SELECT CASE WHEN octet_length(action)<=?3 THEN action END
+         FROM opening_command_archive WHERE run=?1 AND revision=?2 LIMIT 1",
+        (input.run, input.revision, MAX_RECEIPT_BYTES),
+        |row| row.get::<_, Option<String>>(0),
     ).optional()?;
-    row.map(|(action, reply)| {
-        ensure!(
-            serde_json::from_str::<Value>(&action)? == input.action,
-            Conflict::Submission
-        );
-        Ok(serde_json::from_str(&reply)?)
-    })
-    .transpose()
+    let Some(action) = action else { return Ok(false) };
+    let action = action.ok_or(ContextUnavailable)?;
+    ensure!(serde_json::from_str::<Value>(&action)? == input.action, Conflict::Submission);
+    Ok(true)
+}
+
+/// Recheck identity in the reader snapshot. A lost or replaced receipt
+/// cannot authorize a different projection after the writer returns.
+pub(crate) fn retained_reply(db: &Connection, input: &Command) -> Result<Value> {
+    study::check_dataset(Some(&input.dataset), &db::dataset(db)?)?;
+    ensure!(accepted_action(db, input)?, Conflict::Attempt);
+    let reply: Option<String> = db.query_row(
+        "SELECT CASE WHEN octet_length(reply)<=?3 THEN reply END
+         FROM opening_session_receipt WHERE run=?1 AND revision=?2
+         UNION ALL SELECT CASE WHEN octet_length(reply)<=?3 THEN reply END
+         FROM opening_command_archive WHERE run=?1 AND revision=?2 LIMIT 1",
+        (input.run, input.revision, MAX_RECEIPT_BYTES),
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::from_str(&reply.ok_or(ContextUnavailable)?)?)
 }
 
 pub(crate) fn require_accepted_leave(db: &Connection, step: StepQuery) -> Result<()> {
     ensure!(step.run > 0 && step.revision >= 0, Conflict::Attempt);
     ensure!(step.dataset.len() <= 128, Conflict::Dataset);
-    study::check_dataset(Some(&step.dataset), &db::dataset(db)?)?;
     let command = Command {
         dataset: step.dataset,
         run: step.run,
@@ -1035,8 +1055,7 @@ pub(crate) fn require_accepted_leave(db: &Connection, step: StepQuery) -> Result
         action: serde_json::json!({"kind": "leave"}),
     };
     ensure!(
-        replay(db, &command)?
-            .is_some_and(|receipt| receipt.get("view").is_some_and(Value::is_null)),
+        retained_reply(db, &command)?.get("view").is_some_and(Value::is_null),
         Conflict::Attempt
     );
     Ok(())
@@ -1047,7 +1066,7 @@ pub(crate) fn next_target(db: &Connection, input: &Command, now: i64) -> Result<
         return Ok(None);
     }
     study::check_dataset(Some(&input.dataset), &db::dataset(db)?)?;
-    if replay(db, input)?.is_some() {
+    if accepted_action(db, input)? {
         return Ok(None);
     }
     let Some(run) = load(db)? else {
@@ -1083,8 +1102,8 @@ pub fn apply(
     );
     ensure!(input.run > 0 && input.revision >= 0, Conflict::Attempt);
     study::check_dataset(Some(&input.dataset), &db::dataset(db)?)?;
-    if let Some(reply) = replay(db, &input)? {
-        return Ok(Transition::Replay(reply));
+    if accepted_action(db, &input)? {
+        return Ok(Transition::Replay(input));
     }
     let mut run = load(db)?
         .filter(|run| run.id == input.run && run.state.revision == input.revision)

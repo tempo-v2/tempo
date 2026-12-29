@@ -423,7 +423,15 @@ pub fn opening_command_at(
     input: opening_line::Command,
     now: i64,
 ) -> Result<serde_json::Value> {
-    Ok(accept_opening(db, input, now)?.0)
+    match accept_opening(db, input, now)? {
+        OpeningAcceptance::Fresh(reply) => Ok(reply),
+        OpeningAcceptance::Replay(command) => opening_line::retained_reply(db, &command),
+    }
+}
+
+pub(crate) enum OpeningAcceptance {
+    Fresh(serde_json::Value),
+    Replay(opening_line::Command),
 }
 
 /// The writer authenticates the immutable command before the delivery layer
@@ -432,15 +440,15 @@ pub(crate) fn accept_opening(
     db: &mut Connection,
     input: opening_line::Command,
     now: i64,
-) -> Result<(serde_json::Value, bool)> {
+) -> Result<OpeningAcceptance> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
         Some(queue_store::advance_opening_pass(&tx, &card, now)?)
     } else {
         None
     };
-    let (reply, replayed) = match opening_line::apply(&tx, input, now, next_work)? {
-        opening_line::Transition::Replay(reply) => (reply, true),
+    let acceptance = match opening_line::apply(&tx, input, now, next_work)? {
+        opening_line::Transition::Replay(command) => OpeningAcceptance::Replay(command),
         opening_line::Transition::Pending(pending) => {
             let repeat = pending
                 .assessment
@@ -451,11 +459,11 @@ pub(crate) fn accept_opening(
             if let Some((work, completed)) = applied.finished {
                 queue_store::finish(&tx, work, completed, now)?;
             }
-            (applied.reply, false)
+            OpeningAcceptance::Fresh(applied.reply)
         }
     };
     tx.commit()?;
-    Ok((reply, replayed))
+    Ok(acceptance)
 }
 
 pub(crate) fn contrast_command(

@@ -81,20 +81,23 @@ pub(crate) fn opening_line(writer: Writer, database: PathBuf) -> OpeningDelivery
 impl OpeningDelivery {
     pub(crate) async fn execute(&self, input: opening_line::Command) -> anyhow::Result<Vec<u8>> {
         let (dataset, run, revision) = (input.dataset.clone(), input.run, input.revision);
-        let (reply, replayed) = self
+        let acceptance = self
             .writer
             .study(move |db| review::accept_opening(db, input, chrono::Utc::now().timestamp()))
             .await?;
-        if !replayed || reply.get("view").is_some_and(Value::is_null) {
-            return Ok(serde_json::to_vec(&reply)?);
-        }
-        let expected = dataset.clone();
+        let command = match acceptance {
+            review::OpeningAcceptance::Fresh(reply) => return Ok(serde_json::to_vec(&reply)?),
+            review::OpeningAcceptance::Replay(command) => command,
+        };
         let result = optional_read::read_until(
             optional_read::Reader::OpeningReceipt,
             self.database.clone(),
             move |db, stopped| {
                 let tx = db.transaction()?;
-                crate::db::check_dataset(&tx, &expected)?;
+                let reply = opening_line::retained_reply(&tx, &command)?;
+                if reply.get("view").is_some_and(Value::is_null) {
+                    return Ok(reply);
+                }
                 let hidden = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 if opening_line::receipt_overlaps(&tx, run, &reply, &hidden, stopped)? {
                     return Err(crate::study_disclosure::OpeningAnswerWithheld.into());

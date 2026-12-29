@@ -121,8 +121,8 @@ impl Fixture {
     fn command(&mut self, input: Value) -> Result<Applied> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         let applied = match apply(&tx, serde_json::from_value(input)?, self.now, None)? {
-            Transition::Replay(reply) => Applied {
-                reply,
+            Transition::Replay(command) => Applied {
+                reply: retained_reply(&tx, &command)?,
                 finished: None,
             },
             Transition::Pending(pending) => {
@@ -1725,6 +1725,9 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
                 AuthAction::Read {
                     table_name: "cards" | "attempts" | "learning" | "opening_session_current",
                     ..
+                } | AuthAction::Read {
+                    table_name: "opening_session_receipt" | "opening_command_archive",
+                    column_name: "reply",
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
             }));
@@ -1782,17 +1785,6 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
         json!({"dataset":dataset,"run":run,"revision":0,"accepted":true,"code":"view_unavailable"})
     );
     assert_eq!(writes, changes(writer.clone()).await?);
-    writer.study(|db| {
-        db.flush_prepared_statement_cache();
-        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
-            AuthAction::Read {
-                table_name: "opening_session_receipt" | "opening_command_archive",
-                column_name: "reply",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
-        Ok(())
-    }).await?;
     let mut oversized = accepted.clone();
     oversized["view"]["title"] = json!("x".repeat(crate::optional_read::MAX_JSON));
     db.execute(
@@ -1804,10 +1796,28 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
     assert_eq!(held["accepted"], true);
     assert!(held.get("view").is_none());
     assert_eq!(writes, changes(writer.clone()).await?);
+    // Valid JSON padded past the persisted byte budget must be refused
+    // before parsing, even though re-encoding would strip the padding.
+    let mut padded = serde_json::to_string(&accepted)?;
+    padded.push_str(&" ".repeat(MAX_RECEIPT_BYTES - padded.len()));
     db.execute(
         "UPDATE opening_command_archive SET reply=?1 WHERE run=?2 AND revision=0",
-        (serde_json::to_string(&accepted)?, run),
+        (format!("{padded} "), run),
     )?;
+    let held = serde_json::from_slice::<Value>(&commands.execute(play()).await?)?;
+    assert_eq!(held["code"], "view_unavailable");
+    let action = serde_json::to_string(&play().action)?;
+    db.execute(
+        "UPDATE opening_command_archive SET reply=?1,action=?2 WHERE run=?3 AND revision=0",
+        (&padded, format!("{action}{}", " ".repeat(MAX_RECEIPT_BYTES)), run),
+    )?;
+    let error = commands.execute(play()).await.unwrap_err();
+    assert!(error.is::<ContextUnavailable>());
+    db.execute(
+        "UPDATE opening_command_archive SET action=?1 WHERE run=?2 AND revision=0",
+        (&action, run),
+    )?;
+    assert_eq!(writes, changes(writer.clone()).await?);
     db.execute("UPDATE study SET active=NULL", [])?;
     let writes = changes(writer.clone()).await?;
     assert_eq!(serde_json::from_slice::<Value>(&commands.execute(play()).await?)?, accepted);
