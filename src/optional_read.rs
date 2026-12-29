@@ -19,7 +19,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_millis(250);
 const REQUIRED_DEADLINE: Duration = Duration::from_millis(750);
 pub(crate) const VM_BUDGET: u32 = 2_000_000;
 const CLOCK_CHECK_INTERVAL: u32 = 1_000;
-const MAX_JSON: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_JSON: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct Unavailable;
 

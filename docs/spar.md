@@ -113,6 +113,27 @@ report survives withholding and reads resume after settlement without a
 write. Replay, named-line departure, separate engine review and games
 without a matching position remain available.
 
+## Retained report bounds
+
+The legacy report and the engine review status both encode the HTTP body
+under the optional reader slot, cancellation signal, deadline and 2 MiB
+JSON cap. Publication reuses the encoded legacy bytes. SQL checks byte
+length before returning any stored report or report-side game payload
+(2 MiB each), exact mate evidence (16 KiB per ply, up to 128 plies) or
+engine observation (256 KiB per ply, up to 128 plies). The observation
+limit allows four 64 KiB companion frames for the combined evaluation,
+mate, material and metadata fields. Oversized material yields unavailable
+and remains stored. No recomputation or replacement occurs on that error.
+
+The legacy endpoint normally uses one snapshot with two million SQLite
+steps. A publication conflict allows exactly one additional addressed
+snapshot with the same per-read cap, at most four million reader steps
+total. Both reads, their encodings and the single optional write share
+the original 250 ms deadline. The writer still has at most 25 ms and one
+addressed game, one insert attempt and the current disclosure authorization.
+A saved hit needs no writer. Engine status and evidence each have one
+reader budget. Evidence returns a fixed completion acknowledgment.
+
 ## UI operation scope
 
 The Spar page reads application context, the addressed Spar list and

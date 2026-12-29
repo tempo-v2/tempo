@@ -2342,7 +2342,7 @@ async fn spar_review_start(State(op): State<application::SparReviewStart>, Json(
 async fn spar_review_status(State(op): State<application::SparReviewStatus>, Query(input): Query<spar::review::Address>) -> ViewResult {
     op.call(input).await
 }
-async fn spar_report(State(op): State<application::SparReport>, Json(input): Json<spar::ReportRequest>) -> ApiResult {
+async fn spar_report(State(op): State<application::SparReport>, Json(input): Json<spar::ReportRequest>) -> ViewResult {
     op.call(input).await
 }
 fn browser_routes(app: &App) -> Router<App> {

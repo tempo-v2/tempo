@@ -273,17 +273,17 @@ owned_operation!(ReviewCommand { database: PathBuf, writer: writer::Writer }, cr
 owned_operation!(ReviewStatus { database: PathBuf }, crate::paste_review::status, (input: crate::paste_review::Address) -> ViewResult);
 owned_operation!(SparReviewStatus { database: PathBuf }, crate::spar::review::status, (input: crate::spar::review::Address) -> ViewResult);
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
-owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, spar_report, (input: crate::spar::ReportRequest) -> ApiResult);
+owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, spar_report, (input: crate::spar::ReportRequest) -> ViewResult);
 
 async fn spar_report(
     database: PathBuf,
     writer: writer::Writer,
     input: crate::spar::ReportRequest,
-) -> ApiResult {
+) -> ViewResult {
     crate::spar::prepare_report(database, writer, input, |db, positions| {
         let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
         crate::study_disclosure::check_opening_positions(positions, &withheld)
-    }).await
+    }).await.map(crate::json_view::json_view)
 }
 owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
 pub(super) struct SparCommand {

@@ -36,6 +36,8 @@ struct Setup {
 
 const PROFILE: &str = "spar-review-history-all-roots-v1";
 const MAX_PLIES: usize = 128;
+// Evaluation, mate, material and metadata each fit one companion frame.
+const OBSERVATION_BYTES: usize = 4 * wire::LIMIT;
 const LOSS_CP: i64 = 100;
 const MAX_MOMENTS: usize = 6;
 const FINALIZE_RESERVE: Duration = Duration::from_secs(3);
@@ -742,20 +744,33 @@ fn address(db: &Connection, input: &Address) -> Result<Game> {
         !input.game.is_empty() && input.game.len() <= 128,
         "Invalid game address"
     );
-    let payload: String = db.query_row(
-        "SELECT json_object('id',id,'revision',revision,'route',payload->'route',
+    let payload: Option<String> = db.query_row(
+        "SELECT CASE WHEN octet_length(payload)<=?2 THEN json_object('id',id,'revision',revision,'route',payload->'route',
          'line',json_object('color',payload->>'$.line.color','moves',payload->'$.line.moves'),
-         'departure',payload->'departure','result',payload->'result') FROM spar_games WHERE id=?1",
-        [&input.game],
+         'departure',payload->'departure','result',payload->'result') END FROM spar_games WHERE id=?1",
+        (&input.game, optional_read::MAX_JSON),
         |row| row.get(0),
     )?;
-    Ok(serde_json::from_str(&payload)?)
+    Ok(serde_json::from_str(&payload.ok_or(optional_read::Unavailable)?)?)
+}
+
+fn observation(db: &Connection, game: &str, ply: usize) -> Result<Option<Observation>> {
+    let saved = db.query_row(
+        "SELECT CASE WHEN octet_length(payload)<=?4 THEN payload END
+         FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
+        (game, ply, PROFILE, OBSERVATION_BYTES),
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?;
+    saved.map(|value| Ok(serde_json::from_str(&value.ok_or(optional_read::Unavailable)?)?)).transpose()
 }
 
 fn observations(db: &Connection, game: &Game) -> Result<Vec<Observation>> {
-    let mut query = db.prepare("SELECT payload FROM spar_review_observations WHERE game=?1 AND profile=?2 ORDER BY ply LIMIT 128")?;
-    let rows = query.query_map((&game.id, PROFILE), |row| row.get::<_, String>(0))?;
-    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    let mut query = db.prepare(
+        "SELECT CASE WHEN octet_length(payload)<=?3 THEN payload END
+         FROM spar_review_observations WHERE game=?1 AND profile=?2 ORDER BY ply LIMIT 128",
+    )?;
+    let rows = query.query_map((&game.id, PROFILE, OBSERVATION_BYTES), |row| row.get::<_, Option<String>>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?.ok_or(optional_read::Unavailable)?)?)).collect()
 }
 
 fn run_state(db: &Connection, game: &Game) -> Result<Option<(i64, String, String)>> {
@@ -996,9 +1011,7 @@ async fn save(
                 ensure!(current.revision == revision && run_state(tx, &current)? == Some((generation, PROCESS.clone(), "pending".into())), "Stale generation");
             }
             let mut observation = observation;
-            if let Some(prior) = tx.query_row("SELECT payload FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
-                (&current.id, observation.ply, PROFILE), |row| row.get::<_,String>(0)).optional()? {
-                let prior: Observation = serde_json::from_str(&prior)?;
+            if let Some(prior) = self::observation(tx, &current.id, observation.ply)? {
                 if !matches!(prior.evaluation, Evaluation::Unavailable { .. }) {
                     let previous = prior.evaluation;
                     if !matches!(&observation.evaluation,Evaluation::Complete{continuation_depth:Some(_),..}) {
@@ -1009,10 +1022,12 @@ async fn save(
                 if preserve_material || prior.material.settled() || (matches!(prior.material,Material::Pending{..}) &&
                     matches!(observation.material,Material::Unavailable{..})) { observation.material=prior.material; }
             }
+            let payload = serde_json::to_string(&observation)?;
+            ensure!(payload.len() <= OBSERVATION_BYTES, optional_read::Unavailable);
             tx.execute("INSERT INTO spar_review_observations VALUES (?1,?2,?3,?4,?5,?6,?7)
                 ON CONFLICT(game,ply,profile) DO UPDATE SET payload=excluded.payload,complete=excluded.complete
                 WHERE position=excluded.position AND played=excluded.played",
-                (&current.id, observation.ply, PROFILE, &observation.position, &observation.played, serde_json::to_string(&observation)?,observation.complete()))?;
+                (&current.id, observation.ply, PROFILE, &observation.position, &observation.played, payload,observation.complete()))?;
             Ok(())
     }).await
 }
@@ -1126,9 +1141,7 @@ async fn start_admitted(
         optional_read::project_before(Reader::SparReport, path, deadline.into_std().min(Instant::now() + optional_read::DEADLINE), optional_read::VM_BUDGET, move |db, _| {
             let game = self::address(db, &query)?;
             let (observed,prior)=if let Some(ply)=ply {
-                let saved:Option<String>=db.query_row("SELECT payload FROM spar_review_observations WHERE game=?1 AND ply=?2 AND profile=?3",
-                    (&game.id,ply,PROFILE),|row|row.get(0)).optional()?;
-                (saved.map(|payload|serde_json::from_str(&payload)).transpose()?.into_iter().collect(),None)
+                (observation(db, &game.id, ply)?.into_iter().collect(), None)
             } else { (observations(db,&game)?,run_state(db,&game)?) };
             Ok((game,observed,prior))
         }, |v,_,_| Ok(v))
@@ -1348,11 +1361,11 @@ async fn start_admitted(
 }
 
 pub(crate) async fn status(path: PathBuf, input: Address) -> crate::http_result::ViewResult {
-    optional_read::read_value(Reader::SparReport, path, move |db, _| {
+    optional_read::read(Reader::SparReport, path, move |db| {
         db::Database::with_read_snapshot(db, |tx| report(tx, &input))
     })
     .await
-    .map(|value| axum::response::IntoResponse::into_response(axum::Json(value)))
+    .map(crate::json_view::json_view)
     .map_err(crate::http_result::ApiError)
 }
 

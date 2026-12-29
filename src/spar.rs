@@ -570,6 +570,15 @@ enum Report {
     Fresh(Value, Vec<String>),
 }
 
+fn report_game(db: &Connection, id: &str) -> Result<Game> {
+    let payload: Option<String> = db.query_row(
+        "SELECT CASE WHEN octet_length(payload)<=?2 THEN payload END FROM spar_games WHERE id=?1",
+        (id, crate::optional_read::MAX_JSON),
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::from_str(&payload.ok_or(crate::optional_read::Unavailable)?)?)
+}
+
 fn report(
     db: &Connection,
     input: &ReportRequest,
@@ -577,19 +586,20 @@ fn report(
     authorize: ReportAuthorization,
 ) -> Result<Report> {
     ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
-    let mut game = game(db, &input.game)?;
+    let mut game = report_game(db, &input.game)?;
     ensure!(game.result.is_some(), "Game still active");
     let truncated = game.route.moves.len() > REPORT_PLIES;
     game.route.moves.truncate(REPORT_PLIES);
     if let Some(saved) = db
         .query_row(
-            "SELECT payload FROM spar_reports WHERE game=?1 AND revision=?2",
-            (&game.id, game.revision),
-            |r| r.get::<_, String>(0),
+            "SELECT CASE WHEN octet_length(payload)<=?3 THEN payload END
+             FROM spar_reports WHERE game=?1 AND revision=?2",
+            (&game.id, game.revision, crate::optional_read::MAX_JSON),
+            |r| r.get::<_, Option<String>>(0),
         )
         .optional()?
     {
-        let value = serde_json::from_str(&saved)?;
+        let value = serde_json::from_str(&saved.ok_or(crate::optional_read::Unavailable)?)?;
         authorize(db, &comparison_positions(&game, &value, stopped)?)?;
         return Ok(Report::Saved(value));
     }
@@ -727,7 +737,7 @@ pub(crate) async fn prepare_report(
     writer: writer::Writer,
     input: ReportRequest,
     authorize: ReportAuthorization,
-) -> crate::http_result::ApiResult {
+) -> Result<Vec<u8>, crate::http_result::ApiError> {
     let reader = crate::optional_read::Reader::SparReport;
     let deadline = reader.deadline();
     let dataset = input.dataset.clone();
@@ -741,45 +751,52 @@ pub(crate) async fn prepare_report(
             move |db, stopped| {
                 db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped, authorize))
             },
-            |value, _, _| Ok(value),
+            |report, end, cancelled| {
+                let (value, publication) = match report {
+                    Report::Saved(value) => (value, None),
+                    Report::Fresh(value, positions) => {
+                        let revision = value["revision"].as_i64().ok_or(crate::optional_read::Unavailable)?;
+                        (value, Some((revision, positions)))
+                    }
+                };
+                Ok((crate::optional_read::encode(value, end, cancelled)?, publication))
+            },
         )
     };
-    let (saved, positions) = match load().await.map_err(crate::http_result::ApiError)? {
-        Report::Saved(value) => return Ok(axum::Json(value)),
-        Report::Fresh(value, positions) => (value, positions),
+    let (bytes, publication) = load().await.map_err(crate::http_result::ApiError)?;
+    let Some((revision, positions)) = publication else {
+        return Ok(bytes);
     };
-    let payload = serde_json::to_string(&saved)
-        .map_err(|error| crate::http_result::ApiError(error.into()))?;
+    let payload = String::from_utf8(bytes).map_err(|error| crate::http_result::ApiError(error.into()))?;
     let (_owner, caller) = tokio::sync::watch::channel(());
     let game_id = input.game.clone();
-    let revision = saved["revision"].as_i64();
-    let inserted = writer
+    let accepted = writer
         .optional_transaction_for_caller(deadline, Some(caller), move |tx| {
             ensure!(db::dataset(tx)? == dataset, "Stale dataset");
-            let current = game(tx, &game_id)?;
+            let current = report_game(tx, &game_id)?;
             ensure!(
-                current.result.is_some() && Some(current.revision) == revision,
+                current.result.is_some() && current.revision == revision,
                 "Stale report"
             );
             let inserted = tx.execute(
                 "INSERT INTO spar_reports VALUES (?1,?2,?3) ON CONFLICT(game) DO NOTHING",
-                (&game_id, current.revision, payload),
+                (&game_id, current.revision, &payload),
             )? == 1;
             if inserted {
                 authorize(tx, &positions)?;
             }
-            Ok(inserted)
+            Ok(inserted.then(|| payload.into_bytes()))
         })
         .await
         .map_err(crate::http_result::ApiError)?;
-    if inserted {
-        return Ok(axum::Json(saved));
+    if let Some(bytes) = accepted {
+        return Ok(bytes);
     }
     // A competing snapshot may have compared a different prefix. Only
     // authorize the actual winner, once, within the original deadline.
     match load().await.map_err(crate::http_result::ApiError)? {
-        Report::Saved(value) => Ok(axum::Json(value)),
-        Report::Fresh(..) => Err(crate::http_result::ApiError(crate::optional_read::Unavailable.into())),
+        (bytes, None) => Ok(bytes),
+        (_, Some(_)) => Err(crate::http_result::ApiError(crate::optional_read::Unavailable.into())),
     }
 }
 
@@ -806,7 +823,7 @@ pub(crate) async fn prepare_evidence(
         crate::optional_read::VM_BUDGET,
         move |db, _| {
             ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
-            let game = game(db, &input.game)?;
+            let game = report_game(db, &input.game)?;
             let played = game
                 .route
                 .moves
@@ -827,7 +844,7 @@ pub(crate) async fn prepare_evidence(
     writer
         .optional_transaction_for_caller(deadline, Some(caller), move |tx| {
             ensure!(db::dataset(tx)? == dataset, "Stale dataset");
-            let committed = game(tx, &id)?;
+            let committed = report_game(tx, &id)?;
             ensure!(
                 committed.route.moves.get(evidence.ply) == Some(&evidence.played),
                 "Stale evidence"
@@ -1596,7 +1613,8 @@ mod tests {
                     ensure!(positions.contains(&chess::position_id(&chess::position("")?)));
                     Ok(())
                 },
-            ).await.map_err(|error| error.0)?.0;
+            ).await.map_err(|error| error.0)?;
+            let result: Value = serde_json::from_slice(&result)?;
             assert_eq!(result["learner"]["status"], "departure");
             assert_eq!(result["learner"]["ply"], 0);
             assert_eq!(result["opponent"]["status"], "unknown");
@@ -1726,7 +1744,7 @@ mod tests {
         }).await;
         first.wait().await?;
         let restored = prepare_report(path, writer, input(), |_, _| Ok(())).await.map_err(|e| e.0)?;
-        assert_eq!(restored.0, winner);
+        assert_eq!(serde_json::from_slice::<Value>(&restored)?, winner);
         assert_eq!(blocked.unwrap_err().0.to_string(), "protected root");
         Ok(())
     }
@@ -1779,7 +1797,7 @@ mod tests {
             )?,
             (0, 0)
         );
-        for result in [evidence, report] {
+        for result in [evidence.map(|_| ()), report.map(|_| ())] {
             assert!(result.unwrap_err().0.is::<writer::Unavailable>());
         }
         Ok(())
