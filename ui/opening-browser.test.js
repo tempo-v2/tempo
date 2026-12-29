@@ -1848,6 +1848,24 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       textarea.value = "1. e4 e5 2. Nf3";
       textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
+    heldList = Promise.withResolvers();
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(document.querySelector("textarea"), null, "the draft is private during a Study recheck");
+    const recheck = heldList;
+    heldList = null;
+    await act(async () => recheck.resolve(Response.json({ kind: "page", disclosure_basis: savedLineBasis,
+      rows: [{ dataset, id: "line-0", name: "A saved line 0", repertoire_id: "saved",
+        color: "white", start_at: 0, revision: savedLineRevision, route: gameRoute }] })));
+    assert.equal(document.querySelector(".analysis-pgn textarea")?.value, "1. e4 e5 2. Nf3",
+      "an unrelated Study notification cannot discard a saved-line edit");
+    withheldSavedLinePage = true;
+    await act(async () => { await selectionAttempt("study/next", {}); });
+    assert.equal(document.querySelector("textarea"), null, "a withheld line keeps the edit private");
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/);
+    withheldSavedLinePage = false;
+    await act(async () => { await commandAttempt("study/opening-line", {}); });
+    assert.equal(document.querySelector(".analysis-pgn textarea")?.value, "1. e4 e5 2. Nf3",
+      "the exact draft resumes after settlement");
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
     assert.equal(document.querySelector("textarea"), null, "saved edit is undisclosed while hidden");
