@@ -166,6 +166,11 @@ async fn blind_positions_fence_live_and_replayed_recall() -> Result<()> {
     let ongoing = ok("start", &launch("2", &book, json!(book))).await?;
     let pending = ok("move", &play_move(&ongoing, "e2e4")).await?;
     let general = ok("start", &launch("3", &book, Value::Null)).await?;
+    let another = ok("start", &launch("7", &book, json!(book))).await?;
+    let blind = ok("move", &play_move(&another, "e2e4")).await?;
+    let lost = play_move(&blind, "d2d4");
+    // Drop the response body before the browser can process the correction.
+    drop(client.post(format!("{origin}/move")).json(&lost).send().await?.error_for_status()?);
     crate::opening_disclosure_tests::issue_blind_position(&mut db, &["e2e4", "e7e5"], "g1f3")?;
     let protected = async |operation: &str, input: &Value| -> Result<()> {
         let (status, value) = send(operation, input).await?;
@@ -180,7 +185,18 @@ async fn blind_positions_fence_live_and_replayed_recall() -> Result<()> {
     protected("restart", &cursor(&pending)).await?;
     protected("move", &play_move(&ongoing, "e2e4")).await?;
     protected("move", &play_move(&general, "e2e4")).await?;
-    protected("reveal", &cursor(&active)).await?;
+    // Another tab now protects both saved corrections. Exact retries
+    // confirm acceptance without disclosing the answer or regrading.
+    for (operation, input) in [("move", lost), ("reveal", cursor(&active))] {
+        let (status, receipt) = send(operation, &input).await?;
+        assert_eq!((status, receipt["code"].as_str()),
+            (reqwest::StatusCode::CONFLICT, Some("drill_miss_accepted")), "{receipt}");
+        assert!(!receipt.to_string().contains("g1f3"));
+        assert!(receipt.get("revealed_uci").is_none());
+    }
+    assert_eq!(db.query_row("SELECT count(*) FROM drill_miss_receipt", [],
+        |row| row.get::<_, i64>(0))?, 2);
+    protected("move", &play_move(&active, "d2d4")).await?;
     protected("resume", &cursor(&revealed)).await?;
     assert_eq!(send("stop", &cursor(&active)).await?.0, reqwest::StatusCode::CONFLICT);
     let mut address = json!({"session_id":revealed["session_id"]});

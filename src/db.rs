@@ -66,6 +66,14 @@ const IMPACT_SCHEMA: i32 = 122;
 const EXCHANGE_SCHEMA: i32 = 123;
 const MOTIF_SCHEMA: i32 = 124;
 pub(crate) const SCHEMA: i32 = 125;
+// Only the stopped migration interprets the predecessor launcher encoding.
+// New issuance persists purpose independently of request and address.
+pub(crate) const PAIR_PURPOSE: &str = "
+    ALTER TABLE contrast_attempt ADD COLUMN practice INTEGER NOT NULL DEFAULT 0 CHECK(practice IN (0,1));
+    UPDATE contrast_attempt SET practice=1 WHERE request IS NOT NULL;
+    DROP INDEX contrast_current;
+    CREATE UNIQUE INDEX contrast_current ON contrast_attempt(closed) WHERE practice=0 AND closed=0;";
+
 const PRACTICE_LAYOUT: &str = "CREATE TABLE drill_miss_receipt(
     id INTEGER PRIMARY KEY REFERENCES attempts(id),
     session TEXT NOT NULL, incarnation TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -73,8 +81,15 @@ const PRACTICE_LAYOUT: &str = "CREATE TABLE drill_miss_receipt(
     UNIQUE(session,incarnation,revision)
 ) STRICT";
 
+fn install_practice_layout(db: &Connection) -> Result<()> {
+    db.execute_batch(PRACTICE_LAYOUT)?;
+    db.execute_batch(PAIR_PURPOSE)?;
+    check_practice_layout(db)
+}
+
 fn check_practice_layout(db: &Connection) -> Result<()> {
     let sql: String = db.query_row("SELECT sql FROM sqlite_schema WHERE name='drill_miss_receipt'", [], |r| r.get(0))?;
+    db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE practice=0 AND closed=0")?;
     ensure!(sql == PRACTICE_LAYOUT, "Unexpected Drill receipt layout");
     Ok(())
 }
@@ -215,7 +230,11 @@ fn check_contrast_layout(db: &Connection) -> Result<()> {
     );
     db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
     db.prepare("SELECT generation,repertoire,rank,id,other FROM main.contrast_cross")?;
-    db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
+    if Database::version(db)? < SCHEMA {
+        db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
+    } else {
+        check_practice_layout(db)?;
+    }
     db.prepare("SELECT attempt,revision,command,reply,disclosure FROM main.contrast_receipt")?;
     db.prepare("SELECT id,stage,due FROM main.contrast_learning")?;
     db.prepare("SELECT id FROM main.contrast_dirty")?;
@@ -1292,7 +1311,7 @@ impl Database {
         if version >= IMPACT_SCHEMA { install_impact_layout(&db)?; }
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
         if version >= MOTIF_SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
-        if version >= SCHEMA { db.execute_batch(PRACTICE_LAYOUT)?; }
+        if version >= SCHEMA { install_practice_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
@@ -4136,6 +4155,8 @@ fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> 
         }
         launches.push((request, play));
     }
+    tx.execute_batch("INSERT INTO contrast_attempt(request,address,issued,progress)
+        VALUES(NULL,NULL,'{}','{}'), ('00000000-0000-0000-0000-000000000001','{}','{}','{}')")?;
     let historical = r#"{"rating":"Good","repeat":"None","due_day":"2026-12-31","game_study":"scheduled"}"#;
     tx.execute("UPDATE lichess_plays SET result=?1,ply=1 WHERE id=?2", (historical, launches[2].1))?;
     tx.commit()?;
@@ -4143,6 +4164,8 @@ fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> 
     Database::migrate_games(&path)?;
     let mut current = Database::init(&path)?;
     check_practice_layout(&current)?;
+    assert_eq!(current.query_row("SELECT sum(practice),sum(practice=0) FROM contrast_attempt", [],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)))?, (1,1));
     let before = current.total_changes();
     for (n,(request, play)) in launches.iter().enumerate() {
         let mut intent = serde_json::json!({"dataset":identity,"puzzle":exercise.key(),"revision":"v1",

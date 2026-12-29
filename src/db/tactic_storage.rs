@@ -180,7 +180,7 @@ impl Database {
             } else {
                 tx.execute_batch(super::DRILL_LAYOUT)?;
             }
-            tx.execute_batch(super::PRACTICE_LAYOUT)?;
+            super::install_practice_layout(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());

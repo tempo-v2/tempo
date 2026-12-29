@@ -161,6 +161,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     const view = { dataset, title: mask ? "Old title" : undefined, activity_mode: "contrast", contrast: pair };
     assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, boards: [{ ...boards[0], answer: answers[0] }, boards[1]] } },
       dataset, manual), /incomplete/);
+    let hiddenReceipt = null;
     let finished = false, withhold = manual, lost = mask === 0, next = 0;
     const calls = [], unexpected = [], offerReads = [];
     const delayed = Promise.withResolvers();
@@ -192,6 +193,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
           assert.equal(start.dataset, dataset);
           assert.ok(start.request);
           assert.deepEqual(JSON.parse(options.body), start);
+          if (hiddenReceipt) return Response.json(hiddenReceipt);
           return Response.json(view);
         case "/api/study/contrast": {
           const command = JSON.parse(options.body);
@@ -202,13 +204,14 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
           if (lost) { lost = false; throw new TypeError("lost delivery"); }
           assert.equal(command.id, id);
           assert.equal(command.dataset, dataset);
+          if (hiddenReceipt) return Response.json(hiddenReceipt);
           assert.equal(command.revision, pair.revision);
           if (command.finish) {
             assert.equal(pair.phase, "complete");
             finished = true;
             return Response.json({ dataset, contrast: null });
           }
-          if (withhold && command.revision === 1) {
+          if (withhold && !surrender && command.revision === 1) {
             withhold = false;
             return Response.json({ code: "opening_answer_withheld", error: "Finish active Study." }, { status: 409 });
           }
@@ -218,7 +221,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
             pair.passed = false;
             pair.phase = "correction";
             pair.revision++;
-            return Response.json(view);
+            hiddenReceipt = { dataset, status: "accepted_again_withheld", id, revision: command.revision };
+            throw new TypeError("lost after acceptance");
           }
           const side = boards[command.side];
           if (pair.phase === "prompt") {
@@ -305,6 +309,12 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
       window.confirm = () => true;
       await act(async () => giveUp.click());
       assert.equal(calls[1].surrender, true);
+      await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent === "Retry comparison").click());
+      assert.match(document.body.textContent, /Miss recorded for this pair/);
+      assert.equal(saved.has("tempo.contrast." + dataset + ".practice"), false);
+      await render("resume withheld receipt");
+      await until(() => document.body.textContent.includes("Miss recorded for this pair"), "accepted on resume");
+      hiddenReceipt = null;
     } else await move(second, guess(second));
     if (manual) {
       await until(() => document.querySelector('[aria-label="Comparison paused"]'), "withheld");

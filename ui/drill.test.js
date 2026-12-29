@@ -535,3 +535,49 @@ test("Drill replays an uncertain reveal before Start and confirms Again after se
     assert.ok(button("Show move"));
   });
 });
+
+test("Position Review preserves the launch through lost reveal and retry, then releases it after confirmation", async () => {
+  const session = new Map();
+  const opening = { color:"white", dataset:"test", repertoire:"open", line:"line", reviewLaunch:crypto.randomUUID() };
+  const reveals = [], stopped = [];
+  const lost = Promise.withResolvers();
+  await withDrill({
+    props: { opening },
+    boardGlobals: {
+      sessionStorage: { getItem: key => session.get(key) ?? null,
+        setItem: (key, value) => session.set(key, value), removeItem: key => session.delete(key) },
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
+    reply: async (path, body) => {
+      const view = { session_id:body.session_id, incarnation:"issued", color:"white",
+        status:"playing", revision:0, fen:new Chess().fen(), legal_moves:["e2e4"] };
+      if (path === "/api/drill/start") return Response.json(view);
+      if (path === "/api/drill/stop") {
+        stopped.push(body);
+        return Response.json({stopped:true});
+      }
+      assert.equal(path, "/api/drill/reveal");
+      reveals.push(body);
+      if (reveals.length === 1) return lost.promise;
+      if (reveals.length === 2) throw new TypeError("Lost retry");
+      return Response.json({...view,revision:1,revealed_uci:"e2e4"});
+    },
+  }, async ({ document, button, click, navigate, render }) => {
+    await click(button("Show move"));
+    await navigate();
+    await act(async () => lost.reject(new TypeError("Lost reply")));
+    assert.deepEqual(stopped, []);
+    await render();
+    assert.match(document.body.textContent, /Lost retry/);
+    await navigate();
+    assert.deepEqual(stopped, []);
+    await render({opening:{...opening, reviewLaunch:crypto.randomUUID()}});
+    assert.deepEqual(reveals, Array(3).fill({session_id:opening.reviewLaunch, incarnation:"issued", revision:0}));
+    assert.deepEqual(stopped, [{session_id:opening.reviewLaunch, incarnation:"issued", revision:1}]);
+    assert.match(document.body.textContent, /Previous drill saved as Again/);
+    assert.doesNotMatch(document.body.textContent, /Correct the move/);
+    assert.equal(session.size, 0);
+  });
+});

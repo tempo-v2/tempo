@@ -223,7 +223,15 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     const journaled = operation === "move" || operation === "reveal";
     const intent = journaled && JSON.stringify({ operation, body });
     if (journaled) {
-      try { sessionStorage.setItem(pendingKey, intent); }
+      try {
+        const prior = sessionStorage.getItem(pendingKey);
+        if (prior !== null && prior !== intent) {
+          setBusy(false);
+          fail({ code: "previous_drill", message: "Another drill command is waiting for confirmation. Retry to recover it." });
+          return;
+        }
+        if (prior === null) sessionStorage.setItem(pendingKey, intent);
+      }
       catch {
         setBusy(false);
         fail({ operation, body, message: "Unable to save this drill command. Enable tab storage and retry." });
@@ -257,6 +265,10 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       }
       if (mounted.current) settle();
       if (journaled && body.session_id !== sessionId) {
+        if (launch && mounted.current) {
+          // The previous launch can now be released without losing its receipt.
+          void stopSession(body.session_id, cursor(result), null).catch(() => {});
+        }
         if (mayPresent()) fail({ code: "previous_drill", message: result.revealed_uci
           ? "Previous drill saved as Again. Retry to start this line."
           : "Previous drill confirmed. Retry to start this line." });
@@ -292,7 +304,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
-  }, [roundKey, pendingKey, sessionId]);
+  }, [roundKey, pendingKey, sessionId, launch]);
   const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
@@ -353,11 +365,14 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       Promise.resolve(active.current).catch(() => {}).then(() => {
         const last = latest.current;
         if (!mounted.current && !stopInFlight.current && (last?.session_id === sessionId || !last)) {
+          // A failed delivery still needs the original session for exact replay.
+          const pending = JSON.parse(sessionStorage.getItem(pendingKey));
+          if (pending?.body?.session_id === sessionId) return;
           return stopSession(sessionId, last && cursor(last), null);
         }
       }).catch(() => {}); // Unconfirmed disposable sessions expire server-side.
     };
-  }, [start, sessionId, launch]);
+  }, [start, sessionId, launch, pendingKey]);
   const command = useCallback((op, extra) => send(op, {
     ...cursor(view), ...extra,
   }), [view, send]);

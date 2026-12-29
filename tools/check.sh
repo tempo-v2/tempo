@@ -127,6 +127,7 @@ case "${1:-develop}" in
     check_boundary repertoire_consistency::tests::comparison_offers_start_from_both_repertoires_and_respect_blind_study
     check_boundary review::tests::opening_handoff_requires_the_exact_leave_and_reports_only_a_successor
     check_boundary contrast::tests::practice_is_isolated
+    check_boundary contrast::tests::purpose_survives_request_changes_and_withheld_replay
     check_boundary practice::tests::only_learning_grades_success_and_guidance_never_grades
     check_boundary db::practice_upgrade_preserves_pending_motif_and_ordinary_starts
     check_boundary lichess_catalog::tests::pack_first_learns_and_practice_only_grades_misses

@@ -161,53 +161,57 @@ impl Advance {
                 optional_read::VM_BUDGET,
                 move |db, stopped| {
                     let tx = db.transaction()?;
-                    let recover = || -> Result<()> {
-                        if let Some(key) = command(&cursor, &action)
-                            && key.accepted(&tx)?
-                        {
-                            return Err(Conflict::MissAccepted.into());
-                        }
-                        Ok(())
-                    };
-                    let slot = match slot {
-                        Ok(slot) => slot,
-                        Err(error) => {
-                            recover()?;
-                            return Err(error);
+                    let accepted = || -> Result<bool> {
+                        match command(&cursor, &action) {
+                            Some(key) => key.accepted(&tx),
+                            None => Ok(false),
                         }
                     };
-                    let mut state = slot.try_lock().map_err(|_| optional_read::Unavailable)?;
+                    let resolve = |error: anyhow::Error| match accepted() {
+                        Ok(true) => Conflict::MissAccepted.into(),
+                        Ok(false) => error,
+                        Err(failure) => failure,
+                    };
+                    let slot = slot.map_err(resolve)?;
+                    let mut state = slot.try_lock().map_err(|_| resolve(optional_read::Unavailable.into()))?;
                     let Some(saved) = state.as_ref().filter(|s| s.view.incarnation == cursor.incarnation) else {
-                        recover()?;
-                        return Err(Conflict::Expired.into());
+                        return Err(resolve(Conflict::Expired.into()));
                     };
+                    let read = Read { draw: rand::random, db: &tx };
+                    if cursor.revision != saved.view.revision && accepted()? {
+                        // Acceptance is final. The correction is an optional
+                        // projection and must still pass current disclosure.
+                        let projection = || -> Result<()> {
+                            ensure!(saved.last_revision == Some(cursor.revision)
+                                && saved.last_action.as_ref() == Some(&action), Conflict::Revision);
+                            if let Some(expected) = &saved.source.dataset {
+                                crate::db::check_dataset(&tx, expected)?;
+                            }
+                            let root = saved.root.as_ref().ok_or(Conflict::Expired)?;
+                            ensure!(read.current(saved, root)?, Conflict::Expired);
+                            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                            saved.check_disclosure(&withheld, stopped)
+                        };
+                        projection().map_err(|_| Conflict::MissAccepted)?;
+                        return Ok((saved.view.clone(), None, true));
+                    }
                     let mut next = saved.clone();
                     if let Some(expected) = &next.source.dataset {
                         crate::db::check_dataset(&tx, expected)?;
-                    }
-                    let read = Read { draw: rand::random, db: &tx };
-                    if cursor.revision != saved.view.revision {
-                        let replay = saved.last_revision == Some(cursor.revision)
-                            && saved.last_action.as_ref() == Some(&action);
-                        let current = match &saved.root {
-                            Some(root) if replay => read.current(saved, root)?,
-                            _ => replay,
-                        };
-                        if !current {
-                            recover()?;
-                        }
                     }
                     let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                     next.check_disclosure(&withheld, stopped)?;
                     if let Some(answer) = next.execute(&read, cursor.revision, action)? {
                         next.check_disclosure(&withheld, stopped)?;
-                        Ok((next.view.clone(), Some(Miss { next, cursor, answer })))
+                        Ok((next.view.clone(), Some(Miss { next, cursor, answer }), false))
                     } else {
-                        Ok((publish(&mut state, next, &withheld, stopped)?, None))
+                        Ok((publish(&mut state, next, &withheld, stopped)?, None, false))
                     }
                 },
-                |(view, miss), deadline, cancelled| {
-                    Ok((optional_read::encode(view, deadline, cancelled)?, miss, deadline))
+                |(view, miss, accepted), deadline, cancelled| {
+                    let bytes = optional_read::encode(view, deadline, cancelled)
+                        .map_err(|error| if accepted { Conflict::MissAccepted.into() } else { error })?;
+                    Ok((bytes, miss, deadline))
                 },
             )
             .await?;
