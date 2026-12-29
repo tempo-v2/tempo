@@ -1658,6 +1658,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_spar_evidence_rejects_before_republication() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-evidence-size.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let board = chess::position("")?;
+        let item = crate::spar_analysis::check(&db, "game", 0, &board, "d2d4")?;
+        crate::spar_analysis::publish(&db, "game", &item)?;
+        db.execute(
+            "UPDATE spar_ply_evidence SET payload=json_set(payload,'$.padding',?1)",
+            ["é".repeat(1024 * 1024)],
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let result = prepare_evidence(path.clone(), writer, EvidenceRequest {
+            dataset, game: "game".into(), ply: 0,
+        }).await;
+        assert!(matches!(result, Err(e) if e.0.is::<crate::optional_read::Unavailable>()));
+        assert_eq!(game(&db::Database::read(&path)?, "game")?.revision, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn spar_publication_authorizes_the_retained_winner() -> Result<()> {
         let _lock = review::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;

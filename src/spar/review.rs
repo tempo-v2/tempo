@@ -1464,6 +1464,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_review_observation_is_unavailable() -> Result<()> {
+        let _lock = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("observation-size.sqlite");
+        let db = db::Database::init(&path)?;
+        let mut game = fixture("white", 0, None);
+        game.route.moves.push("e2e4".into());
+        let address = Address { dataset: db::dataset(&db)?, game: game.id.clone() };
+        db.execute("INSERT INTO spar_games VALUES (?1,0,?2)", (&game.id, serde_json::to_string(&game)?))?;
+        let item = Observation {
+            ply: 0, position: String::new(), played: "e2e4".into(), learner: true,
+            evaluation: Evaluation::Ineligible, mate: Mate::Ineligible, material: Material::Ineligible,
+        };
+        let mut payload = serde_json::to_value(item)?;
+        payload["padding"] = json!("é".repeat(1024 * 1024));
+        db.execute(
+            "INSERT INTO spar_review_observations VALUES (?1,0,?2,'','e2e4',?3,1)",
+            (&game.id, PROFILE, serde_json::to_string(&payload)?),
+        )?;
+        let result = status(path, address).await;
+        assert!(matches!(result, Err(e) if e.0.is::<optional_read::Unavailable>()));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn optional_writer_late_spar_review_preserves_pending_generation() -> Result<()> {
         let _lock = TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
