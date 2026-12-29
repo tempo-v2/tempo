@@ -344,8 +344,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function remember(view, entry) {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
-    setPlay({ view, entry });
+    const saved = { play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) };
+    try { sessionStorage.setItem(storageKey, JSON.stringify(saved)); } catch { /* Retain the address in this mount. */ }
+    if (view.acceptedRequest) {
+      setPlay(null);
+      setRestoreRetry({ saved, confirmed: selection.current });
+    } else setPlay({ view, entry });
   }
 
   function leave() {
@@ -516,9 +520,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
               if (!signal.aborted && mounted.current && selection.current === generation &&
                   !requested.current && !hasSelection.current) {
                 restoreDrill(step.value.command.entry);
-                remember(accepted, step.value.command.entry);
                 hasSelection.current = true;
                 selection.current++;
+                remember(accepted, step.value.command.entry);
               }
             });
             decision = true;
@@ -552,7 +556,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const generation = selection.current;
     let saved;
     try {
-      if (requested.current?.dataset === dataset) return;
+      if (restoreRetry?.confirmed !== undefined) {
+        if (generation !== restoreRetry.confirmed) return;
+      } else if (requested.current?.dataset === dataset) return;
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
@@ -563,7 +569,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     } catch (error) {
       if (signal.aborted || selection.current !== generation) return;
       if (error.code === "stale_dataset") onDatasetChanged();
-      else setRestoreIssue({ code: error.code, message: error.message, saved });
+      else setRestoreIssue({ code: error.code, message: error.message, saved, confirmed: restoreRetry?.confirmed });
     }
   }), [dataset, restoreRetry]);
 
@@ -616,9 +622,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }, [startAt, dataset, startSlots, deliveries.recovery, restoreRetry]);
 
   function retryRestore() {
-    openedAddress.current = null;
+    if (restoreIssue.confirmed === undefined) openedAddress.current = null;
     setRestoreIssue(null);
-    setRestoreRetry({ saved: restoreIssue.saved });
+    setRestoreRetry({ saved: restoreIssue.saved, confirmed: restoreIssue.confirmed });
   }
   useWithheldResume(overlayOpen || play ? null : restoreIssue, retryRestore);
   const rows = visible?.page?.rows ?? [];

@@ -124,7 +124,18 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
       await resolvePuzzleCommand(scope, command).catch(() => {});
       return body;
     }
-    reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
+    if (scope !== "study" && command.kind === "start" && body?.accepted === true) {
+      if (!["opening_answer_withheld", "view_unavailable"].includes(body.code) ||
+          body.dataset !== dataset || body.request !== command.intent.request ||
+          !Number.isSafeInteger(body.play) || body.play < 1) {
+        throw new Error("The puzzle start receipt did not match. Retry.");
+      }
+      // Only the confirmed address crosses into recovery. Never display receipt data as a board.
+      reply = { dataset, play: body.play, acceptedRequest: body.request,
+        puzzle: command.intent.puzzle, practice: command.intent.practice };
+    } else {
+      reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
+    }
   } catch (error) {
     if (error.code === "stale_dataset" && scope === "study") {
       onStaleDataset?.(command.intent.dataset);

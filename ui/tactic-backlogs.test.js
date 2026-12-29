@@ -140,7 +140,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let releaseUnrelated;
     let holdSavedStart = null;
     let releaseSavedStart;
-    let restoreFailures = 0;
+    let restoreFailures = 0, startReceipt = null;
     let pendingGameCorrection = false;
     let loseGameCorrectionReply = false;
     let holdTargetStart = false;
@@ -203,6 +203,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json([{ id: "personal-tactic", name: "Saved personal puzzle" }]);
         case "/api/tactics/game-puzzles/start":
           assert.equal(body.practice, true);
+          if (startReceipt) return Response.json({dataset, play:73, request:body.request, accepted:true, code:startReceipt});
           if (stalePuzzle) return Response.json({ code: "puzzle_changed" }, { status: 409 });
           if (body.request === holdSavedStart) {
             return new Promise(resolve => { releaseSavedStart = () => resolve(Response.json(
@@ -628,6 +629,25 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       request.body.puzzle === firstPuzzle.puzzle), "the selected row starts while unrelated recovery is held");
     await act(async () => { releaseUnrelated(); await new Promise(resolve => setImmediate(resolve)); });
 
+    await click("Back to game puzzles");
+    requests.splice(0);
+    startReceipt = "opening_answer_withheld";
+    withheld = true;
+    await act(async () => document.querySelector(".puzzle-row").click());
+    await flush();
+    assert.ok(button("Retry saved play"), "accepted Start with a hidden view retries only the play");
+    assert.equal(JSON.parse(storage.getItem("tempo.game-puzzle-play." + dataset)).play, 73);
+    assert.equal(button("Reveal answer"), undefined);
+    await act(async () => root.render(null));
+    withheld = false;
+    startReceipt = null;
+    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, { sounds }))));
+    await flush();
+    await click("From your games");
+    assert.ok(button("Reveal answer"));
+    assert.equal(requests.filter(r => r.path === "/api/tactics/game-puzzles/start").length, 1);
+    assert.equal(requests.filter(r => r.path === "/api/tactics/plays/73").length, 2);
+
     // An accepted play pointer uses a distinct addressed restore and retry.
     await act(async () => root.render(null));
     globals.indexedDB.clear();
@@ -648,27 +668,31 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       "restoring an accepted play never creates a new Start");
 
     // Start was accepted but the tab closed before saving its play pointer.
-    await act(async () => root.render(null));
-    storage.removeItem("tempo.game-puzzle-play." + dataset);
-    globals.indexedDB.clear();
-    const drill = new URLSearchParams({ dataset, motif: "Mate in 1", piece: "queen",
-      from: "2021-12-01", through: "2022-02-01" }).toString();
-    const intent = { dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision,
-      practice: true, misses_only: true, request: crypto.randomUUID() };
-    globals.indexedDB.seed(["game-puzzles", dataset, "start", intent.request],
-      { kind: "start", entry: { ...firstPuzzle, drill }, intent });
-    requests.splice(0);
-    await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
-      sounds, openGame: (...args) => opened.push(args),
-    }))));
-    await flush();
-    await click("From your games");
-    assert.deepEqual(requests.filter(r => r.path.endsWith("/start")).map(r => r.body), [intent]);
-    await click("Reveal answer");
-    assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
-    await click("Next puzzle");
-    assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
-    assert.equal(requests.at(-1).body.misses_only, true);
+    for (startReceipt of [null, "view_unavailable"]) {
+      await act(async () => root.render(null));
+      storage.removeItem("tempo.game-puzzle-play." + dataset);
+      globals.indexedDB.clear();
+      const drill = new URLSearchParams({ dataset, motif: "Mate in 1", piece: "queen",
+        from: "2021-12-01", through: "2022-02-01" }).toString();
+      const intent = { dataset, puzzle: firstPuzzle.puzzle, revision: firstPuzzle.revision,
+        practice: true, misses_only: true, request: crypto.randomUUID() };
+      globals.indexedDB.seed(["game-puzzles", dataset, "start", intent.request],
+        { kind: "start", entry: { ...firstPuzzle, drill }, intent });
+      requests.splice(0);
+      await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+        sounds, openGame: (...args) => opened.push(args),
+      }))));
+      await flush();
+      await click("From your games");
+      assert.deepEqual(requests.filter(r => r.path.endsWith("/start")).map(r => r.body), [intent]);
+      assert.equal(requests.filter(r => r.path === "/api/tactics/plays/73").length, startReceipt ? 1 : 0);
+      startReceipt = null;
+      await click("Reveal answer");
+      assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
+      await click("Next puzzle");
+      assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
+      assert.equal(requests.at(-1).body.misses_only, true);
+    }
 
     // Start IDs from the v1 journal remain immutable and recover independently.
     // A held, unrelated pending Start cannot block a selected exact target or
