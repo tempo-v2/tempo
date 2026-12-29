@@ -77,3 +77,17 @@ read transaction before reading the game or repertoire. The explicit Compare
 command checks the same dataset in the writer transaction before checking the
 revision, generation or job admission. A mismatch retires the feedback panel
 while the replay remains available.
+
+## Blind Study
+
+Application composition reads Study's withheld positions in the report's
+own read transaction. Games checks the matched prefix and first departure.
+Completed feedback checks assessed decisions even for a known generation.
+Patterns checks the filtered evidence contributing to the selected report or
+detail, including rows beyond the current page. These checks share the
+existing SQL and time limits. The background workers need no Study visibility
+decision. An affected delivery returns HTTP 409 with
+`opening_answer_withheld`, including revalidation of a previously shown
+answer. Unrelated reports and game replay remain available. The visible
+browser clears denied and obsolete results, rechecks after Study changes and
+reloads the report after settlement. No report read changes the exercise.
