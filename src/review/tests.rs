@@ -1714,6 +1714,21 @@
         )?;
 
         // An independent practice request cannot settle a Daily handoff.
+        let pair = comparison_pair();
+        let request = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
+        let crate::contrast::Practice::Start(start) =
+            crate::contrast::practice(&db, request, Ok(vec![]))?
+        else {
+            unreachable!()
+        };
+        crate::contrast::start(&db, start, &pair)?;
+        assert_eq!(status.execute(step(revision)).await?, b"false");
+        crate::contrast::issue(&db, &pair)?;
+        assert_eq!(status.execute(step(revision)).await?, b"true");
+        Ok(())
+    }
+
+    fn comparison_pair() -> crate::contrast_content::Pair {
         use crate::contrast_content::{Board, Pair};
         let board = |fen: &str, answer: &str| Board {
             position: crate::chess::position_id(&crate::chess::position(fen).unwrap()),
@@ -1725,7 +1740,7 @@
             epoch: 1,
             reset: 1,
         };
-        let pair = Pair {
+        Pair {
             id: "pair".into(),
             evidence: String::new(),
             color: "white".into(),
@@ -1739,17 +1754,64 @@
                     "b1c3",
                 ),
             ],
-        };
-        let request = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
-        let crate::contrast::Practice::Start(start) =
-            crate::contrast::practice(&db, request, Ok(vec![]))?
-        else {
-            unreachable!()
-        };
-        crate::contrast::start(&db, start, &pair)?;
-        assert_eq!(status.execute(step(revision)).await?, b"false");
-        crate::contrast::issue(&db, &pair)?;
-        assert_eq!(status.execute(step(revision)).await?, b"true");
+        }
+    }
+
+    #[tokio::test]
+    async fn contrast_practice_view_http_is_read_only() -> Result<()> {
+        use crate::contrast;
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+
+        async fn view<S>(mut routes: S, db: &Connection, input: &Value, expected: StatusCode) -> Result<Value>
+        where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
+            let version = || db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0));
+            let before = version()?;
+            let request = Request::post("/api/study/contrast/practice/view")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(input.to_string()))?;
+            let reply = routes.call(request).await?;
+            let status = reply.status();
+            let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+            assert_eq!(status, expected, "{bytes:?}");
+            assert_eq!(version()?, before, "view committed changes");
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("practice.sqlite3");
+        let db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let input = json!({"dataset":dataset,"request":"00000000-0000-4000-8000-000000000001","address":{}});
+        let writer = crate::writer::Writer::start(db::Database::open(&path)?, None)?;
+        writer.close();
+        let app = std::sync::Arc::new(crate::application::Runtime::new(path, writer, None));
+        let routes = crate::router(files.path(), 0, app);
+        let conflict = StatusCode::CONFLICT;
+        assert_eq!(view(routes.clone(), &db, &input, conflict).await?["code"], "stale_contrast");
+        let contrast::Practice::Start(start) = contrast::practice(&db, input.clone(), Ok(vec![]))?
+        else { panic!("view created an attempt") };
+        let pair = comparison_pair();
+        let prompt = contrast::start(&db, start, &pair)?;
+        assert_eq!(view(routes.clone(), &db, &input, StatusCode::OK).await?, prompt);
+        let mut mismatch = input.clone();
+        mismatch["address"] = Value::Null;
+        assert_eq!(view(routes.clone(), &db, &mismatch, conflict).await?["code"], "stale_contrast");
+        let id = &prompt["contrast"]["id"];
+        for side in 0..2usize {
+            let board = pair.boards.iter().find(|b| prompt["contrast"]["boards"][side]["fen"] == b.fen).unwrap();
+            let command = json!({"dataset":dataset,"practice":true,"id":id,"revision":side,
+                                 "side":side,"movement":board.answer});
+            let (reply, _) = contrast::command(&db, command, Ok(vec![]))?;
+            assert_eq!(view(routes.clone(), &db, &input, StatusCode::OK).await?, reply);
+        }
+        contrast::issue(&db, &pair)?;
+        let hidden = view(routes.clone(), &db, &input, conflict).await?;
+        assert_eq!(hidden["code"], "opening_answer_withheld");
+        assert!(hidden.get("contrast").is_none());
+        let finish = json!({"dataset":dataset,"id":id,"practice":true,"revision":2,"finish":true});
+        let (closed, _) = contrast::command(&db, finish, Ok(vec![]))?;
+        assert_eq!(view(routes, &db, &input, StatusCode::OK).await?, closed);
         Ok(())
     }
 
