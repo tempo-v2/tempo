@@ -121,6 +121,7 @@ impl Database {
             super::trend_upgrade::check(&db)?;
             super::check_review_layout(&db)?;
             super::check_defaults_layout(&db)?;
+            super::check_impact_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(
@@ -150,7 +151,7 @@ impl Database {
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
-            super::install_schema_122(&tx)?;
+            super::install_schema_123(&tx)?;
             super::trend_upgrade::check(&tx)?;
             if prior == super::TREND_SCHEMA {
                 super::install_review_layout(&tx)?;
@@ -162,6 +163,7 @@ impl Database {
             } else {
                 super::check_defaults_layout(&tx)?;
             }
+            super::install_impact_layout(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -181,6 +183,7 @@ impl Database {
             super::trend_upgrade::check(&db)?;
             super::check_review_layout(&db)?;
             super::check_defaults_layout(&db)?;
+            super::check_impact_layout(&db)?;
             return super::check_contrast_layout(&db);
         }
         ensure!(

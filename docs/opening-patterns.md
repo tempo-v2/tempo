@@ -85,7 +85,7 @@ own read transaction. Games checks the matched prefix and first departure.
 Completed feedback checks assessed decisions even for a known generation.
 Patterns checks the filtered evidence contributing to the selected report or
 detail, including rows beyond the current page. A later first departure also
-confirms earlier matched moves. Schema 122 retains those positions in the
+confirms earlier matched moves. Schema 123 retains those positions in the
 prepared Games evidence and changes its basis so older rows are rebuilt. These checks share the
 existing SQL and time limits. The background workers need no Study visibility
 decision. An affected delivery returns HTTP 409 with

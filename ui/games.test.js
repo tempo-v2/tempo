@@ -938,6 +938,16 @@ test("mounted Games bounds tactical trend reads, filters locally and replays a v
     assert.equal(stop.aborted, true);
     await advance(30000);
     assert.equal(requests.length, before + 1);
+
+    hold = false;
+    await act(async () => root.render(null));
+    const jump = { source: "tactical-trends", id: game.id, dataset: game.dataset, ply: 0, motif: "Fork",
+      played: "e2e4", movement: "e2e4", continuation: ["e2e4"], trendOutcome: "Found" };
+    await act(async () => root.render(createElement(Games, { jump, sounds: { cancel() {}, play() {} } })));
+    assert.match(document.querySelector('[aria-label="Tactical opportunity"]').textContent, /Fork · Found.*Verified move · e4/);
+    await click("Show tactic · e4");
+    assert.equal(document.querySelector('[aria-label="Tactical opportunity"] button[aria-pressed=true]').textContent,
+      "Show tactic · e4");
     assert.deepEqual(unexpected, []);
   } finally {
     await act(async () => root.unmount());

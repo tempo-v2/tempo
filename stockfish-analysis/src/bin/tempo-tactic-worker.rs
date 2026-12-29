@@ -422,6 +422,7 @@ fn bind_engine(database: &Path, path: &Path) -> Result<UnixListener> {
 enum EngineService {
     Analysis,
     Review,
+    Impact,
     Verification,
 }
 
@@ -431,6 +432,7 @@ impl EngineService {
         match self {
             Self::Analysis => !matches!(mode, QuickRootPair { .. } | HistoryRoots { .. }),
             Self::Review => matches!(mode, HistoryRoots { .. }),
+            Self::Impact => matches!(mode, HistoryRoots { depth: 12, .. }),
             Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
         }
     }
@@ -984,6 +986,14 @@ fn start_watch_engines(
         EngineService::Verification,
     ) {
         eprintln!("Authored tactic verification unavailable: {error:#}");
+    }
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::impact_path(database),
+        engine.separate_lane(),
+        EngineService::Impact,
+    ) {
+        eprintln!("Tactical impact analysis unavailable: {error:#}");
     }
 }
 
@@ -1856,6 +1866,43 @@ done
         fs::write(&database, [])?;
         fs::DirBuilder::new().mode(0o700).create(database.with_extension("tq"))?;
         Ok(database)
+    }
+
+    #[tokio::test]
+    async fn impact_slot_is_independent_of_game_review() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        use wire::{EngineMode, EngineRequest};
+        let (scratch, executable) = watch_fixture("impact")?;
+        let database = watch_database(&scratch)?;
+        let engine = Stockfish::new(executable);
+        start_watch_engines(&database, &engine);
+        let search = |fen: &str, depth| EngineRequest {
+            fen: fen.into(),
+            mode: EngineMode::HistoryRoots {
+                history: wire::PositionHistory { start: fen.into(), moves: vec![] },
+                remaining_ms: wire::PREVIEW_MILLIS, depth,
+            },
+        };
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let position = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
+        assert!(!EngineService::Impact.accepts(&search(start, 20).mode));
+        assert!(!EngineService::Impact.accepts(&EngineMode::MoveAnalysisRoots));
+        let path = wire::impact_path(&database);
+        let mut held = send_engine(&path, &search(start, 12)).await?;
+        wait_for_search(&scratch.0.join("search-started")).await?;
+        let mut other = send_engine(&path, &search(position, 12)).await?;
+        let busy = timeout(Duration::from_secs(1), wire::read::<Value>(&mut other)).await??;
+        assert_eq!(busy["status"], "busy");
+        let mut review = send_engine(&wire::review_path(&database), &search(position, 12)).await?;
+        let result = timeout(Duration::from_secs(2), wire::read::<Value>(&mut review)).await??;
+        assert_eq!(result["depth"], 12, "impact blocked review: {result}");
+        assert!(matches!(held.try_read(&mut [0;1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        held.shutdown().await?;
+        let _ = timeout(Duration::from_secs(2), wire::read::<Value>(&mut held)).await??;
+        let mut resumed = send_engine(&path, &search(position, 12)).await?;
+        let result = timeout(Duration::from_secs(2), wire::read::<Value>(&mut resumed)).await??;
+        assert_eq!(result["depth"], 12, "cleanup leaked impact slot: {result}");
+        Ok(())
     }
 
     #[tokio::test]

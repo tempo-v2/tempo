@@ -76,6 +76,8 @@ mod game_tactic_reconcile;
 mod game_tactic_integration;
 mod move_glyph_batch;
 mod move_glyphs;
+mod evaluation;
+mod tactical_impact_worker;
 mod opening_miss;
 mod coverage_defaults;
 mod opening_playback;
@@ -1078,6 +1080,13 @@ async fn tactical_trends(
     api.read(query).await
 }
 
+async fn tactical_impact(
+    State(api): State<application::TacticalImpact>,
+    Query(query): Query<games::trends::impact::Query>,
+) -> ViewResult {
+    api.read(query).await
+}
+
 async fn tactical_opportunities(
     State(api): State<application::TacticalOpportunities>,
     Query(query): Query<games::trends::Page>,
@@ -2013,6 +2022,9 @@ async fn serve_on(
                 (None, None)
             }
         };
+    let impact_worker = (!without_worker).then(|| tokio::spawn(
+        tactical_impact_worker::run(db.clone(), writer.clone(), shutdown.subscribe())
+    ));
     let review_worker = tokio::spawn(paste_review::run(db.clone(), writer.clone(), shutdown.subscribe()));
     let (runtime, tactic_handoff) = Runtime::new(db, writer.clone(), staging)
         .with_explorer(explorer)
@@ -2085,6 +2097,9 @@ async fn serve_on(
             initiate_shutdown();
         }
     );
+    if let Some(worker) = impact_worker {
+        if let Err(error) = worker.await { eprintln!("Tactical impact worker stopped: {error}"); }
+    }
     if let Err(error) = review_worker.await { eprintln!("Review worker stopped: {error}"); }
     let tactic_stopped = match tactic_handoff {
         Some(handoff) => handoff.join().await,
@@ -2622,6 +2637,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/games/review/{action}", post(http_paste::command).layer(DefaultBodyLimit::max(524288)))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/tactical-trends", get(tactical_trends))
+        .route("/api/games/tactical-impact", get(tactical_impact))
         .route("/api/games/tactical-opportunities", get(tactical_opportunities))
         .route("/api/games/missed-tactics", get(missed_tactics))
         .route("/api/games/tactic-scan-status", get(tactic_scan_status))
