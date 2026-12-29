@@ -1040,7 +1040,7 @@ async fn save_pgn_capture(
     State(api): State<application::SavePgnCapture>,
     Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
     Json(command): Json<tactic_capture::Command<tactic_import::Input>>,
-) -> ApiResult {
+) -> ViewResult {
     api.save_pgn_capture(command, deadline - tactic_import::DELIVERY_TIME)
         .await
 }
@@ -1056,7 +1056,7 @@ async fn capture_receipt(
 async fn save_lichess_capture(
     State(api): State<application::SaveLichessCapture>,
     Json(command): Json<tactic_capture::Command<tactic_capture::LichessInput>>,
-) -> ApiResult {
+) -> ViewResult {
     api.save_lichess_capture(command).await
 }
 

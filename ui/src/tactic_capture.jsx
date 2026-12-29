@@ -242,11 +242,13 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
           return receipt;
         });
       }
-      if (result?.request !== command.request || !result.id || result.puzzle?.id !== result.id) {
+      const validDetail = result?.withheld === true ? result.puzzle === undefined : result?.puzzle?.id === result?.id;
+      if (result?.request !== command.request || typeof result.id !== "string" || !result.id || !validDetail) {
         throw new Error("The save response could not be confirmed. Retry the same capture.");
       }
-      setSaved(result.puzzle);
-      onSaved?.(result.puzzle);
+      const accepted = { id: result.id };
+      setSaved(accepted);
+      onSaved?.(accepted);
       if (lastNotifiedRequest.current !== command.request) {
         lastNotifiedRequest.current = command.request;
         notify("Puzzle saved");

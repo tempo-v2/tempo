@@ -520,13 +520,49 @@ query!(
     |db, ()| opening_playback::read(db)
 );
 
-query!(
-    capture_receipt,
-    (String, String),
-    Option<Value>,
-    CaptureReceipt,
-    |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
-);
+pub(crate) struct CaptureReceipt(PathBuf);
+
+pub(crate) fn capture_receipt(database: PathBuf) -> CaptureReceipt {
+    CaptureReceipt(database)
+}
+
+impl CaptureReceipt {
+    pub(crate) async fn recover(&self, request: String, dataset: String) -> anyhow::Result<Vec<u8>> {
+        let deadline = Reader::CaptureReceipt.deadline();
+        let receipt = optional_read::read_value(Reader::CaptureReceipt, self.0.clone(), move |db, _| {
+            crate::tactic_capture::recover(db, &dataset, &request)
+        }).await?;
+        match receipt {
+            Some(reply) => Ok(self.deliver(reply, deadline).await),
+            None => Ok(b"null".to_vec()),
+        }
+    }
+
+    /// Authorize only the immutable receipt's optional puzzle in a fresh
+    /// snapshot. Neither writer nor receipt recovery waits on a Study read
+    /// to establish acceptance. A failed projection still settles the journal.
+    pub(crate) async fn deliver(&self, reply: Value, deadline: std::time::Instant) -> Vec<u8> {
+        let held = json!({"request":reply["request"], "id":reply["id"], "withheld":true});
+        optional_read::project_before(
+            Reader::Tactics,
+            self.0.clone(),
+            deadline.min(Reader::Tactics.deadline()),
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let route: crate::chess::Route = serde::Deserialize::deserialize(&reply["puzzle"]["route"])?;
+                let tx = db.transaction()?;
+                let hidden = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                let affected = crate::chess::route_crosses_positions(&route, &hidden, &|| {
+                    anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                    Ok(())
+                })?;
+                anyhow::ensure!(!affected, crate::study_disclosure::OpeningAnswerWithheld);
+                Ok(reply)
+            },
+            optional_read::encode,
+        ).await.unwrap_or_else(|_| held.to_string().into_bytes())
+    }
+}
 
 query!(game_puzzle_collection, crate::game_puzzles::Browse, crate::game_puzzles::Page,
        GamePuzzleCollection, crate::game_puzzles::browse);

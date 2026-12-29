@@ -892,12 +892,12 @@ impl CaptureContext {
     }
 }
 
-store_capability!(CaptureReceipt, Query<(String, String), Option<Value>>, queries::capture_receipt, database);
+store_capability!(CaptureReceipt, queries::CaptureReceipt, queries::capture_receipt, database);
 
 impl CaptureReceipt {
     pub(super) async fn capture_receipt(&self, request: String, dataset: String) -> ViewResult {
         self.0
-            .execute((request, dataset))
+            .recover(request, dataset)
             .await
             .map(json_view)
             .map_err(ApiError)
@@ -907,6 +907,7 @@ impl CaptureReceipt {
 pub(super) struct SavePgnCapture {
     save: Command<commands::Capture, Value>,
     receipts: commands::CaptureReceipts,
+    delivery: queries::CaptureReceipt,
     engine: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
@@ -916,6 +917,7 @@ impl FromRef<App> for SavePgnCapture {
         Self {
             save: commands::capture(app.writer.clone()),
             receipts: commands::CaptureReceipts::new(app.database.clone()),
+            delivery: queries::capture_receipt(app.database.clone()),
             engine: app.tactic_verification.clone(),
             shutdown: app.shutdown.subscribe(),
         }
@@ -927,7 +929,8 @@ impl SavePgnCapture {
         &self,
         command: tactic_capture::Command<tactic_import::Input>,
         started: Instant,
-    ) -> ApiResult {
+    ) -> ViewResult {
+        let delivery_deadline = started + tactic_import::DELIVERY_TIME;
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
         let receipts = self.receipts.clone();
         let pending = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, cancelled| {
@@ -942,7 +945,7 @@ impl SavePgnCapture {
         .await?;
         let (key, parsed) = match pending {
             Ok(pending) => pending,
-            Err(reply) => return Ok(Json(reply)),
+            Err(reply) => return Ok(json_view(self.delivery.deliver(reply, delivery_deadline).await)),
         };
         let decision = parsed
             .check(self.engine.as_ref(), deadline)
@@ -960,12 +963,8 @@ impl SavePgnCapture {
             })
         })
         .await?;
-        command_json(
-            self.save
-                .execute_before(capture, started + tactic_import::DELIVERY_TIME)
-                .await
-                .map_err(ApiError)?,
-        )
+        let reply = self.save.execute_before(capture, delivery_deadline).await.map_err(ApiError)?;
+        Ok(json_view(self.delivery.deliver(reply, delivery_deadline).await))
     }
 }
 
@@ -1039,6 +1038,7 @@ impl ReplacePersonalTactic {
 pub(super) struct SaveLichessCapture {
     save: Command<commands::Capture, Value>,
     receipts: commands::CaptureReceipts,
+    delivery: queries::CaptureReceipt,
     content_preparation: Arc<Semaphore>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
@@ -1048,6 +1048,7 @@ impl FromRef<App> for SaveLichessCapture {
         Self {
             save: commands::capture(app.writer.clone()),
             receipts: commands::CaptureReceipts::new(app.database.clone()),
+            delivery: queries::capture_receipt(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
             shutdown: app.shutdown.subscribe(),
         }
@@ -1058,7 +1059,7 @@ impl SaveLichessCapture {
     pub(super) async fn save_lichess_capture(
         &self,
         command: tactic_capture::Command<tactic_capture::LichessInput>,
-    ) -> ApiResult {
+    ) -> ViewResult {
         let permit = LICHESS_CAPTURE
             .try_acquire()
             .map_err(|_| ApiError(writer::Unavailable.into()))?;
@@ -1077,7 +1078,8 @@ impl SaveLichessCapture {
         )
         .await?;
         if let Some(reply) = reply {
-            return Ok(Json(reply));
+            drop(permit);
+            return Ok(json_view(self.delivery.deliver(reply, deadline).await));
         }
         let puzzle = tokio::time::timeout_at(
             deadline.into(),
@@ -1097,7 +1099,8 @@ impl SaveLichessCapture {
             placement: commands::CapturePlacement::Backlog,
             permit: Some(permit),
         };
-        command_json(self.save.execute_before(capture, deadline).await.map_err(ApiError)?)
+        let reply = self.save.execute_before(capture, deadline).await.map_err(ApiError)?;
+        Ok(json_view(self.delivery.deliver(reply, deadline).await))
     }
 }
 

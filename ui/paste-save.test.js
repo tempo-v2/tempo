@@ -192,9 +192,9 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   await submit();
   assert.equal(saves.length, 5, "superseded command must never be dispatched");
   assert.match(document.querySelector('[role="alert"]').textContent, /another tab/);
-  receipt = { request: unresolved.request, id: "accepted", puzzle: { id: "accepted" } };
+  receipt = { request: unresolved.request, id: "accepted", withheld: true };
   await submit();
-  assert.equal(closed, 3, "an accepted receipt remains readable after journal settlement");
+  assert.equal(closed, 3, "a withheld puzzle still confirms acceptance after journal settlement");
   assert.equal(saves.length, 5);
   journal.pendingTacticCapture = async () => ({ request: "previous", input: { pgn: "1. d4 *" } });
   await render("card", "another");
