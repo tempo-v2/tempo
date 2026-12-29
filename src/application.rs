@@ -2124,11 +2124,18 @@ impl NextReview {
 
 store_capability!(Contrast, study_storage::StudyCommand<(serde_json::Value,bool), serde_json::Value>, study_storage::contrast, writer);
 
-store_capability!(ContrastPracticeView, Query<Value, Value>, queries::contrast_practice_view, database);
+operation_state!(ContrastPracticeView { database: PathBuf });
 
 impl ContrastPracticeView {
-    pub(super) async fn read(&self, input: Value) -> ViewResult {
-        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    pub(super) async fn read(
+        self,
+        admission: crate::optional_read::Admission,
+        input: Value,
+    ) -> ViewResult {
+        queries::contrast_practice_view(self.database, admission, input)
+            .await
+            .map(json_view)
+            .map_err(ApiError)
     }
 }
 

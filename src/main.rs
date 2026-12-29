@@ -1528,12 +1528,19 @@ async fn contrast_practice(
 
 async fn contrast_practice_view(
     State(api): State<application::ContrastPracticeView>,
-    Json(input): Json<Value>,
+    request: Request,
 ) -> impl IntoResponse {
-    (
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        api.read(input).await.into_response(),
-    )
+    let reader = optional_read::Reader::ContrastPracticeView;
+    let deadline = reader.deadline();
+    let response = match optional_read::Admission::new(reader, deadline) {
+        Err(error) => ApiError(error).into_response(),
+        Ok(admission) => match tokio::time::timeout_at(deadline.into(), Json::from_request(request, &())).await {
+            Ok(Ok(Json(input))) => api.read(admission, input).await.into_response(),
+            Ok(Err(error)) => error.into_response(),
+            Err(_) => ApiError(optional_read::Unavailable.into()).into_response(),
+        },
+    };
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], response)
 }
 
 #[derive(Deserialize)]

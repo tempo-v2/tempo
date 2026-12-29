@@ -300,14 +300,28 @@ impl ApplicationContextQuery {
         ).await
     }
 }
-query!(contrast_practice_view, Value, Value, ContrastPracticeView, |db, input| {
-    let snapshot = db.transaction()?;
-    let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot);
-    match crate::contrast::practice(&snapshot, input, withheld)? {
-        crate::contrast::Practice::Resume(view) => Ok(view),
-        crate::contrast::Practice::Start(_) => Err(crate::contrast::Conflict.into()),
-    }
-});
+
+pub(crate) async fn contrast_practice_view(
+    database: PathBuf,
+    admission: optional_read::Admission,
+    input: Value,
+) -> anyhow::Result<Vec<u8>> {
+    admission
+        .project(
+            database,
+            optional_read::VM_BUDGET,
+            move |db, _| {
+                let snapshot = db.transaction()?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot);
+                match crate::contrast::practice(&snapshot, input, withheld)? {
+                    crate::contrast::Practice::Resume(view) => Ok(view),
+                    crate::contrast::Practice::Start(_) => Err(crate::contrast::Conflict.into()),
+                }
+            },
+            optional_read::encode,
+        )
+        .await
+}
 
 query!(capture_context, (), Value, CaptureContext, dataset_view);
 query!(
