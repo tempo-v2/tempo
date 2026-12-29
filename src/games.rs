@@ -464,6 +464,7 @@ pub(crate) fn archived_prefix_visible(
     game_id: &str,
     plies: Option<usize>,
     withheld: &[String],
+    check: &dyn Fn() -> Result<()>,
 ) -> anyhow::Result<bool> {
     use crate::chess;
     use pgn_reader::shakmaty::Position;
@@ -471,16 +472,19 @@ pub(crate) fn archived_prefix_visible(
     if withheld.is_empty() {
         return Ok(true);
     }
-    let (game, _) = book_game(db, game_id)?;
+    check()?;
+    let Some(game) = archived_mainline(db, game_id)? else { return Ok(false) };
     if plies.is_some_and(|n| n == 0 || !game.has_move(n - 1)) {
         return Ok(false);
     }
     let mut board = chess::position(game.start())?;
     for played in game.moves().take(plies.unwrap_or(chess::MAX_PLIES)) {
+        check()?;
         if withheld.contains(&chess::position_id(&board)) {
             return Ok(false);
         }
-        board.play_unchecked(chess::parse_move(&board, &played)?);
+        let Ok(movement) = chess::parse_move(&board, &played) else { return Ok(false) };
+        board.play_unchecked(movement);
     }
     Ok(true)
 }
@@ -519,11 +523,14 @@ pub(crate) fn recover_capture_positions(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+const ARCHIVED_MAINLINE_SQL: &str =
+    "SELECT game_ir FROM games WHERE id=?1 AND octet_length(game_ir)<=?2";
+
 /// Determine whether the addressed canonical game contains the recorded move.
 pub(crate) fn has_archived_move(db: &Connection, id: &str, ply: usize) -> Result<bool> {
     let payload: Option<Vec<u8>> = db
         .query_row(
-            "SELECT game_ir FROM games WHERE id=?1 AND octet_length(game_ir)<=?2",
+            ARCHIVED_MAINLINE_SQL,
             params![id, Mainline::MAX_ENCODED_BYTES],
             |row| row.get(0),
         )
@@ -532,6 +539,16 @@ pub(crate) fn has_archived_move(db: &Connection, id: &str, ply: usize) -> Result
         Some(payload) => Ok(Mainline::decode(&payload)?.has_move(ply)),
         None => Ok(false),
     }
+}
+
+// No learner or provider metadata participates in a historical prefix.
+// Invalid retained bytes cannot authorize the row. SQL failures propagate.
+fn archived_mainline(db: &Connection, id: &str) -> Result<Option<Mainline>> {
+    Ok(db.query_row(
+        ARCHIVED_MAINLINE_SQL,
+        params![id, Mainline::MAX_ENCODED_BYTES],
+        |row| Ok(row.get_ref(0)?.as_blob().ok().and_then(|raw| Mainline::decode(raw).ok())),
+    ).optional()?.flatten())
 }
 
 pub fn archived_learner_color(db: &Connection, id: &str) -> Result<Option<String>> {

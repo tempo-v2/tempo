@@ -168,28 +168,40 @@ query!(
         catalog::repertoire(&snapshot, &id, &color)
     }
 );
-query!(
-    preview_opening_miss,
-    opening_miss::Preview,
-    Value,
-    OpeningMissPreview,
-    |db, input| {
-        let tx = db.transaction()?;
-        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-        opening_miss::preview_in(&tx, input, &withheld, &|| Ok(()))
+// Miss delivery can replay a retained prefix outside SQLite. Keep the
+// reader's original cancellation and deadline checks alive for every ply.
+pub(crate) struct MissRead<Input> {
+    database: PathBuf,
+    lane: Reader,
+    read: fn(&rusqlite::Transaction<'_>, Input, &[String], &dyn Fn() -> anyhow::Result<()>) -> anyhow::Result<Value>,
+}
+
+impl<Input: Send + 'static> MissRead<Input> {
+    pub(crate) async fn execute(&self, input: Input) -> anyhow::Result<Vec<u8>> {
+        let read = self.read;
+        optional_read::read_until(self.lane, self.database.clone(), move |db, stopped| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            read(&tx, input, &withheld, &|| {
+                anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                Ok(())
+            })
+        }).await
     }
-);
-query!(
-    opening_miss_receipt,
-    (String, String),
-    Value,
-    OpeningMissReceipt,
-    |db, (dataset, request)| {
-        let tx = db.transaction()?;
-        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-        opening_miss::disclosed_receipt(&tx, &dataset, &request, &withheld, &|| Ok(()))
+}
+
+pub(crate) fn preview_opening_miss(database: PathBuf) -> MissRead<opening_miss::Preview> {
+    MissRead { database, lane: Reader::OpeningMissPreview, read: opening_miss::preview_in }
+}
+
+pub(crate) fn opening_miss_receipt(database: PathBuf) -> MissRead<(String, String)> {
+    MissRead { database, lane: Reader::OpeningMissReceipt,
+        read: |tx, (dataset, request), withheld, check| {
+            opening_miss::disclosed_receipt(tx, &dataset, &request, withheld, check)
+        },
     }
-);
+}
+
 query!(
     opening_priority_status,
     (String, i64),
@@ -294,17 +306,10 @@ query!(
     LichessPlays,
     |db, play| full_line_store::resume_tactics(db, play)
 );
-query!(
-    book_miss_status,
-    book_miss::StatusQuery,
-    Value,
-    BookMissStatus,
-    |db, input| {
-        let tx = db.transaction()?;
-        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-        book_miss::status(&tx, input, &withheld, &|| Ok(()))
-    }
-);
+pub(crate) fn book_miss_status(database: PathBuf) -> MissRead<book_miss::StatusQuery> {
+    MissRead { database, lane: Reader::BookMissStatus, read: book_miss::status }
+}
+
 query!(book_miss_settings, (), Value, BookMissSettings, |db, ()| {
     book_miss::settings(db)
 });

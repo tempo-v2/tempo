@@ -626,7 +626,7 @@ impl SaveOpeningOperation {
     }
 }
 
-store_capability!(PreviewOpeningMiss, Query<opening_miss::Preview, Value>, queries::preview_opening_miss, database);
+store_capability!(PreviewOpeningMiss, queries::MissRead<opening_miss::Preview>, queries::preview_opening_miss, database);
 
 impl PreviewOpeningMiss {
     pub(super) async fn preview_opening_miss(&self, input: opening_miss::Preview) -> ViewResult {
@@ -636,7 +636,7 @@ impl PreviewOpeningMiss {
 
 pub(super) struct AcceptOpeningMiss {
     save: Command<Box<opening_miss::Apply>, Value>,
-    receipt: Query<(String, String), Value>,
+    receipt: queries::MissRead<(String, String)>,
     preparation: commands::OpeningMissPreparation,
     content_preparation: Arc<Semaphore>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -689,7 +689,7 @@ impl AcceptOpeningMiss {
     }
 }
 
-store_capability!(OpeningMissReceipt, Query<(String, String), Value>, queries::opening_miss_receipt, database);
+store_capability!(OpeningMissReceipt, queries::MissRead<(String, String)>, queries::opening_miss_receipt, database);
 
 impl OpeningMissReceipt {
     pub(super) async fn opening_miss_receipt(
@@ -1193,7 +1193,7 @@ impl ApplyBookMisses {
     }
 }
 
-store_capability!(BookMissStatus, Query<book_miss::StatusQuery, Value>, queries::book_miss_status, database);
+store_capability!(BookMissStatus, queries::MissRead<book_miss::StatusQuery>, queries::book_miss_status, database);
 
 impl BookMissStatus {
     pub(super) async fn book_miss_status(&self, input: book_miss::StatusQuery) -> ViewResult {

@@ -316,68 +316,69 @@ fn item_visible(
     result: &str,
     detail: &Value,
     withheld: &[String],
-) -> bool {
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
     // Check the retained shape before either disclosing it or using it as
     // authority. A settled exercise does not repair an invalid report.
     let Some(fields) = detail.as_object() else {
-        return false;
+        return Ok(false);
     };
     if !valid_origin(&detail["origin"], result == "unknown_date") {
-        return false;
+        return Ok(false);
     }
     let plies = match result {
         "followed_book" => {
             if !fields.contains_key("ply") || !detail["ply"].is_null() || fields.keys().any(|k| !matches!(k.as_str(), "origin" | "ply" | "matched_plies")) {
-                return false;
+                return Ok(false);
             }
             match fields.get("matched_plies") {
                 None => None, // Legacy reports have no exact stopping point.
                 Some(value) => {
                     let Some(n) = value.as_u64().filter(|n| (1..=crate::chess::MAX_PLIES as u64).contains(n)) else {
-                        return false;
+                        return Ok(false);
                     };
                     Some(n as usize)
                 }
             }
         }
         reason if verdict_free(reason) => {
-            return if reason == "no_book" {
+            return Ok(if reason == "no_book" {
                 fields.len() == 2 && fields.contains_key("ply") && detail["ply"].is_null()
             } else {
                 fields.len() == 1
-            };
+            });
         }
         _ => {
             let Some(ply) = detail["ply"].as_u64().filter(|p| *p < crate::chess::MAX_PLIES as u64) else {
-                return false;
+                return Ok(false);
             };
             match result {
                 "opponent_departure" | "ambiguous_departure" | "unavailable_reply" => {
                     if fields.keys().any(|key| !matches!(key.as_str(), "origin" | "ply")) {
-                        return false;
+                        return Ok(false);
                     }
                 }
                 "again" | "already_processed" | "introduction_priority" | "selected_again"
                 | "selected_introduction" | "needs_review" => {
                     let Ok(target) = crate::catalog::MissTarget::deserialize(&detail["target"]) else {
-                        return false;
+                        return Ok(false);
                     };
                     if !valid_miss_fields(result, detail, fields.len())
                         || !target.valid_retained_values()
                         || withheld.contains(&target.position_id)
                     {
-                        return false;
+                        return Ok(false);
                     }
                 }
-                _ => return false,
+                _ => return Ok(false),
             }
             Some(ply as usize + 1)
         }
     };
-    withheld.is_empty() || games::archived_prefix_visible(tx, game, plies, withheld).unwrap_or(false)
+    games::archived_prefix_visible(tx, game, plies, withheld, check)
 }
 
-pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String], _check: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<Value> {
     check_dataset(tx, &input.dataset)?;
     let mut reply = header(tx)?;
     let Some(id) = reply["run"].as_str() else {
@@ -394,6 +395,7 @@ pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[St
     let mut next = Value::Null;
     let mut incomplete = [false; 2];
     while let Some(row) = rows.next()? {
+        check()?;
         if items.len() == 32 {
             next = items[31]["ordinal"].clone();
             break;
@@ -404,7 +406,9 @@ pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[St
         let cohort: String = row.get(2)?;
         let detail = row.get_ref(6)?.as_str().ok()
             .and_then(|text| serde_json::from_str::<Value>(text).ok());
-        let Some(detail) = detail.filter(|d| item_visible(tx, &game, &result, d, withheld)) else {
+        let visible = detail.as_ref().map(|d| item_visible(tx, &game, &result, d, withheld, check))
+            .transpose()?.unwrap_or(false);
+        if !visible {
             incomplete[usize::from(cohort == FUTURE)] = true;
             items.push(json!({"ordinal":ordinal, "withheld":true}));
             continue;

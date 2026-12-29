@@ -453,7 +453,7 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
     preview_in(&db.transaction()?, input, &[], &|| Ok(()))
 }
 
-fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String]) -> Result<()> {
+fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<()> {
     let target = &receipt["target"];
     if !withheld.is_empty() {
         ensure!(target.get("position_id").and_then(Value::as_str)
@@ -465,20 +465,20 @@ fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String]) -> R
             serde_json::from_value(receipt["source"].clone())?
         {
             ensure!(ply < crate::chess::MAX_PLIES
-                && games::archived_prefix_visible(db, &game_id, Some(ply + 1), withheld)?,
+                && games::archived_prefix_visible(db, &game_id, Some(ply + 1), withheld, check)?,
                 crate::opening_disclosure::OpeningAnswerWithheld);
         }
     }
     Ok(())
 }
 
-pub(crate) fn disclosed_receipt(db: &Connection, dataset: &str, request: &str, withheld: &[String], _check: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(crate) fn disclosed_receipt(db: &Connection, dataset: &str, request: &str, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<Value> {
     let value = receipt(db, dataset, request)?;
-    authorize_receipt(db, &value["receipt"], withheld)?;
+    authorize_receipt(db, &value["receipt"], withheld, check)?;
     Ok(value)
 }
 
-pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, withheld: &[String], _check: &dyn Fn() -> Result<()>) -> Result<Value> {
+pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, withheld: &[String], check: &dyn Fn() -> Result<()>) -> Result<Value> {
     ensure!(uuid(&input.request_id), Rejected::Invalid);
     input.source.validate()?;
     input.provenance.validate()?;
@@ -496,7 +496,7 @@ pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, w
         Rejected::Invalid
     );
     if let Some(delivery) = read_event(&snapshot, &input.source.event(&input.dataset, position))? {
-        authorize_receipt(snapshot, &delivery.receipt, withheld)?;
+        authorize_receipt(snapshot, &delivery.receipt, withheld, check)?;
         return Ok(delivery.wrap(&request_id, false));
     }
     let (target, evidence) = match source {
