@@ -24,7 +24,12 @@ supplies the dataset and the opaque disclosure basis used by the scan.
 The read has one optional slot, no queue, a 250 ms deadline, two million
 SQLite steps and a 2 MiB output limit. It never scans replies. Hide stale
 rows, routes, previews and analysis during invalidation. A changed basis
-requires a fresh filtered page. Do not restart engines or resubmit saves. A saved revision supersedes old results. Route lookup and engine availability do not gate preview or save.
+requires a fresh filtered page. Retry a transient failure with bounded
+backoff while visible. A stale address or a work limit requires user action.
+Do not restart engines or resubmit saves. A saved revision supersedes old
+results. A refusal for a historical lead-in conceals that route and its
+dependent editor. Keep independently authorized rows and controls usable.
+Route lookup and engine availability do not gate preview or save.
 The browser journals a confirmed command per dataset before delivery and retries
 the same command after a missing response, reload or navigation. Only that
 command's matching receipt confirms it. Keeping both replies marks the pair
