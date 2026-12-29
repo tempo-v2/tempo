@@ -1518,6 +1518,12 @@ mod tests {
             "evaluation":{"status":"ineligible"},"material":{"status":"mate_precedence"}});
         tx.execute("INSERT INTO spar_review_observations VALUES ('cached',6,?1,?2,'d2d3',?3,1)",
             ("spar-review-history-all-roots-v1", &position, observation.to_string()))?;
+        let earlier = chess::position_id(&chess::board_at(&saved.route, 4)?);
+        let proof = json!({"ply":4,"position":earlier,"played":"f1c4","learner":true,
+            "mate":{"status":"complete","missed":true,"distance":2,"routes":[["f1c4","g8f6","h5f7"]]},
+            "evaluation":{"status":"ineligible"},"material":{"status":"mate_precedence"}});
+        tx.execute("INSERT INTO spar_review_observations VALUES ('cold',4,?1,?2,'f1c4',?3,1)",
+            ("spar-review-history-all-roots-v1", &earlier, proof.to_string()))?;
         tx.commit()?;
         let writer = writer::Writer::start(db, None)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1528,6 +1534,7 @@ mod tests {
         let base = format!("http://127.0.0.1:{port}/api/spar");
         let read = async |which: &str| -> Result<(u16, Value)> {
             let r = match which {
+                "proof" => client.get(format!("{base}/review?dataset={dataset}&game=cold")),
                 "review" => client.get(format!("{base}/review?dataset={dataset}&game=cached")),
                 "replay" => client.get(format!("{base}?dataset={dataset}&color=white&game=cached")),
                 id => client.post(format!("{base}/report")).json(&json!({"dataset":dataset,"game":id})),
@@ -1541,12 +1548,13 @@ mod tests {
         assert_eq!(moments.1["moments"][0]["mate"]["routes"][0][0], "h5f7");
         writer.foreground(move |db| crate::study_store::issue(db, Some((&puzzle.id,"tactic")))).await?;
         assert_eq!(crate::study_disclosure::withheld_opening_positions(&db::Database::read(&path)?)?, [position]);
-        let hidden = [read("cached").await?,read("cold").await?,read("review").await?];
+        let hidden = [read("cached").await?,read("cold").await?,read("review").await?,read("proof").await?];
         assert_eq!(read("replay").await?.1["route"]["moves"], json!(saved.route.moves));
         assert_eq!(read("game").await?.0, 200);
         writer.foreground(|db| crate::study_store::issue(db, None)).await?;
         assert_eq!(read("cached").await?, prior);
         assert_eq!(read("review").await?, moments);
+        assert_eq!(read("proof").await?.1["moments"][0]["mate"]["routes"][0][2], "h5f7");
         assert_eq!(read("cold").await?.1["tactics"], prior.1["tactics"]);
         server.abort();
         writer.close();
