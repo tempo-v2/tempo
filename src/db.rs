@@ -4239,11 +4239,17 @@ fn random_index_resumes_schema_125_and_tracks_shared_qualification() -> Result<(
     let mut db = Database::init(&path)?;
     assert!(!ready(&db)?);
     assert_eq!(members(&db)?, 128);
+    let withdraw = |db: &mut Connection, game: &str| -> Result<()> {
+        let tx = db.transaction()?;
+        crate::game_puzzles::withdraw_material(&tx, game, 1)?;
+        tx.commit()?;
+        Ok(())
+    };
+    withdraw(&mut db, "p130")?;
     db.execute_batch(
         "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
          VALUES('before',1,'p003','v','2026-09-03','ignored',0,'Knight fork');
-         UPDATE game_puzzle_collection SET verified_motif='Pin' WHERE game='p129';
-         DELETE FROM game_puzzle_collection WHERE game='p130';",
+         UPDATE game_puzzle_collection SET verified_motif='Pin' WHERE game='p129';",
     )?;
     let tx = db.transaction()?;
     assert!(advance(&tx)?);
@@ -4274,9 +4280,9 @@ fn random_index_resumes_schema_125_and_tracks_shared_qualification() -> Result<(
     assert_eq!(shared(&db)?, 0);
     db.execute("DELETE FROM exchange_check", [])?;
     assert_eq!(shared(&db)?, 2);
-    db.execute("DELETE FROM game_puzzle_collection WHERE game='before'", [])?;
+    withdraw(&mut db, "before")?;
     assert_eq!(fork_slots(&db)?, (128,128));
-    db.execute("DELETE FROM game_puzzle_collection WHERE game='p003'", [])?;
+    withdraw(&mut db, "p003")?;
     assert_eq!(fork_slots(&db)?, (127,127));
     assert_eq!(shared(&db)?, 1);
     db.execute("DROP TRIGGER random_close_gap", [])?;

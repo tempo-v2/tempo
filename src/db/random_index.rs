@@ -71,6 +71,22 @@ pub(crate) fn ready(db: &Connection) -> Result<bool> {
     )?)
 }
 
+/// Run after DELETE RETURNING has yielded the withdrawn address. This keeps
+/// collection deletion independent of secondary lookups while preparing SQL.
+pub(crate) fn withdraw(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    // Stopped predecessor cleanup also removes occurrences, before this
+    // projection exists. Its surviving rows are seeded after migration.
+    let version = super::Database::version(tx)?;
+    if version <= super::PRACTICE_SCHEMA || version == super::missed_only::INCOMPLETE {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM game_puzzle_random_members WHERE game=?1 AND ply=?2",
+        (game, ply),
+    )?;
+    Ok(())
+}
+
 pub(crate) fn advance(tx: &Transaction<'_>) -> Result<bool> {
     let (mut game, mut ply, done): (String, i64, bool) = tx.query_row(
         "SELECT game,ply,ready FROM game_puzzle_random_seed WHERE singleton=1",

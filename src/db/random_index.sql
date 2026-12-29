@@ -69,10 +69,6 @@ CREATE TRIGGER random_collect AFTER INSERT ON game_puzzle_collection BEGIN
  INSERT INTO game_puzzle_random_members VALUES(new.game,new.ply,new.puzzle,new.version,{family});
 END;
 
-CREATE TRIGGER random_withdraw AFTER DELETE ON game_puzzle_collection BEGIN
- DELETE FROM game_puzzle_random_members WHERE game=old.game AND ply=old.ply;
-END;
-
 CREATE TRIGGER random_revise AFTER UPDATE OF game,ply,puzzle,version,verified_motif ON game_puzzle_collection
  WHEN (old.game,old.ply,old.puzzle,old.version,old.verified_motif)
  IS NOT (new.game,new.ply,new.puzzle,new.version,new.verified_motif) BEGIN
