@@ -835,6 +835,7 @@ case "${1:-develop}" in
     check_boundary opening_engine::tests::move_analysis_and_paste_review_run_independently
     check_boundary db::impact_upgrade_keeps_review_and_trend_history
     check_boundary games::trends::impact::tests::counts_games_once_and_denies_unrelated_reads
+    check_boundary games::trends::impact::tests::reserves_distinct_unscored_losses_and_draws_after_collisions
     check_boundary games::trends::impact::tests::retries_and_supersession_fence_late_analysis
     check_boundary tactical_impact_worker::tests::impact_requires_current_turn_and_complete_evidence
     check_boundary tactical_impact_worker::tests::retirement_during_search_discards_result
