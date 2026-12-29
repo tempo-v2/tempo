@@ -313,10 +313,23 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   }, [color, opening, sessionId]);
   const start = useCallback(() => send("start", startBody()), [send, startBody]);
   const finishStop = useCallback(async saved => {
+    if (stopInFlight.current || active.current) return;
     stopInFlight.current = true;
     setStopping(true);
     setStopFailure(null);
     try {
+      // A stop cursor cannot distinguish a lost receipt from an undelivered
+      // miss. Replay the immutable command before disposing its session.
+      const pending = JSON.parse(sessionStorage.getItem(pendingKey));
+      if (pending) {
+        if (["move", "reveal"].includes(pending.operation) && pending.body?.session_id) {
+          await send(pending.operation, pending.body);
+        }
+        if (sessionStorage.getItem(pendingKey) !== null) {
+          throw new Error("The drill command is still unconfirmed. Retry stop to confirm it first.");
+        }
+        if (latest.current?.session_id === sessionId) saved = cursor(latest.current);
+      }
       await stopSession(sessionId, saved, storageKey);
       if (storageKey) try {
         sharedRound(saved ?? latest.current ?? round.current, null);
@@ -334,7 +347,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop, launch, roundKey]);
+  }, [sessionId, storageKey, stop, launch, roundKey, pendingKey, send]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -445,7 +458,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       pending={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
-    {failure && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
+    {failure && !stopFailure && !stopping && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
       <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Correct the move" />

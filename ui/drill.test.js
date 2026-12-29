@@ -330,44 +330,93 @@ test("Stop settles an expired session without allocating a replacement", async (
   });
 });
 
-for (const lost of ["start", "move"]) {
-  test(`Stop recovers only the cursor after a lost ${lost} and unavailable presentation`, async () => {
-    let stopped = false;
+test("Stop recovers only the cursor after a lost Start and unavailable presentation", async () => {
+  let stopped = false;
+  await withDrill({
+    boardGlobals: {
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 1),
+      cancelAnimationFrame: clearTimeout,
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
+    reply: async (path, body) => {
+      if (path === "/api/drill/start") throw new TypeError("Lost reply");
+      if (path === "/api/drill/stop-cursor") return Response.json({session_id:body.session_id,
+        incarnation:"issued", revision:1});
+      if (path === "/api/drill/stop") {
+        if (body.revision === 0) return Response.json({code:"drill_revision_conflict", error:"Advanced"}, {status:409});
+        stopped = true;
+        return Response.json({stopped:true});
+      }
+      return Response.json({code:"opening_answer_withheld", error:"Protected"}, {status:409});
+    },
+  }, async ({calls,click,button,document}) => {
+    await click(button("White"));
+    await click(button("Stop"));
+    assert.ok(stopped);
+    assert.ok(button("White"));
+    assert.ok(!calls.some(call => call.path === "/api/drill/resume"));
+    const session_id = calls[0].body.session_id;
+    assert.deepEqual(calls.at(-2).body, {session_id});
+    assert.deepEqual(calls.at(-1).body, {session_id, incarnation:"issued", revision:1});
+  });
+});
+
+for (const scenario of ["accepted move", "undelivered reveal", "saved stop"]) {
+  test("Stop settles the exact pending command first: " + scenario, async () => {
+    const session = new Map();
+    const position = scenario === "undelivered reveal";
+    const move = scenario === "accepted move";
+    const opening = position ? {color:"white",dataset:"test",repertoire:"r",line:"l",reviewLaunch:crypto.randomUUID()} : undefined;
+    const deliveries = [], stops = [];
+    let grades = 0;
     await withDrill({
+      props: {opening},
       boardGlobals: {
+        sessionStorage: { getItem:key=>session.get(key) ?? null, setItem:(key,value)=>session.set(key,value), removeItem:key=>session.delete(key) },
         getComputedStyle: () => ({ getPropertyValue: () => "" }),
-        requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 1),
-        cancelAnimationFrame: clearTimeout,
+        requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
         ResizeObserver: class { observe() {} disconnect() {} },
       },
       reply: async (path, body) => {
-        if (path === "/api/drill/" + lost) throw new TypeError("Lost reply");
-        if (path === "/api/drill/start") return Response.json({session_id:body.session_id, incarnation:"issued",
-          revision:0, status:"playing", color:"white", fen:"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", legal_moves:["e2e4"]});
-        if (path === "/api/drill/stop-cursor") return Response.json({session_id:body.session_id,
-          incarnation:"issued", revision:1});
+        const view = {session_id:body.session_id,incarnation:"issued",revision:0,status:"playing",
+          color:"white",fen:new Chess().fen(),legal_moves:["e2e4","d2d4"]};
+        if (path === "/api/drill/start") return Response.json(view);
         if (path === "/api/drill/stop") {
-          if (body.revision === 0) return Response.json({code:"drill_revision_conflict", error:"Advanced"}, {status:409});
-          stopped = true;
+          stops.push(body);
           return Response.json({stopped:true});
         }
-        return Response.json({code:"opening_answer_withheld", error:"Protected"}, {status:409});
+        assert.equal(path, move ? "/api/drill/move" : "/api/drill/reveal");
+        deliveries.push(body);
+        if (!move && deliveries.length <= 2) throw new TypeError("Not delivered");
+        if (!grades) grades++;
+        if (move && deliveries.length === 1) throw new TypeError("Lost receipt");
+        return Response.json({...view,revision:1,revealed_uci:"e2e4"});
       },
-    }, async ({calls,click,button,document}) => {
-      await click(button("White"));
-      if (lost === "move") {
+    }, async ({calls,click,button,document,navigate,render}) => {
+      if (!position) await click(button("White"));
+      if (move) {
         await act(() => new Promise(resolve => setTimeout(resolve, 30)));
-        await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "e2e4"));
+        await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "d2d4"));
         await act(() => new Promise(resolve => setTimeout(resolve, 30)));
-        assert.ok(calls.some(call => call.path === "/api/drill/move"));
-      }
-      await click(button("Stop"));
-      assert.ok(stopped);
-      assert.ok(button("White"));
-      assert.ok(!calls.some(call => call.path === "/api/drill/resume"));
+      } else await click(button("Show move"));
+      assert.equal(deliveries.length,1);
       const session_id = calls[0].body.session_id;
-      assert.deepEqual(calls.at(-2).body, {session_id, ...(lost === "move" && {incarnation:"issued"})});
-      assert.deepEqual(calls.at(-1).body, {session_id, incarnation:"issued", revision:1});
+      const cursor = {session_id,incarnation:"issued",revision:0};
+      if (scenario === "saved stop") {
+        await navigate();
+        session.set(JSON.stringify(["tempo.drill.session","white",null,null,null])+"/stop",JSON.stringify(cursor));
+        await render();
+      } else await click(button(position ? "Back to study options" : "Stop"));
+      if (!move) {
+        assert.deepEqual(stops,[]);
+        assert.equal(grades,0);
+        await click(button("Retry stop"));
+      }
+      assert.deepEqual(deliveries,Array(move ? 2 : 3).fill({...cursor,...(move && {uci:"d2d4"})}));
+      assert.equal(grades,1);
+      assert.deepEqual(stops,[{...cursor,revision:1}]);
+      assert.ok(![...session.keys()].some(key=>key.includes("drill.pending") || key.endsWith("/stop")));
     });
   });
 }
