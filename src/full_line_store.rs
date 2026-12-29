@@ -1035,3 +1035,23 @@ pub(crate) fn settled_feedback_address(
         [play], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?)
 }
+
+/// Action at the failed learner decision, including misses after a valid
+/// alternative root. The correction holds the immutable branch suffix.
+pub(crate) fn disclosed_play_miss(
+    db: &Connection, play: i64, ply: usize, surface: Surface,
+) -> Result<Option<crate::study::AnswerAction>> {
+    let row: Option<(String, String, String)> = db.query_row(
+        "SELECT p.mode,p.result,m.action FROM lichess_plays p
+         JOIN lichess_moves m ON m.play=p.id AND m.step=p.ply
+         WHERE p.id=?1 AND p.ply=?2 AND octet_length(p.result) BETWEEN 1 AND 1024
+         AND octet_length(m.action) BETWEEN 1 AND 64",
+        (play, ply), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    let Some((mode, result, action)) = row else { return Ok(None); };
+    if !matches!((surface, mode.as_str()), (Surface::Study, "study") | (Surface::Tactics, "first" | "practice"))
+        || !matches!(serde_json::from_str::<FullLineOutcome>(&result)?.rating, crate::learning::Rating::Again) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_str(&action)?))
+}

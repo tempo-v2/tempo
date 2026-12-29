@@ -1,4 +1,4 @@
-use super::{uci, value};
+use super::{limit::Limit, uci, value};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Bitboard, Chess, Move, Position, Role, Square, attacks};
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ pub(super) fn material_gain(movement: Move) -> i16 {
 
 /// A direct fork wins on a threatened square on the next move, even
 /// allowing an immediate legal recapture. Each reply must concede a win.
-fn direct_fork(board: &Chess, root: Move, deadline: Instant) -> Result<Option<[Square; 2]>> {
+fn direct_fork(board: &Chess, root: Move, deadline: impl Limit) -> Result<Option<[Square; 2]>> {
     let square = root.to();
     let mut after = board.clone();
     after.play_unchecked(root);
@@ -75,7 +75,7 @@ fn direct_fork(board: &Chess, root: Move, deadline: Instant) -> Result<Option<[S
     let mut conceded = Vec::with_capacity(replies.len());
     let mut winning_targets = Bitboard::EMPTY;
     for reply in replies {
-        ensure!(Instant::now() < deadline, "Games fork scan timed out");
+        ensure!(deadline.visit(), "Games fork scan timed out");
         if reply.capture().is_some() && reply.to() == square {
             return Ok(None);
         }
@@ -90,6 +90,7 @@ fn direct_fork(board: &Chess, root: Move, deadline: Instant) -> Result<Option<[S
             {
                 continue;
             }
+            ensure!(deadline.visit(), "Fork search interrupted");
             let mut taken = continuation.clone();
             taken.play_unchecked(capture);
             let responses = taken.legal_moves();
@@ -151,7 +152,7 @@ pub fn direct_captures(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Res
     let targets = threatened(&after, root.to());
     let mut captures = Vec::new();
     for movement in board.legal_moves() {
-        ensure!(Instant::now() < deadline, "Direct capture proof timed out");
+        ensure!(deadline.visit(), "Direct capture proof timed out");
         if movement != root
             && targets.contains(movement.to())
             && super::clean_piece_capture(board, movement)
@@ -165,7 +166,7 @@ pub fn direct_captures(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Res
 
 /// Prove a connected payoff for every legal defense of the scored root.
 /// Present one verified teaching line, not a weaker cooperative defense.
-pub fn payoff(board: &Chess, fork: &ForkRoot, deadline: Instant) -> Result<Option<Payoff>> {
+pub fn payoff(board: &Chess, fork: &ForkRoot, deadline: impl Limit) -> Result<Option<Payoff>> {
     let root = super::parse_move(board, &fork.movement)?;
     let square = root.to();
     let named = Bitboard::from_square(fork.targets[0].parse()?)
@@ -214,13 +215,13 @@ fn payoff_through(
     root: Move,
     targets: Bitboard,
     named_only: bool,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<Payoff>> {
     let mut hardest: Option<Payoff> = None;
     let mut always_clean = named_only;
     let mut forced_plies = 0;
     for reply in board.legal_moves() {
-        ensure!(Instant::now() < deadline, "Fork payoff proof timed out");
+        ensure!(deadline.visit(), "Fork payoff proof timed out");
         let wins = connected_payoffs(
             board,
             root,
@@ -256,13 +257,13 @@ pub(super) fn connected_payoffs(
     reply: Move,
     root_gain: i16,
     connected: impl Fn(Move) -> bool,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Vec<(Move, Payoff)>> {
     let defended = after_root.clone().play(reply)?;
     let prior_loss = material_gain(reply);
     let mut wins = Vec::new();
     for movement in defended.legal_moves() {
-        ensure!(Instant::now() < deadline, "Tactic payoff proof timed out");
+        ensure!(deadline.visit(), "Tactic payoff proof timed out");
         if !movement.is_capture() || reply.from() == Some(movement.to()) || !connected(movement) {
             continue;
         }
@@ -306,12 +307,9 @@ pub(super) fn verify_conversion(
     gain: i16,
     prior_loss: i16,
     engine_ranks_retakes: bool,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<Payoff>> {
-    ensure!(
-        Instant::now() < deadline,
-        "Tactic counterplay proof timed out"
-    );
+    ensure!(deadline.visit(), "Tactic counterplay proof timed out");
     if board.is_checkmate() {
         return Ok((gain > 0).then_some(Payoff {
             forced_plies: route.len(),
@@ -328,10 +326,7 @@ pub(super) fn verify_conversion(
     let mut clean = prior_loss < i16::from(value(Role::Knight));
     let mut continuation: Option<(i16, String, Vec<String>)> = None;
     for counter in board.legal_moves() {
-        ensure!(
-            Instant::now() < deadline,
-            "Tactic counterplay proof timed out"
-        );
+        ensure!(deadline.visit(), "Tactic counterplay proof timed out");
         let disputed = board.clone().play(counter)?;
         if disputed.is_game_over() {
             return Ok(None);
@@ -344,10 +339,7 @@ pub(super) fn verify_conversion(
         }
         let mut retakes = Vec::new();
         for retake in disputed.legal_moves() {
-            ensure!(
-                Instant::now() < deadline,
-                "Tactic counterplay proof timed out"
-            );
+            ensure!(deadline.visit(), "Tactic counterplay proof timed out");
             if !retake.is_capture() || retake.to() != counter.to() {
                 continue;
             }
@@ -409,13 +401,10 @@ fn drawn(board: &Chess) -> bool {
     board.is_insufficient_material() || board.is_stalemate()
 }
 
-fn counterplay(board: &Chess, deadline: Instant) -> Result<i16> {
+fn counterplay(board: &Chess, deadline: impl Limit) -> Result<i16> {
     let mut counter = 0;
     for reply in board.legal_moves() {
-        ensure!(
-            Instant::now() < deadline,
-            "Tactic counterplay proof timed out"
-        );
+        ensure!(deadline.visit(), "Tactic counterplay proof timed out");
         counter = counter.max(material_gain(reply));
         let mut after = board.clone();
         after.play_unchecked(reply);
@@ -429,7 +418,7 @@ fn counterplay(board: &Chess, deadline: Instant) -> Result<i16> {
 pub(crate) fn root_for_move(
     board: &Chess,
     movement: Move,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<ForkRoot>> {
     if movement.is_castle() {
         return Ok(None);
@@ -445,9 +434,9 @@ fn verify_root(
     board: &Chess,
     movement: Move,
     piece: ForkPiece,
-    deadline: Instant,
+    deadline: impl Limit,
 ) -> Result<Option<ForkRoot>> {
-    ensure!(Instant::now() < deadline, "Games fork scan timed out");
+    ensure!(deadline.visit(), "Games fork scan timed out");
     Ok(
         direct_fork(board, movement, deadline)?.map(|targets| ForkRoot {
             movement: uci(movement),
@@ -475,7 +464,7 @@ pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chess::position;
+    use crate::chess::{parse_move, position};
     use std::time::Duration;
 
     #[test]
@@ -499,10 +488,10 @@ mod tests {
     #[test]
     fn taking_the_last_piece_into_stalemate_is_not_a_payoff() -> Result<()> {
         let board = position("7k/6b1/5KQ1/8/8/8/8/8 w - - 0 1")?;
-        let movement = super::super::parse_move(&board, "g6g7")?;
+        let movement = parse_move(&board, "g6g7")?;
         assert!(board.clone().play(movement)?.is_checkmate());
         let stalemate = position("7k/5b2/6K1/5Q2/8/8/8/8 w - - 0 1")?;
-        let movement = super::super::parse_move(&stalemate, "f5f7")?;
+        let movement = parse_move(&stalemate, "f5f7")?;
         assert!(stalemate.clone().play(movement)?.is_stalemate());
         let material = material_gain(movement);
         let taken = stalemate.play(movement)?;
@@ -523,7 +512,7 @@ mod tests {
     #[test]
     fn a_mating_capture_keeps_its_actual_material_gain() -> Result<()> {
         let board = position("7k/6b1/5KQ1/8/8/8/8/8 w - - 0 1")?;
-        let capture = super::super::parse_move(&board, "g6g7")?;
+        let capture = parse_move(&board, "g6g7")?;
         let material = material_gain(capture);
         let taken = board.play(capture)?;
         let payoff = verify_conversion(

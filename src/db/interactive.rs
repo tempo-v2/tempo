@@ -13,6 +13,7 @@ pub(crate) mod opening_reads;
 pub(crate) mod position_notes;
 pub(crate) mod queries;
 pub(crate) mod study;
+pub(crate) mod tactic_explanation;
 pub(crate) mod tactic_feedback;
 
 pub(crate) struct Query<Input, Output> {

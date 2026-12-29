@@ -132,12 +132,14 @@ mod tests {
             }
         }
         db.execute(
-            "UPDATE game_tactic_feedback SET scores=?1 WHERE card=?2",
+            "UPDATE game_tactic_feedback SET scores=?1, targets='x', arrows='x' WHERE card=?2",
             params![serde_json::to_string(&scores)?, card],
         )?;
         let dataset = db::dataset(&db)?;
         let mut reader = Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
         reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "game_tactic_feedback" | "feedback_fixture",
+                column_name: "targets" | "arrows", .. } => Authorization::Deny,
             AuthAction::Read { table_name, .. }
                 if ![
                     "metadata",
@@ -193,7 +195,7 @@ mod tests {
                 }
             } else {
                 assert!(feedback["tried"].is_null());
-                assert_eq!(feedback["targets"], json!([]));
+                assert!(feedback.get("targets").is_none() && feedback.get("arrows").is_none());
             }
             assert_eq!(
                 serde_json::to_value(review::answer(&mut db, intent())?)?,
@@ -202,13 +204,28 @@ mod tests {
         }
         let missed = || (dataset.clone(), first_miss.unwrap());
         let before = serde_json::to_value(saved(&mut reader, missed())?)?;
+        // Positive control. Indirect reads of retired markup must also fail.
+        db.execute_batch(
+            "ALTER TABLE game_tactic_feedback RENAME TO feedback_fixture;
+             CREATE VIEW game_tactic_feedback AS
+             SELECT card,fen,best,version,played,depth,
+                    CASE WHEN length(arrows)>0 THEN scores END AS scores
+             FROM feedback_fixture;",
+        )?;
+        let error = saved(&mut reader, missed()).err().expect("markup must be denied");
+        assert!(error.to_string().contains("arrows") && error.to_string().contains("prohibited"), "{error}");
+        db.execute_batch(
+            "DROP VIEW game_tactic_feedback;
+             ALTER TABLE feedback_fixture RENAME TO game_tactic_feedback;",
+        )?;
+        assert_eq!(serde_json::to_value(saved(&mut reader, missed())?)?, before);
         // Replace the projection with an equivalent view that reads Games.
         // The consumer must reject the dependency even if the scores match.
         db.execute_batch(
             "ALTER TABLE game_tactic_feedback RENAME TO feedback_fixture;
              CREATE VIEW game_tactic_feedback AS
              SELECT card,fen,best,version,played,depth,
-                    CASE WHEN EXISTS(SELECT id FROM games) THEN scores END AS scores,targets,arrows
+                    CASE WHEN EXISTS(SELECT id FROM games) THEN scores END AS scores
              FROM feedback_fixture;",
         )?;
         let error = saved(&mut reader, missed())
@@ -269,7 +286,6 @@ mod tests {
                     },
                 ],
             },
-            &["e5".into(), "f5".into()],
         )?;
         tx.commit()?;
         let dataset = db::dataset(&db)?;
@@ -303,22 +319,7 @@ mod tests {
             assert_eq!(feedback["game"]["first_move"], "f2f3");
             assert_eq!(feedback["game_glyphs"][0], "white_better");
             assert_eq!(feedback["submitted_is_game"], expected);
-            assert_eq!(
-                feedback["targets"],
-                if expected {
-                    json!(["e5", "f5"])
-                } else {
-                    json!([])
-                }
-            );
-            assert_eq!(
-                feedback["arrows"],
-                if expected {
-                    json!([["e4", "e5"], ["e4", "f5"]])
-                } else {
-                    json!([])
-                }
-            );
+            assert!(feedback.get("targets").is_none() && feedback.get("arrows").is_none());
         }
         study_store::issue(&db, Some((&card, "tactic")))?;
         let attempt = study_store::state(&db)?.unwrap();
@@ -351,7 +352,7 @@ mod tests {
             feedback["submitted_is_game"], false,
             "same UCI on a later ply is a different move"
         );
-        assert_eq!(feedback["targets"], json!([]));
+        assert!(feedback.get("targets").is_none() && feedback.get("arrows").is_none());
         Ok(())
     }
 }

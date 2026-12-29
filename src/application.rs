@@ -1339,7 +1339,19 @@ impl ReadGameNote {
         key: crate::position_notes::Key,
     ) -> ViewResult {
         let bytes = self.0.execute((dataset, key)).await.map_err(ApiError)?;
-        Ok(private_note_response(json_view(bytes)))
+        Ok(no_store_response(json_view(bytes)))
+    }
+}
+
+store_capability!(ReadTacticExplanation,
+    db::interactive::tactic_explanation::Read,
+    db::interactive::tactic_explanation::query, database);
+
+impl ReadTacticExplanation {
+    pub(super) async fn read(self, kind: db::interactive::tactic_explanation::Kind, id: i64,
+        address: db::interactive::tactic_explanation::Address) -> ViewResult {
+        let bytes = self.0.execute(kind, id, address).await.map_err(ApiError)?;
+        Ok(no_store_response(json_view(bytes)))
     }
 }
 
@@ -1354,14 +1366,14 @@ store_capability!(ReadTacticDemonstration,
 impl ReadTacticDemonstration {
     pub(super) async fn read(&self, dataset: String, play: i64) -> ViewResult {
         let bytes = self.0.execute((dataset, play)).await.map_err(ApiError)?;
-        Ok(private_note_response(json_view(bytes)))
+        Ok(no_store_response(json_view(bytes)))
     }
 }
 
 impl ReadTacticFeedback {
     pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
         let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;
-        Ok(private_note_response(json_view(bytes)))
+        Ok(no_store_response(json_view(bytes)))
     }
 }
 
@@ -1372,7 +1384,7 @@ store_capability!(ReadMoveGlyphs,
 impl ReadMoveGlyphs {
     pub(super) async fn read(&self, input: db::interactive::move_glyphs::Input) -> ViewResult {
         let bytes = self.0.execute(input).await.map_err(ApiError)?;
-        Ok(private_note_response(json_view(bytes)))
+        Ok(no_store_response(json_view(bytes)))
     }
 }
 
@@ -1383,7 +1395,7 @@ store_capability!(ReadStudyNote,
 impl ReadStudyNote {
     pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
         let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;
-        Ok(private_note_response(json_view(bytes)))
+        Ok(no_store_response(json_view(bytes)))
     }
 }
 
@@ -1394,7 +1406,7 @@ store_capability!(ReadStudyNoteAddress,
 impl ReadStudyNoteAddress {
     pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
         let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;
-        Ok(private_note_response(json_view(bytes)))
+        Ok(no_store_response(json_view(bytes)))
     }
 }
 
@@ -1414,11 +1426,11 @@ impl SaveGameNote {
             .execute_before((key, input, deadline), deadline)
             .await
             .map_err(ApiError)?;
-        Ok(private_note_response(Json(view).into_response()))
+        Ok(no_store_response(Json(view).into_response()))
     }
 }
 
-fn private_note_response(mut response: Response) -> Response {
+fn no_store_response(mut response: Response) -> Response {
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),

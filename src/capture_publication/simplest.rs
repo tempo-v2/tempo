@@ -815,11 +815,18 @@ impl CollectionLesson {
     }
 }
 
+// A fork can publish as a direct capture. Preserve the selected exercise's
+// comparison identity even when its pedagogical theme is the same.
+enum ComparisonAddress {
+    Capture,
+    FullLine,
+}
+
 pub(crate) struct SharedLesson {
+    comparison: ComparisonAddress,
     theme: PuzzleTheme,
     branches: Vec<crate::full_line::Branch>,
     demonstrations: Vec<game_tactic_feedback::Demonstration>,
-    markup: Option<super::LessonFeedback>,
     evidence: Evidence,
 }
 
@@ -877,7 +884,6 @@ pub(crate) enum Lesson {
     Line {
         exercise: crate::full_line::PublishedExercise,
         label: &'static str,
-        feedback: super::LessonFeedback,
         evidence: Evidence,
     },
 }
@@ -1239,7 +1245,8 @@ pub(crate) fn prepare(
             }
             exchange::Conclusion::Ready(branches, demonstrations) => {
                 return Ok(Prepared::Shared(Some(SharedLesson {
-                    theme: PuzzleTheme::WinningExchange, branches, demonstrations, markup: None, evidence: frame,
+                    comparison: ComparisonAddress::Capture,
+                    theme: PuzzleTheme::WinningExchange, branches, demonstrations, evidence: frame,
                 }), false));
             }
         }
@@ -1252,10 +1259,10 @@ pub(crate) fn prepare(
             motif: exchange::ReviewedMotif::Ordinary,
         });
     }
-    let publishable = |lesson: CollectionLesson, markup| {
+    let publishable = |lesson: CollectionLesson, comparison| {
         if shared {
             Prepared::Shared(Some(SharedLesson {
-                theme: lesson.theme, branches: lesson.branches, demonstrations: vec![], markup, evidence: frame.clone(),
+                comparison, theme: lesson.theme, branches: lesson.branches, demonstrations: vec![], evidence: frame.clone(),
             }), false)
         } else {
             Prepared::Collection(Some(lesson))
@@ -1278,13 +1285,13 @@ pub(crate) fn prepare(
                     .transpose()?.flatten()
             };
             if let Some(answers) = answers {
-                return Ok(publishable(CollectionLesson::captures(choice.motif.collection_theme(), answers), None));
+                return Ok(publishable(CollectionLesson::captures(choice.motif.collection_theme(), answers), ComparisonAddress::Capture));
             }
             if matches!(choice.motif, Motif::Capture) {
                 let accepted = tactic_qualification::leads_by_clear_margin(lines, movement)
                     && super::safe_answers(&board, &[movement.clone()], deadline)?;
                 return Ok(if accepted {
-                    publishable(CollectionLesson::captures(choice.motif.collection_theme(), vec![movement.clone()]), None)
+                    publishable(CollectionLesson::captures(choice.motif.collection_theme(), vec![movement.clone()]), ComparisonAddress::Capture)
                 } else { empty() });
             }
         } else {
@@ -1347,9 +1354,9 @@ pub(crate) fn prepare(
         }
     }
     let theme = choice.motif.collection_theme();
-    let (payoff, feedback, label) = match choice.motif {
+    let (payoff, label) = match choice.motif {
         Motif::Fork(root) => {
-            let targets = forks::verified_targets(&board, &root)?;
+            forks::verified_targets(&board, &root)?;
             let payoff = match super::scored_fork(&board, &root, followups, deadline)? {
                 super::ScoredFork::Need(fen) => return Ok(Prepared::NeedPosition(fen)),
                 super::ScoredFork::Unproved => return Ok(empty()),
@@ -1358,17 +1365,9 @@ pub(crate) fn prepare(
             if !saved_followups && !followups.is_empty() {
                 return Ok(Prepared::SaveFollowups(serde_json::to_string(followups)?));
             }
-            (
-                payoff,
-                super::LessonFeedback::ForkTargets(targets),
-                root.piece.label(),
-            )
+            (payoff, root.piece.label())
         }
-        Motif::Line(kind) => (
-            choice.payoff,
-            super::LessonFeedback::Arrows(choice.arrows),
-            kind.label(),
-        ),
+        Motif::Line(kind) => (choice.payoff, kind.label()),
         Motif::Capture => unreachable!("Capture uses the capture answer contract"),
     };
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
@@ -1381,7 +1380,7 @@ pub(crate) fn prepare(
             branches: vec![crate::full_line::Branch {
                 moves: payoff.movements, endings: payoff.endings, checkmate_finish: false,
             }],
-        }, Some(feedback)));
+        }, ComparisonAddress::FullLine));
     }
     let moves = serde_json::to_string(&(&payoff.movements, &payoff.endings))?;
     let version = chess::id(&["simple-game-tactic-v1", &work.token, &moves, label]);
@@ -1389,7 +1388,6 @@ pub(crate) fn prepare(
     Ok(Prepared::Finish(Some(Lesson::Line {
         exercise,
         label,
-        feedback,
         evidence: frame,
     })))
 }
@@ -1753,12 +1751,11 @@ fn finish_shared(
     let version = exercise.version();
     let played = &found.played;
     let evidence = &lesson.evidence;
-    match &lesson.markup {
-        Some(super::LessonFeedback::ForkTargets(targets)) =>
-            game_tactic_feedback::publish(tx, &card, fen, root, version, played, evidence, targets)?,
-        Some(super::LessonFeedback::Arrows(arrows)) =>
-            game_tactic_feedback::publish_with_arrows(tx, &card, fen, root, version, played, evidence, arrows)?,
-        None => game_tactic_feedback::publish_capture(tx, &card, fen, root, version, played, evidence)?,
+    match lesson.comparison {
+        ComparisonAddress::FullLine =>
+            game_tactic_feedback::publish(tx, &card, fen, root, version, played, evidence)?,
+        ComparisonAddress::Capture =>
+            game_tactic_feedback::publish_capture(tx, &card, fen, root, version, played, evidence)?,
     }
     catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
     if !found.review_saved {
@@ -1807,7 +1804,6 @@ fn finish(
             Some(Lesson::Line {
                 exercise,
                 label,
-                feedback,
                 evidence,
             }) => {
                 permit.require()?;
@@ -1821,32 +1817,9 @@ fn finish(
                     label,
                 )?;
                 let best = &exercise.route().moves[0];
-                match feedback {
-                    super::LessonFeedback::ForkTargets(targets) => {
-                        game_tactic_feedback::publish(
-                            tx,
-                            &card,
-                            fen,
-                            best,
-                            exercise.version(),
-                            &found.played,
-                            evidence,
-                            targets,
-                        )?;
-                    }
-                    super::LessonFeedback::Arrows(arrows) => {
-                        game_tactic_feedback::publish_with_arrows(
-                            tx,
-                            &card,
-                            fen,
-                            best,
-                            exercise.version(),
-                            &found.played,
-                            evidence,
-                            arrows,
-                        )?;
-                    }
-                }
+                game_tactic_feedback::publish(
+                    tx, &card, fen, best, exercise.version(), &found.played, evidence,
+                )?;
                 "published"
             }
             None => {

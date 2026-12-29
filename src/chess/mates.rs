@@ -1,5 +1,5 @@
 //! Exact short forced mates under the catalog's standard puzzle position rules.
-use super::uci;
+use super::{limit::Limit, uci};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Move, Position};
 use serde::{Deserialize, Serialize};
@@ -29,22 +29,52 @@ fn mates_in_one(board: &Chess) -> impl Iterator<Item = Move> + '_ {
     })
 }
 
-fn exact_two_after(board: &Chess) -> Option<(String, String)> {
-    let mut display = None;
-    for defense in board.legal_moves() {
+pub(super) enum Replies {
+    Forced(String, String),
+    Refuted(Move),
+    NoReply,
+}
+
+pub(super) fn finish(board: &Chess, limit: impl Limit, canonical: bool) -> Result<Option<String>> {
+    let mut best = None;
+    for movement in board.legal_moves() {
+        ensure!(limit.visit(), "Mate proof interrupted");
         let mut after = board.clone();
-        after.play_unchecked(defense);
-        let defense = uci(defense);
-        // A refuting defense needs only one negative search. Only the displayed
-        // defense needs a deterministically ordered finish.
-        if display.as_ref().is_none_or(|(first, _)| &defense < first) {
-            let mate = mates_in_one(&after).map(uci).min()?;
-            display = Some((defense, mate));
-        } else {
-            mates_in_one(&after).next()?;
+        after.play_unchecked(movement);
+        if after.is_checkmate() {
+            let mate = uci(movement);
+            if !canonical {
+                return Ok(Some(mate));
+            }
+            if best.as_ref().is_none_or(|old| &mate < old) {
+                best = Some(mate);
+            }
         }
     }
-    display
+    Ok(best)
+}
+
+/// Check every defense. Keep the first concrete refutation, or the same
+/// canonical display variation used for publication.
+pub(super) fn replies(board: &Chess, limit: impl Limit) -> Result<Replies> {
+    let mut display = None;
+    for defense in board.legal_moves() {
+        ensure!(limit.visit(), "Mate proof interrupted");
+        let mut after = board.clone();
+        after.play_unchecked(defense);
+        let key = uci(defense);
+        let preferred = display.as_ref().is_none_or(|(first, _)| &key < first);
+        let Some(mate) = finish(&after, limit, preferred)? else {
+            return Ok(Replies::Refuted(defense));
+        };
+        if preferred {
+            display = Some((key, mate));
+        }
+    }
+    Ok(match display {
+        Some((reply, mate)) => Replies::Forced(reply, mate),
+        None => Replies::NoReply,
+    })
 }
 
 pub(crate) fn has_short_mate(board: &Chess, deadline: Instant) -> Result<bool> {
@@ -56,7 +86,7 @@ pub(crate) fn has_short_mate(board: &Chess, deadline: Instant) -> Result<bool> {
         ensure!(Instant::now() < deadline, "Mate proof timed out");
         let mut after = board.clone();
         after.play_unchecked(root);
-        if exact_two_after(&after).is_some() {
+        if matches!(replies(&after, deadline)?, Replies::Forced(..)) {
             return Ok(true);
         }
     }
@@ -74,7 +104,7 @@ pub(crate) fn prove(board: &Chess, deadline: Instant) -> Result<Option<Proof>> {
             ensure!(Instant::now() < deadline, "Mate proof timed out");
             let mut after = board.clone();
             after.play_unchecked(root);
-            if let Some((defense, mate)) = exact_two_after(&after) {
+            if let Replies::Forced(defense, mate) = replies(&after, deadline)? {
                 routes.push(vec![uci(root), defense, mate]);
             }
         }

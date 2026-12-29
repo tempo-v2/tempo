@@ -1,7 +1,7 @@
 //! Immutable feedback published with a qualified game tactic.
 use crate::tactic_qualification::{Evidence, Root, Score};
 use anyhow::{Result, ensure};
-use pgn_reader::shakmaty::{Position, Square};
+use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -9,8 +9,6 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct View {
     depth: u8,
     best: String,
-    targets: Vec<String>,
-    arrows: Vec<[String; 2]>,
     best_score: Score,
     game: Root,
     tried: Option<Root>,
@@ -20,77 +18,20 @@ pub(crate) struct View {
     submitted_is_game: bool,
 }
 
-enum Markup<'a> {
-    Capture,
-    Targets(&'a [String]),
-    Arrows(&'a [[String; 2]]),
-}
-
+// Retain the first accepted comparison at a capture address across rescans.
+// A new full-line publication has a distinct version and may not overwrite it.
 pub(crate) fn publish_capture(
-    db: &Connection,
-    card: &str,
-    fen: &str,
-    best: &str,
-    version: &str,
-    played: &str,
-    evidence: &Evidence,
+    db: &Connection, card: &str, fen: &str, best: &str, version: &str,
+    played: &str, evidence: &Evidence,
 ) -> Result<()> {
-    insert(db, card, fen, best, version, played, evidence, Markup::Capture)
+    insert(db, card, fen, best, version, played, evidence, true)
 }
 
 pub(crate) fn publish(
-    db: &Connection,
-    card: &str,
-    fen: &str,
-    best: &str,
-    version: &str,
-    played: &str,
-    evidence: &Evidence,
-    targets: &[String],
+    db: &Connection, card: &str, fen: &str, best: &str, version: &str,
+    played: &str, evidence: &Evidence,
 ) -> Result<()> {
-    insert(
-        db, card, fen, best, version, played, evidence, Markup::Targets(targets),
-    )
-}
-
-pub(crate) fn publish_with_arrows(
-    db: &Connection,
-    card: &str,
-    fen: &str,
-    best: &str,
-    version: &str,
-    played: &str,
-    evidence: &Evidence,
-    arrows: &[[String; 2]],
-) -> Result<()> {
-    ensure!(arrows.len() <= 2, "Too many tactic arrows");
-    if !arrows.is_empty() {
-        let mut position = crate::chess::position(fen)?;
-        let color = position.turn();
-        let root = crate::chess::parse_move(&position, best)?;
-        position.play_unchecked(root);
-        let board = position.board();
-        for (i, arrow @ [from, to]) in arrows.iter().enumerate() {
-            let from = Square::from_ascii(from.as_bytes())?;
-            let to = Square::from_ascii(to.as_bytes())?;
-            ensure!(
-                !arrows[..i].contains(arrow)
-                    && board.color_at(to) == Some(!color)
-                    && board.attacks_to(to, color, board.occupied()).contains(from),
-                "Invalid tactic arrow"
-            );
-        }
-    }
-    insert(
-        db,
-        card,
-        fen,
-        best,
-        version,
-        played,
-        evidence,
-        Markup::Arrows(arrows),
-    )
+    insert(db, card, fen, best, version, played, evidence, false)
 }
 
 fn insert(
@@ -101,40 +42,23 @@ fn insert(
     version: &str,
     played: &str,
     evidence: &Evidence,
-    markup: Markup<'_>,
+    keep_first: bool,
 ) -> Result<()> {
     let Evidence::Evaluated { depth, lines, .. } = evidence else {
         anyhow::bail!("Missing evaluated tactic scores");
     };
     ensure!(lines.first().is_some_and(|root| root.first_move == best));
     let scores = serde_json::to_string(lines)?;
-    match markup {
-        Markup::Capture => {
-            // A rescan can requalify an already issued capture with deeper scores.
-            // Its issued answer address still identifies the first accepted feedback.
-            db.execute(
-                "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'[]')
-                 ON CONFLICT(card,fen,best,version) DO NOTHING",
-                params![card, fen, best, version, played, depth, scores],
-            )?;
-        }
-        Markup::Arrows(arrows) => {
-            db.execute(
-                "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets,arrows)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'[]',?8)",
-                params![card, fen, best, version, played, depth, scores, serde_json::to_string(arrows)?],
-            )?;
-        }
-        Markup::Targets(targets) => {
-            // Schema 62 publication also uses this encoding during stopped migration.
-            db.execute(
-                "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![card, fen, best, version, played, depth, scores, serde_json::to_string(targets)?],
-            )?;
-        }
-    }
+    // The schema-62 column is required. Archived markup remains untouched.
+    let sql = if keep_first {
+        "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'[]')
+         ON CONFLICT(card,fen,best,version) DO NOTHING"
+    } else {
+        "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'[]')"
+    };
+    db.execute(sql, params![card, fen, best, version, played, depth, scores])?;
     Ok(())
 }
 
@@ -145,8 +69,8 @@ pub(crate) fn bind_saved_capture_feedback(
     let answers = exercise.branches().iter().map(|branch| branch.moves[0].clone()).collect::<Vec<_>>();
     let predecessor = crate::card_revision::capture_feedback_version(&answers)?;
     tx.execute(
-        "INSERT INTO game_tactic_feedback(card,fen,best,version,played,depth,scores,targets,arrows)
-         SELECT card,fen,best,?5,played,depth,scores,targets,arrows FROM game_tactic_feedback
+        "INSERT INTO game_tactic_feedback(card,fen,best,version,played,depth,scores,targets)
+         SELECT card,fen,best,?5,played,depth,scores,'[]' FROM game_tactic_feedback
          WHERE card=?1 AND fen=?2 AND best=?3 AND version=?4
          ON CONFLICT(card,fen,best,version) DO NOTHING",
         params![card, exercise.route().fen, exercise.route().moves[0], predecessor, exercise.version()],
@@ -164,7 +88,7 @@ pub(crate) fn read(
 ) -> Result<Option<View>> {
     let saved = db
         .query_row(
-            "SELECT played,depth,scores,targets,arrows FROM game_tactic_feedback
+            "SELECT played,depth,scores FROM game_tactic_feedback
          WHERE card=?1 AND fen=?2 AND best=?3 AND version=?4",
             params![card, fen, best, version],
             |row| {
@@ -172,13 +96,11 @@ pub(crate) fn read(
                     row.get::<_, String>(0)?,
                     row.get::<_, u8>(1)?,
                     row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((played, depth, scores, targets, arrows)) = saved else {
+    let Some((played, depth, scores)) = saved else {
         return Ok(None);
     };
     let lines: Vec<Root> = serde_json::from_str(&scores)?;
@@ -199,33 +121,6 @@ pub(crate) fn read(
     let game = game.ok_or_else(|| anyhow::anyhow!("Missing played tactic score"))?;
     let position = crate::chess::position(fen)?;
     let color = position.turn();
-    let (targets, arrows) = if attempted.is_some() {
-        let targets: Vec<String> = serde_json::from_str(&targets)?;
-        let arrows: Vec<[String; 2]> = if let Some(arrows) = arrows {
-            serde_json::from_str(&arrows)?
-        } else if targets.is_empty() {
-            Vec::new()
-        } else {
-            let root = crate::chess::parse_move(&position, &best.first_move)?;
-            let origin = root.to().to_string();
-            targets
-                .iter()
-                .map(|target| [origin.clone(), target.clone()])
-                .collect()
-        };
-        ensure!(
-            arrows.len() <= 2
-                && (arrows.len() < 2 || arrows[0] != arrows[1])
-                && arrows
-                    .iter()
-                    .flatten()
-                    .all(|square| Square::from_ascii(square.as_bytes()).is_ok()),
-            "Invalid saved tactic arrows"
-        );
-        (targets, arrows)
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let glyphs = |score| crate::move_glyphs::comparison_glyphs(color, best.score, score);
     let game_glyphs = glyphs(game.score);
     let tried_glyphs = tried
@@ -238,8 +133,6 @@ pub(crate) fn read(
         submitted_is_game: attempted == Some(played.as_str()),
         depth,
         best: best.first_move,
-        targets,
-        arrows,
         best_score: best.score,
         game,
         tried,
@@ -252,7 +145,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn saves_only_attacks_from_the_specified_origin() -> Result<()> {
+    fn archived_markup_cannot_gate_comparisons() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("game_tactic_feedback.sql"))?;
         db.execute_batch(include_str!("game_tactic_feedback_arrows.sql"))?;
@@ -273,23 +166,18 @@ mod tests {
                 },
             ],
         };
-        let save = |arrows: &[[String; 2]]| {
-            publish_with_arrows(&db, "card", fen, root, "version", played, &evidence, arrows)
-        };
-        assert!(save(&[["c3".into(), "a8".into()]]).is_err());
-        assert_eq!(db.total_changes(), 0);
-        let arrows = [["a1".into(), "a8".into()], ["c3".into(), "d5".into()]];
-        assert_eq!(serde_json::to_vec(&arrows)?.len(), 25);
-        save(&arrows)?;
+        publish(&db, "card", fen, root, "version", played, &evidence)?;
         let feedback = |attempted| -> Result<_> {
             Ok(serde_json::to_value(read(
                 &db, "card", fen, root, "version", attempted,
             )?)?)
         };
         let missed = feedback(Some(played))?;
-        assert_eq!(missed["arrows"], json!(arrows));
-        assert_eq!(missed["targets"], json!([]));
-        assert_eq!(feedback(None)?["arrows"], json!([]));
+        assert_eq!(missed["game"]["first_move"], json!(played));
+        assert!(missed.get("arrows").is_none() && missed.get("targets").is_none());
+        db.execute("UPDATE game_tactic_feedback SET arrows='x',targets='x'", [])?;
+        assert_eq!(feedback(Some(played))?, missed);
+        assert_eq!(feedback(None)?["best"], root);
         Ok(())
     }
 }

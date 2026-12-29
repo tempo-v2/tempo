@@ -85,6 +85,95 @@ cues and the Study actions menu for commands.
   An accepted alternate prefix reply may require a guided return to the
   authored route.
 
+## Explain a missed tactic
+
+Study and Tactics keep the green correction arrow and accept the same board
+moves whether a lesson appears or not. The first accepted miss or Reveal
+starts one optional read when the correction becomes visible. A resumed miss
+uses the same address. This applies to single answers and full lines, including
+packs, captures and games. Success, blind prompts, openings, comparisons,
+Drill and rejected submissions have no explanation request.
+
+### Contracts and direction of dependencies
+
+| Consumer | Owned interface | Permitted facts and effects |
+| --- | --- | --- |
+| Study and PuzzleBoard | `useTacticExplanation(address, visible, displayedPly, displayedFen)` | Supply a disclosed decision and current display coordinates. Receive an optional panel and shapes. Neither result participates in command construction, admission, playback, continuation or recovery. |
+| Explanation controller | `GET /api/tactics/explanations/{kind}/{activity}?dataset=…&miss_ply=…` | Send the dataset, surface, positive immutable attempt or play ID and absolute failed ply. Never send a position, grade, title, attempted move or proposed solution. |
+| Optional query | Study Store, full-line Store and correction Store | In one read transaction, validate the dataset, read one accepted decision and its immutable correction snapshot. A single answer must be an active review without a play and match its first demonstrated answer. A Study play must belong to the active attempt. A Tactics play must belong to first play or practice. Require Again and the action at the failed ply. |
+| Projection | `chess::evidence::verify(route, attempted, limit)` | Chess receives only the missed FEN, issued branch suffix, optional original UCI trial and work budget. It returns a proven pattern, concrete pieces and squares, optional counterexample and replay frames. No callbacks, scores, analysis services or I/O. |
+| Projection | `tactic_lesson::compose(evidence)` | A pure mapping from verified values to one lesson and recognition principle. Only the renderer selects wording, SAN, board colors and layout. |
+| Board renderer | `decodeLesson(reply, key)` and `presentLessonFrame(lesson, ply, fen, details)` | Require version 1, exact address, demonstrated moves, legal replay and matching frame FEN. Compose lesson shapes with the green guide, opponent move and user marks. Local hide and detail controls apply only to this decision. |
+
+The three address kinds are `study-answer`, `study-play` and `tactics-play`.
+The immutable correction stored at acceptance fixes the content version and
+selected branch for this address. No new version lookup, schema change or
+historical write is needed. A later miss starts at its own position. The
+correction cursor is relative to that position. Solution review subtracts
+the missed ply from its absolute cursor. Earlier, out-of-range, moving and
+unmatched frames draw no clues. Review never switches to a defense chosen by
+a detector. Replaying or seeking cannot create a submission.
+
+A successful no-store response contains `version, dataset, kind, activity,
+miss_ply, lesson`. The lesson carries `pattern, recognition, moves, frames,
+contrast`. Each frame includes relative ply, FEN and material change from the
+learner's perspective. A legal mate frame can include the defending king's
+net. Undisclosed, superseded, wrong-surface or unsupported decisions return
+JSON null. Invalid addresses are rejected, a dataset mismatch returns 409,
+and a busy, expired or unreadable projection returns 503. A missing endpoint,
+malformed evidence or a stale delivery leaves normal feedback usable.
+The controller has one visible request in flight, uses the shared one-second
+read timeout and one transient retry after 300 ms, cancels obsolete reads and
+never polls. Resume after hiding may redeliver a cancelled read. No global
+cache, preference, invalidation topic or command journal is involved.
+
+### Proof and presentation rules
+
+Check the demonstrated move for mate in one, then exact mate in two. Enumerate
+every legal defense, distinguish king moves from other replies and show
+occupied squares separately from covered exits. A legal king move may capture
+a piece. For example, after Qd5 the king on d8 may have only c8 and e8 while
+the king on d6 covers c7, d7 and e7. Only a proven defense to the learner's
+actual trial justifies saying there is no mate on the next move.
+
+For material ideas prefer a proved skewer, pin, discovered check or discovered
+attack, then a proved fork, clean hanging piece or positive on-square exchange.
+Use the exact geometry that passed the detector's payoff checks. Identify
+the slider, front and rear pieces, a pinned recapturer, the vacated square,
+both fork targets or the actual exchange sequence as appropriate. Describe
+the material result of the exchange only. A positive settled exchange may
+end at the first capture. For en passant mark the captured pawn before the
+move and the landing square afterwards. A discovered check can identify
+material targets only when the payoff proof establishes them. A trial may also demonstrate
+stalemate, immediate mate against the learner, a recapture that the solution
+prevents or a smaller settled exchange on the same square. A pin can prevent
+one piece from recapturing even when another piece can legally take back. Withhold a comparison for Reveal, an
+unverified trial or an equally successful mating alternative. Do not infer
+intent or loss from a different move alone.
+
+Gold indicates teaching lines and blue marks targets. Red marks king escapes
+and opponent play. Explain the effect of the correction in the text before
+it is made. Draw newly opened attack rays only on the resulting position.
+Recompute the visible step from the issued replay, including the actual
+defense and final mating net. Comparison scores and move glyphs keep their
+separate read paths. Saved game markup no longer supplies board clues.
+
+### Limits and failure isolation
+
+The route and query together are bounded at 1 KiB. One optional reader slot
+uses the existing two physical optional workers with zero queued work, a
+250 ms total deadline and at most two million SQLite VM steps. The snapshot
+reads only dataset identity, active Study identity where required, addressed
+attempt or play and action, and the addressed correction. At most six
+addressed selects, no writes. The attempt receipt and encoded correction
+moves are each capped at 16 KiB, the play outcome at 1 KiB, the action at
+64 bytes and the FEN at 256 bytes. Release the transaction before proof.
+Use at most 50,000 shared budget visits, including up to 10,000 exchange
+nodes, 12 demonstrated plies and 16 KiB of response data. Cancellation
+retains worker capacity until physical completion. The explainer never calls
+Queue, Learning, Catalog, Games, providers or an engine. No change to an
+exercise source or detector requires a Study, grading or scheduling change.
+
 ## Queue summary
 
 Study displays separate New, Reviews, Captured puzzles, and Game puzzles
@@ -452,8 +541,8 @@ request per visible decision and aborts or ignores obsolete responses.
 Study's optional game comparison can show the scored source-game move on any
 visible settled tactic result, including Reveal, success, and a later miss. The
 game move and engine preference come from the saved frame for the issued root.
-A submitted score and board arrows belong only to a missed root decision. The
-board only draws the arrows while showing that root correction. A source-game
+A submitted score belongs only to a missed root decision. The optional
+lesson supplies the board clues independently of those scores. A source-game
 row with the same scored move may represent the root submission without
 duplicating its blunder badge.
 
