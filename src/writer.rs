@@ -37,7 +37,7 @@ pub(crate) struct BeforeCommitRollback;
 
 impl std::fmt::Display for BeforeCommitRollback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Tactic transaction rolled back before commit")
+        f.write_str("The transaction rolled back. No changes were saved.")
     }
 }
 
@@ -1461,15 +1461,27 @@ pub(crate) mod report_tests {
         }));
         let writer = Writer::start(db, None)?;
         let save = crate::db::interactive::commands::save_learning_settings(writer);
-        let error = save.execute(serde_json::from_value(input)?).await.unwrap_err();
+        let error = save
+            .execute(serde_json::from_value(input)?)
+            .await
+            .unwrap_err();
         let response = crate::http_result::ApiError(error).into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         let read = crate::db::Database::read(&path)?;
-        assert_eq!(serde_json::to_value(crate::learning_store::settings(&read)?)?, before);
+        assert_eq!(
+            serde_json::to_value(crate::learning_store::settings(&read)?)?,
+            before
+        );
         let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
         let body: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert_eq!(body["code"], "writer_busy");
-        assert_eq!(body["error"], "The transaction rolled back. No changes were saved.");
+        assert_eq!(
+            body["error"],
+            "The transaction rolled back. No changes were saved."
+        );
         Ok(())
     }
 }

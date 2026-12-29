@@ -37,8 +37,12 @@ for a Black learner.
 The game's stable identity is the Start request. A successful command returns
 its request, dataset and original accepted response. A revision cannot be
 applied twice. No command is assumed accepted based on a browser timeout.
-Spar uses the existing durable writer with a two-second admission bound and
-a 250 ms transaction work deadline. SQLite reads use the bounded optional
+Spar gameplay and named-line commands use the durable writer with a two-second
+admission bound and a 250 ms transaction work deadline. Evidence and legacy
+report requests share a 250 ms limit across their read and publication.
+Their optional writes wait behind ordinary work, use zero SQLite lock wait,
+and have at most 25 ms before commit. Expiry, caller loss and writer shutdown
+can veto an unfinished publication during SQL or at commit. SQLite reads use the bounded optional
 read executors and serialized response budget. HTTP command bodies are
 bounded to 16 KiB. Evidence and report requests are bounded to 2 KiB.
 Full routes are bounded by Chess's 1024-ply route limit. At the limit the
@@ -191,9 +195,10 @@ budget prioritizes the least recently attempted candidates, then the largest obs
 complete material coverage when work remains. Proof deadlines begin before dispatch. The single admitted job owns one proof thread at a time, checks the absolute deadline at thread entry, and retains its slot through the thread’s return. The existing Stockfish companion retains physical search
 admission through cleanup. Manual analysis can preempt report dispatch
 through the existing explicit reservation. The client waits for cancellation acknowledgment until its request deadline. After that deadline the companion still owns its physical search permit until cleanup finishes; an intervening foreground request can receive Busy.
-Each observation or terminal marker uses an addressed background writer
-transaction, the normal two-second admission bound and 250 ms transaction
-work deadline. Each read, queue admission, and write uses the earlier of its
+Review generation claims, observations and terminal markers use the shared
+optional writer with at most two seconds for admission, zero SQLite lock wait,
+and 25 ms before commit. Store checks shutdown and expiry during SQL and at
+commit. Each read, queue admission, and write uses the earlier of its
 local limit and the remaining job budget. The last three seconds are reserved
 for recording terminal status. If finalization expires, the pending generation
 reads as interrupted once physical work exits. An unavailable dependency or
