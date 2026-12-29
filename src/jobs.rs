@@ -2686,6 +2686,9 @@ mod tests {
                 Err(error) => return Err(error.into()),
             }
         };
+        // macOS inherits the listener's nonblocking mode. Honor the remaining
+        // read timeout even when the client sends its headers in fragments.
+        request.set_nonblocking(false)?;
         let mut bytes = [0; 4096];
         let mut used = 0;
         while !bytes[..used].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -2698,6 +2701,9 @@ mod tests {
             used += count;
         }
         ensure!(bytes[..used].starts_with(prefix));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "provider response timed out");
+        request.set_write_timeout(Some(remaining))?;
         Ok(request)
     }
 
