@@ -328,6 +328,11 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       withheld = blind;
       await act(async () => { for (const channel of channels) channel.onmessage?.(); });
     };
+    noteHidden=true;
+    await changeStudy(false);
+    assert.equal(Boolean(button(note)), false, "the named line needs its own current authorization");
+    assert.match(document.body.textContent, /No identified departure/);
+    noteHidden=false;
     const stale = heldReport = Promise.withResolvers();
     await changeStudy(false);
     assert.equal(heldReport, null, "invalidation reauthorizes the visible game");
@@ -370,7 +375,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     reportOnly=false;
     noteHidden=true;
     await changeStudy(true);
-    assert.equal(button(note), undefined, "the expected named move stays hidden");
+    assert.equal(Boolean(button(note)), false, "the expected named move stays hidden");
     noteHidden=false;
     await changeStudy(false);
     assert.ok(button(note));
