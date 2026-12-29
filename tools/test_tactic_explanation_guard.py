@@ -21,6 +21,7 @@ class ExplanationGuard(unittest.TestCase):
             ('src/chess/evidence.rs', 'use rusqlite :: Connection;'),
             ('src/chess/evidence.rs', 'fn accidental() { let _ = rusqlite :: Connection::open_in_memory(); }'),
             ('src/tactic_lesson.rs', 'use crate as app;'),
+            ('src/chess/limit.rs', 'fn accidental() { unrelated::read(); }'),
             ('src/chess/evidence.rs', 'use std::{net::TcpStream as Stream};'),
             ('src/tactic_lesson.rs', 'use crate::study;'),
         ]:
@@ -29,6 +30,26 @@ class ExplanationGuard(unittest.TestCase):
                 return addition + '\n' + content if str(path) == file else content
 
             with self.subTest(addition=addition), patch.object(Path, "read_text", modified):
+                with self.assertRaisesRegex(SystemExit, Path(file).name):
+                    runpy.run_path(guard)
+        runpy.run_path(guard)
+
+    def test_checks_production_helpers_after_test_modules(self):
+        original = Path.read_text
+        guard = 'tools/check_tactic_explanation.py'
+        for file in ['src/chess/evidence.rs', 'src/chess/mates.rs']:
+            def modified(path, *args, **kwargs):
+                content = original(path, *args, **kwargs)
+                if str(path) == file:
+                    content += """
+fn unexpected() -> anyhow::Result<()> {
+    let _ = rusqlite::Connection::open_in_memory()?;
+    Ok(())
+}
+"""
+                return content
+
+            with self.subTest(file=file), patch.object(Path, "read_text", modified):
                 with self.assertRaisesRegex(SystemExit, Path(file).name):
                     runpy.run_path(guard)
         runpy.run_path(guard)

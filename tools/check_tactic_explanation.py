@@ -36,7 +36,17 @@ for name, imports in {
 for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.rs",
              "src/chess/forks.rs", "src/chess/mates.rs", "src/chess/exchanges.rs",
              "src/chess/line_tactics.rs"]:
-    source = Path(file).read_text().split("#[cfg(test)]")[0]
+    # Production helpers can follow inline tests. Account for the exact
+    # test-only prelude without dropping any of the remaining source.
+    source = Path(file).read_text()
+    if file in {"src/chess/exchanges.rs", "src/chess/mates.rs",
+                "src/chess/line_tactics.rs", "src/chess/forks.rs"}:
+        helpers = "{parse_move, position}" if file in {"src/chess/exchanges.rs", "src/chess/forks.rs"} else "position"
+        source = source.replace(f"""#[cfg(test)]
+mod tests {{
+    use super::*;
+    use crate::chess::{helpers};
+    use std::time::Duration;""", "", 1)
     allowed = "super|anyhow|std|pgn_reader|serde"
     if file == "src/tactic_lesson.rs":
         allowed = "serde"
@@ -59,6 +69,17 @@ for file in ["src/tactic_lesson.rs", "src/chess/evidence.rs", "src/chess/limit.r
         raise SystemExit(f"{file} acquired a standard library or grouped capability")
     if re.search(r'\b(crate|rusqlite|tokio|reqwest|axum|fs|process|net|thread)\s*::|super\s*::\s*super', source):
         raise SystemExit(f"{file} must remain a pure value consumer")
+    # Unimported module paths can also acquire capabilities. Include the
+    # sibling chess modules and primitive types used by these algorithms.
+    paths = set(re.findall(r'(?<![\w:])([a-z_]\w*)\s*::', source))
+    permitted = set(allowed.split("|")) - {"std"}
+    if file.startswith("src/chess/"):
+        permitted.update({"attacks", "exchanges", "forks", "limit", "line_tactics",
+                          "mates", "i16", "str", "u8"})
+    if file == "src/chess/line_tactics.rs":
+        permitted.add("serde_json")  # Root round-trip in the inline test
+    if paths - permitted:
+        raise SystemExit(f"{file} acquired unapproved paths: {paths - permitted}")
 
 
 def consumers(folder, suffixes, pattern):

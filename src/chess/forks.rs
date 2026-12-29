@@ -464,7 +464,7 @@ pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chess::position;
+    use crate::chess::{parse_move, position};
     use std::time::Duration;
 
     #[test]
@@ -488,10 +488,10 @@ mod tests {
     #[test]
     fn taking_the_last_piece_into_stalemate_is_not_a_payoff() -> Result<()> {
         let board = position("7k/6b1/5KQ1/8/8/8/8/8 w - - 0 1")?;
-        let movement = super::super::parse_move(&board, "g6g7")?;
+        let movement = parse_move(&board, "g6g7")?;
         assert!(board.clone().play(movement)?.is_checkmate());
         let stalemate = position("7k/5b2/6K1/5Q2/8/8/8/8 w - - 0 1")?;
-        let movement = super::super::parse_move(&stalemate, "f5f7")?;
+        let movement = parse_move(&stalemate, "f5f7")?;
         assert!(stalemate.clone().play(movement)?.is_stalemate());
         let material = material_gain(movement);
         let taken = stalemate.play(movement)?;
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn a_mating_capture_keeps_its_actual_material_gain() -> Result<()> {
         let board = position("7k/6b1/5KQ1/8/8/8/8/8 w - - 0 1")?;
-        let capture = super::super::parse_move(&board, "g6g7")?;
+        let capture = parse_move(&board, "g6g7")?;
         let material = material_gain(capture);
         let taken = board.play(capture)?;
         let payoff = verify_conversion(
