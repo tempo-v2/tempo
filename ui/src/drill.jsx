@@ -38,7 +38,15 @@ export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }
   const practiceColor = opening?.color ?? color;
   const identity = JSON.stringify([dataset, practiceColor, opening?.repertoire, opening?.line, opening?.reviewLaunch]);
   return practiceColor ? <Session key={identity} dataset={dataset} confirmDataset={confirmDataset}
-    onLearn={onLearn} color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
+    onLearn={onLearn} color={practiceColor} opening={opening} stop={changed => {
+      if (onExit) return onExit();
+      try { sessionStorage.removeItem("tempo.drill.color"); } catch {}
+      choose(null);
+      if (changed) {
+        setDataset(null);
+        setRetry(value => value + 1);
+      }
+    }}
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section className="drill-start">
       <h1>Drill openings</h1>
@@ -324,6 +332,7 @@ function Session({ dataset, confirmDataset, onLearn, color, opening, stop, overl
           ? "Again saved in Study. This drill has ended. Retry to start a new drill." : e.message,
           operation, body, code: e.code });
       }
+      return e.code;
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
@@ -340,13 +349,23 @@ function Session({ dataset, confirmDataset, onLearn, color, opening, stop, overl
     stopInFlight.current = true;
     setStopping(true);
     setStopFailure(null);
+    // Leaving a replaced dataset is local only. Keep its session and exact
+    // command available for the next visit to that dataset.
+    function leaveDataset() {
+      if (mounted.current) stop(true);
+    }
     try {
+      if (failure?.code === "stale_dataset") return leaveDataset();
       // A stop cursor cannot distinguish a lost receipt from an undelivered
       // miss. Replay the immutable command before disposing its session.
       const pending = JSON.parse(sessionStorage.getItem(pendingKey));
       if (pending) {
         if (["move", "reveal"].includes(pending.operation) && pending.body?.session_id) {
-          await send(pending.operation, pending.body);
+          const context = await readViewWithRetry("context", AbortSignal.timeout(2000));
+          if (!mounted.current) return;
+          if (!context?.dataset) throw new Error("Drill dataset unavailable.");
+          if (context.dataset !== dataset) return leaveDataset();
+          if (await send(pending.operation, pending.body) === "stale_dataset") return leaveDataset();
         }
         if (sessionStorage.getItem(pendingKey) !== null) {
           throw new Error("The drill command is still unconfirmed. Retry stop to confirm it first.");
@@ -365,12 +384,13 @@ function Session({ dataset, confirmDataset, onLearn, color, opening, stop, overl
       if (launch) latest.current = null;
       if (mounted.current) stop();
     } catch (error) {
+      if (error.code === "stale_dataset") return leaveDataset();
       if (mounted.current) setStopFailure(error.message);
     } finally {
       stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop, launch, roundKey, pendingKey, send]);
+  }, [sessionId, storageKey, stop, launch, roundKey, pendingKey, send, dataset, failure]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;

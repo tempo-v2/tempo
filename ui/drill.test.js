@@ -694,3 +694,51 @@ test("a selected opening cannot be launched on a replacement dataset", async () 
       assert.match(document.body.textContent,/dataset changed/i);
     });
 });
+
+for (const change of ["before reveal", "before Stop", "during Stop"]) {
+  test("visible Drill can exit and recover when the dataset changes " + change, async () => {
+    const session = new Map(), requests = [];
+    let dataset = "original";
+    await withDrill({
+      context: () => dataset,
+      boardGlobals: {
+        sessionStorage: {getItem:key=>session.get(key) ?? null,setItem:(key,value)=>session.set(key,value),removeItem:key=>session.delete(key)},
+        getComputedStyle: () => ({getPropertyValue: () => ""}),
+        requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+        ResizeObserver: class { observe() {} disconnect() {} },
+      },
+      reply: async (path, body) => {
+        const view = {session_id:body.session_id,incarnation:"issued",color:"white",status:"playing",
+          revision:0,fen:new Chess().fen(),legal_moves:["e2e4"]};
+        if (path === "/api/drill/start") return Response.json(view);
+        assert.equal(path,"/api/drill/reveal");
+        requests.push(body);
+        if (change === "during Stop" && requests.length === 2) dataset = "replacement";
+        if (dataset === "replacement") return Response.json({code:"stale_dataset",error:"Dataset changed"}, {status:409});
+        if (requests.length === 1) throw new TypeError("Offline");
+        return Response.json({...view,revision:1,revealed_uci:"e2e4"});
+      },
+    }, async ({calls,document,button,click,navigate,render}) => {
+      await click(button("White"));
+      if (change === "before reveal") dataset = "replacement";
+      await click(button("Show move"));
+      const key = [...session.keys()].find(key=>key.includes("drill.pending"));
+      const intent = session.get(key);
+      assert.ok(intent);
+      if (change === "before Stop") dataset = "replacement";
+      await click(button("Stop"));
+      assert.equal(requests.length,change === "during Stop" ? 2 : 1);
+      assert.ok(button("White"));
+      assert.equal(session.get(key),intent);
+      assert.ok(!calls.some(call=>call.path.includes("/stop")));
+      await click(button("White"));
+      assert.equal(calls.at(-1).body.dataset,"replacement");
+      await navigate();
+      dataset = "original";
+      await render();
+      assert.deepEqual(requests.at(-1),JSON.parse(intent).body);
+      assert.match(document.body.textContent,/Again · Queued for Study review/);
+      assert.ok(!session.has(key));
+    });
+  });
+}
