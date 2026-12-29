@@ -1601,6 +1601,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spar_publication_authorizes_the_retained_winner() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-winner.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let input = || ReportRequest { dataset: dataset.clone(), game: "game".into() };
+        let Report::Fresh(winner, _) = report(&db, &input(), &|| false, |_, _| Ok(()))? else {
+            anyhow::bail!("missing first proposal");
+        };
+        assert_eq!(winner["learner"]["status"], "departure");
+        crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+            name: "Changed book".into(),
+            color: "white".into(),
+            route: Route { fen: String::new(), moves: vec!["d2d4".into()] },
+            start_at: 0,
+        }, None)?;
+        let Report::Fresh(later, positions) = report(&db, &input(), &|| false, |_, _| Ok(()))? else {
+            anyhow::bail!("missing second proposal");
+        };
+        assert_eq!(later["learner"]["status"], "unknown");
+        assert!(positions.is_empty());
+
+        // Hold the preceding writer turn until the newer, empty-coverage
+        // proposal has taken its snapshot and joined the optional lane.
+        let payload = serde_json::to_string(&winner)?;
+        let writer = writer::Writer::start(db, None)?;
+        let monitor = writer.clone();
+        let first = writer.submit(false, move |db| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !monitor.queued_optional() {
+                ensure!(Instant::now() < until, "second proposal was not queued");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            db.execute("INSERT INTO spar_reports VALUES('game',2,?1)", [payload])?;
+            Ok(())
+        })?;
+        let blocked = prepare_report(path.clone(), writer.clone(), input(), |_, positions| {
+            ensure!(!positions.contains(&chess::position_id(&chess::position("")?)), "protected root");
+            Ok(())
+        }).await;
+        first.wait().await?;
+        let restored = prepare_report(path, writer, input(), |_, _| Ok(())).await.map_err(|e| e.0)?;
+        assert_eq!(restored.0, winner);
+        assert_eq!(blocked.unwrap_err().0.to_string(), "protected root");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn optional_writer_late_spar_reports_preserve_game() -> Result<()> {
         let _lock = review::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
