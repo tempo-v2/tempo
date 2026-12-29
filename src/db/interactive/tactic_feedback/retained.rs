@@ -55,6 +55,15 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     tx.commit()?;
     study_store::issue(&db, Some(("root", "tactic")))?;
     let first = study_store::state(&db)?.unwrap();
+    // Neither command acceptance nor receipt replay may require disclosure
+    // reads on the writer. The independently opened reader must still see
+    // each matching exercise and its subsequent settlement.
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read { table_name: "opening_session_current", .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
     let writer = writer::Writer::start(db, None)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
