@@ -27,6 +27,8 @@ class ExplanationGuard(unittest.TestCase):
             ('src/chess/evidence.rs', 'fn accidental() { let _ = rusqlite :: Connection::open_in_memory(); }'),
             ('src/tactic_lesson.rs', 'use crate as app;'),
             ('src/chess/limit.rs', 'fn accidental() { unrelated::read(); }'),
+            ('src/chess/evidence.rs', 'fn accidental() { let _ = ::tempfile::NamedTempFile::new(); }'),
+            ('src/chess/evidence.rs', 'fn accidental() { let _ = ::rand::random::<u32>(); }'),
             ('src/chess/evidence.rs', 'use std::{net::TcpStream as Stream};'),
             ('src/tactic_lesson.rs', 'use crate::study;'),
         ]:

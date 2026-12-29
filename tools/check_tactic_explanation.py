@@ -96,7 +96,7 @@ mod tests {{
         raise SystemExit(f"{file} must remain a pure value consumer")
     # Unimported module paths can also acquire capabilities. Include the
     # sibling chess modules and primitive types used by these algorithms.
-    paths = set(re.findall(r'(?<![.\w:])([a-z_]\w*)\s*::', source))
+    paths = set(re.findall(r'(?<![.\w:])(?:::\s*)?([a-z_]\w*)\s*::', source))
     permitted = set(allowed.split("|")) - {"std"}
     if file == "src/chess.rs":
         permitted.update({"blake3", "fen", "uci", "forks", "limit", "line_tactics", "self", "io"})

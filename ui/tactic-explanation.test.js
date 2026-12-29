@@ -10,15 +10,36 @@ import { createRoot } from "react-dom/client";
 import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 async function loadExport(path, plugins = []) {
+  // Scope observation to the lesson adapter, including requests to any
+  // unrelated endpoint that other mounted components might also call.
+  const lessonReads = [];
+  const observeReads = {
+    name: "observe-lesson-reads",
+    setup(build) {
+      build.onResolve({filter:/^\.\/api\.js$/}, args =>
+        args.importer.endsWith("/tactic_explanation.jsx") ? {path:"lesson-api",namespace:"lesson"} : null);
+      build.onLoad({filter:/.*/,namespace:"lesson"}, () => ({
+        resolveDir: fileURLToPath(new URL("./src", import.meta.url)),
+        contents: `
+          export * from "./api.js";
+          import { readViewWithRetry as read } from "./api.js";
+          export function readViewWithRetry(path, ...args) {
+            recordLessonRead("/api/" + path);
+            return read(path, ...args);
+          }`,
+      }));
+    },
+  };
   const { outputFiles: [bundle] } = await build({
-    plugins, absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    plugins: [observeReads, ...plugins], absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
     stdin: { contents: 'export * from "./' + path + '"; export { Notifications } from "./src/notifications.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) }, bundle: true, platform: "node", format: "cjs",
     external: ["react", "react-dom"], write: false, loader: { ".svg": "dataurl" },
   });
   const module = { exports: {} };
-  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  return module.exports;
+  new Function("require", "module", "exports", "recordLessonRead", bundle.text)(
+    createRequire(import.meta.url), module, module.exports, path=>lessonReads.push(path));
+  return { ...module.exports, lessonReads };
 }
 
 const fen = "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1";
@@ -74,7 +95,7 @@ async function until(predicate) {
 
 test("mounted Study requests only the accepted single-answer decision, independently of title", async t=>{
   const {root, panel, board, button} = mount(t);
-  const {Study,Notifications} = await loadExport("src/study.jsx");
+  const {Study,Notifications,lessonReads} = await loadExport("src/study.jsx");
   const reads = [];
   let current = {dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"white",
     fen,legal:["c5a5","c5d5"],result:null};
@@ -105,12 +126,13 @@ test("mounted Study requests only the accepted single-answer decision, independe
     await act(async()=>button("Show clues").click());
     assert.ok(panel());
   }
+  assert.deepEqual(lessonReads,reads);
   assert.deepEqual(reads,Array(3).fill("/api/tactics/explanations/study-answer/17?dataset=retained&miss_ply=0"));
 });
 
 test("a pending explanation cannot gate correction and the same evidence follows review",async t=>{
   const {root,window,board,panel,button}=mount(t);
-  const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+  const {PuzzleBoard,lessonReads}=await loadExport("src/puzzle_play.jsx");
   const response=Promise.withResolvers(), calls=[], commands=[];
   const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
   let view={dataset,play:17,puzzle:"not-a-policy",mode:"practice",color:"white",fen,step:0,
@@ -145,13 +167,14 @@ test("a pending explanation cannot gate correction and the same evidence follows
   assert.match(panel().textContent,/only to c8 and e8/);
   await act(async()=>document.querySelector('[aria-label="Next move"]').click());
   assert.match(panel().textContent,/Ke8.*Qg8#/);
+  assert.deepEqual(lessonReads,calls);
   assert.deepEqual(calls,["/api/tactics/explanations/tactics-play/17?dataset=retained&miss_ply=0"]);
   assert.deepEqual(commands,[0,2].map(step=>["/api/tactics/plays/correction",{dataset,activity:17,step,played:moves[step]}]));
 });
 
 test("blind, solved, covered, stale and failed puzzle reads never project clues",async t=>{
   const {root,panel} = mount(t);
-  const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+  const {PuzzleBoard,lessonReads}=await loadExport("src/puzzle_play.jsx");
   const late=Promise.withResolvers(),reads=[];
   const view={dataset,play:17,puzzle:"fork",mode:"study",color:"white",fen,step:0,legal:[],last_move:null,
     result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
@@ -172,6 +195,7 @@ test("blind, solved, covered, stale and failed puzzle reads never project clues"
   await act(async()=>late.resolve(Response.json(evidence("study-play"))));
   assert.equal(panel(),null);
   assert.match(document.body.textContent,/Correct the move/);
+  assert.deepEqual(lessonReads,reads.map(([path])=>path));
   assert.deepEqual(reads.map(([path])=>path),[17,18].map(id=>"/api/tactics/explanations/study-play/"+id+"?dataset=retained&miss_ply=0"));
 });
 
@@ -238,7 +262,7 @@ test("uncertain Answer replays its move and lost Next retries only Next across t
   const {root,window,button,board,panel}=mount(t);
   // The separate Study journal suite exercises IndexedDB transaction recovery.
   // Keep actual intent serialization, delivery, correction and retry controllers here.
-  const {Study,Notifications}=await loadExport("src/study.jsx",[{
+  const {Study,Notifications,lessonReads}=await loadExport("src/study.jsx",[{
     name:"in-memory-acknowledgement",
     setup(plugin){
       plugin.onResolve({filter:/^\.\/(answer|puzzle)-journal\.js$/},args=>({path:args.path,namespace:"fixture"}));
@@ -303,6 +327,7 @@ test("uncertain Answer replays its move and lost Next retries only Next across t
     await act(async()=>button("Next card").click());
     await until(()=>nextAttempts===2 && !panel());
     assert.equal(reads,1);
+    assert.deepEqual(lessonReads,Array(index+1).fill("/api/tactics/explanations/study-answer/17?dataset=retained&miss_ply=0"));
     assert.deepEqual(trace,[
       ["/api/study/answer",answer],["/api/study/answer",answer],
       ["/api/study/answer-correction",{dataset,activity:17,step:0,played:"c5d5"}],
