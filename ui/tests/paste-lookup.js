@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { act } from "react";
+import { jobServer, submitPreview } from "./paste-fixture.js";
+
+test("manual side selection stays available and retires a late account match", async t => {
+  let release, lookup;
+  const {tap, text} = await submitPreview(t, {white:"Me", black:"Opponent"}, (path, options) => {
+    if (path === "/api/settings") {
+      lookup = options.signal;
+      return new Promise(resolve => { release = resolve; });
+    }
+    return Response.json({loss:0});
+  });
+  assert.match(text(), /Which side/);
+  await tap("Black Opponent");
+  assert.ok(lookup.aborted);
+  await act(async () => release(Response.json({lichess:"Me"})));
+  assert.match(text(), /Playing as black/);
+});
+
+test("reopening revalidates the repertoire and replaces stale results, expired handles disappear", async t => {
+  let revision = "v1", expired = false;
+  const starts = [];
+  const {tap,text,storage} = await submitPreview(t,{},jobServer((action,body)=>{
+    if (action === "start") starts.push(body);
+    if (expired) return Response.json({code:"review_absent"},{status:404});
+  }),undefined,()=>Response.json({revision,kind:"miss",ply:0,answers:[]}));
+  await tap("White");
+  await tap("New game");
+  revision = "v2";
+  await tap("Resume review");
+  assert.equal(starts[1].previous,starts[0].review);
+  assert.equal(starts[1].boundary.revision,revision);
+  assert.equal(starts[0].revalidate,undefined);
+  assert.equal(starts[1].revalidate,true);
+  assert.deepEqual(starts[1].records,[]);
+  await tap("New game");
+  expired = true;
+  await tap("Resume review");
+  assert.match(text(),/expired/);
+  assert.equal(storage.size,0);
+});
+
+test("clear during a reopened lookup cannot trigger a replacement on a changed basis", async t => {
+  let release, count = 0;
+  const calls = [];
+  const {tap,storage,text} = await submitPreview(t,{},jobServer(action=>{calls.push(action);}),
+    undefined,()=>++count===2 ? new Promise(resolve=>{release=resolve;}) : null);
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  const [key,raw] = [...storage][0], {browser,review} = JSON.parse(raw);
+  storage.set(key,JSON.stringify({browser,review,cleared:true}));
+  await act(async()=>release(Response.json({kind:"miss",ply:0,revision:"v2",answers:[]})));
+  assert.deepEqual(calls,["start","status"]);
+  assert.match(text(),/latest review changed/);
+  assert.equal(JSON.parse(storage.get(key)).cleared,true);
+});
+
+test("retained lookup recovers on return and reconnect, fences stale sides and stops after success", async t => {
+  const calls = [];
+  let stale, held;
+  const {tap, text, document, window} = await submitPreview(t, {}, jobServer(),
+    undefined, ({color},signal) => {
+      calls.push(color);
+      if (calls.length === 2) throw new TypeError("connection lost");
+      if (calls.length === 3 || calls.length === 4 || calls.length === 5) return Response.json({kind:"unavailable"});
+      if (calls.length === 6) return new Promise(resolve => { stale = {resolve,signal}; });
+      if (calls.length === 7) return new Promise(resolve => { held = {resolve,signal}; });
+    });
+  const fire = name => window.dispatchEvent(new window.Event(name));
+  const hide = value => {
+    Object.defineProperty(document, "hidden", {value, configurable:true});
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  await act(async()=>new Promise(resolve=>setTimeout(resolve,1100)));
+  assert.match(text(),/comparison unavailable/);
+  await act(async()=>{fire("online");fire("online");});
+  assert.equal(calls.length,4);
+  await act(async()=>{hide(true);fire("online");});
+  assert.equal(calls.length,4);
+  await act(async()=>hide(false));
+  assert.equal(calls.length,5);
+  await tap("Retry");
+  await act(async()=>{fire("pagehide");fire("online");});
+  assert.ok(stale.signal.aborted);
+  assert.equal(calls.length,6);
+  await act(async()=>fire("pageshow"));
+  assert.equal(calls.length,7);
+  await tap("Playing as white · Change side");
+  assert.ok(held.signal.aborted);
+  await tap("Black");
+  await act(async()=>{
+    for (const delivery of [stale,held]) delivery.resolve(Response.json({kind:"unsupported"}));
+    fire("online"); hide(true); hide(false); fire("pageshow");
+  });
+  assert.deepEqual(calls,[...Array(7).fill("white"),"black"]);
+  assert.match(text(),/Playing as black.*Analysis complete/);
+});
+
+test("retained comparison recovers from busy preview after reconnect without another event", async t => {
+  let calls = 0, held, checks = 0;
+  const {tap, text, window} = await submitPreview(t, {}, jobServer(() => { checks++; }), undefined, (_,signal) => {
+    calls++;
+    if (calls === 2) return new Promise(resolve => { held = {signal,resolve}; });
+    if (calls === 3) return new Response(null,{status:503});
+  });
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  await act(async()=>{
+    window.dispatchEvent(new window.Event("offline"));
+    window.dispatchEvent(new window.Event("online"));
+  });
+  assert.ok(held.signal.aborted);
+  assert.equal(calls,3);
+  await act(async()=>{
+    held.resolve(Response.json({kind:"unsupported"}));
+    await new Promise(resolve=>setTimeout(resolve,1100));
+  });
+  assert.equal(calls,4);
+  assert.match(text(),/Analysis complete/);
+  assert.equal(checks,3);
+});
+
+test("comparison retries exhaust after 1/2/4 seconds and cannot outlive the shared deadline", async t => {
+  let now = Date.now(), calls = 0;
+  t.mock.method(Date,"now",()=>now);
+  const delays = [];
+  const {tap,text} = await submitPreview(t,{},jobServer(),undefined,()=>{
+    calls++;
+    if (calls === 5) now += 14800;
+    if (calls <= 5) return new Response(null,{status:503});
+  });
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args)=>{
+    if ([1000,2000,4000,200].includes(ms)) {
+      delays.push(ms);
+      now += ms;
+      return queueMicrotask(fn);
+    }
+    return original(fn,ms,...args);
+  });
+  await tap("White");
+  assert.deepEqual(delays,[1000,2000,4000]);
+  assert.equal(calls,4);
+  assert.match(text(),/comparison unavailable/);
+  await tap("Retry");
+  assert.equal(calls,5);
+  assert.equal(delays.at(-1),200);
+  assert.match(text(),/comparison unavailable/);
+  await tap("Retry");
+  assert.match(text(),/Analysis complete/);
+});
+
+for (const repeated of [false,true]) test("retained lookup wakes once without a page event, second suspension " + repeated, async t => {
+  let now = Date.now(), calls = 0, checks = 0, held;
+  t.mock.method(Date,"now",()=>now);
+  const {tap,text} = await submitPreview(t,{},jobServer(() => { checks++; }),undefined,()=>{
+    calls++;
+    if (calls === 2) return new Promise((resolve,reject)=>{ held = {resolve,reject}; });
+    if (calls === 3 && repeated) now += 180000;
+  });
+  await tap("White");
+  await tap("New game");
+  await tap("Resume review");
+  assert.equal(calls,2);
+  now += 180000;
+  await act(async()=>{
+    if (repeated) held.reject(new TypeError("connection lost"));
+    else held.resolve(Response.json({kind:"unsupported"}));
+  });
+  assert.equal(calls,3);
+  if (repeated) {
+    assert.match(text(),/comparison unavailable/);
+    await tap("Retry");
+    assert.equal(calls,4);
+  }
+  assert.match(text(),/Analysis complete/);
+  assert.equal(checks,3);
+});
