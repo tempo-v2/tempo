@@ -776,3 +776,9 @@ A visible report retires its display on invalidation. A client timeout can
 finish the UI wait while a fetch or JSON read is still settling. Hold that
 subscription's delivery slot until settlement, then combine pending hints
 into one visible refresh. Closing the subscription prevents a new delivery.
+
+The shared observer and addressed card reads retain their delivery slots
+across navigation. Returning to the same address waits for the previous
+fetch and decoding within the new read's one-second budget. A different
+revision is independent. Only the outstanding delivery is retained, never
+a previous answer or authorization.

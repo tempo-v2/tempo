@@ -60,10 +60,6 @@ export function useLegacyDraftPermission(dataset) {
   return !document.hidden && proof?.legacyAllowed && proof.dataset === dataset;
 }
 
-export function useCardRead() {
-  return readWorkspaceView;
-}
-
 export function issuedAnalysisPath({ dataset, kind, id, revision }) {
   const query = new URLSearchParams({ dataset, kind, id });
   if (kind === "opening") query.set("revision", revision);
@@ -71,7 +67,6 @@ export function issuedAnalysisPath({ dataset, kind, id, revision }) {
 }
 
 export function useCardDetail(path, accept, reject, identity) {
-  const read = useCardRead();
   useLayoutEffect(() => {
     if (!path) return;
     const controller = new AbortController();
@@ -80,7 +75,7 @@ export function useCardDetail(path, accept, reject, identity) {
     async function load() {
       if (signal.aborted || document.hidden) return;
       try {
-        const detail = await read(path, signal);
+        const detail = await readWorkspaceView(path, signal);
         if (!signal.aborted && !document.hidden) accept(detail);
       } catch (error) {
         if (signal.aborted || document.hidden) return;
@@ -93,7 +88,7 @@ export function useCardDetail(path, accept, reject, identity) {
       clearTimeout(retry);
       controller.abort();
     };
-  }, [path, read, ...identity]);
+  }, [path, ...identity]);
 }
 
 const empty = { kind: "empty" };

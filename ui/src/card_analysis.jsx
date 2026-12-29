@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { visibleRead } from "./api.js";
-import { issuedAnalysisPath, useCardRead, useWorkspaceDisclosure } from "./analysis_source.js";
+import { visibleRead, readWorkspaceView } from "./api.js";
+import { issuedAnalysisPath, useWorkspaceDisclosure } from "./analysis_source.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { AnalyzeLine } from "./edit_opening.jsx";
@@ -151,7 +151,6 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
   const [saving, setSaving] = useState(false);
   const { dataset, kind, id, revision } = opened.ref;
   const disclosure = useWorkspaceDisclosure(!removal);
-  const read = useCardRead();
   const path = issuedAnalysisPath(opened.ref);
   const [checked, setChecked] = useState(kind !== "tactic");
   // Recovery of a pending removal does not depend on a disclosure observation.
@@ -172,7 +171,7 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
     return visibleRead(async signal => {
       setIssue(null);
       try {
-        const result = await read(path, signal);
+        const result = await readWorkspaceView(path, signal);
         if (signal.aborted || document.hidden) return;
         if (result?.dataset !== dataset || (!result.withheld && (!result.boards?.length || !result.boards.every(board => board?.route?.moves))))
           throw new Error("This exercise is unavailable.");
@@ -192,7 +191,7 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
         if (!signal.aborted && !document.hidden) setIssue(error);
       }
     });
-  }, [checked, dataset, path, read, retry, removal, disclosure]);
+  }, [checked, dataset, path, retry, removal, disclosure]);
   const current = !document.hidden && !removal && view?.disclosure === disclosure ? view : null;
   const position = view?.positions?.[side];
   const board = position?.board;

@@ -2,8 +2,8 @@ import { arrowBrush } from "./arrow_presentation.js";
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { AnalysisBoard, ChessBoard, moveSquares, position } from "./board.jsx";
-import { useCardDetail, useCardRead, useWorkspaceDisclosure } from "./analysis_source.js";
-import { readView, visibleOpeningReport, visibleRead } from "./api.js";
+import { useCardDetail, useWorkspaceDisclosure } from "./analysis_source.js";
+import { readView, visibleOpeningReport, visibleRead, readWorkspaceView } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./line_edit_journal.js";
 import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
@@ -66,21 +66,20 @@ export function useCardFeedback(card, available) {
       query = new URLSearchParams({ dataset: card.dataset, attempt: card.attempt }).toString();
     }
   }
-  const read = useCardRead();
   const shown = Boolean(card?.puzzle?.result ?? card?.result);
   useLayoutEffect(() => {
     setValue(null);
     if (!query) return;
     const report = visibleOpeningReport(async signal => {
       try {
-        const view = await read("study/card-notes?" + query, signal);
+        const view = await readWorkspaceView("study/card-notes?" + query, signal);
         if (!signal.aborted && !document.hidden) setValue({ query, shown, view });
       } catch {
         if (!signal.aborted) setValue(null);
       }
     }, 5000, () => setValue(null));
     return report.stop;
-  }, [query, shown, read]);
+  }, [query, shown]);
   return value?.query === query && value.shown === shown ? value.view : null;
 }
 

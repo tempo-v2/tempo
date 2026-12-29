@@ -124,10 +124,14 @@ export function readView(path, signal, timeoutMs = 1000) {
 const workspaceReads = new Map();
 export async function readWorkspaceView(path, signal) {
   signal.throwIfAborted();
+  const deadline = performance.now() + 1000;
+  let remaining = 1000;
   while (workspaceReads.has(path)) {
     const waiting = workspaceReads.get(path);
     await new Promise(resolve => {
+      const timer = setTimeout(wake, Math.ceil(remaining));
       function wake() {
+        clearTimeout(timer);
         waiting.delete(wake);
         signal.removeEventListener("abort", wake);
         resolve();
@@ -136,11 +140,13 @@ export async function readWorkspaceView(path, signal) {
       signal.addEventListener("abort", wake, { once: true });
     });
     signal.throwIfAborted();
+    remaining = deadline - performance.now();
+    if (remaining <= 0) throw new DOMException("The request timed out. Try again.", "TimeoutError");
   }
   const waiting = new Set();
   workspaceReads.set(path, waiting);
   // The UI timeout may win the race before fetch or JSON decoding settles.
-  return deliverView(path, undefined, signal, 1000, () => {
+  return deliverView(path, undefined, signal, remaining, () => {
     workspaceReads.delete(path);
     for (const wake of waiting) wake();
   });
