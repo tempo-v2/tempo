@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, readView, visibleRead } from "./api.js";
+import { api, readView, visibleRead, visibleOpeningReport } from "./api.js";
 import { position } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -133,7 +133,11 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onAnalyze, onD
   useEffect(() => {
     let basis;
     const path = gamePath(game) + "/opening-review/" + encodeURIComponent(repertoire.id);
-    return visibleRead(async (signal) => {
+    function clear() {
+      basis = undefined;
+      setView(null);
+    }
+    return visibleOpeningReport(async (signal) => {
       try {
         const query = new URLSearchParams({ dataset: game.dataset });
         if (basis) query.set("known_basis", basis);
@@ -161,9 +165,12 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onAnalyze, onD
       } catch (failure) {
         if (signal.aborted) return;
         if (failure.code === "stale_dataset") onDatasetChanged(true);
-        else setError(true);
+        else {
+          clear();
+          setError(failure.code === "opening_answer_withheld" ? failure.message : "Opening review unavailable.");
+        }
       }
-    }, 5000);
+    }, 5000, clear).stop;
   }, [game, repertoire, retry, onDatasetChanged]);
 
   const continuation = useMemo(() => {
@@ -175,7 +182,7 @@ function OpeningReview({ game, repertoire, ply, onPly, onAddLine, onAnalyze, onD
     }
   }, [game, view]);
 
-  if (error) return <p role="status">Opening review unavailable.{" "}
+  if (error) return <p role="status">{error}{" "}
     <button onClick={() => setRetry(value => value + 1)}>Retry opening review</button></p>;
   if (!view) return <p role="status">Checking the opening…</p>;
   if (view.outcome === "no_matching_line") return <p>No saved line starts from this game's initial position.</p>;
@@ -254,59 +261,32 @@ function FeedbackResult({ game, repertoire, ply, onPly, onDatasetChanged }) {
   const controller = useRef(null);
 
   useEffect(() => {
-    let active = true;
-    let pending;
-    let timer;
-    let refresh = false;
     let cache;
-    async function poll() {
-      clearTimeout(timer);
-      if (!active || document.hidden || pending) return;
-      refresh = false;
-      const request = new AbortController();
-      pending = request;
+    function clear() {
+      cache = undefined;
+      setView(null);
+    }
+    const current = visibleOpeningReport(async signal => {
       try {
         const generation = cache?.status.completed?.generation;
         const query = new URLSearchParams({ dataset: game.dataset });
         if (generation != null) query.set("known_result", generation);
-        const reply = await readView(path + "?" + query, request.signal);
-        if (!active || request.signal.aborted || refresh) return;
+        const reply = await readView(path + "?" + query, signal);
+        if (signal.aborted) return;
         cache = { status: reply, report: readReport(reply, game, repertoire, cache) };
         setView(cache);
         setReadError(null);
       } catch (failure) {
-        if (!active || request.signal.aborted) return;
-        if (failure.code === "stale_dataset") {
-          active = false;
-          onDatasetChanged(true);
-        } else if (!refresh && (!cache || failure.code !== "view_unavailable")) setReadError(failure.message);
-      } finally {
-        pending = null;
-        if (active && !document.hidden) timer = setTimeout(poll, refresh ? 0 : pollInterval);
+        if (signal.aborted) return;
+        clear();
+        if (failure.code === "stale_dataset") onDatasetChanged(true);
+        else setReadError(failure.message);
       }
-    }
-    function invalidate() {
-      refresh = true;
-      void poll();
-    }
-    function visibilityChanged() {
-      if (document.hidden) {
-        clearTimeout(timer);
-        pending?.abort();
-      } else {
-        invalidate();
-      }
-    }
-    const current = { invalidate };
+    }, pollInterval, clear);
     controller.current = current;
-    document.addEventListener("visibilitychange", visibilityChanged);
-    void poll();
     return () => {
-      active = false;
       controller.current = null;
-      clearTimeout(timer);
-      pending?.abort();
-      document.removeEventListener("visibilitychange", visibilityChanged);
+      current.stop();
     };
   }, [game, path, repertoire, onDatasetChanged]);
 

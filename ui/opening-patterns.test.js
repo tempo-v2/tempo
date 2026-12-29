@@ -89,7 +89,7 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     await act(async () => { root.render(createElement(OpeningPatterns, {onDraft: value => { draft = value; }})); });
     assert.match(document.querySelector("main").textContent, /Games · 7 games evaluated/);
     assert.match(document.querySelector("main").textContent, /Study · 2 graded plays evaluated/);
-    const results = document.querySelector('table[aria-label="Opening pattern results"]');
+    let results = document.querySelector('table[aria-label="Opening pattern results"]');
     assert.deepEqual([...results.querySelectorAll("thead th")].map(cell => cell.textContent), ["Pattern", "Games", "Study", "Last seen"]);
     assert.equal(exampleReads, 0);
     assert.equal(admissions, 1);
@@ -120,6 +120,9 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
       document.dispatchEvent(new window.Event("visibilitychange"));
     });
     assert.equal(gameReads.length, 1, "returning does not automatically open the editor");
+    assert.equal(offered.isConnected, false, "return cannot reuse earlier protected examples");
+    results = document.querySelector('table[aria-label="Opening pattern results"]');
+    offered = [...results.querySelectorAll("button")].find(button => button.textContent.trim() === "Add line");
     assert.equal(offered.disabled, false);
     await act(async () => { offered.click(); });
     assert.equal(gameReads[1].dataset, replay.dataset);

@@ -41,6 +41,12 @@ const SELECTION_ATTEMPT_MS = 3000;
 // Authored commands can consume the server's ten-second request budget.
 export const AUTHORING_ATTEMPT_MS = 15000;
 
+// Application routes that can change which opening moves are protected.
+const disclosureCommands = new Set([
+  "study/next", "study/opening-line", "study/contrast", "study/contrast/practice",
+  "study/answer", "study/puzzle-move", "study/card-action", "study/opening-focus",
+]);
+
 async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal) {
   parentSignal?.throwIfAborted();
   const controller = new AbortController();
@@ -56,6 +62,12 @@ async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, pa
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
+    if (data !== undefined && disclosureCommands.has(path.split("?")[0])) {
+      // Even an uncertain delivery can have committed. Send no attempt data.
+      const channel = openingChannel();
+      try { channel?.postMessage(null); } catch { /* Visible reports also poll. */ }
+      channel?.close();
+    }
   }
 }
 
@@ -149,5 +161,52 @@ export function visibleRead(load, refreshMs, { refreshOnReturn = false } = {}) {
     clearTimeout(timer);
     request?.abort();
     document.removeEventListener("visibilitychange", refresh);
+  };
+}
+
+// A hint only invalidates. Only a new addressed server read can authorize reuse.
+function openingChannel() {
+  try { return new BroadcastChannel("tempo-opening-disclosure"); }
+  catch { return null; }
+}
+
+export function visibleOpeningReport(load, interval, clear) {
+  let request;
+  let timer;
+  let active = true;
+  const channel = openingChannel();
+  async function poll() {
+    if (!active || document.hidden || request) return;
+    const current = new AbortController();
+    request = current;
+    try {
+      await load(current.signal);
+    } finally {
+      request = null;
+      if (active && !document.hidden) {
+        if (current.signal.aborted) void poll();
+        else timer = setTimeout(poll, interval);
+      }
+    }
+  }
+  function invalidate() {
+    if (!active) return;
+    clearTimeout(timer);
+    request?.abort();
+    clear();
+    void poll();
+  }
+  if (channel) channel.onmessage = invalidate;
+  document.addEventListener("visibilitychange", invalidate);
+  void poll();
+  return {
+    invalidate,
+    stop() {
+      active = false;
+      clearTimeout(timer);
+      request?.abort();
+      channel?.close();
+      document.removeEventListener("visibilitychange", invalidate);
+    },
   };
 }

@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { commandAttempt, selectionAttempt } from "./src/api.js";
+
+async function mountFixture() {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    stdin: {
+      contents: 'export * from "./src/opening_patterns.jsx"; export * from "./src/game_feedback.jsx";',
+      resolveDir: fileURLToPath(new URL(".", import.meta.url)),
+    },
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    external: ["react", "react-dom"],
+    loader: { ".svg": "dataurl" },
+    write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const cleanup = async () => {
+    await act(async () => { root.unmount(); });
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.window;
+    delete globalThis.document;
+  };
+  return { ...module.exports, document, window, root, cleanup };
+}
+
+async function fixture(t, { unavailableWorker = false } = {}) {
+  const { GameFeedback, OpeningPatterns, document, window, root, cleanup } = await mountFixture();
+  const listeners = new Set();
+  const original = globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel = class {
+    constructor(name) { this.name = name; listeners.add(this); }
+    postMessage(data) {
+      for (const peer of listeners) if (peer !== this && peer.name === this.name) peer.onmessage?.({ data });
+    }
+    close() { listeners.delete(this); }
+  };
+  t.after(async () => {
+    await cleanup();
+    globalThis.BroadcastChannel = original;
+    assert.equal(listeners.size, 0);
+  });
+  const game = { id: "g", learner_color: "white", dataset: "d", route: { moves: ["d2d4"] } };
+  const book = { id: "b", color: "white", example_line: "White" };
+  const address = { game: game.id, repertoire: book.id, learner_color: game.learner_color };
+  const basis = "a".repeat(64);
+  const version = { repertoire_revision: 1, comparator_version: 1 };
+  const ready = { state: "ready", evaluated: 1 };
+  const data = {
+    review: { ...address, basis, outcome: "departure", color: "white", ply: 0, move_number: 1, played: "d4", prepared: ["e4"] },
+    comparison: { ...address, revision: 1, state: "complete", current: true, completed: { ...version, generation: 1 },
+      report: { ...address, ...version, followed: 0, differed: 1, unassessed: 0, decisions: [
+        { ply: 0, move_number: 1, played: { uci: "d2d4", san: "d4" }, outcome: "differed", expected: { san: "e4" } }] } },
+    patterns: { dataset: "d", basis, games: ready, study: ready, rows: [{ id: "one", kind: "miss", expected: "e4" }] },
+    detail: { dataset: "d", games_state: "ready", study_state: "ready", moves: [], examples: [
+      { source: "games", reference: "g", ply: 0, label: "Opponent", played: "d4" }] },
+  };
+  const reads = [];
+  const state = { reads };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    const { pathname, searchParams } = new URL(path, "http://tempo.test");
+    if (options.method === "POST" && pathname === "/api/openings/patterns" && unavailableWorker) {
+      return Response.json({ code: "view_unavailable" }, { status: 503 });
+    }
+    if (options.method === "POST") return Response.json({});
+    if (pathname === "/api/context") return Response.json({ dataset: "d" });
+    if (pathname === "/api/openings/repertoires") return Response.json([book]);
+    if (pathname.endsWith("/g/repertoires")) return Response.json({ ...address, choices: [book], more: false });
+    const target = pathname.includes("/feedback/") ? "comparison" : pathname.includes("/opening-review/") ? "review"
+      : searchParams.has("pattern") ? "detail" : "patterns";
+    reads.push({ target, searchParams, signal: options.signal });
+    if (state.hold && target === "review") return new Promise(resolve => { state.finish = () => resolve(Response.json(data.review)); });
+    if (state.denied?.includes(target)) return Response.json({ code: "opening_answer_withheld" }, { status: 409 });
+    if (state.failed) return Response.json({ code: "view_unavailable" }, { status: 503 });
+    if (searchParams.has("known_basis")) return Response.json({ ...address, basis, outcome: "unchanged" });
+    if (searchParams.has("known_result")) return Response.json({ ...data.comparison, report: null });
+    return Response.json(data[target]);
+  });
+  await act(async () => root.render(createElement("div", null,
+    createElement(GameFeedback, { game, ply: 0, onSelect() {} }), createElement(OpeningPatterns))));
+  await act(async () => {
+    const comparison = document.querySelector(".game-comparison");
+    comparison.open = true;
+    comparison.dispatchEvent(new window.Event("toggle", { bubbles: true }));
+    document.querySelector(".opening-patterns tbody button").click();
+  });
+  state.visible = () => [".opening-game-review", ".feedback-position", ".opening-patterns", ".pattern-examples"]
+    .map((selector, index) => document.querySelector(selector)?.textContent.includes(index === 3 ? "Opponent" : "e4") ?? false);
+  state.tick = ms => act(async () => { t.mock.timers.tick(ms); });
+  assert.deepEqual(state.visible(), [true, true, true, true]);
+  return state;
+}
+
+test("mounted reports revoke cached answers on denial, recover uncached and clear transient failures", async t => {
+  const state = await fixture(t);
+  state.denied = ["comparison", "review", "patterns", "detail"];
+  await state.tick(5000);
+  assert.ok(state.reads.some(r => r.searchParams.has("known_result")));
+  assert.ok(state.reads.some(r => r.searchParams.has("known_basis")));
+  assert.deepEqual(state.visible(), [false, false, false, false]);
+  state.denied = [];
+  const before = state.reads.length;
+  await state.tick(5000);
+  assert.deepEqual(state.visible(), [true, true, true, true]);
+  assert.ok(state.reads.slice(before).every(r => !r.searchParams.has("known_result") && !r.searchParams.has("known_basis")));
+  state.failed = true;
+  await state.tick(5000);
+  assert.deepEqual(state.visible(), [false, false, false, false]);
+});
+
+test("expanded detail independently rechecks access while unrelated views stay available", async t => {
+  const state = await fixture(t);
+  state.denied = ["detail"];
+  await state.tick(2500);
+  assert.deepEqual(state.visible(), [true, true, true, false]);
+});
+
+test("hiding removes all answers and return reauthorizes each report", async t => {
+  const state = await fixture(t);
+  const hide = hidden => act(async () => {
+    Object.defineProperty(document, "hidden", { value: hidden, configurable: true });
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  await hide(true);
+  assert.deepEqual(state.visible(), [false, false, false, false]);
+  const count = state.reads.length;
+  await state.tick(5000);
+  assert.equal(state.reads.length, count);
+  state.denied = ["review"];
+  await hide(false);
+  assert.deepEqual(state.visible(), [false, true, true, true]);
+});
+
+test("a second tab issues and settles a prompt while a pre-issue review is in flight", async t => {
+  const state = await fixture(t);
+  state.hold = true;
+  await state.tick(5000);
+  const pending = state.reads.findLast(r => r.target === "review");
+  state.denied = ["review", "comparison", "patterns", "detail"];
+  state.hold = false;
+  await act(async () => { await selectionAttempt("study/next", {}); });
+  assert.equal(pending.signal.aborted, true);
+  assert.deepEqual(state.visible(), [false, false, false, false]);
+  await act(async () => state.finish());
+  assert.deepEqual(state.visible(), [false, false, false, false]);
+  state.denied = [];
+  await act(async () => { await commandAttempt("study/opening-line", {}); });
+  assert.deepEqual(state.visible(), [true, true, true, true]);
+});
+
+test("worker admission failure leaves a freshly authorized report available", async t => {
+  await fixture(t, { unavailableWorker: true });
+});
+
+test("contrast and puzzle changes invalidate reports without interpreting attempts", async t => {
+  const state = await fixture(t);
+  for (const path of ["study/contrast/practice", "study/contrast", "study/puzzle-move", "study/answer"]) {
+    const count = state.reads.length;
+    await act(async () => { await commandAttempt(path, {}); });
+    assert.ok(state.reads.length > count, path);
+    assert.deepEqual(state.visible(), [true, true, true, true]);
+  }
+});
