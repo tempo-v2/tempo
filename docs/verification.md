@@ -9,6 +9,22 @@ Run `tools/check.sh` for these short tests.
 - `npm --prefix ui test` runs JavaScript unit tests with Node's test runner.
   Add `*.test.js` cases under `ui` for changed behavior.
 
+## Run a focused Rust test
+
+Find the full name with `cargo test --locked --bin tempo -- --list`.
+Run one case with `cargo test --locked --bin tempo -- <name> --exact`.
+
+| Operation | Implementation | Test module |
+| --- | --- | --- |
+| Game scans and publication | [game_pipeline](../src/game_pipeline.rs) | [game_pipeline::tests](../src/game_pipeline/tests.rs) |
+| Puzzle browsing and practice | [game_puzzles](../src/game_puzzles.rs) | [game_puzzles::tests](../src/game_puzzles/tests.rs) |
+| Study card actions | [study_card_actions](../src/study_card_actions.rs) | [study_card_actions::tests](../src/study_card_actions/tests.rs) |
+| Material qualification | [simplest](../src/capture_publication/simplest.rs) | [capture_publication::simplest::tests](../src/capture_publication/simplest/tests.rs) |
+| Drill sessions | [drill](../src/drill.rs) | [drill::tests](../src/drill/tests.rs) |
+| Opening gap edits | [gap_edit](../src/gap_edit.rs) | [gap_edit::tests](../src/gap_edit/tests.rs) |
+
+## Type and boundary checks
+
 Use `tools/check.sh typecheck` for a locked Rust workspace type check. Before
 merging, run `tools/check.sh boundary`. It starts with the full locked
 `opening-study` package suite, including future package tests. The runner
