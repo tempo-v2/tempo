@@ -57,6 +57,8 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::trend_tests::unavailable_alternate_variation_retries_only_the_played_exchange
     check_boundary capture_publication::simplest::trend_tests::predecessor_reviews_preserve_the_near_best_short_circuit
     check_boundary jobs::reads::trend_tests::runner_uses_only_games_refresh_signal
+    check_boundary coverage_defaults::tests::migrate_and_edit
+    check_boundary coverage_defaults::tests::desktop_and_phone_share_defaults
     check_boundary db::trend_upgrade::tests::retained_and_fresh_scans_share_coverage_authority
     check_boundary games::trends::recovery_tests::accepted_mate_replays_before_reporting_resumes
     check_boundary games::trends::recovery_tests::failed_negative_coalesces_and_never_replaces_newer_results

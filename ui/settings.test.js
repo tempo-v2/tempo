@@ -462,3 +462,153 @@ test("mounted retention Setting saves a single global percent and fences a stale
     delete globalThis.IS_REACT_ACT_ENVIRONMENT; delete globalThis.window; delete globalThis.document;
   }
 });
+
+test("mounted Settings adds, edits and removes a legal Coverage default", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const commands = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return Response.json({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return Response.json([{ id: "a", color: "white", example_line: "Aggressive" }]);
+    if (path.startsWith("/api/coverage/variants/")) return Response.json({ dataset: "profile", variants: [] });
+    if (path !== "/api/settings/coverage-defaults") return Response.json({});
+    const change = request?.body && JSON.parse(request.body);
+    if (change) commands.push(change);
+    return Response.json({ dataset: "profile", revision: commands.length, rules: change?.rule ? [change.rule] : [] });
+  });
+  const section = () => document.querySelector('[aria-labelledby="coverage-defaults"]');
+  const click = text => act(async () => [...section().querySelectorAll("button")].find(el => el.textContent === text).click());
+  const type = text => act(async () => {
+    const field = section().querySelector("input");
+    field.value = text;
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const submit = () => act(async () => section().querySelector("form").dispatchEvent(
+    new window.Event("submit", { bubbles: true, cancelable: true })));
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    }))));
+    await click("Manage defaults");
+    await act(async () => {
+      const select = section().querySelector("select");
+      select.querySelector('[value="a/white"]').selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    });
+    await type("1.e5");
+    await submit();
+    assert.equal(commands.length, 0);
+    await type("1.e4");
+    await submit();
+    assert.deepEqual(commands[0], { dataset: "profile", revision: 0, index: null,
+      rule: { color: "white", moves: ["e2e4"], target: "a", variant: null } });
+    await click("Edit");
+    await type("1. e4 c5 2.Nf3");
+    await submit();
+    assert.deepEqual(commands[1].rule.moves, ["e2e4", "c7c5", "g1f3"]);
+    await click("Remove");
+    assert.deepEqual(commands[2], { dataset: "profile", revision: 2, index: 0, rule: null });
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+test("Coverage defaults clear the previous dataset before a failed settings refresh", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  let hidden = false, dataset = "first", fail = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  const root = createRoot(document.querySelector("main"));
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/context") return Response.json({ dataset });
+    if (path.startsWith("/api/openings/repertoires")) return Response.json([{ id: "a", color: "white", example_line: dataset }]);
+    if (path === "/api/settings/coverage-defaults") return fail ? new Response("", { status: 503 }) :
+      Response.json({ dataset, revision: 1, rules: [{ target: "a", color: "white", moves: [dataset === "first" ? "e2e4" : "d2d4"] }] });
+    return Response.json({});
+  });
+  const section = () => document.querySelector('[aria-labelledby="coverage-defaults"]');
+  const click = text => act(async () => [...section().querySelectorAll("button")].find(el => el.textContent === text).click());
+  const visibility = value => act(async () => {
+    hidden = value;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    }))));
+    await click("Manage defaults");
+    assert.match(section().textContent, /1.e4 → first/);
+    await visibility(true);
+    dataset = "second";
+    fail = true;
+    await visibility(false);
+    assert.doesNotMatch(section().textContent, /1.e4|first · white/);
+    assert.equal(section().querySelector("form"), null);
+    fail = false;
+    await click("Reload defaults");
+    assert.match(section().textContent, /1.d4 → second/);
+  } finally { await act(async () => root.unmount()); }
+});
+
+test("mounted Settings distinguishes incomplete repertoire pages from missing defaults", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const first = Promise.withResolvers();
+  const choices = Promise.withResolvers();
+  let pages = 0, variants = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/context") return Response.json({ dataset: "profile" });
+    if (path === "/api/settings/coverage-defaults") return Response.json({
+      dataset: "profile", revision: 1, rules: [
+        { target: "later", variant: "v42", color: "white", moves: ["e2e4"] },
+        { target: "gone", color: "white", moves: ["d2d4"] },
+      ],
+    });
+    if (path.startsWith("/api/openings/repertoires")) {
+      if (++pages === 1) return first.promise;
+      if (pages === 2) return new Response("", { status: 500 });
+      return Response.json([{ id: "later", color: "white", example_line: "Italian" }]);
+    }
+    if (path.startsWith("/api/coverage/variants/")) {
+      if (++variants === 1) return choices.promise;
+      return Response.json({ dataset: "profile", variants: [{ id: "v42", name: "Quiet" }] });
+    }
+    return Response.json({});
+  });
+  const section = () => document.querySelector('[aria-labelledby="coverage-defaults"]');
+  const click = text => act(async () => [...section().querySelectorAll("button")].find(el => el.textContent === text).click());
+  const row = () => section().querySelector(".coverage-default-row").textContent;
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    }))));
+    await click("Manage defaults");
+    assert.doesNotMatch(row(), /unavailable/);
+    await act(async () => first.resolve(Response.json(Array.from({ length: 50 }, (_, i) =>
+      ({ id: "a" + i, color: "white", example_line: "Book " + i })))));
+    assert.match(row(), /later.*More repertoires.*v42/);
+    assert.equal(pages, 1);
+    await click("More repertoires");
+    assert.doesNotMatch(row(), /unavailable/);
+    await click("Retry");
+    assert.match(row(), /Italian.*v42/);
+    assert.match(section().textContent, /1.d4 → Repertoire unavailable/);
+    assert.equal(variants, 0);
+    await click("Edit");
+    assert.doesNotMatch(section().querySelector("form").textContent, /Variant unavailable/);
+    await act(async () => choices.resolve(new Response("", { status: 500 })));
+    assert.doesNotMatch(section().querySelector("form").textContent, /Variant unavailable/);
+    await click("Retry variants");
+    assert.match(row(), /Italian.*Quiet.*v42/);
+    assert.equal(variants, 2);
+    assert.equal(pages, 3);
+  } finally { await act(async () => root.unmount()); }
+});
