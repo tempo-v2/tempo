@@ -220,8 +220,6 @@ pub(crate) struct Cursor(String, String, usize);
 pub(crate) struct Work {
     pub(crate) game: String,
     pub(crate) mate: bool,
-    pub(crate) route: Route,
-    pub(crate) learner: Color,
     pub(crate) ply: usize,
     pub(crate) played: String,
     pub(crate) solution: String,
@@ -231,6 +229,7 @@ pub(crate) struct Work {
     dataset: String,
 }
 pub(crate) struct Evaluation {
+    pub(crate) learner: Color,
     pub(crate) played: Score,
     pub(crate) solution: Score,
     pub(crate) engine: String,
@@ -267,11 +266,8 @@ pub(crate) fn pick(
         if r.get::<_, bool>(7)? {
             continue;
         }
-        let (line, learner) = games::book_game(db, &game)?;
         let work = Work {
             game,
-            learner,
-            route: line.route(),
             day,
             ply,
             played: r.get(3)?,
@@ -284,6 +280,12 @@ pub(crate) fn pick(
         return Ok((Some(work), next));
     }
     Ok((None, if scanned == 128 { next } else { None }))
+}
+
+/// Hydrate only after the runner has checked scope in this same snapshot.
+pub(crate) fn hydrate(db: &Connection, work: &Work) -> Result<(Route, Color)> {
+    let (line, learner) = games::book_game(db, &work.game)?;
+    Ok((line.route(), learner))
 }
 
 pub(crate) fn apply(
@@ -313,7 +315,7 @@ pub(crate) fn apply(
     }
     let (swing, engine, depth, retry, failures) = match score {
         Some(frame) => {
-            let value = |s| evaluation::winning_chances(work.learner, s);
+            let value = |s| evaluation::winning_chances(frame.learner, s);
             (
                 Some((value(frame.solution) - value(frame.played)).max(0.)),
                 Some(frame.engine),

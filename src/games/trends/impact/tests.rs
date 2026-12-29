@@ -144,6 +144,7 @@ fn retries_and_supersession_fence_late_analysis() -> Result<()> {
     assert!(pick(&tx, 122, None)?.0.is_some());
     let frame = || {
         Some(Evaluation {
+            learner: Color::Black,
             engine: "test".into(),
             played: Score::Centipawns { white: 300 },
             solution: Score::Mate {
@@ -152,6 +153,22 @@ fn retries_and_supersession_fence_late_analysis() -> Result<()> {
             },
         })
     };
+    // A previously offered score cannot apply after a date correction or
+    // after a late observation made this chance a continuation.
+    for change in [
+        "day='2026-12-02'",
+        "first=0",
+        "revision=3",
+        "outcome='found'",
+    ] {
+        tx.execute_batch(&format!(
+            "SAVEPOINT changed; UPDATE trend_fact SET {change} WHERE game='in'"
+        ))?;
+        let before = tx.total_changes();
+        apply(&tx, &w, frame(), 122)?;
+        assert_eq!(before, tx.total_changes(), "{change}");
+        tx.execute_batch("ROLLBACK TO changed; RELEASE changed")?;
+    }
     apply(&tx, &w, frame(), 122)?;
     let changed = tx.total_changes();
     apply(&tx, &w, None, 123)?;
