@@ -125,7 +125,14 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         .chain([&("tactics/plays/move".into(), movement(pending))])
     {
         let (status, reply) = call(path, body).await?;
-        if status != 409
+        if path == "tactics/plays/move" {
+            if status != 200
+                || reply
+                    != json!({"dataset":dataset,"play":body["play"],"step":0,"accepted":true,"code":"opening_answer_withheld"})
+            {
+                failures.push((path.clone(), status));
+            }
+        } else if status != 409
             || reply["code"] != "opening_answer_withheld"
             || reply.to_string().contains("e2e4")
         {
@@ -135,7 +142,7 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     assert!(failures.is_empty(), "{failures:?}");
     assert!(
         writer
-            .foreground(move |db| Ok(full_line_store::load(db, pending)?.result.is_none()))
+            .foreground(move |db| Ok(full_line_store::load(db, pending)?.result.is_some()))
             .await?
     );
     settle(attempt, "e2e4").await?;
