@@ -5,9 +5,15 @@ use crate::{
     review,
     study::{AnswerAction, AnswerIntentV1},
 };
+use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
+
+// Inspect the correction read in isolation from Study disclosure authorization.
+fn capture(db: &mut Connection, kind: Kind, id: i64, address: &Address) -> Result<Option<Miss>> {
+    super::capture(&db.transaction()?, kind, id, address)
+}
 
 fn limited(path: &Path) -> Result<Connection> {
     let reader = Database::read_with_busy_timeout(path, Duration::ZERO)?;
