@@ -1098,6 +1098,21 @@ for (const tab of ["Missed tactics", "Forks", "Better captures"]) {
     await click("Back to game");
     const before = reads;
     await advance(5000);
-    if (!capture) assert.equal(reads, before + 1, "replay and remounted list share one revalidation");
+    if (!capture) {
+      assert.equal(reads, before + 1, "replay and remounted list share one revalidation");
+      hold = true;
+      await advance(5000);
+      const held = reads;
+      assert.ok(!pending.aborted);
+      await advance(1000);
+      assert.equal(pending.aborted, true);
+      await advance(300);
+      assert.equal(reads, held, "a retry cannot overlap a timed-out report");
+      hold = false;
+      await signal();
+      assert.equal(reads, held);
+      await act(async () => finish());
+      assert.equal(reads, held + 1);
+    }
   });
 }

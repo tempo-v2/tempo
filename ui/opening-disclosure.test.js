@@ -86,6 +86,9 @@ async function fixture(t, { unavailableWorker = false } = {}) {
     const target = pathname.includes("/feedback/") ? "comparison" : pathname.includes("/opening-review/") ? "review"
       : searchParams.has("pattern") ? "detail" : "patterns";
     reads.push({ target, searchParams, signal: options.signal });
+    if (state.holdBody && target === "comparison") return {
+      ok: true, json: () => new Promise(resolve => { state.finish = () => resolve(data.comparison); }),
+    };
     if (state.hold && target === "review") return new Promise(resolve => { state.finish = () => resolve(Response.json(data.review)); });
     if (state.denied?.includes(target)) return Response.json({ code: "opening_answer_withheld" }, { status: 409 });
     if (state.failed) return Response.json({ code: "view_unavailable" }, { status: 503 });
@@ -163,6 +166,28 @@ test("a second tab issues and settles a prompt while a pre-issue review is in fl
   state.denied = [];
   await act(async () => { await commandAttempt("study/opening-line", {}); });
   assert.deepEqual(state.visible(), [true, true, true, true]);
+});
+
+test("Games times out a retained comparison but waits for JSON settlement before polling again", async t => {
+  const state = await fixture(t);
+  const comparisons = () => state.reads.filter(r => r.target === "comparison");
+  state.holdBody = true;
+  await state.tick(5000);
+  const pending = comparisons().at(-1);
+  const count = comparisons().length;
+  await state.tick(1000);
+  assert.equal(pending.signal.aborted, true);
+  assert.equal(state.visible()[1], false);
+  state.holdBody = false;
+  await state.tick(5000);
+  assert.equal(comparisons().length, count);
+  await act(async () => { await selectionAttempt("study/next", {}); });
+  assert.equal(comparisons().length, count);
+  state.denied = ["comparison"];
+  await act(async () => state.finish());
+  assert.equal(comparisons().length, count + 1);
+  assert.equal(comparisons().at(-1).searchParams.has("known_result"), false);
+  assert.deepEqual(state.visible(), [true, false, true, true]);
 });
 
 test("worker admission failure leaves a freshly authorized report available", async t => {

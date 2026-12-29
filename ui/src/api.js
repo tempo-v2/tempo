@@ -47,7 +47,11 @@ const disclosureCommands = new Set([
   "study/answer", "study/puzzle-move", "study/card-action", "study/opening-focus",
 ]);
 
-async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal) {
+// One report poll may retry or read several times. Its UI deadline and
+// invalidation fence are independent of when fetch and body decoding finish.
+const reportReads = new WeakMap();
+
+async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal, pending) {
   parentSignal?.throwIfAborted();
   const controller = new AbortController();
   const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
@@ -58,7 +62,13 @@ async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, pa
     signal.addEventListener("abort", stop, { once: true });
   });
   try {
-    return await Promise.race([api(path, data, signal, { requireJson }), expired]);
+    const delivery = api(path, data, signal, { requireJson });
+    if (pending) {
+      pending.add(delivery);
+      const release = () => pending.delete(delivery);
+      delivery.then(release, release);
+    }
+    return await Promise.race([delivery, expired]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
@@ -82,7 +92,7 @@ export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
 }
 
 export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
-  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal);
+  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal, reportReads.get(signal));
 }
 
 export function fileText(event, setter, setError, signal, maxMiB = 64) {
@@ -107,9 +117,11 @@ export function readViewWithRetry(path, signal) {
 
 // Only retry disposable reads with a transient delivery failure.
 export async function retryView(deliver, signal) {
+  let failure;
   try {
     return await deliver();
   } catch (error) {
+    failure = error;
     const unavailable = error.status === 503 && error.code === "view_unavailable";
     if (signal?.aborted || globalThis.document?.hidden ||
         (!unavailable && error.name !== "TimeoutError")) throw error;
@@ -126,6 +138,7 @@ export async function retryView(deliver, signal) {
   });
   signal?.throwIfAborted();
   if (globalThis.document?.hidden) throw new DOMException("View is hidden.", "AbortError");
+  if (reportReads.get(signal)?.size) throw failure;
   return deliver();
 }
 
@@ -184,9 +197,13 @@ export function visibleOpeningReport(load, interval, clear) {
     if (!active || document.hidden || request) return;
     const current = new AbortController();
     request = current;
+    const pending = new Set();
+    reportReads.set(current.signal, pending);
     try {
       await load(current.signal);
     } finally {
+      if (pending.size) await Promise.allSettled(pending);
+      reportReads.delete(current.signal);
       request = null;
       if (active && !document.hidden) {
         if (current.signal.aborted) void poll();

@@ -25,6 +25,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const calls = [];
   let protectedCard = null;
   let proofUnavailable = false;
+  let heldProof;
   let poll;
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
@@ -105,6 +106,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         return Response.json({ dataset, boards: [{ ...left,
           editor: { ...current, kind: "opening", editable: true, title: left.name } }] });
       case "/api/openings/consistency/disclosure":
+        if (heldProof) return heldProof;
         if (proofUnavailable) return Response.json({}, { status: 503 });
         return Response.json({ dataset, disclosure_basis: protectedCard ?? "open" });
       case "/api/openings/edit":
@@ -188,6 +190,26 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       dataset, repertoire: book, color: "black" };
     const handlers = { sounds: { cancel() {}, play() {} }, onCancel() {},
       onAuthor: route => authoringHandoffs.push(route), analysisDraft: source };
+    await t.test("CardAnalysis coalesces peer hints while an obsolete proof fetch drains", async () => {
+      const proofs = () => calls.filter(call => call.path === "/api/openings/consistency/disclosure").length;
+      await act(async () => root.render(createElement(module.exports.CardAnalysis, {
+        opened: { ref: { dataset, kind: "opening", id: 17, revision: 1 } },
+        sounds: handlers.sounds, close() {},
+      })));
+      assert.equal(proofs(), 1);
+      let finish;
+      heldProof = new Promise(resolve => { finish = resolve; });
+      await announce();
+      assert.equal(proofs(), 2);
+      await announce();
+      const inFlightCount = proofs();
+      heldProof = null;
+      await act(async () => finish(Response.json({ dataset, disclosure_basis: "obsolete" })));
+      assert.equal(inFlightCount, 2);
+      assert.equal(proofs(), 3);
+    });
+    await act(async () => root.render(null));
+    calls.length = 0;
     for (const entry of ["analysis", "analysis then Edit", "ordinary editor"]) {
       await t.test(entry + " preserves comparison editor permissions", async () => {
         let target = { dataset, ...current };
