@@ -4267,3 +4267,42 @@ fn exchange_upgrade_preserves_impact_schema() -> Result<()> {
     check_exchange_layout(&current)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn integrity_exchange_predecessor_retains_projection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exchange-123.sqlite");
+    let prior = Database::create(&path, EXCHANGE_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    check_exchange_layout(&prior)?;
+    assert!(prior.prepare("SELECT scan FROM trend_repair").is_err());
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    let current = Database::init(&path)?;
+    assert_eq!(Database::version(&current)?, 124);
+    assert_eq!(dataset(&current)?, identity);
+    check_exchange_layout(&current)?;
+    trend_upgrade::check(&current)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn integrity_exchange_layout_checks_effects() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exchange-layout.sqlite");
+    let db = Database::init(&path)?;
+    let original: String = db.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name='exchange_remove'", [], |r| r.get(0)
+    )?;
+    db.execute_batch("DROP TRIGGER exchange_remove")?;
+    db.execute_batch(&original.replace("WHERE card=old.card", "where card = old.card"))?;
+    drop(db);
+    let db = Database::init(&path)?;
+    db.execute_batch("DROP TRIGGER exchange_remove")?;
+    db.execute_batch(&original.replace("WHERE card=old.card", "WHERE 0"))?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}
