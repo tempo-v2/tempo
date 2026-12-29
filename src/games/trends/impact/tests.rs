@@ -92,7 +92,7 @@ fn counts_games_once_and_denies_unrelated_reads() -> Result<()> {
             false
         }),
     );
-    let before = browse(&mut read, req)?;
+    let mut before = browse(&mut read, req)?;
     let small = steps.swap(0, Ordering::Relaxed);
     assert!(small > 0 && small < 10000);
     assert_eq!(before["candidates"][0]["puzzle"], "published");
@@ -101,6 +101,9 @@ fn counts_games_once_and_denies_unrelated_reads() -> Result<()> {
         INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome) SELECT 'noise'||n,'w','b','white',zeroblob(8),'[null,null,null]','*' FROM noise;
         INSERT INTO trend_fact SELECT id,0,2,'e2e4','Fork','missed','d2d4',1,'2025-01-01' FROM games WHERE id LIKE 'noise%'")?;
     let req = request(&read)?;
+    // Each inserted sequence advances the global revision, but no window facts.
+    assert_eq!(req.revision, before["revision"].as_i64().unwrap() + 10000);
+    before["revision"] = req.revision.into();
     steps.store(0, Ordering::Relaxed);
     assert_eq!(browse(&mut read, req)?, before);
     let large = steps.load(Ordering::Relaxed);
