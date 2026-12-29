@@ -648,6 +648,11 @@ impl Database {
 
     #[cfg(test)]
     fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
+        // Rewind schema 123 before a disposable predecessor drops the
+        // enrollment table and Queue columns referenced by the projection.
+        db.execute_batch("DROP VIEW IF EXISTS queue_exchange_priority;
+                          DROP TABLE IF EXISTS exchange_check;
+                          DROP TRIGGER IF EXISTS exchange_remove;")?;
         db.execute_batch(
             "DROP TABLE IF EXISTS main.mistake_notes;
              DROP TABLE IF EXISTS main.mistake_note_receipts;
