@@ -289,7 +289,7 @@ fn backfill_disclosure_bounds_matched_depth_and_lookahead() -> Result<()> {
     read.authorizer(Some(|event: AuthContext<'_>| match event.action {
         AuthAction::Read {
             table_name: "games",
-            column_name: "id" | "game_ir" | "learner_color",
+            column_name: "id" | "game_ir",
             ..
         } => Authorization::Allow,
         AuthAction::Read {
@@ -306,6 +306,7 @@ fn backfill_disclosure_bounds_matched_depth_and_lookahead() -> Result<()> {
                 after,
             },
             &[position],
+            &|| Ok(()),
         )
     };
     let safe = get(after.clone(), 0)?;

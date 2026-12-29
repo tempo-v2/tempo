@@ -176,7 +176,7 @@ query!(
     |db, input| {
         let tx = db.transaction()?;
         let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-        opening_miss::preview_in(&tx, input, &withheld)
+        opening_miss::preview_in(&tx, input, &withheld, &|| Ok(()))
     }
 );
 query!(
@@ -187,7 +187,7 @@ query!(
     |db, (dataset, request)| {
         let tx = db.transaction()?;
         let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-        opening_miss::disclosed_receipt(&tx, &dataset, &request, &withheld)
+        opening_miss::disclosed_receipt(&tx, &dataset, &request, &withheld, &|| Ok(()))
     }
 );
 query!(
@@ -302,7 +302,7 @@ query!(
     |db, input| {
         let tx = db.transaction()?;
         let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
-        book_miss::status(&tx, input, &withheld)
+        book_miss::status(&tx, input, &withheld, &|| Ok(()))
     }
 );
 query!(book_miss_settings, (), Value, BookMissSettings, |db, ()| {

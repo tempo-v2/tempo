@@ -450,7 +450,7 @@ fn verified_game(
 
 #[cfg(test)]
 pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
-    preview_in(&db.transaction()?, input, &[])
+    preview_in(&db.transaction()?, input, &[], &|| Ok(()))
 }
 
 fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String]) -> Result<()> {
@@ -472,13 +472,13 @@ fn authorize_receipt(db: &Connection, receipt: &Value, withheld: &[String]) -> R
     Ok(())
 }
 
-pub(crate) fn disclosed_receipt(db: &Connection, dataset: &str, request: &str, withheld: &[String]) -> Result<Value> {
+pub(crate) fn disclosed_receipt(db: &Connection, dataset: &str, request: &str, withheld: &[String], _check: &dyn Fn() -> Result<()>) -> Result<Value> {
     let value = receipt(db, dataset, request)?;
     authorize_receipt(db, &value["receipt"], withheld)?;
     Ok(value)
 }
 
-pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, withheld: &[String]) -> Result<Value> {
+pub(crate) fn preview_in(snapshot: &rusqlite::Transaction<'_>, input: Preview, withheld: &[String], _check: &dyn Fn() -> Result<()>) -> Result<Value> {
     ensure!(uuid(&input.request_id), Rejected::Invalid);
     input.source.validate()?;
     input.provenance.validate()?;

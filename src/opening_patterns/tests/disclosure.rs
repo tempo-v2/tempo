@@ -261,12 +261,23 @@ fn retained_book_receipt_protects_earlier_confirmed_moves() -> Result<()> {
             "decision_plies":[4],"report_generation":0,"comparator_version":1,"repertoire_revision":0}
     }))?;
     let tx = db.transaction()?;
-    let direct = opening_miss::disclosed_receipt(&tx, &dataset, request, &masked);
-    let preview = opening_miss::preview_in(&tx, known, &masked);
+    let direct = opening_miss::disclosed_receipt(&tx, &dataset, request, &masked, &|| Ok(()));
+    let preview = opening_miss::preview_in(&tx, known, &masked, &|| Ok(()));
     let blocked = [direct, preview].map(|result| result.is_err_and(|e|
         e.is::<crate::opening_disclosure::OpeningAnswerWithheld>()));
     assert_eq!(blocked, [true, true], "first departure confirms the earlier blind reply");
-    assert_eq!(opening_miss::disclosed_receipt(&tx, &dataset, request, &[])?["receipt"], receipt);
+    assert_eq!(opening_miss::disclosed_receipt(&tx, &dataset, request, &[], &|| Ok(()))?["receipt"], receipt);
+    let visits = std::cell::Cell::new(0);
+    let stop = || {
+        visits.set(visits.get() + 1);
+        anyhow::ensure!(visits.get() < 3, crate::optional_read::Unavailable);
+        Ok(())
+    };
+    let unrelated = [chess::position_id(&chess::board_at(&line.route(), 5)?)];
+    let result = opening_miss::disclosed_receipt(&tx, &dataset, request, &unrelated, &stop);
+    assert!(result.is_err_and(|error| error.is::<crate::optional_read::Unavailable>()),
+        "a receipt prefix must stop during replay");
+    assert_eq!(visits.get(), 3);
     Ok(())
 }
 

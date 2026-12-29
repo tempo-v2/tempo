@@ -377,7 +377,7 @@ fn item_visible(
     withheld.is_empty() || games::archived_prefix_visible(tx, game, plies, withheld).unwrap_or(false)
 }
 
-pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String]) -> Result<Value> {
+pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String], _check: &dyn Fn() -> Result<()>) -> Result<Value> {
     check_dataset(tx, &input.dataset)?;
     let mut reply = header(tx)?;
     let Some(id) = reply["run"].as_str() else {
