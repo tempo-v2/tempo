@@ -318,7 +318,7 @@ pub(crate) fn game_study_card(db: &Connection, puzzle: &str) -> Result<Option<(S
     ).optional()?)
 }
 
-pub(crate) fn game_study_binding_for_card(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
+pub(crate) fn published_binding_for_card(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
     Ok(db.query_row(
         "SELECT puzzle,version FROM lichess_cards WHERE card=?1",
         [card], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -326,8 +326,14 @@ pub(crate) fn game_study_binding_for_card(db: &Connection, card: &str) -> Result
 }
 
 pub fn issue_review(db: &Connection, card: &str, review: i64) -> Result<()> {
-    db.execute("INSERT INTO lichess_plays(puzzle,version,mode,review) SELECT puzzle,version,'study',?2 FROM lichess_cards WHERE card=?1",
-        params![card,review])?;
+    // Preparing a play insert authorizes its child foreign keys even when
+    // an INSERT ... SELECT would produce zero rows. Only mapped cards need it.
+    if let Some((puzzle, version)) = published_binding_for_card(db, card)? {
+        db.execute(
+            "INSERT INTO lichess_plays(puzzle,version,mode,review) VALUES(?1,?2,'study',?3)",
+            params![puzzle, version, review],
+        )?;
+    }
     Ok(())
 }
 

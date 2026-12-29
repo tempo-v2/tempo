@@ -827,7 +827,7 @@ fn enroll(
             return save_study_enrollment(tx, puzzle, &publication.version, card, false,
                 (&binding.puzzle, &binding.version), None);
         }
-        if let Some((key, version)) = full_line_store::game_study_binding_for_card(tx, &card)?
+        if let Some((key, version)) = full_line_store::published_binding_for_card(tx, &card)?
             && key != puzzle
             && exact_study_publication(tx, &key, &version)?.is_some()
         {

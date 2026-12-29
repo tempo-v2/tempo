@@ -439,11 +439,10 @@
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
-                    // SQLite checks these foreign keys when preparing the issued
-                    // attempt and the optional full-line play inserts.
+                    // Ordinary answers require only the attempt. Preparing a
+                    // full-line insert would authorize unrelated child tables.
                     "study_answer_archive" => column_name == "attempt",
                     "opening_miss_receipts" | "opening_route_miss" => column_name == "assessment",
-                    "lichess_starts" | "lichess_moves" => column_name == "play",
                     "metadata"
                     | "study"
                     | "attempts"
@@ -464,7 +463,7 @@
                 },
                 Insert { table_name } => matches!(
                     table_name,
-                    "attempts" | "lichess_plays" | "study_work" | "queue_issued"
+                    "attempts" | "study_work" | "queue_issued"
                 ),
                 Delete { table_name } => {
                     matches!(table_name, "daily_due" | "queue_pending" | "queue_issued")
