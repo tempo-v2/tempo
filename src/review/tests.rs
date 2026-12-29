@@ -1771,6 +1771,7 @@
                 .header("host", "127.0.0.1:0").header("content-type", "application/json")
                 .body(Body::from(input.to_string()))?;
             let reply = routes.call(request).await?;
+            assert_eq!(reply.headers()["cache-control"], "no-store");
             let status = reply.status();
             let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
             assert_eq!(status, expected, "{bytes:?}");
@@ -1787,6 +1788,40 @@
         writer.close();
         let app = std::sync::Arc::new(crate::application::Runtime::new(path, writer, None));
         let routes = crate::router(files.path(), 0, app);
+        // A client that never completes its body occupies the sole physical lane.
+        use std::time::Duration;
+        use tokio::time::{Instant, timeout};
+        let before = db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            std::future::pending::<std::io::Result<axum::body::Bytes>>().await
+        }));
+        let request = Request::post("/api/study/contrast/practice/view")
+            .header("host", "127.0.0.1:0").header("content-type", "application/json")
+            .body(body)?;
+        let start = Instant::now();
+        let mut stalled = Box::pin(routes.clone().call(request));
+        tokio::select! {
+            _ = &mut stalled => panic!("incomplete body resolved before extraction"),
+            ready = reading => ready?,
+        }
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let busy = timeout(Duration::from_millis(150), view(routes.clone(), &db, &input, unavailable)).await??;
+        assert_eq!(busy["code"], "view_unavailable");
+        let expired = timeout(Duration::from_millis(500), stalled).await??;
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert_eq!(expired.status(), unavailable);
+        assert_eq!(expired.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(expired.into_body(), 16_384).await?;
+        assert_eq!(serde_json::from_slice::<Value>(&bytes)?["code"], "view_unavailable");
+        assert_eq!(db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?, before);
+        let oversized = Request::post("/api/study/contrast/practice/view")
+            .header("host", "127.0.0.1:0").header("content-type", "application/json")
+            .body(Body::from(" ".repeat(8193)))?;
+        let rejected = routes.clone().call(oversized).await?;
+        assert_eq!(rejected.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(rejected.headers()["cache-control"], "no-store");
         let conflict = StatusCode::CONFLICT;
         assert_eq!(view(routes.clone(), &db, &input, conflict).await?["code"], "stale_contrast");
         let contrast::Practice::Start(start) = contrast::practice(&db, input.clone(), Ok(vec![]))?
