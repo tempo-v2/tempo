@@ -126,6 +126,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const solved = { ...gameView, fen: mate.fen(), step: 1, legal: [], result: { rating: "Good" },
       solution: { fen: gameView.fen, moves: ["f7g7"] }, last_move: "f7g7", before_fen: gameView.fen };
     let restoreSolved = false;
+    let restoreCorrected = false;
     const exchangeBoard = new Chess("6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1");
     const exchangeView = { ...gameView, puzzle: following.puzzle, play: 74, fen: exchangeBoard.fen(),
       legal: exchangeBoard.moves({ verbose: true }).map(move => move.lan) };
@@ -240,6 +241,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             : { gain: 4, moves: ["d1d5", "e6d5"] });
         case "/api/tactics/plays/73":
           if (restoreSolved) return Response.json(solved);
+          if (restoreCorrected) return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
+            solution: solved.solution, correction: { step: 1, fen: solved.fen, guide: null, last_move: "f7g7" } });
           if (restoreFailures > 0) {
             restoreFailures--;
             return Response.json({ error: "Saved play temporarily unavailable", code: "view_unavailable" }, { status: 503 });
@@ -461,7 +464,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("View source game"));
     assert.match(document.body.textContent, /Again · Queued for Study review/);
     await click("Next puzzle");
-    assert.ok(!button("Next puzzle").disabled, "An unresolved next-puzzle start can be retried exactly or superseded by a fresh selection");
+    assert.ok(button("Retry"));
+    assert.ok(!button("Next puzzle"), "an unresolved Start leaves only the exact Retry action");
     await click("Retry");
     const successors = requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === following.puzzle);
@@ -1033,6 +1037,32 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("Next puzzle"), "misses stay manual even with a successor");
 
     await act(async () => root.render(null));
+    restoreCorrected = true;
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.equal(starts().length, afterMiss, "a completed correction stays manual on resume");
+    const retainedCorrection = storage.getItem(playKey);
+    lostNext = true;
+    await click("Next puzzle");
+    const manual = starts().at(-1);
+    assert.equal(manual.body.puzzle, following.puzzle);
+    assert.ok(button("Retry"));
+    assert.equal(button("Next puzzle"), undefined);
+    await tick(2000);
+    assert.equal(starts().length, afterMiss + 1);
+    await act(async () => root.render(null));
+    storage.setItem(playKey, retainedCorrection);
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.deepEqual(starts().slice(afterMiss), [manual, manual], "only the manual Start is redelivered");
+    assert.equal(JSON.parse(storage.getItem(playKey)).entry.puzzle, following.puzzle,
+      "the original Start receipt supersedes the corrected predecessor");
+    assert.ok(button("Reveal answer"));
+    restoreCorrected = false;
+
+    await act(async () => root.render(null));
     restoreSolved = true;
     storage.setItem(playKey, JSON.stringify({ play: 73, entry: { ...firstPuzzle,
       collection: "dataset=" + dataset, revision: "replaced" } }));
@@ -1040,7 +1070,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("From your games");
     await tick(2000);
     assert.ok(button("View source game"));
-    assert.equal(starts().length, afterMiss, "no guessed successor after the list replaces the accepted version");
+    assert.equal(starts().length, afterMiss + 2, "no guessed successor after the list replaces the accepted version");
     await act(async () => root.render(null));
     t.mock.timers.reset();
 

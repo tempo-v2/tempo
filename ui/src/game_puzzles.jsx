@@ -20,7 +20,7 @@ function subscribeStarts(listener) {
 }
 function readStartDeliveries() { return deliveryState; }
 function startKey(intent) { return JSON.stringify([intent.dataset, intent.request]); }
-// One automatic successor per completed collection play. Reconstruct its
+// One successor per completed collection play, automatic or manual. Reconstruct its
 // journal address even when the tab still points to that predecessor.
 // Start receipts bind this UUID to the exact puzzle, revision and mode.
 function successorRequest(dataset, play) {
@@ -429,7 +429,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     try {
       const saved = await savePuzzleCommand(scope, command);
       // Cleanup is optional. Recovery checks this Start by the predecessor's
-      // stable address before it can arm another timer.
+      // stable address before offering another continuation.
       if (predecessor) forgetCompleted(predecessor);
       const view = await deliverPuzzleCommand(scope, saved, accepted => {
         if (current()) remember(accepted, saved.entry);
@@ -670,7 +670,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const nextPage = index >= 0 && visible?.page?.next;
     const hasNext = focus ? focusedPlay : Boolean(following || nextPage);
     function advance() {
-      const predecessor = view.result.rating === "Good" ? view.play : undefined;
+      const predecessor = view.play;
       if (focusedPlay) {
         focus.advance(view.result.rating);
         forgetCompleted(view.play);
@@ -702,8 +702,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {focus && !focusedPlay && !startState &&
           <button disabled={startSlots >= 2} onClick={() => start(startAt)}>Continue practice set</button>}
-        {view.result?.rating === "Again" && hasNext &&
-          <button disabled={!focusedPlay && (startSlots >= 2 || startState?.pending)} onClick={advance}>
+        {view.result?.rating === "Again" && hasNext && !startState &&
+          <button disabled={!focusedPlay && startSlots >= 2} onClick={advance}>
             {focusedPlay && focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>}
       </>} />;
   }
