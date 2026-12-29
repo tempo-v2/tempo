@@ -1248,7 +1248,7 @@ impl Archives {
     }
 }
 
-store_capability!(ForkReview, Query<games::fork_review::Filter, games::fork_review::Page>, queries::fork_review, database);
+store_capability!(ForkReview, queries::ReportRead<games::fork_review::Filter, games::fork_review::Page>, queries::fork_review, database);
 
 impl ForkReview {
     pub(super) async fn browse(&self, filter: games::fork_review::Filter) -> ViewResult {
@@ -1274,14 +1274,14 @@ impl TacticalImpact {
     }
 }
 
-store_capability!(TacticalOpportunities, Query<games::trends::Page, serde_json::Value>, queries::tactical_opportunities, database);
+store_capability!(TacticalOpportunities, queries::ReportRead<games::trends::Page, games::trends::Opportunities>, queries::tactical_opportunities, database);
 impl TacticalOpportunities {
     pub(super) async fn read(&self, query: games::trends::Page) -> ViewResult {
         self.0.execute(query).await.map(json_view).map_err(ApiError)
     }
 }
 
-store_capability!(MissedTactics, Query<games::missed_tactics::Query, games::missed_tactics::Page>, queries::missed_tactics, database);
+store_capability!(MissedTactics, queries::ReportRead<games::missed_tactics::Query, games::missed_tactics::Page>, queries::missed_tactics, database);
 
 impl MissedTactics {
     pub(super) async fn browse(&self, query: games::missed_tactics::Query) -> ViewResult {
@@ -1297,7 +1297,7 @@ impl TacticScanStatus {
     }
 }
 
-store_capability!(BetterCaptures, Query<(String, games::better_captures::Query), games::better_captures::Review>, queries::better_captures, database);
+store_capability!(BetterCaptures, queries::ReportRead<(String, games::better_captures::Query), games::better_captures::Review>, queries::better_captures, database);
 
 impl BetterCaptures {
     pub(super) async fn read(

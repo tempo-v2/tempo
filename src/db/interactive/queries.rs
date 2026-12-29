@@ -341,36 +341,90 @@ impl GamesArchive {
         .await
     }
 }
-query!(
-    fork_review,
-    games::fork_review::Filter,
-    games::fork_review::Page,
-    ForkReview,
-    games::fork_review::browse
-);
+
+pub(crate) struct ReportRead<Input, Output> {
+    database: PathBuf,
+    lane: Reader,
+    read: fn(&rusqlite::Connection, Input) -> anyhow::Result<Output>,
+}
+
+impl<Input, Output> ReportRead<Input, Output>
+where
+    Input: Send + 'static,
+    Output: games::report_positions::Report + serde::Serialize + 'static,
+{
+    pub(crate) async fn execute(&self, input: Input) -> anyhow::Result<Vec<u8>> {
+        let read = self.read;
+        optional_read::read_until(self.lane, self.database.clone(), move |db, stopped| {
+            let snapshot = db.transaction()?;
+            let report = read(&snapshot, input)?;
+            if report.addresses().next().is_some() {
+                let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
+                let affected = games::report_positions::intersects(
+                    &snapshot,
+                    report.addresses(),
+                    &withheld,
+                    &|| {
+                        anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                        Ok(())
+                    },
+                )?;
+                anyhow::ensure!(!affected, crate::opening_disclosure::OpeningAnswerWithheld);
+            }
+            Ok(report)
+        })
+        .await
+    }
+}
+
+pub(crate) fn fork_review(
+    database: PathBuf,
+) -> ReportRead<games::fork_review::Filter, games::fork_review::Page> {
+    ReportRead {
+        database,
+        lane: Reader::ForkReview,
+        read: games::fork_review::browse,
+    }
+}
+
+pub(crate) fn tactical_opportunities(
+    database: PathBuf,
+) -> ReportRead<games::trends::Page, games::trends::Opportunities> {
+    ReportRead {
+        database,
+        lane: Reader::TacticalOpportunities,
+        read: games::trends::opportunities,
+    }
+}
+
+pub(crate) fn missed_tactics(
+    database: PathBuf,
+) -> ReportRead<games::missed_tactics::Query, games::missed_tactics::Page> {
+    ReportRead {
+        database,
+        lane: Reader::MissedTactics,
+        read: games::missed_tactics::browse,
+    }
+}
+
+pub(crate) fn better_captures(
+    database: PathBuf,
+) -> ReportRead<(String, games::better_captures::Query), games::better_captures::Review> {
+    ReportRead {
+        database,
+        lane: Reader::BetterCaptures,
+        read: |db, (id, query)| games::better_captures::read(db, id, query),
+    }
+}
+
 query!(tactical_trends, games::trends::Query, Value, TacticalTrends, games::trends::browse);
 query!(tactical_impact, games::trends::impact::Query, Value, TacticalImpact, games::trends::impact::browse);
-query!(tactical_opportunities, games::trends::Page, Value, TacticalOpportunities, games::trends::opportunities);
-query!(
-    missed_tactics,
-    games::missed_tactics::Query,
-    games::missed_tactics::Page,
-    MissedTactics,
-    games::missed_tactics::browse
-);
 query!(
     tactic_scan_status,
     crate::game_pipeline::TacticStatusQuery,
     crate::game_pipeline::TacticStatus,
     TacticScanStatus,
     crate::game_pipeline::tactic_scan_status
-);
-query!(
-    better_captures,
-    (String, games::better_captures::Query),
-    games::better_captures::Review,
-    BetterCaptures,
-    |db, (id, query)| games::better_captures::read(db, id, query)
 );
 query!(
     read_game,

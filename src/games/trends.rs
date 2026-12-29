@@ -1,5 +1,6 @@
 //! Games owns occurrence identity, sequence starts and calendar projections.
 //! All changes to a fact go through delete + insert so both aggregate deltas fire.
+use super::report_positions::{Address, Report};
 use anyhow::{Result, ensure};
 use chrono::{Days, Local, NaiveDate};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -592,9 +593,36 @@ pub(crate) struct Page {
     cursor: Option<String>,
     revision: i64,
 }
-pub(crate) fn opportunities(db: &mut Connection, q: Page) -> Result<Value> {
-    let tx = db.transaction()?;
-    let revision = basis(&tx, &q.dataset)?;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Opportunities {
+    dataset: String,
+    revision: i64,
+    items: Vec<Opportunity>,
+    next: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Opportunity {
+    game: String,
+    ply: usize,
+    day: String,
+    motif: String,
+    outcome: String,
+    played: String,
+    solution: String,
+    white: String,
+    black: String,
+}
+
+impl Report for Opportunities {
+    fn addresses(&self) -> impl Iterator<Item = Address<'_>> {
+        self.items.iter().map(|row| Address::root(&row.game, row.ply))
+    }
+}
+
+pub(crate) fn opportunities(tx: &Connection, q: Page) -> Result<Opportunities> {
+    let revision = basis(tx, &q.dataset)?;
     ensure!(revision == q.revision, RevisionChanged);
     ensure!(
         (0..=4000)
@@ -618,22 +646,27 @@ pub(crate) fn opportunities(db: &mut Connection, q: Page) -> Result<Value> {
         FROM trend_fact f INDEXED BY {index} CROSS JOIN games g ON g.id=f.game
         WHERE f.first=1 AND f.day BETWEEN ?1 AND ?2 AND (f.day,f.game,f.ply)<(?3,?4,?5) {predicate}
         ORDER BY f.day DESC,f.game DESC,f.ply DESC LIMIT 26"))?
-        .query_map(params![q.start.to_string(),q.end.to_string(),day,game,ply,q.motif,q.outcome],|r|{
-            let s=|i|r.get::<_,String>(i);
-            Ok(json!({"game":s(0)?,"ply":r.get::<_,i64>(1)?,"day":s(2)?,"motif":s(3)?,"outcome":s(4)?,"played":s(5)?,"solution":s(6)?,"white":s(7)?,"black":s(8)?}))
+        .query_map(params![q.start.to_string(),q.end.to_string(),day,game,ply,q.motif,q.outcome], |r| {
+            Ok(Opportunity {
+                game: r.get(0)?,
+                ply: r.get(1)?,
+                day: r.get(2)?,
+                motif: r.get(3)?,
+                outcome: r.get(4)?,
+                played: r.get(5)?,
+                solution: r.get(6)?,
+                white: r.get(7)?,
+                black: r.get(8)?,
+            })
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
     let next = if rows.len() > 25 {
         rows.pop();
         let last = &rows[24];
-        Some(serde_json::to_string(&(
-            &last["day"],
-            &last["game"],
-            &last["ply"],
-        ))?)
+        Some(serde_json::to_string(&(&last.day, &last.game, last.ply))?)
     } else {
         None
     };
-    Ok(json!({"dataset":q.dataset,"revision":revision,"items":rows,"next":next}))
+    Ok(Opportunities { dataset: q.dataset, revision, items: rows, next })
 }
 
 #[derive(Debug)]
@@ -831,13 +864,13 @@ mod tests {
             revision,
         };
         let first = opportunities(&mut reader, page(rev, None))?;
-        assert_eq!(first["items"].as_array().unwrap().len(), 25);
+        assert_eq!(first.items.len(), 25);
         let last = opportunities(
             &mut reader,
-            page(rev, Some(first["next"].as_str().unwrap().into())),
+            page(rev, Some(first.next.unwrap())),
         )?;
-        assert_eq!(last["items"].as_array().unwrap().len(), 1);
-        assert_eq!(last["items"][0]["ply"], 0);
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items[0].ply, 0);
         assert!(
             opportunities(&mut reader, page(rev + 1, None))
                 .unwrap_err()

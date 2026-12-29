@@ -1,4 +1,5 @@
 //! Games projection of accepted tactic findings. Browsing never advances analysis.
+use super::report_positions::{Address, Report};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -256,9 +257,18 @@ fn optional_review_projection(tx: &Transaction<'_>, project: impl FnOnce() -> Re
     Ok(())
 }
 
-pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
-    let snapshot = db.transaction()?;
-    let dataset = crate::db::dataset(&snapshot)?;
+impl Report for Page {
+    fn addresses(&self) -> impl Iterator<Item = Address<'_>> {
+        self.rows.iter().map(|row| Address {
+            game: &row.id,
+            ply: row.ply,
+            continuation: &row.continuation,
+        })
+    }
+}
+
+pub(crate) fn browse(snapshot: &Connection, query: Query) -> Result<Page> {
+    let dataset = crate::db::dataset(snapshot)?;
     ensure!(dataset == query.dataset, super::DatasetChanged);
     ensure!(
         query.after_game.is_some() == query.after_ply.is_some(),

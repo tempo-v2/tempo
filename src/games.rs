@@ -5,6 +5,7 @@ pub(crate) mod better_captures;
 pub(crate) mod fork_review;
 pub(crate) mod missed_tactics;
 pub(crate) mod miss_counts;
+pub(crate) mod report_positions;
 use crate::{
     chess::{self, Pgn, Route},
     game_ir::Mainline,
