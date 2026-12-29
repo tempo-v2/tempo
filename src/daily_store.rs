@@ -1067,7 +1067,7 @@ fn write_due_rows(
           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.availability_version<=?6
           AND (p.tactic_source IS NOT 'games' OR p.game_recency_exempt=1 OR p.game_played_day BETWEEN ?7 AND ?1)
-          AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
+          AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)",
     )?;
     let game_start = game_puzzle_start(&day.key)?;
@@ -2584,7 +2584,7 @@ fn insert_slots(
          WHERE p.card_id=?2 AND p.active=1 AND p.reserved=0
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND p.due_at IS NULL AND p.tactic_source IS NULL AND p.availability_version=?5
-           AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))",
+           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))",
     )?;
     for (index, (choice, availability)) in rows.iter().enumerate() {
         stmt.execute(params![
