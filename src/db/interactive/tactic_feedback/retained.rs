@@ -52,6 +52,25 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         "v",
     )?
     .play;
+    let line = chess::Route {
+        fen: fen.clone(),
+        moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"].map(String::from).to_vec(),
+    };
+    for (id, color, ply) in [("reply", "black", 1), ("future", "white", 4)] {
+        let board = chess::board_at(&line, ply)?;
+        tx.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES(?1,'tactic','History',?2,?3,?4,json_array(?5))",
+            (id, color, chess::fen(&board), chess::position_id(&board), &line.moves[ply]),
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES('fghij','v',?1,?2)",
+        (&fen, serde_json::to_string(&line.moves)?),
+    )?;
+    let long = full_line_store::start_practice(
+        &tx, "33333333-3333-3333-3333-333333333333", "fghij", "v", "v",
+    )?.play;
     tx.commit()?;
     study_store::issue(&db, Some(("root", "tactic")))?;
     let first = study_store::state(&db)?.unwrap();
@@ -192,6 +211,36 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     let resumed = call(&format!("tactics/plays/{pending}"), &Value::Null).await?;
     assert_eq!(resumed.1["correction"]["step"], 1);
     assert_eq!(resumed.1["solution"]["moves"], json!(["e2e4"]));
+    // A correction receipt exposes just its playback and next guide. The
+    // finished play and miss receipt expose the entire issued solution.
+    let long_miss = json!({"dataset":dataset,"play":long,"step":0,"played":null});
+    let early = json!({"dataset":dataset,"activity":long,"step":0,"played":"e2e4"});
+    let late = json!({"dataset":dataset,"activity":long,"step":2,"played":"g1f3"});
+    let correct = "tactics/plays/correction";
+    let detail = format!("tactics/plays/{long}");
+    let attempt = issue("future").await?;
+    let held = call("tactics/plays/move", &long_miss).await?;
+    assert_eq!(held.1["code"], "opening_answer_withheld");
+    assert_eq!(call(&detail, &Value::Null).await?.0, 409);
+    let shown = call(correct, &early).await?;
+    assert_eq!(shown.1["playback"]["moves"], json!(["e2e4","e7e5"]), "{shown:?}");
+    assert_eq!(shown.1["guide"], "g1f3");
+    assert_eq!(call(correct, &early).await?, shown);
+    assert_eq!(call(correct, &late).await?.1["code"], "opening_answer_withheld");
+    settle(attempt, "f1b5").await?;
+    let next = call(correct, &late).await?;
+    assert_eq!(next.1["guide"], "f1b5");
+    for (card, played) in [("root", "e2e4"), ("reply", "e7e5"), ("later", "g1f3")] {
+        let attempt = issue(card).await?;
+        assert_eq!(call(correct, &early).await?.1["code"], "opening_answer_withheld");
+        if card != "later" {
+            assert_eq!(call(correct, &late).await?, next);
+        }
+        settle(attempt, played).await?;
+        assert_eq!(call(correct, &early).await?, shown);
+    }
+    assert_eq!(call(&detail, &Value::Null).await?.1["solution"]["moves"], json!(line.moves));
+    assert_eq!(call("tactics/plays/move", &long_miss).await?.1["solution"]["moves"], json!(line.moves));
     server.abort();
     writer.close();
     Ok(())
