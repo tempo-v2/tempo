@@ -1443,4 +1443,33 @@ pub(crate) mod report_tests {
         }));
         shutdown
     }
+
+    #[tokio::test]
+    async fn settings_rollback_reports_uncommitted_changes() -> Result<()> {
+        use axum::response::IntoResponse;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.sqlite");
+        let db = crate::db::Database::init(&path)?;
+        let before = serde_json::to_value(crate::learning_store::settings(&db)?)?;
+        let mut input = before.clone();
+        input["retention_percent"] = serde_json::json!(90);
+        assert_ne!(input, before);
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "learning_settings" {
+                std::thread::sleep(crate::learning_store::LIVE_BUDGET + Duration::from_millis(10));
+            }
+        }));
+        let writer = Writer::start(db, None)?;
+        let save = crate::db::interactive::commands::save_learning_settings(writer);
+        let error = save.execute(serde_json::from_value(input)?).await.unwrap_err();
+        let response = crate::http_result::ApiError(error).into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        let read = crate::db::Database::read(&path)?;
+        assert_eq!(serde_json::to_value(crate::learning_store::settings(&read)?)?, before);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body["code"], "writer_busy");
+        assert_eq!(body["error"], "The transaction rolled back. No changes were saved.");
+        Ok(())
+    }
 }

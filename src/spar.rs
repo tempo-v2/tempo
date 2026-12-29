@@ -1303,11 +1303,7 @@ mod tests {
         server.abort();
         result
     }
-    #[test]
-    fn report_marks_changed_repertoire_basis_unknown() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut db = db::Database::init(&dir.path().join("spar-basis.sqlite"))?;
-        let dataset = db::dataset(&db)?;
+    fn finished_report_game(db: &mut Connection, dataset: &str) -> Result<()> {
         let authored = crate::catalog::OpeningInput {
             name: "King pawn".into(),
             color: "white".into(),
@@ -1317,8 +1313,8 @@ mod tests {
             },
             start_at: 0,
         };
-        crate::catalog::save_opening(&db, &authored, None)?;
-        let rep = crate::catalog::repertoires_for_color(&db, "white", "")?
+        crate::catalog::save_opening(db, &authored, None)?;
+        let rep = crate::catalog::repertoires_for_color(db, "white", "")?
             .pop()
             .unwrap();
         let line = Line {
@@ -1331,14 +1327,14 @@ mod tests {
             repertoire_basis: None,
         };
         apply(
-            &mut db,
-            command(&dataset, "line-save", Action::SaveLine { line }),
+            db,
+            command(dataset, "line-save", Action::SaveLine { line }),
             None,
         )?;
         apply(
-            &mut db,
+            db,
             command(
-                &dataset,
+                dataset,
                 "game",
                 Action::Start {
                     line: "line".into(),
@@ -1349,9 +1345,9 @@ mod tests {
             None,
         )?;
         apply(
-            &mut db,
+            db,
             command(
-                &dataset,
+                dataset,
                 "move",
                 Action::Move {
                     game: "game".into(),
@@ -1363,9 +1359,9 @@ mod tests {
             None,
         )?;
         apply(
-            &mut db,
+            db,
             command(
-                &dataset,
+                dataset,
                 "finish",
                 Action::Finish {
                     game: "game".into(),
@@ -1375,6 +1371,51 @@ mod tests {
             ),
             None,
         )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_writer_late_spar_reports_preserve_game() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-late.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let (sent, entered) = std::sync::mpsc::channel();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if matches!(table, "spar_reports" | "spar_ply_evidence") {
+                let _ = sent.send(table.to_owned());
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let evidence = prepare_evidence(path.clone(), writer.clone(), EvidenceRequest {
+            dataset: dataset.clone(), game: "game".into(), ply: 0,
+        }).await;
+        let report = prepare_report(path.clone(), writer, ReportRequest {
+            dataset, game: "game".into(),
+        }).await;
+        assert_eq!(entered.try_recv()?, "spar_ply_evidence");
+        assert_eq!(entered.try_recv()?, "spar_reports");
+        let read = db::Database::read(&path)?;
+        assert_eq!(game(&read, "game")?.revision, 2);
+        assert_eq!(read.query_row(
+            "SELECT (SELECT count(*) FROM spar_ply_evidence), (SELECT count(*) FROM spar_reports)",
+            [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?)),
+        )?, (0,0));
+        for result in [evidence, report] {
+            assert!(result.unwrap_err().0.is::<writer::Unavailable>());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_marks_changed_repertoire_basis_unknown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("spar-basis.sqlite"))?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
         let request = ReportRequest {
             dataset: dataset.clone(),
             game: "game".into(),
