@@ -41,12 +41,9 @@ function boundary(book) {
 }
 
 export function restoreRecords(saved, route, color, book, plan, history) {
-  if (!saved || saved.expires <= Date.now() || saved.route !== route ||
+  if (!saved || saved.route !== route ||
       saved.color !== color || saved.boundary !== boundary(book) ||
       saved.records.length > plan.turns.length) return [];
-  try {
-    if (window.localStorage.getItem(key(saved.dataset)) !== saved.raw) return [];
-  } catch { return []; }
   return decodeLegacyRecords(saved.records, plan, history);
 }
 
@@ -175,6 +172,8 @@ export async function clearReview(dataset, saved, signal) {
 function send(dataset, prior, action, input, signal, onJournaled) {
   signal.throwIfAborted();
   const body = { ...input, command: crypto.randomUUID(), issued: Date.now() };
+  // Use the actual issue time for admission. Pending replay bypasses this check.
+  if (body.migrated_expires !== undefined && body.migrated_expires <= body.issued) throw stale();
   const entry = { browser: body.browser, review: body.review, pending: { action, body, prior } };
   write(dataset, entry);
   onJournaled?.();
@@ -210,15 +209,18 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
     }
     if (saved?.review && (latest?.review !== saved.review || latest.cleared)) throw stale();
     const migrating = saved && !saved.review;
-    if (migrating && (saved.expires <= Date.now() || window.localStorage.getItem(key(dataset)) !== saved.raw)) throw stale();
+    if (migrating) {
+      let raw;
+      try { raw = window.localStorage.getItem(key(dataset)); }
+      catch { throw unavailable(); }
+      if (saved.dataset !== dataset || raw !== saved.raw) throw stale();
+    }
     const records = migrating ? restoreRecords(saved, route, color, book, plan, history) : [];
     const input = { dataset, browser: latest?.browser ?? crypto.randomUUID(), review: target,
       previous: latest?.review ?? null, fen: route.fen, moves: route.moves, color, boundary: basis, records,
       ...(saved?.review && { revalidate: true }),
       ...(migrating && { migrated_expires: saved.expires }) };
-    signal.throwIfAborted();
-    session.sent = true;
-    const result = await send(dataset, latest, "start", input, signal);
+    const result = await send(dataset, latest, "start", input, signal, () => { session.sent = true; });
     // Only explicit migration knows the original bytes. Its receipt is already settled.
     if (migrating) removeLegacy(dataset, saved);
     return result;

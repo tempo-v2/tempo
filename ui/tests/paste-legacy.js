@@ -53,6 +53,66 @@ test("a compatible browser-only checkpoint migrates without leaking headers or e
   assert.equal(storage.has(legacy),false);
 });
 
+function onAdmissionRead(t,window,storage,inspect) {
+  t.mock.method(navigator.locks,"request",async (name,options,task)=>{
+    const read = t.mock.method(window.localStorage,"getItem",key=>{
+      if (key === legacy && !storage.has(journal)) inspect();
+      return storage.get(key);
+    });
+    try { return await task(); } finally { read.mock.restore(); }
+  });
+}
+
+test("migration admits both saved stages from one locked checkpoint read", async t => {
+  let reads = 0, clockReads = 0;
+  const starts = [];
+  const {tap,window,storage} = await submitPreview(t,{},jobServer((action,body)=>{ starts.push(body); }));
+  const expires = Date.now()+50000;
+  const raw = legacyCheckpoint(expires);
+  storage.set(legacy,raw);
+  await tap("New game");
+  onAdmissionRead(t,window,storage,()=>{
+    if (++reads === 2) throw new Error("second admission read denied");
+    t.mock.method(Date,"now",()=>{
+      if (!storage.has(journal)) clockReads++;
+      return expires-1;
+    });
+  });
+  await tap("Resume review");
+  const {browser,review,command,records} = starts[0];
+  assert.deepEqual(JSON.parse(storage.get(journal)),{browser,review,command});
+  assert.equal(storage.has(legacy),false);
+  assert.deepEqual({reads,requests:starts.length,records},{reads:1,requests:1,records:JSON.parse(raw).records});
+  assert.equal(clockReads,1);
+  assert.equal(starts[0].issued,expires-1);
+});
+
+for (const failure of ["denied read","changed bytes","expired","denied journal"]) {
+  test("migration sends no Start on " + failure, async t => {
+    const calls = [];
+    const {tap,window,storage,text} = await submitPreview(t,{},jobServer(action=>{ calls.push(action); }));
+    const expires = Date.now()+50000;
+    const raw = legacyCheckpoint(expires);
+    storage.set(legacy,raw);
+    await tap("New game");
+    const write = t.mock.method(window.localStorage,"setItem",(key,value)=>{
+      if (failure === "denied journal") throw new Error("journal unavailable");
+      storage.set(key,value);
+    });
+    onAdmissionRead(t,window,storage,()=>{
+      if (failure === "denied read") throw new Error("legacy unavailable");
+      if (failure === "changed bytes") storage.set(legacy,raw+" ");
+      if (failure === "expired") t.mock.method(Date,"now",()=>expires);
+    });
+    await tap("Resume review");
+    assert.deepEqual(calls,[]);
+    assert.equal(write.mock.callCount(),Number(failure === "denied journal"));
+    assert.equal(storage.has(journal),false);
+    assert.equal(storage.get(legacy),failure === "changed bytes" ? raw+" " : raw);
+    assert.match(text(),failure.startsWith("denied") ? /Allow browser storage/ : /latest review changed/);
+  });
+}
+
 for (const method of ["getItem","removeItem"]) test("a migrated Start survives denied legacy " + method, async t => {
   const calls = [];
   const {tap,window,storage,text} = await submitPreview(t,{},jobServer(action=>{
@@ -102,7 +162,8 @@ test("a denied v2 confirmation preserves the migration for exact replay", async 
     calls.push(action);
     if (action === "start") starts.push(body);
   }));
-  const raw = legacyCheckpoint(Date.now()+50000);
+  const expires = Date.now()+50000;
+  const raw = legacyCheckpoint(expires);
   storage.set(legacy,raw);
   await tap("New game");
   const write = window.localStorage.setItem;
@@ -115,6 +176,7 @@ test("a denied v2 confirmation preserves the migration for exact replay", async 
   assert.deepEqual(JSON.parse(storage.get(journal)).pending.body,starts[0]);
   assert.equal(storage.get(legacy),raw);
   denied.mock.restore();
+  t.mock.method(Date,"now",()=>expires+1000);
   storage.set(legacy,raw+" ");
   await tap("Back to Games");
   await tap("Review a game");
