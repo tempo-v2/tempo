@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { usePracticeLook } from "./practice_look.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api.js";
+import { api, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, useBoardPlayback } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
@@ -15,12 +15,43 @@ export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }
   const [color, choose] = useState(() => {
     try { return sessionStorage.getItem("tempo.drill.color"); } catch { return null; }
   });
+  const [dataset, setDataset] = useState(null);
+  const [issue, setIssue] = useState(null);
+  const [retry, setRetry] = useState(0);
+  const confirmDataset = useCallback(async signal => {
+    try {
+      const context = await readViewWithRetry("context", signal);
+      if (signal.aborted) return;
+      if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Drill dataset unavailable.");
+      setDataset(context.dataset);
+      return context.dataset;
+    } catch (error) {
+      if (!signal.aborted) setIssue(error.message);
+    }
+  }, []);
+  useEffect(() => visibleRead(confirmDataset), [confirmDataset, retry]);
+  if (issue || (dataset && opening && opening.dataset !== dataset)) return <div role="alert">
+    {issue ?? "The dataset changed. Choose the opening again."}
+    <button onClick={() => { setDataset(null); setIssue(null); setRetry(value => value + 1); }}>Retry</button>
+    {onExit && <button onClick={onExit}>Back to study options</button>}
+  </div>;
+  if (!dataset) return <p role="status">Checking drill dataset…</p>;
   const practiceColor = opening?.color ?? color;
-  return practiceColor ? <Session onLearn={onLearn} color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
+  const identity = JSON.stringify([dataset, practiceColor, opening?.repertoire, opening?.line, opening?.reviewLaunch]);
+  return practiceColor ? <Session key={identity} dataset={dataset} confirmDataset={confirmDataset}
+    onLearn={onLearn} color={practiceColor} opening={opening} stop={changed => {
+      if (onExit) return onExit();
+      try { sessionStorage.removeItem("tempo.drill.color"); } catch {}
+      choose(null);
+      if (changed) {
+        setDataset(null);
+        setRetry(value => value + 1);
+      }
+    }}
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section className="drill-start">
       <h1>Drill openings</h1>
-      <p>Recall learned moves without changing your review schedule. Choose a side to begin.</p>
+      <p>Recall learned moves. Misses and reveals go to Study as Again. Correct moves leave your schedule unchanged.</p>
       <div className="controls">
         <button onClick={() => { try { sessionStorage.setItem("tempo.drill.color","white"); } catch {} choose("white"); }}>White</button>
         <button onClick={() => { try { sessionStorage.setItem("tempo.drill.color","black"); } catch {} choose("black"); }}>Black</button>
@@ -31,9 +62,9 @@ export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }
 const filterBodyLimit = 64 * 1024;
 const filterTooLarge = "Select fewer repertoires or choose All repertoires.";
 
-function RepertoireFilter({ color, selected, view, pending, failed, rejected, apply, close }) {
+function RepertoireFilter({ dataset, color, selected, view, pending, failed, rejected, apply, close }) {
   const [draft, setDraft] = useState(() => new Set(selected));
-  const { rows, loaded, more, busy, error, load } = useRepertoirePages(undefined, true, color);
+  const { rows, loaded, more, busy, error, load } = useRepertoirePages(undefined, true, color, dataset);
   const changed = selected.length !== draft.size || selected.some(id => !draft.has(id));
   const body = view && { ...cursor(view), repertoire_ids: [...draft] };
   const tooLarge = body && new TextEncoder().encode(JSON.stringify(body)).byteLength > filterBodyLimit;
@@ -165,13 +196,17 @@ function sharedRound(view, revision) {
   return revision;
 }
 
-function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
+function Session({ dataset, confirmDataset, onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
   // Position Review is launch-scoped. Library and general Drill retain
   // their independent resumable sessions, including pending Stop requests.
   const launch = opening?.reviewLaunch;
-  const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, dataset, opening?.repertoire, opening?.line]);
+  // Preserve only the addressed command. A new Position Review can resolve
+  // a lost receipt for this line, but must never display the old board.
+  const pendingKey = JSON.stringify(["tempo.drill.pending", color, dataset,
+    opening?.repertoire, opening?.line, Boolean(launch)]);
   const startSelection = useRef(launch ? [] : null);
   if (startSelection.current === null) {
     try { startSelection.current = JSON.parse(sessionStorage.getItem(storageKey + "/scope")) ?? []; }
@@ -210,6 +245,35 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   }, [storageKey, sessionId]);
   const send = useCallback(async (operation, body) => {
     if (active.current || document.hidden) return;
+    if (operation === "start" || operation === "resume") {
+      let pending;
+      try { pending = JSON.parse(sessionStorage.getItem(pendingKey)); } catch {}
+      if (["move", "reveal"].includes(pending?.operation) && pending.body?.session_id) {
+        ({ operation, body } = pending);
+      }
+    }
+    const journaled = operation === "move" || operation === "reveal";
+    const intent = journaled && JSON.stringify({ operation, body });
+    if (journaled) {
+      try {
+        const prior = sessionStorage.getItem(pendingKey);
+        if (prior !== null && prior !== intent) {
+          setBusy(false);
+          fail({ code: "previous_drill", message: "Another drill command is waiting for confirmation. Retry to recover it." });
+          return;
+        }
+        if (prior === null) sessionStorage.setItem(pendingKey, intent);
+      }
+      catch {
+        setBusy(false);
+        fail({ operation, body, message: "Unable to save this drill command. Enable tab storage and retry." });
+        return;
+      }
+    }
+    function settle() {
+      if (!journaled) return;
+      try { if (sessionStorage.getItem(pendingKey) === intent) sessionStorage.removeItem(pendingKey); } catch {}
+    }
     const epoch = visibilityEpoch.current;
     const mayPresent = () => mounted.current && !document.hidden && epoch === visibilityEpoch.current;
     const issued = latest.current;
@@ -227,6 +291,21 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     if (operation === "filter") rejectFilter(null);
     try {
       const result = await delivery;
+      if (journaled && (result?.session_id !== body.session_id || result.incarnation !== body.incarnation ||
+          !Number.isSafeInteger(result.revision) || result.revision !== body.revision + 1)) {
+        throw new Error("Drill reply was not confirmed. Retry the same command.");
+      }
+      if (mounted.current) settle();
+      if (journaled && body.session_id !== sessionId) {
+        if (launch && mounted.current) {
+          // The previous launch can now be released without losing its receipt.
+          void stopSession(body.session_id, cursor(result), null).catch(() => {});
+        }
+        if (mayPresent()) fail({ code: "previous_drill", message: result.revealed_uci
+          ? "Previous drill saved as Again. Retry to start this line."
+          : "Previous drill confirmed. Retry to start this line." });
+        return;
+      }
       latest.current = result;
       if (mayPresent()) {
         let prior = round.current;
@@ -239,32 +318,61 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
         const revision = roundKey ? sharedRound(result, root) : root;
         round.current = { session_id: result.session_id, incarnation: result.incarnation, revision };
         if (roundKey) try { sessionStorage.setItem(roundKey, JSON.stringify(round.current)); } catch {}
-        if (operation === "filter" || operation === "start" || operation === "resume") setSelected(result.repertoire_ids ?? body.repertoire_ids ?? []);
+        if (operation === "filter" || operation === "start" || operation === "resume" || !issued) {
+          setSelected(result.repertoire_ids ?? body.repertoire_ids ?? startSelection.current);
+        }
         if (operation === "filter") setFilterOpen(false);
         show({ view: result, round: revision, playback: drillPlayback(result, operation, body, issued) });
       }
     } catch (e) {
       if (mayPresent()) {
-        if (e.code === "opening_answer_withheld") show(null);
+        if (["drill_miss_accepted", "drill_session_expired", "drill_revision_conflict"].includes(e.code)) settle();
+        if (["drill_miss_accepted", "opening_answer_withheld", "stale_dataset"].includes(e.code)) show(null);
         if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
-        else fail({ message: e.message, operation, body, code: e.code });
+        else fail({ message: e.code === "drill_miss_accepted"
+          ? "Again saved in Study. This drill has ended. Retry to start a new drill." : e.message,
+          operation, body, code: e.code });
       }
+      return e.code;
     } finally {
       if (active.current === delivery) { active.current = null; if (mounted.current) setBusy(false); }
     }
-  }, [roundKey]);
+  }, [roundKey, pendingKey, sessionId, launch]);
   const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
-      : ids.length ? { repertoire_ids: ids } : {};
+      : { dataset, general: true, ...(ids.length ? { repertoire_ids: ids } : {}) };
     return { session_id: sessionId, color, ...scope };
-  }, [color, opening, sessionId]);
+  }, [color, opening, sessionId, dataset]);
   const start = useCallback(() => send("start", startBody()), [send, startBody]);
   const finishStop = useCallback(async saved => {
+    if (stopInFlight.current || active.current) return;
     stopInFlight.current = true;
     setStopping(true);
     setStopFailure(null);
+    // Leaving a replaced dataset is local only. Keep its session and exact
+    // command available for the next visit to that dataset.
+    function leaveDataset() {
+      if (mounted.current) stop(true);
+    }
     try {
+      if (failure?.code === "stale_dataset") return leaveDataset();
+      // A stop cursor cannot distinguish a lost receipt from an undelivered
+      // miss. Replay the immutable command before disposing its session.
+      const pending = JSON.parse(sessionStorage.getItem(pendingKey));
+      if (pending) {
+        if (["move", "reveal"].includes(pending.operation) && pending.body?.session_id) {
+          const context = await readViewWithRetry("context", AbortSignal.timeout(2000));
+          if (!mounted.current) return;
+          if (!context?.dataset) throw new Error("Drill dataset unavailable.");
+          if (context.dataset !== dataset) return leaveDataset();
+          if (await send(pending.operation, pending.body) === "stale_dataset") return leaveDataset();
+        }
+        if (sessionStorage.getItem(pendingKey) !== null) {
+          throw new Error("The drill command is still unconfirmed. Retry stop to confirm it first.");
+        }
+        if (latest.current?.session_id === sessionId) saved = cursor(latest.current);
+      }
       await stopSession(sessionId, saved, storageKey);
       if (storageKey) try {
         sharedRound(saved ?? latest.current ?? round.current, null);
@@ -277,12 +385,13 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       if (launch) latest.current = null;
       if (mounted.current) stop();
     } catch (error) {
+      if (error.code === "stale_dataset") return leaveDataset();
       if (mounted.current) setStopFailure(error.message);
     } finally {
       stopInFlight.current = false;
       if (mounted.current) { setStopping(false); setBusy(false); }
     }
-  }, [sessionId, storageKey, stop, launch, roundKey]);
+  }, [sessionId, storageKey, stop, launch, roundKey, pendingKey, send, dataset, failure]);
   useEffect(() => {
     mounted.current = true;
     latest.current = null;
@@ -291,12 +400,16 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try { if (storageKey) pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
     // A blind exercise can begin in another tab. Forget the presentation
     // immediately, but let an issued command settle before resuming its cursor.
+    let checking;
     const visibility = async () => {
+      checking?.abort();
       const epoch = ++visibilityEpoch.current;
       show(null);
       if (document.hidden || stopInFlight.current || pendingStop) return;
       await active.current?.catch(() => {});
       if (!mounted.current || epoch !== visibilityEpoch.current || document.hidden || stopInFlight.current) return;
+      checking = new AbortController();
+      if (await confirmDataset(checking.signal) !== dataset || epoch !== visibilityEpoch.current || stopInFlight.current) return;
       if (latest.current) void send("resume", { session_id: sessionId, incarnation: latest.current.incarnation });
       else void start();
     };
@@ -304,6 +417,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     if (pendingStop) void finishStop(pendingStop);
     else start();
     return () => {
+      checking?.abort();
       document.removeEventListener("visibilitychange", visibility);
       visibilityEpoch.current++;
       mounted.current = false;
@@ -313,11 +427,14 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       Promise.resolve(active.current).catch(() => {}).then(() => {
         const last = latest.current;
         if (!mounted.current && !stopInFlight.current && (last?.session_id === sessionId || !last)) {
+          // A failed delivery still needs the original session for exact replay.
+          const pending = JSON.parse(sessionStorage.getItem(pendingKey));
+          if (pending?.body?.session_id === sessionId) return;
           return stopSession(sessionId, last && cursor(last), null);
         }
       }).catch(() => {}); // Unconfirmed disposable sessions expire server-side.
     };
-  }, [start, sessionId, launch]);
+  }, [start, sessionId, launch, pendingKey, dataset, confirmDataset]);
   const command = useCallback((op, extra) => send(op, {
     ...cursor(view), ...extra,
   }), [view, send]);
@@ -372,11 +489,14 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       onMove={locked || cue.waiting ? undefined : playMove} />;
   }
   function retry() {
-    if (failure.code === "drill_revision_conflict") {
+    if (failure.code === "previous_drill" || (failure.body?.session_id !== sessionId &&
+        ["drill_miss_accepted", "drill_session_expired", "drill_revision_conflict"].includes(failure.code))) {
+      void start();
+    } else if (failure.code === "drill_revision_conflict") {
       setFilterOpen(false);
-      void send("resume", { session_id: sessionId, incarnation: latest.current?.incarnation });
-    } else if (failure.code === "drill_session_expired") {
-      startSelection.current = selected;
+      void send("resume", { session_id: sessionId, incarnation: latest.current?.incarnation ?? failure.body.incarnation });
+    } else if (["drill_session_expired", "drill_miss_accepted"].includes(failure.code)) {
+      if (latest.current) startSelection.current = selected;
       setFilterOpen(false);
       latest.current = null;
       setSessionId(crypto.randomUUID().replaceAll("-", ""));
@@ -386,15 +506,16 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   }
   return <ExerciseLayout label="Repertoire drill" board={board}>
     <h1>{opening?.name ?? "Drill"}</h1><p>{color === "white" ? "White" : "Black"}</p>
-    {opening && <p>Recall learned moves without changing your review schedule.</p>}
+    {view?.revealed_uci ? <p role="status">Again · Queued for Study review</p>
+      : <p>Misses and reveals go to Study as Again. Correct moves leave your schedule unchanged.</p>}
     {!opening && <button aria-expanded={filterOpen} disabled={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}
-    {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
+    {filterOpen && <RepertoireFilter dataset={dataset} color={color} selected={selected} view={view}
       pending={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}
-    {failure && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
+    {failure && !stopFailure && !stopping && <div role="alert">{failure.message}{failure.code !== "stale_dataset" &&
       <> <button onClick={retry}>Retry</button></>}</div>}
     {motion.moving || motion.previewed && !failure ? <p role="status">Playing the line</p>
       : view?.revealed_uci && !motion.previewed ? <ExerciseFeedback fen={view.fen} answers={[view.revealed_uci]} guide rating="Correct the move" />

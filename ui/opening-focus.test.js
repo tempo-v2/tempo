@@ -655,20 +655,24 @@ test("mounted Opening study settles the original start before starting a differe
           }
           const parked = session.get(parkedKey);
           const initialNext = nexts.slice();
-          for (const move of ["Italian (white)", "e4", "e5", "Choose a line to practise from here"]) {
+          for (const move of ["Italian (white)", "e4", "e5", "Choose a guided walkthrough"]) {
             await until(() => button(move), move);
             await click(move);
           }
-          await until(() => button("Practise from here"), "use Browse selection instead of the previous branch");
-          const matching = [...document.querySelectorAll("button")].filter(el => el.textContent === "Practise from here");
+          await until(() => button("Guided walkthrough from here"), "use Browse selection instead of the previous branch");
+          const matching = [...document.querySelectorAll("button")].filter(el => el.textContent === "Guided walkthrough from here");
           assert.equal(matching.length, 1, "the other reply is not a continuation of e4 e5");
           assert.ok(button("Study line Other reply"));
-          await click("Practise from here");
-          await click("Start practice");
-          assert.match(document.body.textContent, /After 1…e5/);
+          await click("Guided walkthrough from here");
+          await click("Start walkthrough");
+          assert.match(document.body.textContent, /After 1…e5 · Play 2.Nf3/);
+          assert.match(document.body.textContent, /Ungraded walkthrough/);
+          assert.equal(button("Show move"), undefined);
           const play = move => act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), move));
           await play("g1f3");
           await until(() => document.body.textContent.includes("After 2…Nc6"), "opponent replies automatically");
+          assert.match(document.body.textContent, /After 2…Nc6 · Play 3.Bc4/);
+          assert.equal(button("Show move"), undefined);
           await play("f1c4");
           await until(() => document.body.textContent.includes("Completed 2.Nf3 through 3.Bc4"), "play only the continuation");
           assert.equal(session.get(parkedKey), parked);
@@ -814,25 +818,28 @@ test("mounted Opening study settles the original start before starting a differe
         await chooseLine(scenario.names[0]);
         if (scenario.practice) {
           const initialNext = nexts.slice();
-          await click("Practise from a chosen move");
+          await click("Guided walkthrough from a chosen move");
           const select = [...document.querySelectorAll("select")].find(el => el.textContent.includes("2.Nf3"));
           await act(async () => {
             select.querySelector('option[value="2"]').selected = true;
             select.dispatchEvent(new window.Event("change", { bubbles: true }));
           });
-          await click("Start practice");
-          assert.match(document.body.textContent, /After 1…e5/);
+          await click("Start walkthrough");
+          assert.match(document.body.textContent, /After 1…e5 · Play 2.Nf3/);
+          assert.match(document.body.textContent, /Ungraded walkthrough/);
+          assert.equal(button("Show move"), undefined);
           const play = move => act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), move));
           await play("d2d4");
-          await until(() => document.body.textContent.includes("Try again"), "different move stays on this position");
+          assert.match(document.body.textContent, /After 1…e5 · Play 2.Nf3/);
+          assert.doesNotMatch(document.body.textContent, /Try again|Show move/);
           await play("g1f3");
           await until(() => document.body.textContent.includes("Completed 2.Nf3"), "accepted the selected move");
           Object.defineProperty(document, "hidden", { configurable: true, value: true });
           await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
           delete document.hidden;
           await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
-          assert.equal(Boolean(button("Practise again")), false);
-          assert.equal(Boolean(button("Practise from a chosen move")), false);
+          assert.equal(Boolean(button("Repeat walkthrough")), false);
+          assert.equal(Boolean(button("Guided walkthrough from a chosen move")), false);
           assert.deepEqual([scopeEffects, additions, drills, ranked, nexts, unexpected], [[], [], [], [], initialNext, []]);
           return;
         }
@@ -843,6 +850,8 @@ test("mounted Opening study settles the original start before starting a differe
 
           const tick = ms => act(async () => t.mock.timers.tick(ms));
           playbackUnavailable = true;
+          assert.match(document.body.textContent, /Drill misses and reveals go to Study as Again/);
+          assert.doesNotMatch(document.body.textContent, /without changing review dates/);
           await click("Recall learned moves");
           assert.equal(recallDeliveries, 1, "an unavailable optional value does not block Drill start");
           assert.deepEqual(playbackReads, ["GET", "GET"], "entering scoped Drill looks up the pause");
@@ -923,21 +932,21 @@ test("mounted Opening study settles the original start before starting a differe
           await click("Recall learned moves");
           assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
           assert.equal(recallDeliveries, 0);
-          assert.deepEqual(drills[0], { session_id: drills[0].session_id, color: "white",
-            repertoire_ids: ["italian"], line: "second", dataset: "original" });
+          assert.deepEqual(drills, [], "context rejected the previous selection before sending Start");
 
           await chooseLine(scenario.names[1]);
           await click("Recall learned moves");
           assert.equal(recallDeliveries, 1);
-          assert.equal(drills[1].dataset, "replacement");
+          assert.deepEqual(drills[0], { session_id: drills[0].session_id, color: "white",
+            repertoire_ids: ["italian"], line: "second", dataset: "replacement" });
           await click("Try again");
           assert.match(document.querySelector("[role=alert]").textContent, /Session expired/);
           dataset = "original";
           await click("Retry");
           assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
           assert.equal(recallDeliveries, 1);
-          assert.notEqual(drills[2].session_id, drills[1].session_id);
-          assert.deepEqual(drills[2], { ...drills[1], session_id: drills[2].session_id });
+          assert.notEqual(drills[1].session_id, drills[0].session_id);
+          assert.deepEqual(drills[1], { ...drills[0], session_id: drills[1].session_id });
 
           dataset = "replacement";
           await chooseLine(scenario.names[1]);

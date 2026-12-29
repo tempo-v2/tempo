@@ -175,13 +175,26 @@ pub fn check_surface(db: &Connection, id: i64, surface: Surface) -> Result<()> {
     Ok(())
 }
 
-/// The saved scheduling intent belongs to completion of this Tactics play.
-pub(crate) fn is_game_drill(db: &Connection, play: i64) -> Result<bool> {
+/// Accept at most one scheduled grade per practiced card and Study day. The
+/// originating Tactics play owns the durable assessment and replay receipt.
+pub(crate) fn record_tactics_grade(
+    tx: &Transaction<'_>, card: &str, day: &str, play: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "INSERT INTO game_puzzle_tactics_grade(card,study_day,play) VALUES (?1,?2,?3)
+         ON CONFLICT(card,study_day) DO NOTHING",
+        (card, day, play),
+    )? == 1)
+}
+
+/// A pre-125 Start flag is retained only for immutable request comparison.
+
+pub(crate) fn legacy_drill_request(db: &Connection, play: i64) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM game_puzzle_drills WHERE play=?1)",
         [play], |row| row.get(0))?)
 }
 
-pub(crate) fn game_study_intent(db: &Connection, play: i64) -> Result<bool> {
+pub(crate) fn is_game_practice(db: &Connection, play: i64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT game_study FROM lichess_plays WHERE id=?1 AND mode='practice'",
         [play], |row| row.get(0),
@@ -309,6 +322,13 @@ pub(crate) fn card_binding_matches(db: &Connection, card: &str, puzzle: &str, ve
         (card, puzzle, version),
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn practice_card(db: &Connection, puzzle: &str, version: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT card FROM lichess_cards WHERE puzzle=?1 AND version=?2",
+        (puzzle, version), |r| r.get(0),
+    ).optional()?)
 }
 
 pub(crate) fn game_study_card(db: &Connection, puzzle: &str) -> Result<Option<(String, String)>> {

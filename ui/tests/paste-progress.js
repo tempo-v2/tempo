@@ -21,7 +21,7 @@ test("waiting for capacity beyond two minutes never stops the scan or restarts w
   await tap("White");
   for (let i=0;i<6;i++) {
     assert.match(text(),/Waiting for Stockfish.*1 of 2 checked.*Pause/);
-    assert.match(text(),/What do you play/);
+    assert.match(text(),/Repertoire response/);
     assert.doesNotMatch(text(),/Incomplete|Resume|busy/);
     now += 30000;
     await act(async()=>wake());

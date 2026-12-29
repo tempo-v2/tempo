@@ -423,6 +423,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.ok(button("Reveal answer"));
     assert.equal(button("View source game"), undefined);
+    assert.ok(!("misses_only" in requests.at(-1).body));
     assert.ok(!requests.some(request => request.path === "/api/tactics/plays"), "The pack entry point is independent");
     await click("Reveal answer");
     await click("Back to game puzzles");
@@ -432,7 +433,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Choose a motif to drill");
     await chooseTheme("Mate in 1");
     await click("Drill Mate in 1");
-    assert.equal(requests.at(-1).body.misses_only, true);
+    assert.ok(!("misses_only" in requests.at(-1).body));
     assert.equal(requests.at(-1).body.puzzle, firstPuzzle.puzzle);
     await act(async () => root.render(null));
     await act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
@@ -444,10 +445,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Reveal answer");
     assert.ok(button("View source game"));
     assert.doesNotMatch(document.body.textContent, /Found in game|Missed in game/);
-    assert.match(document.body.textContent, /Queued for Study review/);
+    assert.match(document.body.textContent, /Again · Queued for Study review/);
     await click("Next puzzle");
     assert.match(requests.at(-2).path, /motif=Mate\+in\+1&after=older-mate$/);
-    assert.equal(requests.at(-1).body.misses_only, true);
+    assert.ok(!("misses_only" in requests.at(-1).body));
     await click("Reveal answer");
     assert.equal(button("Next puzzle"), undefined);
     await click("Back to game puzzles");
@@ -458,7 +459,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Mate in 1 · QueenMove 42022-01-01Practice →");
     await click("Reveal answer");
     assert.ok(button("View source game"));
-    assert.match(document.body.textContent, /Queued for Study review/);
+    assert.match(document.body.textContent, /Again · Queued for Study review/);
     await click("Next puzzle");
     assert.ok(!button("Next puzzle").disabled, "An unresolved next-puzzle start can be retried exactly or superseded by a fresh selection");
     await click("Retry");
@@ -652,7 +653,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("Next puzzle"), "journal recovery restores the filtered drill page");
     await click("Next puzzle");
     assert.equal(requests.at(-2).path, "/api/tactics/game-puzzles?" + drill + "&after=older-mate");
-    assert.equal(requests.at(-1).body.misses_only, true);
+    assert.ok(!("misses_only" in requests.at(-1).body));
 
     // Start IDs from the v1 journal remain immutable and recover independently.
     // A held, unrelated pending Start cannot block a selected exact target or
@@ -838,7 +839,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(starts().length, 1, "a saved play is loaded by identity");
     assert.ok(requests.some(request => request.path === "/api/tactics/plays/73"));
     await click("Reveal answer");
-    assert.match(document.body.textContent, /Queued for Study review/);
+    assert.match(document.body.textContent, /Again · Queued for Study review/);
     assert.match(document.body.textContent, /Mate/);
     lostNext = true;
     await click("Next puzzle");
@@ -1008,7 +1009,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await dashboard();
     await flush();
     assert.equal(starts().length, beforePage + 1, "a restored solved motif follows the issued page cursor once");
-    assert.equal(starts().at(-1).body.misses_only, true);
+    assert.ok(!("misses_only" in starts().at(-1).body), "new motif Starts use the common practice policy");
     assert.match(document.body.textContent, /Lost page Start/);
     await act(async () => root.render(null));
     storage.setItem(playKey, retainedMotif);

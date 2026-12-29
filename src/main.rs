@@ -15,6 +15,8 @@ mod daily_plan;
 mod daily_store;
 mod db;
 mod drill;
+mod drill_miss;
+mod practice;
 mod drill_routes;
 mod drill_signals;
 mod explorer_provider;

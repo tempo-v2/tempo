@@ -146,7 +146,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     http.mock.restore();
   }
 
-  for (const mask of [0, 1, 2, 3, 5, 7]) {
+  for (const mask of [0, 1, 2, 3, 5, 7, 9]) {
+    const surrender = mask === 9;
     const cross = mask >= 5;
     const manual = mask === 2 || cross;
     const id = 42; // Scope can vary independently of the numeric address.
@@ -160,6 +161,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     const view = { dataset, title: mask ? "Old title" : undefined, activity_mode: "contrast", contrast: pair };
     assert.throws(() => decodeContrast({ ...view, contrast: { ...pair, boards: [{ ...boards[0], answer: answers[0] }, boards[1]] } },
       dataset, manual), /incomplete/);
+    let hiddenReceipt = null;
     let finished = false, withhold = manual, lost = mask === 0, next = 0;
     const calls = [], unexpected = [], offerReads = [];
     const delayed = Promise.withResolvers();
@@ -191,6 +193,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
           assert.equal(start.dataset, dataset);
           assert.ok(start.request);
           assert.deepEqual(JSON.parse(options.body), start);
+          if (hiddenReceipt) return Response.json(hiddenReceipt);
           return Response.json(view);
         case "/api/study/contrast": {
           const command = JSON.parse(options.body);
@@ -201,15 +204,25 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
           if (lost) { lost = false; throw new TypeError("lost delivery"); }
           assert.equal(command.id, id);
           assert.equal(command.dataset, dataset);
+          if (hiddenReceipt) return Response.json(hiddenReceipt);
           assert.equal(command.revision, pair.revision);
           if (command.finish) {
             assert.equal(pair.phase, "complete");
             finished = true;
             return Response.json({ dataset, contrast: null });
           }
-          if (withhold && command.revision === 1) {
+          if (withhold && !surrender && command.revision === 1) {
             withhold = false;
             return Response.json({ code: "opening_answer_withheld", error: "Finish active Study." }, { status: 409 });
+          }
+          if (command.surrender) {
+            assert.ok(surrender);
+            boards.forEach((b, i) => Object.assign(b, { answer: answers[i], correct: b.played === answers[i], corrected: false, surrendered: !b.played }));
+            pair.passed = false;
+            pair.phase = "correction";
+            pair.revision++;
+            hiddenReceipt = { dataset, status: "accepted_again_withheld", id, revision: command.revision };
+            throw new TypeError("lost after acceptance");
           }
           const side = boards[command.side];
           if (pair.phase === "prompt") {
@@ -271,7 +284,7 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     const issuedLook = look(0);
     assert.ok(issuedLook.every(Boolean));
     assert.deepEqual(look(1), issuedLook);
-    const first = mask % 2, second = 1 - first;
+    const first = surrender ? 0 : mask % 2, second = 1 - first;
     const guess = side => answers[mask & (1 << side) ? side : 1 - side];
     await move(first, guess(first));
     if (mask === 0) {
@@ -288,7 +301,21 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     view.title = "Changed title";
     await render("resume" + mask);
     await until(() => document.body.textContent.includes("Locked"), "first move restored");
-    await move(second, guess(second));
+    if (surrender) {
+      const giveUp = [...document.querySelectorAll("button")].find(b => b.textContent === "Give up");
+      window.confirm = message => { assert.match(message, /miss for this pair/); return false; };
+      await act(async () => giveUp.click());
+      assert.equal(calls.length, 1);
+      window.confirm = () => true;
+      await act(async () => giveUp.click());
+      assert.equal(calls[1].surrender, true);
+      await act(async () => [...document.querySelectorAll("button")].find(b => b.textContent === "Retry comparison").click());
+      assert.match(document.body.textContent, /Miss recorded for this pair/);
+      assert.equal(saved.has("tempo.contrast." + dataset + ".practice"), false);
+      await render("resume withheld receipt");
+      await until(() => document.body.textContent.includes("Miss recorded for this pair"), "accepted on resume");
+      hiddenReceipt = null;
+    } else await move(second, guess(second));
     if (manual) {
       await until(() => document.querySelector('[aria-label="Comparison paused"]'), "withheld");
       assert.equal(board(0), undefined);
@@ -301,7 +328,8 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     assert.deepEqual(look(0), issuedLook);
     assert.deepEqual(look(1), issuedLook);
     const proceed = () => [...document.querySelectorAll(".contrast button")].find(b => b.textContent === "Continue");
-    if (!pair.passed) assert.match(document.body.textContent, /your reply in position/);
+    if (surrender) assert.match(document.body.textContent, /Given up/);
+    else if (!pair.passed) assert.match(document.body.textContent, /your reply in position/);
     for (const i of [0, 1]) if (!(mask & (1 << i))) {
       assert.equal(proceed(), undefined);
       await move(i, answers[i]);

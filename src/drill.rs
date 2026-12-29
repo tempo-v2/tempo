@@ -1,7 +1,8 @@
-//! Disposable, ungraded repertoire repetitions. Sessions live only in this runtime.
+//! Disposable repertoire repetitions with durable first blind misses.
 pub(crate) mod ingress;
 pub(crate) mod position;
 mod storage;
+pub(crate) use storage::Writer;
 use crate::{
     catalog, chess, drill_routes as route, drill_signals, optional_read,
 };
@@ -25,12 +26,14 @@ pub(crate) static HTTP_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 
 #[derive(Debug)]
 pub enum Conflict {
+    MissAccepted,
     Expired,
     Revision,
 }
 impl Conflict {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::MissAccepted => "drill_miss_accepted",
             Self::Expired => "drill_session_expired",
             Self::Revision => "drill_revision_conflict",
         }
@@ -39,6 +42,7 @@ impl Conflict {
 impl fmt::Display for Conflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::MissAccepted => "Miss saved for Study. Start a new drill.",
             Self::Expired => "Drill session expired. Start a new drill.",
             Self::Revision => "This drill has already advanced.",
         })
@@ -48,6 +52,12 @@ impl std::error::Error for Conflict {}
 
 #[derive(Clone)]
 pub(super) struct Service {
+    registry: Registry,
+    misses: Writer,
+}
+
+#[derive(Clone)]
+struct Registry {
     database: PathBuf,
     sessions: Arc<Mutex<HashMap<String, Slot>>>,
 }
@@ -57,7 +67,7 @@ struct Slot {
     state: Arc<Mutex<Option<Session>>>,
 }
 
-impl Service {
+impl Registry {
     fn slot(&self, id: &str, create: bool) -> Result<Arc<Mutex<Option<Session>>>> {
         ensure!(
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -89,16 +99,20 @@ impl Service {
         slots.insert(id.to_owned(), slot.clone());
         Ok(slot.state)
     }
+}
 
-    pub fn new(database: PathBuf) -> Self {
+impl Service {
+    pub(crate) fn with_misses(database: PathBuf, misses: Writer) -> Self {
         Self {
-            database,
-            sessions: Default::default(),
+            registry: Registry { database, sessions: Default::default() },
+            misses,
         }
     }
 }
 #[derive(Deserialize)]
 pub(crate) struct StartRequest {
+    #[serde(default)]
+    general: bool,
     session_id: String,
     color: String,
     repertoire_id: Option<String>,
@@ -136,7 +150,7 @@ struct Start {
     scope: Scope,
     color: String,
     line: Option<String>,
-    dataset: Option<String>,
+    filterable: bool,
 }
 
 #[derive(Deserialize)]
@@ -197,12 +211,13 @@ struct View {
 }
 #[derive(Clone)]
 struct Session {
+    issued_dataset: String,
     source: Start,
     initial_scope: Scope,
     root: Option<route::Root>,
     preparing: Option<Search>,
     prefix: Vec<String>,
-    exact_reply: Option<String>,
+    exact_reply: Option<(String, Option<i64>)>,
     board: Chess,
     view: View,
     last_action: Option<Action>,
@@ -254,7 +269,8 @@ impl Read<'_> {
             return Ok(false);
         }
         match &session.exact_reply {
-            Some(version) => route::current_reply(self.db, root, &session.board, version),
+            Some((version, epoch)) => Ok(route::current_reply(self.db, root, &session.board, version)?
+                && route::selected_reply_epoch(self.db, root, &session.board, version)? == *epoch),
             None => Ok(true),
         }
     }
@@ -329,8 +345,9 @@ impl Session {
         Ok(())
     }
 
-    fn new(read: &Read<'_>, source: Start, id: String) -> Result<Self> {
+    fn new(read: &Read<'_>, source: Start, issued_dataset: String) -> Result<Self> {
         let mut s = Self {
+            issued_dataset,
             board: Chess::default(),
             root: None,
             preparing: None,
@@ -338,7 +355,7 @@ impl Session {
             exact_reply: None,
             view: View {
                 incarnation: format!("{:032x}", rand::random::<u128>()),
-                session_id: id,
+                session_id: source.session_id.clone(),
                 revision: 0,
                 fen: String::new(),
                 color: source.color.clone(),
@@ -483,9 +500,11 @@ impl Session {
                 } else {
                     0
                 };
-                if self.source.line.is_some() {
-                    self.exact_reply = Some(next[i].answer_version.clone());
-                }
+                let version = next[i].answer_version.clone();
+                let root = self.root.as_ref().expect("issued route");
+                let epoch = route::selected_reply_epoch(read.db, root, &self.board, &version)?;
+                ensure!(self.source.line.is_none() || epoch.is_some(), Conflict::Expired);
+                self.exact_reply = Some((version, epoch));
                 playable = true;
             }
         }
@@ -504,7 +523,8 @@ impl Session {
         };
         Ok(())
     }
-    fn execute(&mut self, read: &Read<'_>, rev: u64, action: Action) -> Result<()> {
+    fn execute(&mut self, read: &Read<'_>, rev: u64, action: Action) -> Result<Option<String>> {
+        let mut missed = None;
         let replay = self.last_action.as_ref() == Some(&action) && self.last_revision == Some(rev);
         ensure!(replay || rev == self.view.revision, Conflict::Revision);
         let current = match &self.root {
@@ -514,7 +534,7 @@ impl Session {
             _ => false,
         };
         if (current || self.root.is_none()) && replay {
-            return Ok(());
+            return Ok(None);
         }
         ensure!(
             self.view.revealed_uci.is_none() || !matches!(&action, Action::Restart | Action::Filter(_)),
@@ -522,7 +542,7 @@ impl Session {
         );
         self.view.playback = None;
         if let Action::Filter(scope) = &action {
-            ensure!(self.source.dataset.is_none(), Conflict::Revision);
+            ensure!(self.source.filterable, Conflict::Revision);
             self.source.scope = scope.clone();
             self.view.repertoire_ids = scope.0.to_vec();
             self.reset(read, None, false)?;
@@ -544,12 +564,32 @@ impl Session {
             let root = self.root.as_ref().expect("checked current root");
             let moves = read.moves(root, &self.prefix)?;
             ensure!(!moves.is_empty(), "Drill route unavailable");
+            let played = match &action {
+                Action::Move(m) => {
+                    let movement = chess::parse_move(&self.board, m)?;
+                    ensure!(chess::uci(movement) == *m, "Invalid Drill move");
+                    Some(m.as_str())
+                }
+                Action::Reveal => None,
+                Action::Restart | Action::Continue | Action::Filter(_) => unreachable!(),
+            };
+            let accepted = moves.iter().map(|item| item.uci.clone()).collect::<Vec<_>>();
+            let passed = chess::answer_matches(&accepted, played);
+            use crate::practice::Purpose;
+            let purpose = if self.view.revealed_uci.is_some() {
+                Purpose::Ungraded
+            } else {
+                Purpose::Practice
+            };
+            if purpose.grades(passed) {
+                missed = Some(moves[0].uci.clone());
+            }
             match &action {
                 Action::Reveal => {
                     self.view.had_miss_or_reveal = true;
                     self.view.revealed_uci = Some(moves[0].uci.clone());
                 }
-                Action::Move(m) if self.view.revealed_uci.as_ref().is_none_or(|guide| guide == m) && moves.iter().any(|movement| &movement.uci == m) => {
+                Action::Move(m) if passed && self.view.revealed_uci.as_ref().is_none_or(|guide| guide == m) => {
                     self.view.playback = Some(Playback {
                         before: self.view.fen.clone(),
                         moves: Vec::new(),
@@ -572,7 +612,7 @@ impl Session {
         self.view.revision += 1;
         self.last_action = Some(action);
         self.last_revision = Some(rev);
-        Ok(())
+        Ok(missed)
     }
 }
 

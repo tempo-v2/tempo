@@ -5,6 +5,28 @@ cannot inspect the selection reason, retry placement, remaining daily claims,
 provider history or engine output. Queue order can change which target arrives;
 it cannot change how that target is practised.
 
+## Grading by issued purpose
+
+All blind practice uses the shared purpose decision. A successful practice
+answer can advance its own exercise and save its receipt. It cannot enroll,
+grade, advance a completion counter, update recall coverage, consume an
+allowance, move a review or discharge pending work. A first wrong answer or
+reveal records Again and routes the issued target to Study. A comparison is
+one joint decision and affects only its pair. Learning includes scheduled
+Study and first pack attempts. Guided walkthroughs, correction moves,
+free analysis and demonstrations have no grade.
+
+Opening Drill binds the decision to session, incarnation, revision and
+action. The read worker may prepare a miss but only the foreground writer
+can commit it. Recheck disclosure, introduction, route and reply lifetimes.
+Record one external assessment, Learning transition, normal route retry,
+next-day review and receipt atomically within the original 250 ms admission
+and 128 writes. A different outstanding ply retains its route pause while
+the new target gets a spaced card repeat and next-day review. A failed
+transaction cannot advance the cursor. Retry the tab's exact pending move
+or reveal. After session expiry the same accepted command returns
+drill_miss_accepted without disclosing an answer or grading again.
+
 ## Supported exercises
 
 Every opening target uses the contextual opening controller. It starts at the
@@ -668,7 +690,7 @@ use the shared 250 ms and two-million-step read budget.
 A comparison is its own exercise. Daily Study may include one after ten
 ordinary completed cards, up to five new pairs per local day. Focus, active
 attempts, opening passes and immediate work take precedence. Review similar
-positions offers ungraded practice for eligible pairs. Both boards face the
+positions offers misses-only practice for eligible pairs. Both boards face the
 learner. The issued left/right order survives navigation and reload.
 
 Play either board first. The first legal move locks without grading feedback.
@@ -683,7 +705,9 @@ contextual route and keep their own retries. See [operation details](contrast.md
   line to the existing study chooser. Editing the draft invalidates the
   shortcut. Starting learning remains an explicit command. A completed
   selection can launch Drill with the same scope when the current focus
-  matches. Drill never submits a Study assessment.
+  matches. A first blind Drill miss or reveal schedules Again. Correct
+  moves leave Study unchanged. Color and selected Drill both bind pending
+  commands and accepted receipts to the issuing dataset.
 - A completed or retry-blocked saved line stays selected until the learner
   chooses a destination. Continuing in the repertoire starts the same
   repertoire and color without a line. Daily Study stops the addressed
@@ -737,7 +761,7 @@ before the end of its run. Selection, Bury, and Leave alone never set history.
 Analyze this card confirms surrender before revealing a blind decision. The
 normal assessment journal settles first. Comparison surrender preserves played
 moves, fails the pair once, and requires actual moves on unresolved boards.
-It is unavailable in manual comparison practice. Back to Study resumes owed
+Manual practice supports confirmed surrender. Analysis remains unavailable there. Back to Study resumes owed
 correction. The analysis board never submits Study moves.
 
 GET /api/study/card-analysis takes dataset (at most 128 bytes), kind, positive

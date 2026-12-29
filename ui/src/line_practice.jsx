@@ -16,8 +16,6 @@ export function LinePractice({ selection, onExit }) {
   const [ply, setPly] = useState(null);
   const shuffle = useShuffle();
   const [look, setLook] = useState(null);
-  const [retry, setRetry] = useState(0);
-  const [feedback, setFeedback] = useState("");
   if (!starts.length) return <p>Include a move for {color} before practising. <button onClick={onExit}>Back to line study</button></p>;
   const done = ply >= history.length && ply !== null;
   const game = new Chess(done ? history.at(-1).after : history[ply ?? start].before);
@@ -25,39 +23,31 @@ export function LinePractice({ selection, onExit }) {
   function restart() {
     setLook(shuffle ? drawLook() : null);
     setPly(start);
-    setFeedback("");
   }
-  function play(move) {
-    if (move !== history[ply].lan) {
-      setRetry(value => value + 1);
-      setFeedback("That differs from the line. Try again.");
-      return;
-    }
-    setFeedback("");
+  function play() {
     setPly(Math.min(ply + 2, history.length));
   }
   return <section>
-    <h1>{name} · Practise a continuation</h1>
+    <h1>{name} · Guided walkthrough</h1>
     <div className="split">
       <ChessBoard look={shuffle ? look : null} game={game} orientation={color} learnerColor={color} identity="line-practice"
-        boardKey={[ply, retry]} lastMove={moveSquares(last?.lan)}
-        legal={game.moves({ verbose: true }).map(move => move.lan)}
+        boardKey={ply} lastMove={moveSquares(last?.lan)}
+        legal={ply !== null && !done ? [history[ply].lan] : []}
         onMove={ply !== null && !done ? play : undefined} />
       <div>
-        <p>Play {color} through move {history.at(-1).before.split(" ").at(-1)}. Your opponent replies automatically. Review dates stay unchanged.</p>
+        <p>Ungraded walkthrough. Play {color} through move {history.at(-1).before.split(" ").at(-1)}. Your opponent replies automatically. Review dates stay unchanged.</p>
         {ply === null ? <>
           <label>Start at <select value={start} onChange={event => setStart(Number(event.target.value))}>
             {starts.map(i => <option key={i} value={i}>{label(history[i])}{i ? " after " + label(history[i - 1]) : ""}</option>)}
           </select></label>
-          <button className="primary" onClick={restart}>Start practice</button>
+          <button className="primary" onClick={restart}>Start walkthrough</button>
         </> : done ? <>
           <p role="status">Completed {label(history[start])} through {label(history.at(-1))}.</p>
-          <button onClick={restart}>Practise again</button>
+          <button onClick={restart}>Repeat walkthrough</button>
         </> : <>
-          <p role="status">{last && "After " + label(last) + " · "}Your move as {color}. {feedback}</p>
-          <button onClick={() => setFeedback("Play " + label(history[ply]))}>Show move</button>
+          <p role="status">{last && "After " + label(last) + " · "}Play {label(history[ply])}</p>
         </>}
-        {ply !== null && <button onClick={() => { setPly(null); setLook(null); setFeedback(""); }}>Change start</button>}
+        {ply !== null && <button onClick={() => { setPly(null); setLook(null); }}>Change start</button>}
         <button onClick={onExit}>Back to line study</button>
       </div>
     </div>

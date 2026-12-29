@@ -4,7 +4,7 @@ import { Chess } from "chess.js";
 import { act, createElement } from "react";
 import { playBoardMove } from "../board-fixture.js";
 import { playerColor, scanPlan, scanState, terminalGap } from "../src/paste_review.js";
-import { mountGames } from "./paste-fixture.js";
+import { mountGames, submitPreview, jobServer } from "./paste-fixture.js";
 
 test("select only unambiguous players and skip the missed book turn", () => {
   const game = new Chess();
@@ -31,14 +31,18 @@ test("present confirmed first mistakes and endgame independently, retaining gaps
   assert.equal(result.ending.provisional,false);
 });
 
-test("mounted paste review keeps retry ungraded and discards a late evaluation", async t => {
+test("mounted paste review allows free branches and discards a late evaluation", async t => {
   const {Component, root, document, window, storage} = await mountGames(t);
   const calls = [];
-  const attempts = [];
+  const lookups = [], analysis = [];
   let release, repeated, withheld = false;
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path === "/api/games/jobs" || path === "/api/games") return Response.json([]);
     if (path === "/api/context") return Response.json({dataset:"demo"});
+    if (String(path).startsWith("/api/openings/") || String(path).startsWith("https://explorer.lichess.org/masters")) {
+      analysis.push([String(path).split("?")[0], options.body && JSON.parse(options.body)]);
+      return Response.json({status:"empty",kind:"empty",moves:[]});
+    }
     calls.push(path);
     if(path==="/api/settings") return Response.json({lichess:"learner"});
     if (repeated) {
@@ -48,14 +52,10 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
     }
     if(path==="/api/games/preview-pgn") return Response.json({white:"Learner",route:{fen:new Chess().fen(),moves:["d2d4","d7d5","c2c4"]}});
     if(path==="/api/games/preview") {
-      const { practice } = JSON.parse(options.body);
-      if (practice) {
-        attempts.push(practice.movement);
-        assert.equal(practice.ply, 0);
-        assert.equal(practice.revision, "v1");
-      }
+      const body = JSON.parse(options.body);
+      if (body.response) lookups.push(body.response);
       if (withheld) return Response.json({ kind: "unavailable" });
-      return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: practice && practice.movement !== "d2d4" ? ["e2e4"] : [] });
+      return Response.json({ revision: "v1", ply: 0, kind: "miss", answers: body.response ? ["e2e4"] : [] });
     }
     if(path==="/api/games/review/start") {
       assert.deepEqual(JSON.parse(options.body).moves,["d2d4","d7d5","c2c4"]);
@@ -69,18 +69,20 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
   const field=document.querySelector("textarea");
   await act(async()=>{field.value="1. d4 d5 2. c4 *";field.dispatchEvent(new window.Event("input",{bubbles:true}));});
   await act(async()=>document.querySelector("form").dispatchEvent(new window.Event("submit",{bubbles:true})));
-  assert.match(document.body.textContent,/What do you play/);
+  assert.match(document.body.textContent,/Repertoire response/);
   assert.doesNotMatch(document.body.textContent,/In book e4/);
   const move = uci => act(async () => {
     playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), uci);
     await new Promise(resolve => setTimeout(resolve, 20));
   });
   await move("d2d4");
-  assert.match(document.body.textContent, /Try another move/);
+  assert.match(document.querySelector('[aria-label="Interactive chessboard"]').dataset.fen,/ b /);
+  await tap("Return to position");
   await move("e2e4");
-  assert.match(document.body.textContent, /Correct. No grade/);
-  await tap("Try again");
-  await tap("Reveal answer");
+  assert.doesNotMatch(document.body.textContent,/Try another move|Correct|What do you play|Reveal answer|Try again/);
+  assert.deepEqual(lookups, []);
+  await tap("Return to position");
+  await tap("Show repertoire moves");
   assert.match(document.body.textContent,/In book e4/);
   withheld = true;
   await act(async () => {
@@ -90,13 +92,30 @@ test("mounted paste review keeps retry ungraded and discards a late evaluation",
     document.dispatchEvent(new window.Event("visibilitychange"));
   });
   assert.doesNotMatch(document.body.textContent, /In book e4/);
-  await tap("Reveal answer");
+  await tap("Show repertoire moves");
   assert.match(document.body.textContent, /unavailable/i);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  // The original repertoire is unavailable. Free analysis follows the displayed branch.
+  await move("g1f3");
+  await tap("Analyze");
+  assert.match(document.body.textContent, /Hide analysis/);
+  await act(() => new Promise(resolve => setTimeout(resolve, 180)));
+  const branch = new Chess();
+  branch.move("Nf3");
+  assert.deepEqual(analysis.map(([path])=>path).sort(), [
+    "/api/openings/engine-moves","/api/openings/explorer","/api/openings/maia","https://explorer.lichess.org/masters"
+  ]);
+  assert.equal(analysis.find(([path])=>path.endsWith("engine-moves"))[1].fen, branch.fen());
+  assert.deepEqual(analysis.find(([path])=>path.endsWith("maia"))[1].moves, ["g1f3"]);
+  assert.doesNotMatch(document.body.textContent, /In book e4/);
+  await tap("Return to position");
+  await tap("Analyze");
+  assert.match(document.body.textContent, /Hide analysis/);
   assert.doesNotMatch(document.body.textContent, /In book e4/);
   await tap("New game");
   await act(async()=>release());
-  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(4).fill("/api/games/preview")]);
-  assert.deepEqual(attempts, ["d2d4","e2e4",null,null]);
+  assert.deepEqual(calls,["/api/games/preview-pgn","/api/settings","/api/games/preview","/api/games/review/start",...Array(2).fill("/api/games/preview")]);
+  assert.deepEqual(lookups, Array(2).fill({revision:"v1",ply:0}));
   assert.doesNotMatch(document.body.textContent,/First mistake/);
 
   // Two knight cycles leave a claimable draw, but White continued with e4.
@@ -126,4 +145,15 @@ test("claimable 50-move draws allow gap replies, automatic draws and mate do not
   }
   assert.ok(terminalGap(new Chess("4k3/8/8/8/8/8/8/4K3 w - - 0 1"), [], 0));
   assert.ok(terminalGap(new Chess("7k/6Q1/5K2/8/8/8/8/8 b - - 0 1"), [], 0));
+});
+
+test("a pasted mistake opens with the best move and explicit card creation", async t => {
+  const score = {kind:"centipawns",white:150};
+  const {tap,text,document} = await submitPreview(t,{},jobServer((action,body,result)=>{
+    result.records[0].hit = {best:"f1c4",loss:150,bestScore:score,playedScore:{...score,white:0}};
+  }));
+  await tap("White");
+  await act(async()=>[...document.querySelectorAll("button")].find(b=>b.textContent.startsWith("First mistake")).click());
+  assert.match(text(), /Review the mistake.*Best Bc4.*Create card/);
+  assert.doesNotMatch(text(), /What do you play|Reveal answer|Try again/);
 });

@@ -136,7 +136,7 @@ test("a pending explanation cannot gate correction and the same evidence follows
   const response=Promise.withResolvers(), calls=[], commands=[];
   const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
   let view={dataset,play:17,puzzle:"not-a-policy",mode:"practice",color:"white",fen,step:0,
-    legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
+    legal:[],last_move:null,result:{rating:"Again",game_study:"review_queued"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
   t.mock.method(globalThis,"fetch",async(path,options)=>{
     if (path.startsWith("/api/tactics/explanations/")) {
       calls.push(path);
@@ -151,6 +151,7 @@ test("a pending explanation cannot gate correction and the same evidence follows
   });
   const render=()=>root.render(createElement(PuzzleBoard,{view,scope:"tactics",sounds,onView:next=>{view=next;render();}}));
   await act(async()=>render());
+  assert.match(document.body.textContent,/Again · Queued for Study review/);
   await until(()=>board()?.getAttribute("aria-disabled")==="false");
   assert.equal(panel(),null);
   await act(async()=>playBoardMove(window,board(),moves[0]));
@@ -440,4 +441,23 @@ test("solved full lines get one uninterrupted visible pause independent of enric
   await wait(1500);
   assert.deepEqual(advances, [17, 19]);
   assert.ok(requests.every(([, method]) => method !== "POST"));
+});
+
+test("pack repeat shows the accepted Study effect and first play keeps its learning feedback",async t=>{
+  const {root}=mount(t);
+  const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+  const view={dataset,play:19,puzzle:"fork",color:"white",fen:frames(fen,moves)[3].fen,step:3,
+    legal:[],last_move:moves[2],solution:{fen,moves}};
+  const render=(mode, result)=>act(async()=>root.render(createElement(PuzzleBoard,{
+    view:{...view,mode,result},scope:"tactics",sounds})));
+  await render("practice",{rating:"Good"});
+  assert.match(document.body.textContent,/Solved · Study unchanged/);
+  await render("first",{rating:"Good"});
+  assert.doesNotMatch(document.body.textContent,/Study unchanged/);
+  t.mock.method(globalThis,"fetch",async()=>Response.json(null));
+  await act(async()=>root.render(createElement(PuzzleBoard,{
+    view:{...view,mode:"practice",step:0,fen,last_move:null,result:{rating:"Again",game_study:"unavailable"},
+      correction:{step:0,fen,guide:moves[0]}},scope:"tactics",sounds})));
+  assert.match(document.body.textContent,/Study scheduling is unavailable/);
+  assert.doesNotMatch(document.body.textContent,/Queued for Study review/);
 });
