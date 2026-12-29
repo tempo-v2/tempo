@@ -249,47 +249,65 @@ fn verdict_free(result: &str) -> bool {
     matches!(result, "outside_window" | "unknown_date" | "indeterminate_activation_day" | "no_book")
 }
 
-// These are the persisted report fields. Never forward an arbitrary object
-// just because its outer verdict is safe. Older items may omit provenance.
-fn valid_origin(origin: &Value) -> bool {
+// The saved chronology predates match depths. All five keys, including
+// nullable values, were already emitted by the first backfill writer.
+fn valid_origin(origin: &Value, unknown_date: bool) -> bool {
     let Some(fields) = origin.as_object() else { return false };
-    matches!(origin["origin"].as_str(), Some("archive_display" | "pgn_date" | "pgn_utc_date"))
-        && fields.iter().all(|(name, value)| match name.as_str() {
-            "origin" => true,
-            "source_url" => value.is_null() || value.as_str().is_some_and(|url| url.len() <= 2048),
-            "source_date" => value.is_null() || value.as_str().is_some_and(|s| s.parse::<NaiveDate>().is_ok()),
-            "source_time" => value.is_null() || value.as_str().is_some_and(|s| s.parse::<NaiveTime>().is_ok()),
-            "precision" => value.is_null() || matches!(value.as_str(), Some("date" | "second")),
-            _ => false,
-        })
+    if fields.len() != 5 || !["origin","source_url","source_date","source_time","precision"]
+        .iter().all(|key| fields.contains_key(*key)) {
+        return false;
+    }
+    let date = &origin["source_date"];
+    let time = &origin["source_time"];
+    let url = &origin["source_url"];
+    let precision = &origin["precision"];
+    let utc = origin["origin"] == "pgn_utc_date";
+    (url.is_null() || url.as_str().is_some_and(|s| s.len() <= 2048))
+        && (utc || matches!(origin["origin"].as_str(), Some("archive_display" | "pgn_date")))
+        && if unknown_date {
+            origin["origin"] == "archive_display" && date.is_null() && time.is_null() && precision.is_null()
+        } else {
+            date.as_str().is_some_and(|s| s.parse::<NaiveDate>().is_ok())
+                && if time.is_null() {
+                    precision == "date"
+                } else {
+                    utc && precision == "second" && time.as_str().is_some_and(|s| s.parse::<NaiveTime>().is_ok())
+                }
+        }
 }
 
-fn valid_miss_fields(result: &str, fields: &serde_json::Map<String, Value>) -> bool {
-    fields.iter().all(|(name, value)| match name.as_str() {
-        // Validated separately against the recorded position and prefix.
-        "origin" | "ply" | "target" => true,
-        "played_uci" => value.as_str().is_some_and(crate::chess::is_standard_uci),
-        "planned_effect" => matches!(value.as_str(), Some("again" | "introduction_priority")),
-        "conflict" => result == "needs_review" && value.is_string(),
-        "receipt_request" | "priority" => {
-            if !matches!(result, "again" | "already_processed" | "introduction_priority") {
-                return false;
-            }
-            if name == "receipt_request" {
-                return value.as_str().is_some_and(uuid);
-            }
-            value.as_object().is_some_and(|priority| {
-                value["goal_id"].as_i64().is_some_and(|id| id > 0)
-                    && matches!(value["intent"].as_str(), Some("recorded" | "joined_existing"))
-                    && priority.iter().all(|(key, field)| match key.as_str() {
-                        "goal_id" | "intent" => true,
-                        "mode" => field == "game_study",
-                        _ => false,
-                    })
+fn valid_priority(value: &Value) -> bool {
+    value.as_object().is_some_and(|priority| {
+        value["goal_id"].as_i64().is_some_and(|id| id > 0)
+            && matches!(value["intent"].as_str(), Some("recorded" | "joined_existing"))
+            && priority.iter().all(|(key, field)| match key.as_str() {
+                "goal_id" | "intent" => true,
+                "mode" => field == "game_study",
+                _ => false,
             })
-        }
-        _ => false,
     })
+}
+
+// Require exactly the fields written at preparation, plus the terminal
+// evidence for this outcome. An existing receipt found at preparation
+// has no priority attachment. One encountered during apply does.
+fn valid_miss_fields(result: &str, detail: &Value, count: usize) -> bool {
+    let Some(played) = detail["played_uci"].as_str() else { return false };
+    if !crate::chess::is_standard_uci(played) || detail["target"]["expected_uci"] == played {
+        return false;
+    }
+    let Some(effect @ ("again" | "introduction_priority")) = detail["planned_effect"].as_str() else {
+        return false;
+    };
+    let receipt = detail["receipt_request"].as_str().is_some_and(uuid);
+    match result {
+        "selected_again" => count == 5 && effect == "again",
+        "selected_introduction" => count == 5 && effect == "introduction_priority",
+        "needs_review" => count == 6 && detail["conflict"].as_str().is_some_and(opening_miss::Rejected::is_code),
+        "already_processed" => receipt && (count == 6 || count == 7 && valid_priority(&detail["priority"])),
+        "again" | "introduction_priority" => count == 7 && receipt && valid_priority(&detail["priority"]),
+        _ => false,
+    }
 }
 
 fn item_visible(
@@ -304,12 +322,12 @@ fn item_visible(
     let Some(fields) = detail.as_object() else {
         return false;
     };
-    if fields.get("origin").is_some_and(|origin| !valid_origin(origin)) {
+    if !valid_origin(&detail["origin"], result == "unknown_date") {
         return false;
     }
     let plies = match result {
         "followed_book" => {
-            if !detail["ply"].is_null() || fields.keys().any(|k| !matches!(k.as_str(), "origin" | "ply" | "matched_plies")) {
+            if !fields.contains_key("ply") || !detail["ply"].is_null() || fields.keys().any(|k| !matches!(k.as_str(), "origin" | "ply" | "matched_plies")) {
                 return false;
             }
             match fields.get("matched_plies") {
@@ -323,8 +341,11 @@ fn item_visible(
             }
         }
         reason if verdict_free(reason) => {
-            return detail["ply"].is_null()
-                && fields.keys().all(|key| matches!(key.as_str(), "origin" | "ply"));
+            return if reason == "no_book" {
+                fields.len() == 2 && fields.contains_key("ply") && detail["ply"].is_null()
+            } else {
+                fields.len() == 1
+            };
         }
         _ => {
             let Some(ply) = detail["ply"].as_u64().filter(|p| *p < crate::chess::MAX_PLIES as u64) else {
@@ -341,9 +362,8 @@ fn item_visible(
                     let Ok(target) = crate::catalog::MissTarget::deserialize(&detail["target"]) else {
                         return false;
                     };
-                    if !valid_miss_fields(result, fields)
+                    if !valid_miss_fields(result, detail, fields.len())
                         || !target.valid_retained_values()
-                        || detail["played_uci"] == target.expected_uci
                         || withheld.contains(&target.position_id)
                     {
                         return false;

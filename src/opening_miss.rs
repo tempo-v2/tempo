@@ -42,6 +42,14 @@ pub enum Rejected {
 }
 
 impl Rejected {
+    pub(crate) fn is_code(value: &str) -> bool {
+        use Rejected::*;
+        [Invalid, Dataset, Conflict, TargetChanged, AuthoringChanged,
+            EligibilityChanged, LearningChanged, Missing]
+            .iter().any(|reason| reason.code() == value)
+    }
+
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::Invalid => "invalid_opening_miss",

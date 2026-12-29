@@ -115,3 +115,17 @@ remain intact. The other rows and the next page remain available.
 The same prefix check applies to a retained authored-book receipt and to
 a preview that resolves to that event. A withheld receipt leaves the
 accepted request identity intact for recovery without a second assessment.
+
+Every stored detail includes the five archived origin fields, including
+null dates, times, precision or URL where appropriate. Chronology exclusions
+carry only origin. Evaluated items also carry a zero-based departure ply,
+null for no book or a followed line. A followed line may lack a matched
+length in older data. Misses require a target, played move and planned
+effect. A selected miss has no terminal evidence. A conflict requires the
+opening-miss rejection code. Completed effects require a request ID and
+priority. A previously processed event found during preparation has just
+the request ID. One encountered during apply also has priority.
+
+These checks validate the stored format and intrinsic values. They cannot
+reconstruct historical legality from a position ID. Status never consults
+the current repertoire to reinterpret a prior decision.
