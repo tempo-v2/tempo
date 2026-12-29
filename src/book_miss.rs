@@ -256,30 +256,58 @@ fn item_visible(
     detail: &Value,
     withheld: &[String],
 ) -> bool {
-    if withheld.is_empty() {
-        return true;
-    }
-    if let Some(target) = detail.get("target") {
-        if target.get("position_id").and_then(Value::as_str)
-            .is_none_or(|id| withheld.iter().any(|position| position == id))
-        {
-            return false;
-        }
-    } else if verdict_free(result) {
-        return true;
-    }
-    let plies = if result == "followed_book" {
-        match detail.get("matched_plies") {
-            None => None, // Retained reports have no exact stopping point.
-            Some(value) => Some(value.as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0)),
-        }
-    } else {
-        let Some(ply) = detail["ply"].as_u64().filter(|p| *p < crate::chess::MAX_PLIES as u64) else {
-            return false;
-        };
-        Some(ply as usize + 1)
+    // Check the retained shape before either disclosing it or using it as
+    // authority. A settled exercise does not repair an invalid report.
+    let Some(fields) = detail.as_object() else {
+        return false;
     };
-    games::archived_prefix_visible(tx, game, plies, withheld).unwrap_or(false)
+    if fields.get("origin").is_some_and(|origin| !origin.is_object()) {
+        return false;
+    }
+    let plies = match result {
+        "followed_book" => {
+            if !detail["ply"].is_null() || fields.keys().any(|k| !matches!(k.as_str(), "origin" | "ply" | "matched_plies")) {
+                return false;
+            }
+            match fields.get("matched_plies") {
+                None => None, // Legacy reports have no exact stopping point.
+                Some(value) => {
+                    let Some(n) = value.as_u64().filter(|n| (1..=crate::chess::MAX_PLIES as u64).contains(n)) else {
+                        return false;
+                    };
+                    Some(n as usize)
+                }
+            }
+        }
+        reason if verdict_free(reason) => {
+            return detail["ply"].is_null()
+                && fields.keys().all(|key| matches!(key.as_str(), "origin" | "ply"));
+        }
+        _ => {
+            let Some(ply) = detail["ply"].as_u64().filter(|p| *p < crate::chess::MAX_PLIES as u64) else {
+                return false;
+            };
+            match result {
+                "opponent_departure" | "ambiguous_departure" | "unavailable_reply" => {
+                    if fields.keys().any(|key| !matches!(key.as_str(), "origin" | "ply")) {
+                        return false;
+                    }
+                }
+                "again" | "already_processed" | "introduction_priority" | "selected_again"
+                | "selected_introduction" | "needs_review" => {
+                    let Ok(target) = crate::catalog::MissTarget::deserialize(&detail["target"]) else {
+                        return false;
+                    };
+                    if target.position_id.is_empty() || withheld.contains(&target.position_id) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            Some(ply as usize + 1)
+        }
+    };
+    withheld.is_empty() || games::archived_prefix_visible(tx, game, plies, withheld).unwrap_or(false)
 }
 
 pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[String]) -> Result<Value> {
@@ -289,12 +317,15 @@ pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[St
         return Ok(reply);
     };
     let mut stmt = tx.prepare(
-        "SELECT ordinal,game_id,cohort,day,played_at,result,detail FROM book_miss_item
+        "SELECT ordinal,game_id,cohort,day,played_at,result,
+                CASE WHEN octet_length(detail)<=32768 THEN detail END
+         FROM book_miss_item
          WHERE run=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 33",
     )?;
     let mut rows = stmt.query(params![id, input.after.max(0)])?;
     let mut items = Vec::<Value>::new();
     let mut next = Value::Null;
+    let mut incomplete = [false; 2];
     while let Some(row) = rows.next()? {
         if items.len() == 32 {
             next = items[31]["ordinal"].clone();
@@ -303,13 +334,16 @@ pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[St
         let ordinal: i64 = row.get(0)?;
         let game: String = row.get(1)?;
         let result: String = row.get(5)?;
-        let detail = serde_json::from_str(&row.get::<_,String>(6)?)?;
-        if !item_visible(tx, &game, &result, &detail, withheld) {
+        let cohort: String = row.get(2)?;
+        let detail = row.get_ref(6)?.as_str().ok()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let Some(detail) = detail.filter(|d| item_visible(tx, &game, &result, d, withheld)) else {
+            incomplete[usize::from(cohort == FUTURE)] = true;
             items.push(json!({"ordinal":ordinal, "withheld":true}));
             continue;
-        }
+        };
         items.push(json!({"ordinal":ordinal,"game_id":game,
-            "cohort":row.get::<_,String>(2)?,"day":row.get::<_,String>(3)?,
+            "cohort":cohort,"day":row.get::<_,String>(3)?,
             "played_at":row.get::<_,Option<i64>>(4)?,"result":result,"detail":detail}));
     }
 
@@ -327,16 +361,14 @@ pub fn status(tx: &rusqlite::Transaction<'_>, input: StatusQuery, withheld: &[St
         sizes[usize::from(cohort == FUTURE)] += count;
         counts[&cohort][&result] = json!(count);
     }
-    if !withheld.is_empty() {
-        for (cohort, size) in [BACKFILL, FUTURE].into_iter().zip(sizes) {
-            let totals = counts[cohort].as_object_mut().unwrap();
-            let visible = items.iter().filter(|item| item["cohort"] == cohort).count();
-            if size != visible as i64 {
-                let before = totals.len();
-                totals.retain(|result, _| verdict_free(result));
-                if totals.len() != before {
-                    reply["counts_withheld"] = json!(true);
-                }
+    for (index, cohort) in [BACKFILL, FUTURE].into_iter().enumerate() {
+        let totals = counts[cohort].as_object_mut().unwrap();
+        let visible = items.iter().filter(|item| item["cohort"] == cohort).count();
+        if incomplete[index] || (!withheld.is_empty() && sizes[index] != visible as i64) {
+            let before = totals.len();
+            totals.retain(|result, _| verdict_free(result));
+            if incomplete[index] || totals.len() != before {
+                reply["counts_withheld"] = json!(true);
             }
         }
     }

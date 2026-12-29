@@ -4,6 +4,15 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> Result<()> {
+    backfill_report(false).await
+}
+
+#[tokio::test]
+async fn backfill_isolates_invalid_retained_rows() -> Result<()> {
+    backfill_report(true).await
+}
+
+async fn backfill_report(corrupt: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("reports.sqlite");
     let mut db = db::Database::init(&path)?;
@@ -46,6 +55,40 @@ async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> 
         }
         item.persist(&db, &saved.id, FUTURE)?;
     }
+    if corrupt {
+        let invalid = [
+            ("followed_book", "{".to_owned()),
+            ("followed_book", format!("{:<32769}", r#"{"ply":null}"#)),
+            ("followed_book", "null".into()),
+            ("followed_book", "[]".into()),
+            ("opponent_departure", r#"{"ply":"1"}"#.into()),
+            ("opponent_departure", r#"{"ply":1024}"#.into()),
+            ("again", r#"{"ply":0}"#.into()),
+            ("followed_book", r#"{"matched_plies":null}"#.into()),
+            ("opponent_departure", r#"{"ply":null}"#.into()),
+            ("again", r#"{"target":null,"ply":1}"#.into()),
+            ("no_book", r#"{"target":{"expected_uci":"e2e4"}}"#.into()),
+        ];
+        let at_limit = format!("{:<32768}", "{}");
+        for ordinal in 6..=36 {
+            let (result, detail) = invalid.get(ordinal - 6).map_or(
+                (
+                    "no_book",
+                    if ordinal == 17 {
+                        at_limit.as_str()
+                    } else {
+                        "{}"
+                    },
+                ),
+                |(result, detail)| (*result, detail.as_str()),
+            );
+            db.execute(
+                "INSERT INTO book_miss_item(run,cohort,ordinal,game_id,day,result,detail)
+                 SELECT run,cohort,?1,game_id,day,?2,?3 FROM book_miss_item WHERE ordinal=5",
+                (ordinal, result, detail),
+            )?;
+        }
+    }
     db.execute(
         "INSERT INTO learning VALUES(?1,5,3,?2,?2)",
         (&cards[0], now - 86400),
@@ -72,14 +115,7 @@ async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> 
             .json()
             .await?)
     };
-    let page = get().await?;
-    let rows = page["items"].as_array().unwrap();
-    assert_eq!(rows.len(), 5);
-    assert_eq!(rows[0]["result"], "followed_book");
-    assert_eq!(rows[1]["result"], "opponent_departure");
-    assert_eq!(rows[2]["result"], "selected_introduction");
-    assert_eq!(rows[3]["result"], "followed_book");
-    assert_eq!(rows[4]["result"], "no_book");
+    let before = if corrupt { None } else { Some(get().await?) };
     let view: Value = client
         .post(format!("{base}/study/next"))
         .json(&json!({"dataset":dataset,"after":null}))
@@ -91,6 +127,46 @@ async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> 
     assert_eq!(view["opening"]["role"], "scheduled");
     assert!(view["opening"]["guide"].is_null());
     let hidden = get().await?;
+    let check_invalid = |page: &Value| {
+        assert_eq!(page["items"].as_array().unwrap().len(), 32);
+        assert_eq!(page["next_after"], 32);
+        assert_eq!(page["counts_withheld"], true);
+        assert_eq!(page["counts"]["future"], json!({"no_book":22}));
+        for ordinal in 6..=16 {
+            assert_eq!(
+                page["items"][ordinal - 1],
+                json!({"ordinal":ordinal,"withheld":true})
+            );
+        }
+        for i in [4, 16, 31] {
+            assert_eq!(page["items"][i]["result"], "no_book");
+        }
+    };
+    if corrupt {
+        check_invalid(&hidden);
+        let next: Value = client
+            .get(format!(
+                "{base}/openings/book-backfill?dataset={dataset}&after=32"
+            ))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(next["items"][0]["ordinal"], 33);
+        assert!(next["next_after"].is_null());
+        assert_eq!(next["counts_withheld"], true);
+    }
+    let page = before.as_ref().unwrap_or(&hidden);
+    let rows = page["items"].as_array().unwrap();
+    if !corrupt {
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["result"], "followed_book");
+        assert_eq!(rows[1]["result"], "opponent_departure");
+        assert_eq!(rows[2]["result"], "selected_introduction");
+        assert_eq!(rows[3]["result"], "followed_book");
+        assert_eq!(rows[4]["result"], "no_book");
+    }
     for (i, row) in rows.iter().take(4).enumerate() {
         assert_eq!(
             hidden["items"][i],
@@ -99,7 +175,10 @@ async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> 
     }
     assert_eq!(hidden["items"][4], rows[4]);
     assert_eq!(hidden["counts_withheld"], true);
-    assert_eq!(hidden["counts"]["future"], json!({"no_book":1}));
+    assert_eq!(
+        hidden["counts"]["future"],
+        json!({"no_book":if corrupt {22} else {1}})
+    );
     for action in ["prepare", "apply"] {
         let header: Value = client
             .post(format!("{base}/openings/book-backfill/{action}"))
@@ -112,7 +191,9 @@ async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> 
         assert_eq!(header["state"], "done");
         assert!(header.get("counts").is_none());
     }
-    let game = rows[0]["game_id"].as_str().unwrap();
+    let game = rows[if corrupt { 4 } else { 0 }]["game_id"]
+        .as_str()
+        .unwrap();
     client
         .get(format!("{base}/games/archive/{game}?dataset={dataset}"))
         .send()
@@ -122,7 +203,13 @@ async fn backfill_disclosure_checks_retained_verdicts_and_matched_prefixes() -> 
         .json(&json!({"dataset":dataset,"run":view["opening"]["run"],"revision":view["opening"]["revision"],
             "action":{"kind":"play","movement":"e2e4"}}))
         .send().await?.error_for_status()?;
-    assert_eq!(get().await?, page);
+    let settled = get().await?;
+    if corrupt {
+        check_invalid(&settled);
+        assert_eq!(settled["items"][0]["result"], "followed_book");
+    } else {
+        assert_eq!(&settled, page);
+    }
     server.abort();
     writer.close();
     Ok(())
