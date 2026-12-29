@@ -20,7 +20,7 @@ for name, imports in {
     ],
     "tactic_explanation.jsx": [
         'import React, { useEffect, useState } from "react";',
-        'import { readViewWithRetry, visibleRead } from "./api.js";',
+        'import { readViewWithRetry, visibleOpeningReport, visibleRead } from "./api.js";',
         'import { decodeLesson, presentLessonFrame } from "./tactic_lesson.js";',
     ],
 }.items():
