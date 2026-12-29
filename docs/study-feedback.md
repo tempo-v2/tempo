@@ -119,13 +119,15 @@ miss_ply, lesson`. The lesson carries `pattern, recognition, moves, frames,
 contrast`. Each frame includes relative ply, FEN and material change from the
 learner's perspective. A legal mate frame can include the defending king's
 net. Undisclosed, superseded, wrong-surface or unsupported decisions return
-JSON null. Invalid addresses are rejected, a dataset mismatch returns 409,
+JSON null. A retained Practice lesson that overlaps an active blind Study position returns 409 opening_answer_withheld. Invalid addresses are rejected, a dataset mismatch returns 409,
 and a busy, expired or unreadable projection returns 503. A missing endpoint,
 malformed evidence or a stale delivery leaves normal feedback usable.
 The controller has one visible request in flight, uses the shared one-second
 read timeout and one transient retry after 300 ms, cancels obsolete reads and
 never polls. Resume after hiding may redeliver a cancelled read. No global
-cache, preference, invalidation topic or command journal is involved.
+cache, preference or command journal is involved. The enclosing Practice
+board clears the visible lesson on Study invalidation and rechecks the
+addressed play before restoring the display.
 
 ### Proof and presentation rules
 
@@ -165,7 +167,10 @@ uses the existing two physical optional workers with zero queued work, a
 250 ms total deadline and at most two million SQLite VM steps. The snapshot
 reads only dataset identity, active Study identity where required, addressed
 attempt or play and action, and the addressed correction. At most six
-addressed selects, no writes. The attempt receipt and encoded correction
+addressed selects for the correction and no writes. For a retained
+tactics-play, application delivery checks the issued blind positions in
+this same snapshot against the immutable correction suffix. Cancellation
+is checked for each disclosed ply within the same deadline and SQL budget. The attempt receipt and encoded correction
 moves are each capped at 16 KiB, the play outcome at 1 KiB, the action at
 64 bytes and the FEN at 256 bytes. Release the transaction before proof.
 Use at most 50,000 shared budget visits, including up to 10,000 exchange
