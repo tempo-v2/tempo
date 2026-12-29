@@ -74,7 +74,9 @@ own recovery. Never resend an accepted answer to obtain a successor.
   `had_miss_or_reveal` for the whole line, including on resume. Only an
   explicit false allows an automatic restart. A new line clears the flag.
 - A miss or Reveal requires the issued correction. Keep the original result
-  and wait for an explicit Next, Continue or Finish after correction. A blind
+  and wait for an explicit Next, Continue or Finish after correction.
+  Continuous random game practice alone advances automatically after a
+  completed correction and the normal visible success pause. A blind
   retry still in progress has no final result. An accepted alternative
   requiring a guided return to the route retains its original verdict.
 

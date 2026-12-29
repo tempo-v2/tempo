@@ -13,6 +13,9 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+pub(crate) mod random;
+pub(crate) mod random_index;
+
 const PAGE_SIZE: usize = 25;
 const MAX_MOTIFS: usize = 32;
 const MAX_MOTIF_BYTES: usize = 80;
