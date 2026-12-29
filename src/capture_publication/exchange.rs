@@ -303,7 +303,7 @@ fn on_square(movement: pgn_reader::shakmaty::Move, target: Square) -> bool {
     movement.is_capture() && movement.to() == target
 }
 
-fn demonstration(
+pub(crate) fn demonstration(
     board: &Chess,
     pv: &[String],
     target: Square,

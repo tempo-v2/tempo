@@ -431,8 +431,8 @@ impl EngineService {
         use wire::EngineMode::{HistoryRoots, QuickRootPair, QuickRoots};
         match self {
             Self::Analysis => !matches!(mode, QuickRootPair { .. } | HistoryRoots { .. }),
-            Self::Review => matches!(mode, HistoryRoots { .. }),
-            Self::Impact => matches!(mode, HistoryRoots { depth: 12, .. }),
+            Self::Review => matches!(mode, HistoryRoots { depth:12 | 20, .. }),
+            Self::Impact => matches!(mode, HistoryRoots { depth: 12 | 16 | 18, .. }),
             Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
         }
     }
@@ -499,8 +499,8 @@ async fn serve_engine(
             let (coverage, depth, quick, max, plies) = match &request.mode {
                 EngineMode::HistoryRoots { depth: 12, .. } =>
                     (Coverage::All {}, 12, None, wire::PREVIEW_MILLIS, 1024),
-                EngineMode::HistoryRoots { depth: 20, .. } =>
-                    (Coverage::All {}, 20, None, wire::CONFIRM_MILLIS, 1024),
+                EngineMode::HistoryRoots { depth: depth @ (16 | 18 | 20), .. } =>
+                    (Coverage::All {}, *depth, None, wire::CONFIRM_MILLIS, 1024),
                 EngineMode::SparRoots { root:Some(movement), .. } =>
                     (Coverage::Moves { moves: vec![movement.clone()] }, wire::FORK_COMPARISON_DEPTH, None, 5000, 128),
                 EngineMode::SparRoots { root:None, .. } =>
@@ -1902,6 +1902,12 @@ done
         let mut resumed = send_engine(&path, &search(position, 12)).await?;
         let result = timeout(Duration::from_secs(2), wire::read::<Value>(&mut resumed)).await??;
         assert_eq!(result["depth"], 12, "cleanup leaked impact slot: {result}");
+        for depth in [16, 18] {
+            assert!(!EngineService::Review.accepts(&search(position, depth).mode));
+            let mut peer = send_engine(&path, &search(position, depth)).await?;
+            let result = timeout(Duration::from_secs(2), wire::read::<Value>(&mut peer)).await??;
+            assert_eq!(result["depth"], depth, "exchange search: {result}");
+        }
         Ok(())
     }
 

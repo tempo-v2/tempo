@@ -86,6 +86,7 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
     super::install_review_layout(&tx)?;
     super::install_defaults_layout(&tx)?;
     super::install_impact_layout(&tx)?;
+    super::install_exchange_layout(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())

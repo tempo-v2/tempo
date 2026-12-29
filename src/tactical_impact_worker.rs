@@ -161,6 +161,7 @@ async fn step(path: &Path, writer: &Writer, cursor: &mut Option<Cursor>) -> Resu
 
 pub(crate) async fn run(path: PathBuf, writer: Writer, mut stop: watch::Receiver<bool>) {
     let mut cursor = None;
+    let mut turn = 0;
     while !*stop.borrow() {
         tokio::select! {
             biased;
@@ -170,7 +171,13 @@ pub(crate) async fn run(path: PathBuf, writer: Writer, mut stop: watch::Receiver
         tokio::select! {
             biased;
             _ = stop.changed() => break,
-            _ = step(&path, &writer, &mut cursor) => {}
+            _ = async {
+                turn = (turn + 1) % 4;
+                if turn == 0 || !crate::exchange_verification::step(&path, &writer).await.unwrap_or(false) {
+                    step(&path, &writer, &mut cursor).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            } => {}
         }
     }
 }

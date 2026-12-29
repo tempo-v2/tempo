@@ -62,7 +62,27 @@ const DAILY_ENCOUNTER_SCHEMA: i32 = 118;
 const TREND_SCHEMA: i32 = 119;
 const REVIEW_SCHEMA: i32 = 120;
 const DEFAULTS_SCHEMA: i32 = 121;
-pub(crate) const SCHEMA: i32 = 122;
+const IMPACT_SCHEMA: i32 = 122;
+pub(crate) const SCHEMA: i32 = 123;
+const EXCHANGE_LAYOUT: &str = include_str!("db/exchange.sql");
+
+fn check_exchange_layout(db: &Connection) -> Result<()> {
+    for statement in EXCHANGE_LAYOUT.trim().split("\n\n") {
+        let name = statement.split_whitespace().nth(2).unwrap();
+        let sql: String = db.query_row("SELECT sql FROM main.sqlite_schema WHERE name=?1", [name], |r|r.get(0))?;
+        ensure!(sql == statement.trim_end_matches(';'), "Unexpected exchange layout for {name}");
+    }
+    Ok(())
+}
+
+fn install_exchange_layout(db: &Connection) -> Result<()> {
+    // Keep ordinary hold writes independent of the optional qualification table.
+    db.execute_batch("DROP TRIGGER prepare_tactic_hold_insert;
+                      DROP TRIGGER prepare_tactic_hold_update;
+                      DROP TRIGGER prepare_tactic_hold_delete;")?;
+    db.execute_batch(EXCHANGE_LAYOUT)?;
+    check_exchange_layout(db)
+}
 
 const IMPACT_LAYOUT: &str = include_str!("games/trends/impact.sql");
 
@@ -434,6 +454,7 @@ impl Database {
             check_review_layout(&db)?;
             check_defaults_layout(&db)?;
             check_impact_layout(&db)?;
+            check_exchange_layout(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -627,6 +648,11 @@ impl Database {
 
     #[cfg(test)]
     fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
+        // Rewind schema 123 before a disposable predecessor drops the
+        // enrollment table and Queue columns referenced by the projection.
+        db.execute_batch("DROP VIEW IF EXISTS queue_exchange_priority;
+                          DROP TABLE IF EXISTS exchange_check;
+                          DROP TRIGGER IF EXISTS exchange_remove;")?;
         db.execute_batch(
             "DROP TABLE IF EXISTS main.mistake_notes;
              DROP TABLE IF EXISTS main.mistake_note_receipts;
@@ -1240,7 +1266,8 @@ impl Database {
         if version >= DAILY_ENCOUNTER_SCHEMA { db.execute_batch(DAILY_ENCOUNTER)?; }
         if version >= REVIEW_SCHEMA { install_review_layout(&db)?; }
         if version >= DEFAULTS_SCHEMA { install_defaults_layout(&db)?; }
-        if version >= SCHEMA { install_impact_layout(&db)?; }
+        if version >= IMPACT_SCHEMA { install_impact_layout(&db)?; }
+        if version >= SCHEMA { install_exchange_layout(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
@@ -1356,14 +1383,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -4009,5 +4036,22 @@ fn impact_upgrade_preserves_defaults_and_rejects_incomplete_predecessors() -> Re
     drop(current);
     assert!(Database::migrate_games(&path).is_err());
     assert!(Database::init(&path).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn exchange_upgrade_preserves_impact_schema() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exchange.db");
+    let prior = Database::create(&path, IMPACT_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    assert!(prior.prepare("SELECT * FROM exchange_check").is_err());
+    drop(prior);
+    Database::migrate_tactic_storage(&path, &dir.path().join("unused"))?;
+    let current = Database::init(&path)?;
+    assert_eq!(dataset(&current)?, identity);
+    check_impact_layout(&current)?;
+    check_exchange_layout(&current)?;
     Ok(())
 }

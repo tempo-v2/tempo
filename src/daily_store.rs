@@ -832,7 +832,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
            (SELECT count(*) FROM pending)=10001
          FROM committed c CROSS JOIN prepared_queue p ON p.card_id=c.card_id
          WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
+           AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
            AND NOT EXISTS(SELECT 1 FROM daily_due d
              WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
         (&day.key, due_head),
@@ -916,7 +916,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
     let bank = crate::opening_rank::active_bank(db)?;
     let mut stmt = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
-           SELECT card_id,due_at,schedule_version,availability_version,tactic_source,game_played_day,game_recency_exempt,
+           SELECT card_id,due_at,schedule_version,availability_version,tactic_hold_until,tactic_source,game_played_day,game_recency_exempt,
                   scope_{bank},slot_{bank}
            FROM prepared_queue INDEXED BY prepared_due
            WHERE active=1 AND reserved=0 AND kind=?1 AND due_at IS NOT NULL AND due_at<=?2
@@ -925,7 +925,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
          )
          SELECT card_id,due_at,schedule_version,scope_{bank},slot_{bank},
            (?1='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=page.card_id))
-           AND schedule_version<=?9 AND availability_version<=?6
+           AND tactic_hold_until IS NOT '~~' AND schedule_version<=?9 AND availability_version<=?6
            AND (tactic_source IS NOT 'games' OR game_recency_exempt=1 OR game_played_day BETWEEN ?8 AND ?7)
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?7))
            AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=page.card_id)

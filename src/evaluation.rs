@@ -29,3 +29,15 @@ pub(crate) fn winning_chances(color: Color, score: Score) -> f64 {
         }
     }
 }
+
+pub(crate) fn equivalent(best: Score, other: Score) -> bool {
+    match (best, other) {
+        (Score::Centipawns { white: a }, Score::Centipawns { white: b }) => a.abs_diff(b) <= 30,
+        (Score::Mate { winner: a, .. }, Score::Mate { winner: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
+pub(crate) fn sound(color: Color, best: Score, score: Score) -> bool {
+    winning_chances(color, score) >= 50.0 && equivalent(best, score)
+}
