@@ -511,6 +511,11 @@ case "${1:-develop}" in
     check_boundary db::interactive::tactic_explanation::tests::only_disclosed_decisions_read_immutable_corrections
     check_boundary db::interactive::tactic_explanation::tests::later_miss_uses_the_accepted_branch_across_sources
     check_boundary db::interactive::tactic_explanation::tests::optional_delivery_never_gates_answer_or_correction
+    check_boundary db::interactive::tactic_explanation::tests::trial_defense_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::winning_exchange_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::cheaper_exchange_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::final_king_flight_respects_blind_study
+    check_boundary db::interactive::tactic_explanation::tests::empty_lesson_respects_blind_study
     check_boundary game_tactic_feedback::tests::archived_markup_cannot_gate_comparisons
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
