@@ -815,3 +815,66 @@ async fn same_book_practice_requires_both_selected_introductions() -> Result<()>
     assert_eq!(schedule(&db)?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
+    use axum::{body::Body, extract::Request, http::{StatusCode, header}, response::Response};
+    use optional_read::Reader::*;
+    async fn send<S>(mut router: S, request: Request) -> Result<Response>
+    where
+        S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+    {
+        Ok(router.call(request).await?)
+    }
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("admission.sqlite");
+    let db = Database::init(&database)?;
+    let app = std::sync::Arc::new(crate::Runtime::new(database, writer::Writer::start(db, None)?, None));
+    let router = crate::router(directory.path(), 0, app);
+    let post = |suffix: &str, body| {
+        let request = Request::post(format!("/api/openings/consistency/{suffix}"))
+            .header(header::HOST, "127.0.0.1:0")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body).unwrap();
+        send(router.clone(), request)
+    };
+    let incomplete = || Body::from_stream(futures_util::stream::pending::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >());
+    let mut reads = Vec::new();
+    for (suffix, reader) in [
+        ("scan", RepertoireReviewScan),
+        ("offers", RepertoireReviewOffers),
+        ("routes", RepertoireReviewRoutes),
+        ("preview", RepertoireReviewPreview),
+    ] {
+        let mut pending = Box::pin(post(suffix, incomplete()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(reader.slot().available_permits(), 0, "unadmitted {suffix} body");
+        let busy = tokio::time::timeout(Duration::from_millis(100), post(suffix, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        reads.push((suffix, reader, pending));
+    }
+    for (suffix, reader, pending) in reads {
+        let expired = tokio::time::timeout(READ_TIME + Duration::from_millis(500), pending).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reader.slot().available_permits(), 1);
+        assert_eq!(post(suffix, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    for (suffix, other) in [("engine", "compare"), ("compare", "engine")] {
+        let mut pending = Box::pin(post(suffix, incomplete()));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let busy = tokio::time::timeout(Duration::from_millis(100), post(other, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(busy.into_body(), 256).await?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?["status"], "busy");
+        if suffix == "compare" {
+            let expired = tokio::time::timeout(ANALYSIS_TIME + Duration::from_millis(500), pending).await??;
+            assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            drop(pending);
+        }
+        assert_eq!(post(suffix, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
