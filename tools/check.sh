@@ -93,6 +93,10 @@ case "${1:-develop}" in
     check_boundary spar::tests::optional_writer_late_spar_reports_preserve_game
     check_boundary spar::review::tests::optional_writer_late_spar_review_preserves_pending_generation
     check_boundary writer::report_tests::settings_rollback_reports_uncommitted_changes
+    check_boundary db::exchange_upgrade_preserves_impact_schema
+    check_boundary exchange_verification::competing_cards_follow_daily_cutoff_and_pending_changes
+    check_boundary exchange_verification::complete_search_requires_payoff_and_exact_answers
+    check_boundary exchange_verification::holds_fence_daily_and_practice_without_changing_user_holds
     check_boundary db::interactive::queries::tests::trend_rechecks_never_reopen_games_review_or_puzzle_collection
     check_boundary capture_publication::simplest::trend_tests::partial_score_prefix_resumes_only_unverified_roots_before_qualification
     check_boundary capture_publication::simplest::trend_tests::unresolved_played_exchange_is_not_equivalence_to_a_verified_fork

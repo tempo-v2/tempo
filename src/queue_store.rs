@@ -1267,7 +1267,7 @@ fn continuation_pending(
                 WHERE (d.day,d.card,d.availability,d.schedule,d.authoring,d.epoch)=
                   (?2,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock),
                    (SELECT epoch FROM study_order_retry_state)))
-             AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
+             AND p.tactic_hold_until IS NOT '~~' AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=q.card_id
                   AND (h.until_day IS NULL OR h.until_day>?2))
          )
          SELECT (SELECT count(*) FROM page)>64,
