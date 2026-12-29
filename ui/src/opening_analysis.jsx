@@ -68,6 +68,36 @@ async function streamStockfish(fen, signal, publish) {
   return latest ? { ...latest, pending: false, incomplete: true } : { kind: "unavailable" };
 }
 
+// Only Maia and Similar moves opt in. The visible read owns the whole loop,
+// including backoff. Each attempt gets a fresh transport deadline.
+function retryTransient(read) {
+  return async (signal, publish) => {
+    let delay = 1000;
+    while (!signal.aborted) {
+      let value;
+      try {
+        value = await read(signal);
+      } catch (error) {
+        if (signal.aborted || (error?.status >= 400 && error.status < 500 &&
+            error.status !== 408 && error.status !== 429)) throw error;
+        value = { kind: "unavailable" };
+      }
+      if (signal.aborted || (value.kind !== "busy" && value.kind !== "unavailable")) return value;
+      publish({ ...value, retrying: true });
+      await new Promise(resolve => {
+        function finish() {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", finish);
+          resolve();
+        }
+        const timer = setTimeout(finish, delay);
+        signal.addEventListener("abort", finish, { once: true });
+      });
+      delay = Math.min(8000, delay * 2);
+    }
+  };
+}
+
 function similar(reply) {
   return reply.status === "ranked" && Array.isArray(reply.moves)
     ? { kind: "ready", moves: reply.moves, coverage: reply.coverage, nearbyDistance: reply.nearby_distance }
@@ -129,6 +159,7 @@ function SourceStatus({ source, state, onSettings }) {
         {onSettings ? <button type="button" onClick={onSettings}>Set up Lichess Explorer</button> : "Set the token in Settings."}</li>;
     case "rate_limited": return <li>Lichess is limiting requests.{" "}<button type="button" onClick={retry}>Retry {label}</button></li>;
     default: return <li>{label} {value.kind === "busy" ? "is busy" : "is unavailable"}.{" "}
+      {value.retrying && "Retrying automatically… "}
       <button type="button" onClick={retry}>Retry {label}</button></li>;
   }
 }
@@ -150,12 +181,13 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     return result;
   }
   const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish));
-  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), scopedReads && !similarChanged && Boolean(book), signal =>
+  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), scopedReads && !similarChanged && Boolean(book), retryTransient(signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
       ...(allRepertoires ? { all_repertoires: true } : {}),
-    }, 1500, signal).then(similar), signal));
-  const human = useAnalysisSource(routeKey, playable, signal => analysisRead("openings/maia", route, 9000, signal));
+    }, 1500, signal).then(similar), signal)));
+  const human = useAnalysisSource(routeKey, playable,
+    retryTransient(signal => analysisRead("openings/maia", route, 9000, signal)));
   const community = useAnalysisSource(JSON.stringify([dataset, fen, allRatedMoves]), scopedReads && !ratedChanged,
     signal => checkDataset("lichess", analysisRead("openings/explorer",
       { dataset, fen, ...(allRatedMoves ? { all_moves: true } : {}) }, 5500, signal), signal));
