@@ -26,6 +26,8 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let retainedCapped=false;
   let loseSecondStatus=true;
   let reportFails = true;
+  let withheld = false;
+  const channels = new Set();
   const lateMove = Promise.withResolvers();
   const lateFinish = Promise.withResolvers();
   let savedLine;
@@ -48,6 +50,10 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let game = { id:"saved", revision:0, line:{ id:"line", name:"King pawn", color:"white", moves:["d2d4"] },
     route:{ fen:"",moves:[] }, free:false, departure:null, result:null };
   const globals = {
+    BroadcastChannel: class {
+      constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+      close() { channels.delete(this); }
+    },
     window, document, HTMLElement:window.HTMLElement, IS_REACT_ACT_ENVIRONMENT:true,
     requestAnimationFrame: callback => setTimeout(callback,0), cancelAnimationFrame:clearTimeout,
     getComputedStyle: window.getComputedStyle,
@@ -74,7 +80,8 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       if (url.pathname === "/api/spar/report") {
         await report.promise;
         if (reportFails) { reportFails = false; throw new Error("Report unavailable"); }
-        return Response.json({game:"saved",revision:2,learner:{status:"unknown"},opponent:{status:"unknown"},
+        if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
+        return Response.json({game:"saved",revision:2,learner:{status:"no_departure"},opponent:{status:"unknown"},
           tactics:{status:"complete",missed:[]}});
       }
       if (url.pathname === "/api/spar/review") {
@@ -293,6 +300,17 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.equal(calls.length, readsBeforeDeparture, "departure review uses saved game values");
     await click("Retry report");
     assert.ok(document.body.textContent.includes("Mate-in-one check"));
+    assert.match(document.body.textContent, /Learner repertoire · No identified departure/);
+    const changeStudy = async blind => {
+      withheld = blind;
+      await act(async () => { for (const channel of channels) channel.onmessage?.(); });
+    };
+    await changeStudy(true);
+    assert.doesNotMatch(document.body.textContent, /No identified departure/);
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.ok(button(note), "game replay remains available");
+    await changeStudy(false);
+    assert.match(document.body.textContent, /Learner repertoire · No identified departure/);
     assert.ok(document.body.textContent.includes("No eligible moves"));
     for(let i=0;i<60 && busyAdmissions<4;i++)await act(async()=>new Promise(resolve=>setTimeout(resolve,100)));
     assert.equal(busyAdmissions,4);

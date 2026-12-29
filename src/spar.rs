@@ -1381,6 +1381,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blind_repertoire_hides_saved_and_fresh_spar_reports_until_settlement() -> Result<()> {
+        let _lock = review::TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-disclosure.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        finished_report_game(&mut db, &dataset)?;
+        let mut saved = game(&db, "game")?;
+        saved.id = "matching".into();
+        saved.route.moves = vec!["e2e4".into()];
+        persist(&db, &saved)?;
+        saved.id = "empty".into();
+        saved.route.moves.clear();
+        persist(&db, &saved)?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?1 FROM cards WHERE answers=json_array('e2e4')",
+            [now - 86400],
+        )?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_required_test_day(&mut db, now)?;
+        let writer = writer::Writer::start(db, None)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = std::sync::Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+        let server =
+            tokio::spawn(axum::serve(listener, crate::router(dir.path(), port, app)).into_future());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .no_proxy()
+            .build()?;
+        let base = format!("http://127.0.0.1:{port}/api");
+        let read = async |id: &str| -> Result<(u16, Value)> {
+            let r = client
+                .post(format!("{base}/spar/report"))
+                .json(&json!({"dataset":dataset,"game":id}))
+                .send()
+                .await?;
+            Ok((r.status().as_u16(), r.json().await?))
+        };
+        let prior = read("matching").await?;
+        assert_eq!(prior.1["learner"]["status"], "no_departure");
+        let v: Value = client
+            .post(format!("{base}/study/next"))
+            .json(&json!({"dataset":dataset,"after":null}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(v["opening"]["role"], "scheduled");
+        assert!(v["opening"]["guide"].is_null());
+        let blocked = [read("matching").await?, read("game").await?];
+        let cold_rows = db::Database::read(&path)?.query_row(
+            "SELECT count(*) FROM spar_reports WHERE game='game'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        assert_eq!(read("empty").await?.0, 200);
+        let replay: Value = client
+            .get(format!(
+                "{base}/spar?dataset={dataset}&color=white&game=matching"
+            ))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(replay["route"]["moves"], json!(["e2e4"]));
+        let played: Value = client
+            .post(format!("{base}/study/opening-line"))
+            .json(&json!({
+                "dataset":dataset, "run":v["opening"]["run"], "revision":v["opening"]["revision"],
+                "action":{"kind":"play","movement":"e2e4"}
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(played["view"]["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(read("matching").await?, prior);
+        assert_eq!(read("game").await?.1["learner"]["status"], "departure");
+        server.abort();
+        writer.close();
+        assert_eq!(
+            blocked.map(|(status, value)| (
+                status,
+                value["code"].clone(),
+                value.get("learner").is_none()
+            )),
+            std::array::from_fn(|_| (409, json!("opening_answer_withheld"), true))
+        );
+        assert_eq!(cold_rows, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn optional_writer_late_spar_reports_preserve_game() -> Result<()> {
         let _lock = review::TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
