@@ -1,9 +1,9 @@
 import { arrowBrush } from "./arrow_presentation.js";
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { AnalysisBoard, ChessBoard, moveSquares, position } from "./board.jsx";
-import { useWorkspaceDisclosure } from "./analysis_source.js";
-import { readView, visibleRead } from "./api.js";
+import { useCardDetail, useCardRead, useWorkspaceDisclosure } from "./analysis_source.js";
+import { readView, visibleOpeningReport, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./line_edit_journal.js";
 import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
@@ -66,20 +66,22 @@ export function useCardFeedback(card, available) {
       query = new URLSearchParams({ dataset: card.dataset, attempt: card.attempt }).toString();
     }
   }
-  const disclosure = useWorkspaceDisclosure(Boolean(query));
+  const read = useCardRead();
   const shown = Boolean(card?.puzzle?.result ?? card?.result);
-  useEffect(() => {
-    if (!query || disclosure === null) return;
-    return visibleRead(async signal => {
+  useLayoutEffect(() => {
+    setValue(null);
+    if (!query) return;
+    const report = visibleOpeningReport(async signal => {
       try {
-        const view = await readView("study/card-notes?" + query, signal);
-        if (!signal.aborted) setValue({ query, shown, view, disclosure });
+        const view = await read("study/card-notes?" + query, signal);
+        if (!signal.aborted && !document.hidden) setValue({ query, shown, view });
       } catch {
-        // Card controls and grading remain available if annotation loading fails.
+        if (!signal.aborted) setValue(null);
       }
-    });
-  }, [query, shown, disclosure]);
-  return value?.query === query && value.disclosure === disclosure && value.shown === shown ? value.view : null;
+    }, 5000, () => setValue(null));
+    return report.stop;
+  }, [query, shown, read]);
+  return value?.query === query && value.shown === shown ? value.view : null;
 }
 
 function NoteEditor({ detail, submit, disabled, visible }) {
@@ -169,25 +171,18 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
       }
     });
   }, [dataset, before, reload, selected]);
-  useEffect(() => {
-    if (!selected?.current || disclosure === null) return;
-    const query = new URLSearchParams({ dataset, mark: selected.id });
-    return visibleRead(async signal => {
-      const revision = detailReadRevision.current;
-      try {
-        const item = await readView("study/marked/card?" + query, signal);
-        if (!signal.aborted && revision === detailReadRevision.current) {
-          setDetailView({ item, reload, disclosure, dataset, selected, reset });
-          setIssue(current => current?.read ? null : current);
-        }
-      } catch (error) {
-        if (!signal.aborted && revision === detailReadRevision.current) {
-          setDetailView(current => current && { ...current, disclosure: null });
-          setIssue(current => current && !current.read ? current : { error, read: true });
-        }
-      }
-    });
-  }, [dataset, selected, reload, disclosure, reset]);
+  const revision = detailReadRevision.current;
+  const address = selected?.current && disclosure !== null
+    ? "study/marked/card?" + new URLSearchParams({ dataset, mark: selected.id }) : null;
+  useCardDetail(address, item => {
+    if (revision !== detailReadRevision.current) return;
+    setDetailView({ item, reload, disclosure, dataset, selected, reset });
+    setIssue(current => current?.read ? null : current);
+  }, error => {
+    if (revision !== detailReadRevision.current) return;
+    setDetailView(current => current && { ...current, disclosure: null });
+    setIssue(current => current && !current.read ? current : { error, read: true });
+  }, [selected, reload, disclosure, reset]);
   function run(work, command) {
     if (inFlight.current) return;
     inFlight.current = true;

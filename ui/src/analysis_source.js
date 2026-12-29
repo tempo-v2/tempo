@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, readView, visibleOpeningReport, visibleRead } from "./api.js";
 
 // One visible, disposable observation for all mounted workspace readers.
@@ -45,6 +45,49 @@ export function useWorkspaceDisclosure(enabled) {
     return stop;
   }, [enabled]);
   return enabled ? value?.generation ?? null : null;
+}
+
+// Cancellation fences publication immediately. Keep the slot until fetch and
+// JSON decoding actually settle, including across changes of address.
+export function useCardRead() {
+  const delivery = useRef(null);
+  return useCallback(async (path, signal) => {
+    if (delivery.current) await delivery.current;
+    signal.throwIfAborted();
+    const response = analysisRead(path, undefined, 1000, signal);
+    delivery.current = response.then(() => {}, () => {});
+    try {
+      return await response;
+    } finally {
+      delivery.current = null;
+    }
+  }, []);
+}
+
+export function useCardDetail(path, accept, reject, identity) {
+  const read = useCardRead();
+  useLayoutEffect(() => {
+    if (!path) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let retry;
+    async function load() {
+      if (signal.aborted || document.hidden) return;
+      try {
+        const detail = await read(path, signal);
+        if (!signal.aborted && !document.hidden) accept(detail);
+      } catch (error) {
+        if (signal.aborted || document.hidden) return;
+        reject(error);
+        if (error.status === 503 || error.name === "TimeoutError") retry = setTimeout(load, 5000);
+      }
+    }
+    void load();
+    return () => {
+      clearTimeout(retry);
+      controller.abort();
+    };
+  }, [path, read, ...identity]);
 }
 
 const empty = { kind: "empty" };

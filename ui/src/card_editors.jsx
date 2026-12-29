@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ReplacementImpact } from "./replacement_impact.jsx";
-import { useWorkspaceDisclosure } from "./analysis_source.js";
-import { readView, visibleRead } from "./api.js";
+import { useCardDetail, useWorkspaceDisclosure } from "./analysis_source.js";
+import { visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { position } from "./board.jsx";
@@ -47,23 +47,13 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       }
     });
   }, [target, query, ready, attempt, reload]);
-  useEffect(() => {
-    if (disclosure === null) return;
-    return visibleRead(async signal => {
-      try {
-        const view = await readView("tactics/edit?" + query, signal);
-        if (!signal.aborted) {
-          setDetail({ view, query, disclosure, pgn: position(view.route).pgn() });
-          setIssue(null);
-        }
-      } catch (error) {
-        if (!signal.aborted) {
-          setDetail(null);
-          setIssue(error);
-        }
-      }
-    });
-  }, [query, disclosure, reload]);
+  useCardDetail(disclosure === null ? null : "tactics/edit?" + query, view => {
+    setDetail({ view, query, disclosure, pgn: position(view.route).pgn() });
+    setIssue(null);
+  }, error => {
+    setDetail(null);
+    setIssue(error);
+  }, [disclosure, reload]);
   async function save(event) {
     event.preventDefault();
     if (busy.current) return;
@@ -148,23 +138,13 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  useEffect(() => {
-    if (disclosure === null) return;
-    const query = new URLSearchParams({ dataset: target.dataset, card: target.card, version: target.version });
-    return visibleRead(async signal => {
-      try {
-        const result = await readView("openings/removal-preview?" + query, signal);
-        if (!signal.aborted) {
-          setPreview({ disclosure, target, result });
-          setIssue(null);
-        }
-      } catch (error) {
-        if (!signal.aborted) {
-          setPreview(null);
-          setIssue(error);
-        }
-      }
-    });
+  const query = new URLSearchParams({ dataset: target.dataset, card: target.card, version: target.version });
+  useCardDetail(disclosure === null ? null : "openings/removal-preview?" + query, result => {
+    setPreview({ disclosure, target, result });
+    setIssue(null);
+  }, error => {
+    setPreview(null);
+    setIssue(error);
   }, [target, disclosure, reload]);
   const checking = useLineEditStatus(entry, {
     onSaved, onRead: message => setIssue(message || null),

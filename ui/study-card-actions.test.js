@@ -503,6 +503,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let withheld = false;
   let analysisBoards;
   let captureFeedbackReads = 0;
+  const openingReads = [];
   const dataset = "test-dataset";
   const day = "2026-12-03";
   const card = {
@@ -516,6 +517,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let current = () => buries.length ? null : card;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname.startsWith("/api/openings/")) openingReads.push(path);
     switch (url.pathname) {
       case "/api/study": return Response.json(current());
       case "/api/context": return Response.json({ dataset });
@@ -865,6 +867,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     });
     globalThis.BroadcastChannel = channel;
     assert.equal(captureFeedbackReads, 2);
+    assert.deepEqual(openingReads, [], "accepted puzzle feedback never queries Openings");
     assert.match(studyText(), /Engine preference · Bxh3 · \+6\.52/);
     await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
       current=()=>({...card,attempt:22});
@@ -1378,7 +1381,9 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
         });
         let blind = false;
         let reads = 0;
-        let wait;
+        let wait, pendingSignal;
+        let active = 0, peak = 0, unavailable = false, conflict = false;
+        const feedback = editor === "Feedback";
         const mark = { id: 3, title: "Marked puzzle", current: true };
         const paths = { Feedback: "/api/study/card-notes", MarkedCards: "/api/study/marked/card", PersonalTacticEditor: "/api/tactics/edit",
           DeleteOpeningCard: "/api/openings/removal-preview" };
@@ -1386,6 +1391,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
         sub.mock.method(globalThis, "fetch", async (path, options) => {
           const url = new URL(path, "http://tempo.test");
           if (url.pathname === "/api/openings/consistency/disclosure") {
+            if (feedback) unexpected.push(path);
             return Response.json({ dataset: target.dataset, disclosure_basis: blind ? "issued" : "settled" });
           }
           if (url.pathname === "/api/study/marked") return Response.json([mark]);
@@ -1396,11 +1402,24 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
             unexpected.push(path);
           }
           reads++;
-          if (blind) return editor === "Feedback" ? Response.json(null) : denied();
-          await wait;
-          return Response.json({ target: card, kind: "tactic", title: "Private puzzle", route,
-            saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "Private annotation", shapes: [] } },
-            affected: [{ name: "Private line", route, keep: null }], removed_cards: 1, basis: "opening-basis" });
+          peak = Math.max(peak, ++active);
+          pendingSignal = options.signal;
+          const response = unavailable ? Response.json({ code: "view_unavailable" }, { status: 503 })
+            : conflict ? denied()
+            : blind ? (feedback ? Response.json(null) : denied())
+            : Response.json({ target: card, kind: "tactic", title: "Private puzzle", route,
+              saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "Private annotation", shapes: [] } },
+              affected: [{ name: "Private line", route, keep: null }], removed_cards: 1, basis: "opening-basis" });
+          const decode = response.json.bind(response);
+          response.json = async () => {
+            try {
+              await wait;
+              return await decode();
+            } finally {
+              active--;
+            }
+          };
+          return response;
         });
         const visible = () => {
           if (editor === "Feedback") assert.match(document.querySelector("main").textContent, /Private notes/);
@@ -1417,14 +1436,16 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
           if (editor === "MarkedCards") await click(mark.title);
           visible();
           if (editor !== "DeleteOpeningCard" && editor !== "Feedback") await click("Next position");
-          await poll();
-          assert.equal(reads, 1, "stable disclosure reuses the addressed reply");
+          assert.equal(reads, 1);
           let release;
           wait = new Promise(resolve => { release = resolve; });
           await hint();
           withheld();
           blind = true;
           await hint();
+          await hint();
+          assert.ok(pendingSignal.aborted);
+          assert.equal(reads, 2, "wait for obsolete delivery to finish");
           await act(async () => { release(); });
           withheld();
           assert.equal(reads, 3);
@@ -1444,6 +1465,30 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
           await poll();
           visible();
           assert.equal(reads, 7);
+          await poll();
+          assert.equal(reads, feedback ? 8 : 7, "only Study notes refresh without a basis change");
+          unavailable = true;
+          await hint();
+          withheld();
+          unavailable = false;
+          await poll();
+          visible();
+          assert.equal(reads, feedback ? 10 : 9, "recover a transient failure on the same basis");
+          blind = true;
+          await hint();
+          withheld();
+          const deniedReads = reads;
+          conflict = feedback;
+          await poll();
+          assert.equal(reads, deniedReads + Number(feedback), "terminal denials wait for invalidation");
+          if (feedback) {
+            withheld();
+            conflict = blind = false;
+            await poll();
+            visible();
+            assert.equal(reads, deniedReads + 2, "Study rechecks its own address after a conflict");
+          }
+          assert.equal(peak, 1);
           assert.deepEqual(unexpected, []);
         } finally {
           await act(async () => { root.render(null); });
