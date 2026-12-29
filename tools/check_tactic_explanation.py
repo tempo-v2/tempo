@@ -39,6 +39,16 @@ for file in ["src/chess.rs", "src/tactic_lesson.rs", "src/chess/evidence.rs", "s
     # Production helpers can follow inline tests. Account for the exact
     # test-only prelude without dropping any of the remaining source.
     source = Path(file).read_text()
+    # The proof closure has six children. An additional source file needs
+    # an explicit review and the same capability checks as its siblings.
+    expected = ["evidence", "limit", "exchanges", "forks", "line_tactics", "mates"] if file == "src/chess.rs" else []
+    declarations = source.replace("#[cfg(test)]\nmod tests", "", 1)
+    if re.findall(r"\bmod\s+(\w+)", declarations) != expected or re.search(r"#\s*\[\s*path\b", source):
+        raise SystemExit(f"{file} changed the reviewed module set")
+    macros = set(re.findall(r"\b(\w+)\s*!(?=\s*[(\[{])", source))
+    # The Rust expression if !(...) also matches this pattern.
+    if macros - {"if", "anyhow", "assert", "assert_eq", "bail", "ensure", "format", "matches", "panic", "vec"}:
+        raise SystemExit(f"{file} acquired an unapproved macro")
     if file in {"src/chess/exchanges.rs", "src/chess/mates.rs",
                 "src/chess/line_tactics.rs", "src/chess/forks.rs"}:
         helpers = "{parse_move, position}" if file in {"src/chess/exchanges.rs", "src/chess/forks.rs"} else "position"
@@ -65,7 +75,9 @@ mod tests {{
                      "io::SeekFrom::Start", "io::Seek", "fmt::Display", "fmt::Formatter",
                      "fmt::Result", "error::Error", "sync::atomic::AtomicBool",
                      "sync::atomic::Ordering::Relaxed"):
-            source = source.replace("std::" + path, "")
+            source = re.sub(r"\bstd::" + re.escape(path) + r"\b", "", source)
+        # The local io alias is used only for parser result and timeout types.
+        source = re.sub(r"\bio::(?:Result|ErrorKind::TimedOut)\b", "", source)
     if file == "src/tactic_lesson.rs":
         allowed = "serde"
         source = source.replace("use crate::chess::evidence::{Contrast, Evidence, Frame, Pattern};", "")
@@ -90,7 +102,7 @@ mod tests {{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };""", "")
-    if re.search(r'\bstd\b|\buse\s*\{|\bextern\s+crate', source):
+    if re.search(r'\b(?:std|io)\b|\buse\s*\{|\bextern\s+crate', source):
         raise SystemExit(f"{file} acquired a standard library or grouped capability")
     if re.search(r'\b(crate|rusqlite|tokio|reqwest|axum|fs|process|net|thread)\s*::|super\s*::\s*super', source):
         raise SystemExit(f"{file} must remain a pure value consumer")
@@ -99,7 +111,7 @@ mod tests {{
     paths = set(re.findall(r'(?<![.\w:])(?:::\s*)?([a-z_]\w*)\s*::', source))
     permitted = set(allowed.split("|")) - {"std"}
     if file == "src/chess.rs":
-        permitted.update({"blake3", "fen", "uci", "forks", "limit", "line_tactics", "self", "io"})
+        permitted.update({"blake3", "fen", "uci", "forks", "limit", "line_tactics", "self"})
     if file.startswith("src/chess/"):
         permitted.update({"attacks", "exchanges", "forks", "limit", "line_tactics",
                           "mates", "i16", "str", "u8"})
@@ -117,5 +129,10 @@ def consumers(folder, suffixes, pattern):
 require(consumers("src", {".rs"}, r'\b(tactic_lesson|tactic_explanation|chess::evidence|ReadTacticExplanation)\b'),
         {"src/main.rs", "src/application.rs", "src/db/interactive.rs", "src/tactic_lesson.rs",
          "src/db/interactive/tactic_explanation.rs"}, "native explanation users")
+# Track the evidence types separately, including grouped or multiline imports.
+require(consumers("src", {".rs"}, r'\bProofBudget\b|\bevidence\s*::|::\s*evidence\b'
+                                  r'|\buse\s+[^;]*?::[^;]*?\bevidence\b'),
+        {"src/chess/limit.rs", "src/chess/evidence.rs", "src/chess/evidence/tests.rs",
+         "src/tactic_lesson.rs", "src/db/interactive/tactic_explanation.rs"}, "proof users")
 require(consumers("ui/src", {".js", ".jsx"}, r'tactic_lesson\.js|tactic_explanation\.jsx|tactics/explanations/'),
         {"ui/src/tactic_explanation.jsx", "ui/src/puzzle_play.jsx", "ui/src/study.jsx"}, "board consumers")
