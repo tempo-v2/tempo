@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { readWorkspaceView } from "./api.js";
 import { play, position } from "./board.jsx";
 import { score } from "./opening_analysis.jsx";
 import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
@@ -55,9 +55,9 @@ export function ReviewBoard({ dataset, color, route, sounds, history, book, star
     checking.current = controller;
     say("Checking repertoire…");
     try {
-      const result = await api("games/preview", { dataset, color, ...route,
-        practice: { revision: book.revision, ply: start, movement } },
-        AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]), { requireJson: true });
+      const data = { dataset, color, ...route,
+        practice: { revision: book.revision, ply: start, movement } };
+      const result = await readWorkspaceView("games/preview", controller.signal, { data, timeoutMs: 6000 });
       if (controller.signal.aborted || document.hidden) return;
       if (result.withheld) return onWithheld();
       if (result.kind !== "miss" || result.revision !== book.revision || result.ply !== start) {

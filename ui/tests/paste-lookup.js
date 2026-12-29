@@ -326,3 +326,66 @@ test("Study invalidation fences a late status without overlapping deliveries or 
   await tap("Back to Games");
   assert.equal(listeners.size, 0);
 });
+
+for (const stage of ["fetch", "decode"]) test("side change waits for physical Reveal " + stage, async t => {
+  const calls = [], starts = [];
+  let release, first, peak = 0, active = 0;
+  const {tap, text} = await submitPreview(t, {}, jobServer((action, body) => {
+    if (action === "start") starts.push(body.color);
+  }), undefined, ({color, practice}, signal) => {
+    calls.push([color, Boolean(practice)]);
+    peak = Math.max(peak, ++active);
+    if (!practice) {
+      active--;
+      return Response.json({kind:"miss", ply:color === "white" ? 0 : 1, revision:"v1", answers:[]});
+    }
+    first = signal;
+    const answer = {kind:"miss", ply:0, revision:"v1", answers:["d2d4"]};
+    const hold = () => new Promise(resolve => { release = () => { active--; resolve(answer); }; });
+    return stage === "fetch" ? hold().then(value => Response.json(value)) : {ok:true, json:hold};
+  });
+  await tap("White");
+  await tap("Reveal answer");
+  await tap("Playing as white · Change side");
+  assert.ok(first.aborted);
+  await tap("Black");
+  const before = calls.slice();
+  const jobs = starts.slice();
+  await act(async () => release());
+  assert.equal(peak, 1);
+  assert.deepEqual(before, [["white",false],["white",true]]);
+  assert.deepEqual(jobs, ["white"]);
+  assert.deepEqual(calls, [...before,["black",false]]);
+  assert.deepEqual(starts, ["white","black"]);
+  assert.match(text(), /Playing as black.*What do you play/);
+  assert.doesNotMatch(text(), /In book d4/);
+});
+
+test("Reveal retry includes admission in its six-second budget", async t => {
+  let now = Date.now(), expire, release, attempts = 0;
+  t.mock.method(Date, "now", () => now);
+  const {tap, text} = await submitPreview(t, {}, jobServer(), undefined, ({practice}) => {
+    if (!practice) return;
+    const answer = {kind:"miss", ply:0, revision:"v1", answers:["d2d4"]};
+    if (++attempts === 1) return new Promise(resolve => { release = () => resolve(Response.json(answer)); });
+    return Response.json(answer);
+  });
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms === 6000) expire = fn;
+    return original(fn, ms, ...args);
+  });
+  await tap("White");
+  await tap("Reveal answer");
+  await act(async () => expire());
+  assert.match(text(), /Answer unavailable/);
+  await tap("Reveal answer");
+  assert.match(text(), /Checking repertoire/);
+  now += 6100;
+  await act(async () => release());
+  assert.equal(attempts, 1);
+  assert.match(text(), /Answer unavailable/);
+  await tap("Reveal answer");
+  assert.equal(attempts, 2);
+  assert.match(text(), /In book d4/);
+});
