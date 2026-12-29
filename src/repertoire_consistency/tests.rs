@@ -849,7 +849,7 @@ async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
         ("preview", RepertoireReviewPreview),
     ] {
         let mut pending = Box::pin(post(suffix, incomplete()));
-        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
         assert_eq!(reader.slot().available_permits(), 0, "unadmitted {suffix} body");
         let busy = tokio::time::timeout(Duration::from_millis(100), post(suffix, incomplete())).await??;
         assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -863,7 +863,7 @@ async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
     }
     for (suffix, other) in [("engine", "compare"), ("compare", "engine")] {
         let mut pending = Box::pin(post(suffix, incomplete()));
-        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
         let busy = tokio::time::timeout(Duration::from_millis(100), post(other, incomplete())).await??;
         assert_eq!(busy.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(busy.into_body(), 256).await?;
