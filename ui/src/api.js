@@ -51,7 +51,7 @@ const disclosureCommands = new Set([
 // invalidation fence are independent of when fetch and body decoding finish.
 const reportReads = new WeakMap();
 
-async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal, pending) {
+async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal, pending, onSettled) {
   parentSignal?.throwIfAborted();
   const controller = new AbortController();
   const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
@@ -63,9 +63,12 @@ async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, pa
   });
   try {
     const delivery = api(path, data, signal, { requireJson });
-    if (pending) {
-      pending.add(delivery);
-      const release = () => pending.delete(delivery);
+    if (pending || onSettled) {
+      pending?.add(delivery);
+      const release = () => {
+        pending?.delete(delivery);
+        onSettled?.();
+      };
       delivery.then(release, release);
     }
     return await Promise.race([delivery, expired]);
@@ -92,7 +95,11 @@ export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
 }
 
 export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
-  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal, reportReads.get(signal));
+  return deliverView(path, data, signal, timeoutMs);
+}
+
+function deliverView(path, data, signal, timeoutMs, onSettled) {
+  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal, reportReads.get(signal), onSettled);
 }
 
 export function fileText(event, setter, setError, signal, maxMiB = 64) {
@@ -109,6 +116,34 @@ export function fileText(event, setter, setError, signal, maxMiB = 64) {
 // Only disposable reads use this deadline. Durable commands keep their recovery rules.
 export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);
+}
+
+// Workspace disclosure and retained details can outlive their last reader.
+// Keep only the physical delivery slot, never an old authorization or result.
+// Each mounted waiter leaves immediately on cancellation, even during a burst.
+const workspaceReads = new Map();
+export async function readWorkspaceView(path, signal) {
+  signal.throwIfAborted();
+  while (workspaceReads.has(path)) {
+    const waiting = workspaceReads.get(path);
+    await new Promise(resolve => {
+      function wake() {
+        waiting.delete(wake);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      }
+      waiting.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+    signal.throwIfAborted();
+  }
+  const waiting = new Set();
+  workspaceReads.set(path, waiting);
+  // The UI timeout may win the race before fetch or JSON decoding settles.
+  return deliverView(path, undefined, signal, 1000, () => {
+    workspaceReads.delete(path);
+    for (const wake of waiting) wake();
+  });
 }
 
 export function readViewWithRetry(path, signal) {

@@ -827,8 +827,9 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   assert.equal(calls.includes("/api/openings"), false);
 });
 
-test("Library protects addressed opening handoffs and legacy Study saves without gating ordinary authoring", async t => {
+async function libraryScreen(t) {
   const screen = await mount(t, `
+    export { CardAnalysis } from "./src/card_analysis.jsx";
     import React from "react";
     import { Openings } from "./src/library.jsx";
     import { Notifications } from "./src/notifications.jsx";
@@ -838,6 +839,81 @@ test("Library protects addressed opening handoffs and legacy Study saves without
   const sounds = { play() {}, cancel() {} };
   const draft = { dataset, continuationId: "draft", source: "browser",
     fen, moves: ["g1f3"], color: "white", start_at: 0, destination: "new" };
+  return { screen, dataset, sounds, draft };
+}
+
+for (const observer of [true, false]) for (const decode of [false, true]) {
+  test(`Library remount holds ${observer ? "workspace disclosure" : "issued detail"} through ${decode ? "decode" : "fetch"}`, async t => {
+    const { screen, dataset, sounds, draft } = await libraryScreen(t);
+    const ref = { dataset, kind: "opening", id: 15, revision: 2 };
+    const proof = { dataset, disclosure_basis: "open", legacy_drafts_allowed: true };
+    const detail = { dataset, boards: [{ route: { fen, moves: draft.moves }, color: "white", ply: 0 }] };
+    const held = Promise.withResolvers();
+    let deadline;
+    const arm = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+      if (delay === 1000) deadline = callback;
+      return arm(callback, delay, ...args);
+    });
+    let expire;
+    const signals = [];
+    let other = 0;
+    t.mock.method(globalThis, "fetch", async (path, { signal }) => {
+      const { pathname, searchParams } = new URL(path, "https://tempo.test");
+      if (pathname === "/api/context") return reply({ dataset });
+      if (pathname === "/api/openings/repertoires") return reply([]);
+      if (pathname === "/api/openings/consistency/disclosure") {
+        if (!observer) return reply(proof);
+      } else if (pathname === "/api/study/card-analysis") {
+        if (searchParams.get("revision") !== "2") {
+          other++;
+          return reply({ dataset, withheld: true });
+        }
+      } else return reply({ status: "unavailable" });
+      signals.push(signal);
+      if (signals.length === 1) {
+        expire = deadline;
+        return decode ? { ok: true, json: () => held.promise } : held.promise;
+      }
+      if (signals.length === 2) return reply(observer ? { ...proof, legacy_drafts_allowed: false } : { dataset, withheld: true });
+      return reply(observer ? proof : detail);
+    });
+    const open = () => screen.render("Library", { sounds, fromGame: observer ? draft : { ...draft, analysisRef: ref } });
+    await open();
+    assert.equal(signals.length, 1);
+    if (decode) {
+      await act(async () => expire());
+      assert.equal(signals[0].reason.name, "TimeoutError");
+    }
+    await screen.clear();
+    assert.ok(signals[0].aborted);
+    if (!observer) {
+      const analyze = ref => screen.render("CardAnalysis", { opened: { ref }, sounds, close() {} });
+      await analyze({ ...ref, revision: 3 });
+      assert.equal(other, 1, "an unrelated revision can load immediately");
+      await analyze(ref);
+      assert.equal(signals.length, 1, "Study and Library share the same issued address");
+      await screen.clear();
+    }
+    for (let i = 0; i < 5; i++) {
+      await open();
+      await screen.clear();
+    }
+    await open();
+    assert.equal(signals.length, 1);
+    const stale = observer ? proof : detail;
+    await act(async () => held.resolve(decode ? stale : reply(stale)));
+    assert.equal(signals.length, 2, "one fresh read after settlement");
+    assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+    await screen.clear();
+    await open();
+    assert.equal(signals.length, 3);
+    assert.match(screen.document.body.textContent, /Nf3/);
+  });
+}
+
+test("Library protects addressed opening handoffs and legacy Study saves without gating ordinary authoring", async t => {
+  const { screen, dataset, sounds, draft } = await libraryScreen(t);
   let unrestricted = false;
   const calls = [];
   t.mock.method(globalThis, "fetch", async path => {

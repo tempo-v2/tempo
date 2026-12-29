@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, readView, visibleOpeningReport, visibleRead } from "./api.js";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { api, readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
 
 // One visible, disposable observation for all mounted workspace readers.
 // A hint, failed proof or changed basis can only invalidate. Even after a
@@ -17,7 +17,7 @@ function observeDisclosure(update) {
   observers.add(update);
   if (!subscription) {
     subscription = visibleOpeningReport(async signal => {
-      const proof = await readView("openings/consistency/disclosure", signal).catch(() => null);
+      const proof = await readWorkspaceView("openings/consistency/disclosure", signal).catch(() => null);
       if (signal.aborted || document.hidden) return;
       const basis = proof?.disclosure_basis;
       const valid = typeof basis === "string" && basis && typeof proof.dataset === "string";
@@ -60,21 +60,8 @@ export function useLegacyDraftPermission(dataset) {
   return !document.hidden && proof?.legacyAllowed && proof.dataset === dataset;
 }
 
-// Cancellation fences publication immediately. Keep the slot until fetch and
-// JSON decoding actually settle, including across changes of address.
 export function useCardRead() {
-  const delivery = useRef(null);
-  return useCallback(async (path, signal) => {
-    if (delivery.current) await delivery.current;
-    signal.throwIfAborted();
-    const response = analysisRead(path, undefined, 1000, signal);
-    delivery.current = response.then(() => {}, () => {});
-    try {
-      return await response;
-    } finally {
-      delivery.current = null;
-    }
-  }, []);
+  return readWorkspaceView;
 }
 
 export function issuedAnalysisPath({ dataset, kind, id, revision }) {
