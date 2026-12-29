@@ -29,7 +29,8 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     crate::daily_store::prepare_test_day(&mut db, now)?;
     let writer = Writer::start(db, None)?;
     let next = study::next(writer.clone());
-    let answer = study::answer(writer.clone());
+    let answer_writer = writer.clone();
+    let answer_path = path.clone();
     let current = study::current(path.clone());
     let issue = |after| {
         (
@@ -78,7 +79,7 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
     })
     .await?;
     let input = intent();
-    let acceptance = tokio::spawn(async move { answer.execute(input).await });
+    let acceptance = tokio::spawn(study::answer(answer_writer, answer_path, input));
     timeout(wait, async {
         while writer.queued_study() == 0 {
             tokio::task::yield_now().await;
@@ -115,8 +116,8 @@ async fn study_progresses_under_optional_pressure() -> Result<()> {
             .await
     });
     let started = running.await?;
-    let replay = study::answer(writer.clone());
-    let retried = timeout(wait, replay.execute(intent())).await??;
+    let replay = study::answer(writer.clone(), path.clone(), intent());
+    let retried = timeout(wait, replay).await??;
     assert_eq!(receipt, serde_json::to_value(retried)?);
     assert!(expensive.await?.is_err());
     eprintln!(

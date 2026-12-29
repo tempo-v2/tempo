@@ -78,6 +78,7 @@ pub enum Reader {
     BookMissSettings,
     GameSyncSettings,
     CaptureReceipt,
+    TacticReceipt,
     Drill,
     DrillPosition,
     GameDeparture,
@@ -213,6 +214,7 @@ impl Reader {
             | OpeningMissReceipt
             | OpeningHandoff
             | StudyAddition
+            | TacticReceipt
             | CaptureReceipt => &COMMAND_READS,
             Counts
             | GamesStatus

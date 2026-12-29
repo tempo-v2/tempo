@@ -51,15 +51,20 @@ fn saved_feedback(
     Ok(feedback.map(|view| (miss.fen, view)))
 }
 
-pub(crate) fn demonstration_query(
-    database: PathBuf,
-) -> Query<(String, i64), Option<crate::game_tactic_feedback::Demonstration>> {
-    Query { database, slot: Reader::TacticDemonstration, read: demonstration }
+pub(crate) struct Demonstration(pub(crate) PathBuf);
+
+impl Demonstration {
+    pub(crate) async fn execute(&self, key: (String, i64)) -> Result<Vec<u8>> {
+        crate::optional_read::read_until(Reader::TacticDemonstration, self.0.clone(), move |db, stopped| {
+            demonstration(db, key, stopped)
+        }).await
+    }
 }
 
 fn demonstration(
     db: &mut Connection,
     (dataset, play): (String, i64),
+    stopped: &dyn Fn() -> bool,
 ) -> Result<Option<crate::game_tactic_feedback::Demonstration>> {
     let tx = db.transaction()?;
     ensure!(db::dataset(&tx)? == dataset, Conflict::Dataset);
@@ -70,7 +75,7 @@ fn demonstration(
     if let Some(proof) = &proof {
         ensure!(proof.moves.len() <= crate::chess::exchanges::MAX_PLIES, Conflict::Attempt);
         crate::study_disclosure::check_tactic_route(
-            &tx, &crate::chess::Route { fen, moves: proof.moves.clone() },
+            &tx, &crate::chess::Route { fen, moves: proof.moves.clone() }, stopped,
         )?;
     }
     Ok(proof)

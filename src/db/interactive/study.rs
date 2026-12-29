@@ -56,18 +56,17 @@ pub(crate) fn opening_focus_unseen(
     }
 }
 
-pub(crate) fn answer(writer: Writer) -> StudyCommand<AnswerIntentV1, AcceptedView> {
-    StudyCommand {
-        writer,
-        apply: |db, input| {
-            let reply = review::answer(db, input)?;
-            if let Some(fen) = &reply.replay_fen {
-                let tx = db.transaction()?;
-                crate::study_disclosure::check_tactic_root(&tx, fen)?;
-            }
-            Ok(reply)
-        },
+pub(crate) async fn answer(
+    writer: Writer, database: PathBuf, input: AnswerIntentV1,
+) -> anyhow::Result<AcceptedView> {
+    let dataset = input.dataset.clone();
+    let reply = writer.study(move |db| review::answer(db, input)).await?;
+    if let Some(fen) = reply.replay_fen.clone() {
+        return super::practice::authorize(database, dataset, reply, move |tx, _, _| {
+            crate::study_disclosure::check_tactic_root(tx, &fen)
+        }).await;
     }
+    Ok(reply)
 }
 
 pub(crate) struct OpeningDelivery {
@@ -116,18 +115,19 @@ impl OpeningDelivery {
     }
 }
 
-pub(crate) fn puzzle_move(writer: Writer) -> StudyCommand<full_line::Move, full_line::MoveReply> {
-    StudyCommand {
-        writer,
-        apply: |db, input| {
-            let reply = review::move_full_line(db, input, review::FullLineSurface::Study)?;
-            if reply.replayed {
-                let tx = db.transaction()?;
-                crate::study_disclosure::check_play(&tx, &reply.view)?;
-            }
-            Ok(reply)
-        },
+pub(crate) async fn puzzle_move(
+    writer: Writer, database: PathBuf, input: full_line::Move,
+) -> anyhow::Result<full_line::MoveReply> {
+    let dataset = input.dataset.clone();
+    let reply = writer.study(move |db| {
+        review::move_full_line(db, input, review::FullLineSurface::Study)
+    }).await?;
+    if reply.replayed {
+        return super::practice::authorize(database, dataset, reply, |tx, reply, stopped| {
+            crate::study_disclosure::check_play(tx, &reply.view, stopped)
+        }).await;
     }
+    Ok(reply)
 }
 
 pub(crate) struct AddNew(Writer);
@@ -635,48 +635,46 @@ impl TacticEditPreparation {
     }
 }
 
-fn deliver_correction(
-    db: &mut rusqlite::Connection,
+async fn deliver_correction(
+    writer: Writer,
+    database: PathBuf,
     input: crate::tactic_correction::Command,
-    kind: &str,
+    kind: &'static str,
 ) -> anyhow::Result<crate::study::CorrectionView> {
     let activity = input.activity;
-    let reply = review::correct_tactic(db, input, kind, true)?;
+    let dataset = input.dataset.clone();
+    let reply = writer.study(move |db| review::correct_tactic(db, input, kind, true)).await?;
     if reply.replayed {
-        let tx = db.transaction()?;
-        crate::study_disclosure::check_correction(&tx, kind, activity)?;
+        return super::practice::authorize(database, dataset, reply, move |tx, _, stopped| {
+            crate::study_disclosure::check_correction(tx, kind, activity, stopped)
+        }).await;
     }
     Ok(reply)
 }
 
-pub(crate) fn answer_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {
-    StudyCommand {
-        writer,
-        apply: |db, input| deliver_correction(db, input, "answer"),
-    }
+pub(crate) async fn answer_correction(
+    writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
+) -> anyhow::Result<crate::study::CorrectionView> {
+    deliver_correction(writer, database, input, "answer").await
 }
 
-pub(crate) fn study_correction(writer: Writer) -> StudyCommand<crate::tactic_correction::Command, crate::study::CorrectionView> {
-    StudyCommand {
-        writer,
-        apply: |db, input| deliver_correction(db, input, "puzzle"),
-    }
+pub(crate) async fn study_correction(
+    writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
+) -> anyhow::Result<crate::study::CorrectionView> {
+    deliver_correction(writer, database, input, "puzzle").await
 }
 
-pub(crate) fn practice_correction(writer: Writer) -> Command<crate::tactic_correction::Command, super::practice::Delivery<crate::study::CorrectionView>> {
+pub(crate) async fn practice_correction(
+    writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
+) -> anyhow::Result<super::practice::Delivery<crate::study::CorrectionView>> {
     use super::practice;
-    Command {
-        writer,
-        apply: |db, input| {
-            let activity = input.activity;
-            let address = practice::Address::Correction { activity, step: input.step };
-            let dataset = input.dataset.clone();
-            let reply = review::correct_tactic(db, input, "puzzle", false)?;
-            Ok(practice::deliver(db, dataset, address, reply, |tx, _| {
-                crate::study_disclosure::check_correction(tx, "puzzle", activity)
-            }))
-        },
-    }
+    let activity = input.activity;
+    let address = practice::Address::Correction { activity, step: input.step };
+    let dataset = input.dataset.clone();
+    let reply = writer.foreground(move |db| review::correct_tactic(db, input, "puzzle", false)).await?;
+    Ok(practice::deliver(database, dataset, address, reply, move |tx, _, stopped| {
+        crate::study_disclosure::check_correction(tx, "puzzle", activity, stopped)
+    }).await)
 }
 
 #[cfg(test)]

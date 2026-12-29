@@ -38,10 +38,17 @@ mod tactical_reports;
 
 /// Check only the pre-move positions exposed by this delivery. In particular
 /// the board *reached* at the end of a prefix can still be a blind exercise.
-pub(crate) fn check_tactic_route(db: &Connection, route: &crate::chess::Route) -> Result<()> {
+pub(crate) fn check_tactic_route(
+    db: &Connection,
+    route: &crate::chess::Route,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     let withheld = withheld_opening_positions(db)?;
     ensure!(
-        !crate::chess::route_crosses_positions(route, &withheld, &|| Ok(()))?,
+        !crate::chess::route_crosses_positions(route, &withheld, &|| {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            Ok(())
+        })?,
         OpeningAnswerWithheld
     );
     Ok(())
@@ -56,21 +63,30 @@ pub(crate) fn check_tactic_root(db: &Connection, fen: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_play(db: &Connection, view: &crate::study::FullLineView) -> Result<()> {
+pub(crate) fn check_play(
+    db: &Connection,
+    view: &crate::study::FullLineView,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     if let Some(solution) = &view.solution {
-        return check_tactic_route(db, solution);
+        return check_tactic_route(db, solution, stopped);
     }
     if view.step != 0 {
         let mut route = crate::full_line_store::load(db, view.play)?.route;
         let end = usize::try_from(view.step)?;
         ensure!(end <= route.moves.len(), crate::study::Conflict::Attempt);
         route.moves.truncate(end);
-        check_tactic_route(db, &route)?;
+        check_tactic_route(db, &route, stopped)?;
     }
     Ok(())
 }
 
-pub(crate) fn check_correction(db: &Connection, kind: &str, activity: i64) -> Result<()> {
+pub(crate) fn check_correction(
+    db: &Connection,
+    kind: &str,
+    activity: i64,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     let route = crate::tactic_correction::issued_route(db, kind, activity)?;
-    check_tactic_route(db, &route)
+    check_tactic_route(db, &route, stopped)
 }

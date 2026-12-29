@@ -45,29 +45,22 @@ command!(
         })
     }
 );
-command!(
-    pack_start,
-    lichess_play::Start,
-    crate::study::FullLineView,
-    |db, input| {
-        let view = lichess_play::start(db, input)?;
-        practice::start(db, view)
-    }
-);
-command!(
-    pack_move,
-    full_line::Move,
-    practice::Delivery<full_line::MoveReply>,
-    |db, input| {
-        let address = practice::Address::Move { play: input.play, step: input.step };
-        let reply = review::move_full_line(
-            db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
-        )?;
-        Ok(practice::deliver(db, reply.view.dataset.clone(), address, reply, |tx, reply| {
-            crate::study_disclosure::check_play(tx, &reply.view)
-        }))
-    }
-);
+pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<crate::study::FullLineView> {
+    let view = writer.foreground(move |db| lichess_play::start(db, input)).await?;
+    practice::start(database, view).await
+}
+
+pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<practice::Delivery<full_line::MoveReply>> {
+    let address = practice::Address::Move { play: input.play, step: input.step };
+    let dataset = input.dataset.clone();
+    let reply = writer.foreground(move |db| review::move_full_line(
+        db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
+    )).await?;
+    Ok(practice::deliver(database, dataset, address, reply, |tx, reply, stopped| {
+        crate::study_disclosure::check_play(tx, &reply.view, stopped)
+    }).await)
+}
+
 command!(
     prepare_book_misses,
     book_miss::RunCommand,
@@ -348,8 +341,8 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     Ok(json!({"id":id}))
 });
 
-command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, |db, input| {
-    let view = crate::game_puzzles::start(db, input)?;
-    practice::start(db, view)
-});
+pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<crate::study::FullLineView> {
+    let view = writer.foreground(move |db| crate::game_puzzles::start(db, input)).await?;
+    practice::start(database, view).await
+}
 command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

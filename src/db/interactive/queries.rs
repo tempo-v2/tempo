@@ -336,18 +336,25 @@ query!(
     LichessPlays,
     |db, after| full_line_store::pending(db, after)
 );
-query!(
-    pack_resume,
-    i64,
-    crate::study::FullLineView,
-    LichessPlays,
-    |db, play| {
-        let tx = db.transaction()?;
-        let view = full_line_store::resume_tactics(&tx, play)?;
-        crate::study_disclosure::check_play(&tx, &view)?;
-        Ok(view)
+pub(crate) struct PackResume(pub(crate) PathBuf);
+
+impl PackResume {
+    pub(crate) async fn execute(&self, play: i64) -> anyhow::Result<Vec<u8>> {
+        optional_read::project_before(
+            Reader::LichessPlays, self.0.clone(),
+            std::time::Instant::now() + optional_read::DEADLINE,
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                let view = full_line_store::resume_tactics(&tx, play)?;
+                crate::study_disclosure::check_play(&tx, &view, stopped)?;
+                Ok(view)
+            },
+            optional_read::encode,
+        ).await
     }
-);
+}
+
 pub(crate) fn book_miss_status(database: PathBuf) -> MissRead<book_miss::StatusQuery> {
     MissRead { database, lane: Reader::BookMissStatus, read: book_miss::status }
 }

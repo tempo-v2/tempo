@@ -232,6 +232,21 @@ fn ordinary_tactic_disclosure_needs_only_active_position_facts() -> Result<()> {
         | AuthAction::Update { .. } => Authorization::Deny,
         _ => Authorization::Allow,
     }));
+    // An unrelated route must stop at cancellation before parsing the
+    // next move, even when there is no more SQL to interrupt.
+    let route = chess::Route {
+        fen: chess::fen(&chess::board_at(
+            &chess::Route { fen: fen.clone(), moves: vec!["e2e4".into()] }, 1,
+        )?),
+        moves: vec!["e7e5".into(), "invalid".into()],
+    };
+    let visited = std::cell::Cell::new(0);
+    let interrupted = crate::study_disclosure::check_tactic_route(&reader, &route, &|| {
+        visited.set(visited.get() + 1);
+        visited.get() == 2
+    });
+    assert!(matches!(interrupted, Err(e) if e.is::<crate::optional_read::Unavailable>()));
+    assert_eq!(visited.get(), 2);
     let result = crate::study_disclosure::check_tactic_root(&reader, &fen);
     assert!(
         matches!(&result,Err(e) if e.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
