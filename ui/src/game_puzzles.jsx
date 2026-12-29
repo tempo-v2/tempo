@@ -352,7 +352,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   useEffect(() => {
-    if (focus || play || invalidRange) return;
+    const restoringDrill = play?.entry.drill === viewIdentity && snapshot?.identity !== viewIdentity;
+    if (focus || (play && !restoringDrill) || invalidRange) return;
     return visibleRead(async signal => {
       try {
         const page = decodePage(await readViewWithRetry(base + "?" + viewIdentity, signal), dataset);
@@ -360,14 +361,14 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       } catch (error) {
         if (signal.aborted) return;
         if (error.code === "stale_dataset") onDatasetChanged();
-        else if (error.code === "stale_puzzle_cursor" && pages.length > 1) {
+        else if (error.code === "stale_puzzle_cursor" && pages.at(-1)) {
           // The old page has no reliable successor. Refresh without starting a different puzzle.
           setSnapshot(null);
           resetPage();
         } else setSnapshot(prior => prior?.identity === viewIdentity && prior?.page
           ? { ...prior, error: error.message } : { identity: viewIdentity, error: error.message });
       }
-    }, pages.length === 1 ? 5000 : undefined);
+    }, !play && pages.length === 1 ? 5000 : undefined);
   }, [viewIdentity, listRetry, Boolean(play), Boolean(invalidRange)]);
 
   async function loadPlay(id, entry, signal, generation = selection.current) {
@@ -390,7 +391,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   async function start(entry, prior, jump) {
     const command = prior ?? {
       kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
-        practice: true, request: focus ? entry.practiceRequest : crypto.randomUUID() },
+        practice: true, ...(entry.drill ? { misses_only: true } : {}), request: focus ? entry.practiceRequest : crypto.randomUUID() },
     };
     if (!admitStartDelivery("foreground", command.intent)) {
       if (focus) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
@@ -542,6 +543,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
+        if (typeof saved.entry.drill === "string") {
+          const query = new URLSearchParams(saved.entry.drill);
+          if (query.get("dataset") === dataset && query.get("motif")) {
+            setTheme(query.get("motif"));
+            setBlind(false);
+            setPiece(query.get("piece") || "");
+            setFrom(query.get("from") || "");
+            setThrough(query.get("through") || "");
+            setPages([query.get("after")]);
+          }
+        }
         await loadPlay(saved.play, saved.entry, signal, generation);
         if (!signal.aborted && selection.current === generation) setRestoreIssue(null);
       }
@@ -555,7 +567,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   useEffect(() => {
     if (!nextEntry || !visible?.page) return;
     setNextEntry(false);
-    if (visible.page.rows.length) void start(visible.page.rows[0]);
+    if (visible.page.rows.length) void start({ ...visible.page.rows[0], drill: nextEntry.drill ? viewIdentity : undefined });
   }, [nextEntry, visible]);
 
   const openedAddress = useRef(null);
@@ -615,7 +627,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   if (play) {
     const { view, entry } = play;
-    const index = rows.findIndex(item => item.game === entry.game && item.ply === entry.ply);
+    const index = entry.drill && entry.drill !== viewIdentity ? -1 : rows.findIndex(item => item.game === entry.game && item.ply === entry.ply);
     const following = index >= 0 && rows[index + 1];
     const nextPage = index >= 0 && visible?.page?.next;
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
@@ -623,7 +635,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
         {setControls || <>
           <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
-          <h2>Game puzzle</h2>
+          <h2>{entry.drill ? "Motif drill" : "Game puzzle"}</h2>
         </>}
         {startState?.pending && <span role="status">Opening puzzle…</span>}
         {recoveryIssue && <span role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></span>}
@@ -632,6 +644,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       </>}
       continuation={<>
         <GameStudyFeedback result={view.result} />
+        {entry.drill && view.result?.rating === "Good" && !view.result.game_study &&
+          <p role="status">Solved · Study unchanged</p>}
         <p>{entry.motif}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {focus && !startState && (focusedPlay ?
@@ -644,11 +658,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           }}>{focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>
           : <button disabled={startSlots >= 2} onClick={() => start(startAt)}>Continue practice set</button>)}
         {!focus && (following || nextPage) && <button disabled={startSlots >= 2 || startState?.pending} onClick={() => {
-          if (following) void start(following);
+          if (following) void start({ ...following, drill: entry.drill });
           else {
             leave();
             setPages(prior => [...prior, nextPage]);
-            setNextEntry(true);
+            setNextEntry({ drill: entry.drill });
           }
         }}>Next puzzle</button>}
       </>} />;
@@ -677,9 +691,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           resetPage();
         }
         setBlind(!blind);
-      }}>{blind ? "Show themes and pieces" : "Hide themes and pieces"}</button>
+      }}>{blind ? "Choose a motif to drill" : "Hide themes and pieces"}</button>
       {!blind && <>
-        <label>Theme <select value={theme} onChange={event => { setTheme(event.target.value); resetPage(); }}>
+        <label>Motif <select value={theme} onChange={event => { setTheme(event.target.value); resetPage(); }}>
           <option value="">All themes</option>
           {themeOptions.map(value => <option key={value} value={value}>{value}</option>)}
         </select></label>
@@ -702,6 +716,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         resetPage();
       }}>Clear filters</button>}
     </div>
+    {theme && !invalidRange && <div>
+      <p>Misses go to Study as Again. Correct solves leave your schedule unchanged.</p>
+      <button disabled={!rows.length || startSlots >= 2 || startState?.pending}
+        onClick={() => start({ ...rows[0], drill: viewIdentity })}>Drill {theme}</button>
+    </div>}
     {invalidRange && <p role="alert">The end date must be on or after the start date.</p>}
     {startState?.pending && <p role="status">Opening puzzle…</p>}
     {startSlots >= 2 && !startState?.pending && <p role="status">Waiting for saved starts to settle…</p>}
@@ -723,11 +742,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
       <ul className="game-puzzle-list">
         {rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
-          <button className="puzzle-row" disabled={startSlots >= 2 || startState?.pending} onClick={() => start(entry)}>
+          <button className="puzzle-row" disabled={startSlots >= 2 || startState?.pending} onClick={() => start(theme ? { ...entry, drill: viewIdentity } : entry)}>
             <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
             <span>Move {Math.floor(entry.ply / 2) + 1}</span>
             <span>{entry.played_day || "Undated game"}</span>
-            <strong>Practice →</strong>
+            <strong>{theme ? "Drill →" : "Practice →"}</strong>
           </button>
         </li>)}
       </ul>

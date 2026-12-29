@@ -158,6 +158,7 @@ pub(crate) fn move_full_line_at(
         if issued.mode == "practice" {
             if matches!(surface, FullLineSurface::Tactics { .. })
                 && full_line_store::game_study_intent(&tx, input.play)?
+                && (matches!(rating, Rating::Again) || !full_line_store::is_game_drill(&tx, input.play)?)
             {
                 settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
             }
