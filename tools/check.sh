@@ -44,6 +44,7 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary study_disclosure::tactical_reports::blind_tactic_withholds_only_matching_game_reports
     check_boundary game_feedback::tests::legacy::blind_feedback_status_ignores_predecessor_verdict
     check_boundary game_feedback::tests::legacy::predecessor_observations_cannot_gate_compare_or_replay
     check_boundary book_miss::disclosure::backfill_isolates_invalid_retained_rows

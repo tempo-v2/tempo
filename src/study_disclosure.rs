@@ -32,3 +32,6 @@ pub(crate) fn check_opening_positions(positions: &[String], withheld: &[String])
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tactical_reports;
