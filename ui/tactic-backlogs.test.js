@@ -163,6 +163,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let stalePuzzle = false;
     let failMotifList = false;
     let holdCursor = false;
+    let loseCursorStart = false;
     let releaseCursor;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const method = options?.method ?? "GET";
@@ -215,6 +216,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
         case "/api/tactics/game-puzzles/start":
           assert.equal(body.practice, true);
           if (stalePuzzle) return Response.json({ code: "puzzle_changed" }, { status: 409 });
+          if (loseCursorStart) {
+            loseCursorStart = false;
+            return Response.json({ error: "Lost page Start" }, { status: 503 });
+          }
           if (body.request === holdSavedStart) {
             return new Promise(resolve => { releaseSavedStart = () => resolve(Response.json(
               body.puzzle === following.puzzle ? exchangeView : gameView)); });
@@ -916,6 +921,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("Game puzzleMove 42022-01-01Practice →");
     await solve();
     const beforeSolve = starts().length;
+    const retainedPredecessor = storage.getItem(playKey);
     await tick(1300);
     await dashboard(true);
     await tick(2000);
@@ -935,17 +941,25 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await tick(2000);
     assert.equal(starts().length, beforeSolve + 1, "an uncertain Start has no second timer");
     await act(async () => root.render(null));
+    // Simulate interruption between the successor journal write and clearing
+    // the previous tab pointer. Both records survive together.
+    storage.setItem(playKey, retainedPredecessor);
+    restoreSolved = true;
     await dashboard();
     await click("From your games");
     await tick(2000);
     assert.deepEqual(starts().slice(beforeSolve), [starts()[beforeSolve], starts()[beforeSolve]],
       "reload redelivers the same Start and never schedules a new one from the completed play");
+    assert.equal(JSON.parse(storage.getItem(playKey)).entry.puzzle, following.puzzle);
+    assert.ok(button("Reveal answer"));
+    restoreSolved = false;
     await click("Back to game puzzles");
     await click("Choose a motif to drill");
     await chooseTheme("Mate in 1");
     await click("Drill Mate in 1");
     await solve();
     const beforePage = starts().length;
+    const retainedMotif = storage.getItem(playKey);
     await tick(700);
     await act(async () => root.render(null));
     restoreSolved = true;
@@ -990,15 +1004,24 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     } finally {
       delete document.hidden;
     }
+    loseCursorStart = true;
     await dashboard();
     await flush();
     assert.equal(starts().length, beforePage + 1, "a restored solved motif follows the issued page cursor once");
     assert.equal(starts().at(-1).body.misses_only, true);
+    assert.match(document.body.textContent, /Lost page Start/);
+    await act(async () => root.render(null));
+    storage.setItem(playKey, retainedMotif);
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.deepEqual(starts().slice(beforePage), [starts()[beforePage], starts()[beforePage]],
+      "a paged successor resumes through the original Start even with a stale tab pointer");
     assert.equal(JSON.parse(storage.getItem(playKey)).entry.game, "another-game");
     restoreSolved = false;
     await click("Reveal answer");
     await tick(2000);
-    assert.equal(starts().length, beforePage + 1);
+    assert.equal(starts().length, beforePage + 2);
     await click("Back to game puzzles");
     await chooseTheme("");
     await click("Mate in 1 · QueenMove 42022-01-01Practice →");

@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
@@ -18,6 +20,17 @@ function subscribeStarts(listener) {
 }
 function readStartDeliveries() { return deliveryState; }
 function startKey(intent) { return JSON.stringify([intent.dataset, intent.request]); }
+// One automatic successor per completed collection play. Reconstruct its
+// journal address even when the tab still points to that predecessor.
+// Start receipts bind this UUID to the exact puzzle, revision and mode.
+function successorRequest(dataset, play) {
+  const input = JSON.stringify(["tempo.game-puzzle.successor.v1", dataset, play]);
+  const bytes = sha256(new TextEncoder().encode(input)).slice(0, 16);
+  bytes[6] = (bytes[6] & 15) | 128;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const id = bytesToHex(bytes);
+  return [id.slice(0, 8), id.slice(8, 12), id.slice(12, 16), id.slice(16, 20), id.slice(20)].join("-");
+}
 function publishStartDelivery(kind, delta, departedFailure = false) {
   deliveryState = { ...deliveryState, [kind]: deliveryState[kind] + delta,
     departedFailures: deliveryState.departedFailures + Number(departedFailure) };
@@ -413,13 +426,14 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     }
   }
 
-  async function start(entry, prior, jump) {
+  async function start(entry, prior, { jump, predecessor } = {}) {
     const command = prior ?? {
       kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
-        practice: true, ...(entry.drill ? { misses_only: true } : {}), request: focus ? entry.practiceRequest : crypto.randomUUID() },
+        practice: true, ...(entry.drill ? { misses_only: true } : {}),
+        request: focus ? entry.practiceRequest : predecessor ? successorRequest(dataset, predecessor) : crypto.randomUUID() },
     };
     if (!admitStartDelivery("foreground", command.intent)) {
-      if (focus || play?.view.result) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
+      if (focus || play?.view.result || predecessor) setStartState({ issue: "Another puzzle is opening. Try again.", command, entry });
       return;
     }
     const generation = ++selection.current;
@@ -434,11 +448,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     let failed = false;
     try {
       const saved = await savePuzzleCommand(scope, command);
-      // The journal now owns the successor. Reload must not schedule another
-      // fresh Start from the same solved board while this one is uncertain.
-      if (play?.view.result?.rating === "Good") forgetCompleted(play.view.play);
+      // Cleanup is optional. Recovery checks this Start by the predecessor's
+      // stable address before it can arm another timer.
+      if (predecessor) forgetCompleted(predecessor);
       const view = await deliverPuzzleCommand(scope, saved, accepted => {
-        if (current()) remember(accepted, entry);
+        if (current()) remember(accepted, saved.entry);
       });
       if (!current()) return;
       foregroundRequest.current = null;
@@ -572,6 +586,23 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
+        if (saved.entry.collection || saved.entry.drill) {
+          // Reserve the exact request synchronously so the unrelated Start
+          // sweep cannot consume it while we restore this tab's selection.
+          const request = successorRequest(dataset, saved.play);
+          const key = [scope, dataset, "start", request];
+          foregroundRequest.current = request;
+          const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined, { first: key, last: key });
+          if (signal.aborted || selection.current !== generation) return;
+          if (pending) {
+            if (indexedDB.cmp(pending.key, key) !== 0) throw new Error("The saved successor does not match this puzzle.");
+            const { command } = pending;
+            restoreCollection(command.entry);
+            await start(command.entry, command, { predecessor: saved.play });
+            return;
+          }
+          foregroundRequest.current = null;
+        }
         restoreCollection(saved.entry);
         await loadPlay(saved.play, saved.entry, signal, generation);
         if (!signal.aborted && selection.current === generation) setRestoreIssue(null);
@@ -588,7 +619,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     function openNext() {
       if (document.hidden || selection.current !== nextEntry.generation) return;
       setNextEntry(false);
-      if (visible.page.rows.length) void start(collectionEntry(visible.page.rows[0]));
+      if (visible.page.rows.length) void start(collectionEntry(visible.page.rows[0]), undefined, { predecessor: nextEntry.predecessor });
     }
     document.addEventListener("visibilitychange", openNext);
     openNext();
@@ -632,7 +663,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           if (jumpRead.current === controller) jumpRead.current = null;
         }
       }
-      if (mounted.current && requested.current === startAt) await start(startAt, undefined, startAt);
+      if (mounted.current && requested.current === startAt) await start(startAt, undefined, { jump: startAt });
     }
     void openRequested().finally(() => onJumpSettled?.(startAt));
   }, [startAt, dataset, startSlots, deliveries.recovery, restoreRetry]);
@@ -659,15 +690,16 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const nextPage = index >= 0 && visible?.page?.next;
     const hasNext = focus ? focusedPlay : Boolean(following || nextPage);
     function advance() {
+      const predecessor = view.result.rating === "Good" ? view.play : undefined;
       if (focusedPlay) {
         focus.advance(view.result.rating);
         forgetCompleted(view.play);
       } else if (following) {
-        void start(collectionEntry(following));
+        void start(collectionEntry(following), undefined, { predecessor });
       } else if (nextPage) {
         leave();
         setPages(prior => [...prior, nextPage]);
-        setNextEntry({ generation: selection.current });
+        setNextEntry({ generation: selection.current, predecessor });
       }
     }
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
