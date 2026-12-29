@@ -48,6 +48,7 @@ case "${1:-develop}" in
     check_boundary db::interactive::tactic_feedback::retained::retained_tactic_details_and_retries_wait_for_matching_study_settlement
     check_boundary opening_line::tests::historical_opening_receipt_obeys_current_disclosure
     check_boundary db::interactive::tactic_feedback::retained::ordinary_tactic_disclosure_needs_only_active_position_facts
+    check_boundary paste_review::tests::paste_delivery_keeps_reader_through_projection
     check_boundary study_disclosure::tactical_reports::blind_tactic_withholds_only_matching_game_reports
     check_boundary game_feedback::tests::legacy::blind_feedback_status_ignores_predecessor_verdict
     check_boundary game_feedback::tests::legacy::predecessor_observations_cannot_gate_compare_or_replay
