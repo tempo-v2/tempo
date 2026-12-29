@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { usePracticeLook } from "./practice_look.js";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "./api.js";
+import { api, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, useBoardPlayback } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
@@ -14,8 +14,31 @@ export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }
   const [color, choose] = useState(() => {
     try { return sessionStorage.getItem("tempo.drill.color"); } catch { return null; }
   });
+  const [dataset, setDataset] = useState(null);
+  const [issue, setIssue] = useState(null);
+  const [retry, setRetry] = useState(0);
+  const confirmDataset = useCallback(async signal => {
+    try {
+      const context = await readViewWithRetry("context", signal);
+      if (signal.aborted) return;
+      if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Drill dataset unavailable.");
+      setDataset(context.dataset);
+      return context.dataset;
+    } catch (error) {
+      if (!signal.aborted) setIssue(error.message);
+    }
+  }, []);
+  useEffect(() => visibleRead(confirmDataset), [confirmDataset, retry]);
+  if (issue || (dataset && opening && opening.dataset !== dataset)) return <div role="alert">
+    {issue ?? "The dataset changed. Choose the opening again."}
+    <button onClick={() => { setDataset(null); setIssue(null); setRetry(value => value + 1); }}>Retry</button>
+    {onExit && <button onClick={onExit}>Back to study options</button>}
+  </div>;
+  if (!dataset) return <p role="status">Checking drill dataset…</p>;
   const practiceColor = opening?.color ?? color;
-  return practiceColor ? <Session onLearn={onLearn} color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
+  const identity = JSON.stringify([dataset, practiceColor, opening?.repertoire, opening?.line, opening?.reviewLaunch]);
+  return practiceColor ? <Session key={identity} dataset={dataset} confirmDataset={confirmDataset}
+    onLearn={onLearn} color={practiceColor} opening={opening} stop={onExit ?? (() => { try { sessionStorage.removeItem("tempo.drill.color"); } catch {} choose(null); })}
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
     : <section className="drill-start">
       <h1>Drill openings</h1>
@@ -30,9 +53,9 @@ export function Drill({ onLearn, overlayOpen, playbackDelayMs, opening, onExit }
 const filterBodyLimit = 64 * 1024;
 const filterTooLarge = "Select fewer repertoires or choose All repertoires.";
 
-function RepertoireFilter({ color, selected, view, pending, failed, rejected, apply, close }) {
+function RepertoireFilter({ dataset, color, selected, view, pending, failed, rejected, apply, close }) {
   const [draft, setDraft] = useState(() => new Set(selected));
-  const { rows, loaded, more, busy, error, load } = useRepertoirePages(undefined, true, color);
+  const { rows, loaded, more, busy, error, load } = useRepertoirePages(undefined, true, color, dataset);
   const changed = selected.length !== draft.size || selected.some(id => !draft.has(id));
   const body = view && { ...cursor(view), repertoire_ids: [...draft] };
   const tooLarge = body && new TextEncoder().encode(JSON.stringify(body)).byteLength > filterBodyLimit;
@@ -164,16 +187,16 @@ function sharedRound(view, revision) {
   return revision;
 }
 
-function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
+function Session({ dataset, confirmDataset, onLearn, color, opening, stop, overlayOpen, playbackDelayMs }) {
   const [filterOpen, setFilterOpen] = useState(false);
   const [selected, setSelected] = useState([]);
   // Position Review is launch-scoped. Library and general Drill retain
   // their independent resumable sessions, including pending Stop requests.
   const launch = opening?.reviewLaunch;
-  const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, opening?.dataset, opening?.repertoire, opening?.line]);
+  const storageKey = launch ? null : JSON.stringify(["tempo.drill.session", color, dataset, opening?.repertoire, opening?.line]);
   // Preserve only the addressed command. A new Position Review can resolve
   // a lost receipt for this line, but must never display the old board.
-  const pendingKey = JSON.stringify(["tempo.drill.pending", color, opening?.dataset,
+  const pendingKey = JSON.stringify(["tempo.drill.pending", color, dataset,
     opening?.repertoire, opening?.line, Boolean(launch)]);
   const startSelection = useRef(launch ? [] : null);
   if (startSelection.current === null) {
@@ -294,8 +317,8 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
       }
     } catch (e) {
       if (mayPresent()) {
-        if (["drill_miss_accepted", "drill_session_expired", "drill_revision_conflict", "stale_dataset"].includes(e.code)) settle();
-        if (e.code === "drill_miss_accepted" || e.code === "opening_answer_withheld") show(null);
+        if (["drill_miss_accepted", "drill_session_expired", "drill_revision_conflict"].includes(e.code)) settle();
+        if (["drill_miss_accepted", "opening_answer_withheld", "stale_dataset"].includes(e.code)) show(null);
         if (operation === "filter" && e.status === 413) rejectFilter(body.repertoire_ids);
         else fail({ message: e.code === "drill_miss_accepted"
           ? "Again saved in Study. This drill has ended. Retry to start a new drill." : e.message,
@@ -308,9 +331,9 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
   const startBody = useCallback(() => {
     const ids = startSelection.current;
     const scope = opening ? { dataset: opening.dataset, repertoire_ids: [opening.repertoire], line: opening.line }
-      : ids.length ? { repertoire_ids: ids } : {};
+      : { dataset, general: true, ...(ids.length ? { repertoire_ids: ids } : {}) };
     return { session_id: sessionId, color, ...scope };
-  }, [color, opening, sessionId]);
+  }, [color, opening, sessionId, dataset]);
   const start = useCallback(() => send("start", startBody()), [send, startBody]);
   const finishStop = useCallback(async saved => {
     if (stopInFlight.current || active.current) return;
@@ -356,12 +379,16 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     try { if (storageKey) pendingStop = JSON.parse(sessionStorage.getItem(storageKey + "/stop")); } catch {}
     // A blind exercise can begin in another tab. Forget the presentation
     // immediately, but let an issued command settle before resuming its cursor.
+    let checking;
     const visibility = async () => {
+      checking?.abort();
       const epoch = ++visibilityEpoch.current;
       show(null);
       if (document.hidden || stopInFlight.current || pendingStop) return;
       await active.current?.catch(() => {});
       if (!mounted.current || epoch !== visibilityEpoch.current || document.hidden || stopInFlight.current) return;
+      checking = new AbortController();
+      if (await confirmDataset(checking.signal) !== dataset || epoch !== visibilityEpoch.current || stopInFlight.current) return;
       if (latest.current) void send("resume", { session_id: sessionId, incarnation: latest.current.incarnation });
       else void start();
     };
@@ -369,6 +396,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     if (pendingStop) void finishStop(pendingStop);
     else start();
     return () => {
+      checking?.abort();
       document.removeEventListener("visibilitychange", visibility);
       visibilityEpoch.current++;
       mounted.current = false;
@@ -385,7 +413,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
         }
       }).catch(() => {}); // Unconfirmed disposable sessions expire server-side.
     };
-  }, [start, sessionId, launch, pendingKey]);
+  }, [start, sessionId, launch, pendingKey, dataset, confirmDataset]);
   const command = useCallback((op, extra) => send(op, {
     ...cursor(view), ...extra,
   }), [view, send]);
@@ -454,7 +482,7 @@ function Session({ onLearn, color, opening, stop, overlayOpen, playbackDelayMs }
     {!opening && <button aria-expanded={filterOpen} disabled={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} onClick={() => setFilterOpen(open => !open)}>
       {selected.length ? `Repertoires (${selected.length})` : "Repertoires"}
     </button>}
-    {filterOpen && <RepertoireFilter color={color} selected={selected} view={view}
+    {filterOpen && <RepertoireFilter dataset={dataset} color={color} selected={selected} view={view}
       pending={busy || stopping || Boolean(stopFailure) || Boolean(view?.revealed_uci)} failed={!!failure} rejected={filterRejected}
       apply={body => send("filter", body)} close={() => setFilterOpen(false)} />}
     {!filterOpen && filterRejected && <p role="alert">{filterTooLarge}</p>}

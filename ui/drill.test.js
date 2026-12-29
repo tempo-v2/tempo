@@ -9,7 +9,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { assertOpponentArrow, installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
-async function withDrill({ repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
+async function withDrill({ context, repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Drill } from "./src/drill.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
@@ -25,6 +25,7 @@ async function withDrill({ repertoirePage, filterReply, reply, props, boardGloba
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     fetch: async (path, options) => {
+      if (path === "/api/context") return Response.json({dataset: context ? context() : props?.opening?.dataset ?? "test"});
       const body = options.body && JSON.parse(options.body);
       calls.push({ path, body });
       if (path.startsWith("/api/openings/repertoires")) {
@@ -160,9 +161,9 @@ test("mounted Drill loads choices on open and only reopens the confirmed filter"
     await click(button("White"));
     assert.equal(calls.length, 1);
     const start = calls[0].body;
-    assert.deepEqual(start, { session_id: start.session_id, color: "white" });
+    assert.deepEqual(start, { session_id: start.session_id, color: "white", dataset:"test", general:true });
     await click(button("Repertoires"));
-    assert.equal(calls[1].path, "/api/openings/repertoires?learner_color=white");
+    assert.equal(calls[1].path, "/api/openings/repertoires?dataset=test&learner_color=white");
     for (const input of document.querySelectorAll("input")) await click(input);
     await click(button("Apply"));
     assert.deepEqual(calls[2], { path: "/api/drill/filter", body: {
@@ -405,7 +406,7 @@ for (const scenario of ["accepted move", "undelivered reveal", "saved stop"]) {
       const cursor = {session_id,incarnation:"issued",revision:0};
       if (scenario === "saved stop") {
         await navigate();
-        session.set(JSON.stringify(["tempo.drill.session","white",null,null,null])+"/stop",JSON.stringify(cursor));
+        session.set(JSON.stringify(["tempo.drill.session","white","test",null,null])+"/stop",JSON.stringify(cursor));
         await render();
       } else await click(button(position ? "Back to study options" : "Stop"));
       if (!move) {
@@ -629,4 +630,67 @@ test("Position Review preserves the launch through lost reveal and retry, then r
     assert.doesNotMatch(document.body.textContent, /Correct the move/);
     assert.equal(session.size, 0);
   });
+});
+
+for (const result of ["accepted", "undelivered", "stale_dataset"]) {
+  const accepted = result === "accepted";
+  test("general Drill isolates and recovers a lost reveal across dataset changes: " + result, async () => {
+    const session = new Map(), effects = new Set();
+    let dataset = "original";
+    const deliveries = [];
+    await withDrill({
+      context: () => dataset,
+      boardGlobals: {
+        sessionStorage: {getItem:key=>session.get(key) ?? null,setItem:(key,value)=>session.set(key,value),removeItem:key=>session.delete(key)},
+        getComputedStyle: () => ({getPropertyValue: () => ""}),
+        requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+        ResizeObserver: class { observe() {} disconnect() {} },
+      },
+      reply: async (path, body) => {
+        const view = {session_id:body.session_id,incarnation:"issued",color:"white",status:"playing",
+          revision:0,fen:new Chess().fen(),legal_moves:["e2e4"]};
+        if (path === "/api/drill/start") return Response.json(view);
+        assert.equal(path,"/api/drill/reveal");
+        deliveries.push({dataset,body});
+        if (accepted || deliveries.length > 1) effects.add(dataset);
+        if (deliveries.length === 1 && result === "stale_dataset") {
+          return Response.json({code:result,error:"Dataset changed"}, {status:409});
+        }
+        if (deliveries.length === 1) throw new TypeError("Offline");
+        return Response.json({...view,revision:1,revealed_uci:"e2e4"});
+      },
+    }, async ({document,calls,button,click,navigate,render}) => {
+      await click(button("White"));
+      await click(button("Show move"));
+      await navigate();
+      dataset = "replacement";
+      await render();
+      if (button("White")) await click(button("White"));
+      assert.equal(deliveries.length,1);
+      const starts = calls.filter(call=>call.path.endsWith("/start")).map(call=>call.body);
+      assert.deepEqual(starts.map(body=>[body.dataset,body.general]),[["original",true],["replacement",true]]);
+      assert.notEqual(starts[0].session_id,starts[1].session_id);
+      assert.equal(effects.size,Number(accepted));
+      await act(async()=>{
+        Object.defineProperty(document,"hidden",{value:true,configurable:true});
+        document.dispatchEvent(new window.Event("visibilitychange"));
+      });
+      dataset = "original";
+      await act(async()=>{
+        Object.defineProperty(document,"hidden",{value:false,configurable:true});
+        document.dispatchEvent(new window.Event("visibilitychange"));
+      });
+      assert.deepEqual(deliveries,[deliveries[0],deliveries[0]]);
+      assert.deepEqual([...effects],["original"]);
+      assert.match(document.body.textContent,/Again · Queued for Study review/);
+    });
+  });
+}
+
+test("a selected opening cannot be launched on a replacement dataset", async () => {
+  await withDrill({context:()=>"replacement", props:{opening:{color:"white",dataset:"original",repertoire:"r",line:"l"}}},
+    async ({calls,document})=>{
+      assert.deepEqual(calls,[]);
+      assert.match(document.body.textContent,/dataset changed/i);
+    });
 });

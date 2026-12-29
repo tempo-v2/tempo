@@ -932,21 +932,21 @@ test("mounted Opening study settles the original start before starting a differe
           await click("Recall learned moves");
           assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
           assert.equal(recallDeliveries, 0);
-          assert.deepEqual(drills[0], { session_id: drills[0].session_id, color: "white",
-            repertoire_ids: ["italian"], line: "second", dataset: "original" });
+          assert.deepEqual(drills, [], "context rejected the previous selection before sending Start");
 
           await chooseLine(scenario.names[1]);
           await click("Recall learned moves");
           assert.equal(recallDeliveries, 1);
-          assert.equal(drills[1].dataset, "replacement");
+          assert.deepEqual(drills[0], { session_id: drills[0].session_id, color: "white",
+            repertoire_ids: ["italian"], line: "second", dataset: "replacement" });
           await click("Try again");
           assert.match(document.querySelector("[role=alert]").textContent, /Session expired/);
           dataset = "original";
           await click("Retry");
           assert.match(document.querySelector("[role=alert]").textContent, /dataset changed/);
           assert.equal(recallDeliveries, 1);
-          assert.notEqual(drills[2].session_id, drills[1].session_id);
-          assert.deepEqual(drills[2], { ...drills[1], session_id: drills[2].session_id });
+          assert.notEqual(drills[1].session_id, drills[0].session_id);
+          assert.deepEqual(drills[1], { ...drills[0], session_id: drills[1].session_id });
 
           dataset = "replacement";
           await chooseLine(scenario.names[1]);
