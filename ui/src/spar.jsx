@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChessBoard, moveSquares, position, play } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
 import { commandAttempt, readView, disposableAttempt, visibleRead, visibleOpeningReport } from "./api.js";
@@ -86,52 +86,65 @@ function scoreLabel(score) {
   return `${score.white > 0 ? "+" : ""}${(score.white / 100).toFixed(2)}`;
 }
 
-function GameReview({ dataset, game, onReplay, exactMates }) {
+function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
   const [review, setReview] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const retry = useRef(null);
-  useEffect(() => visibleRead(async signal => {
-    const address = {dataset, game:game.id};
-    const pause = () => new Promise(resolve=>{
-      const timer=setTimeout(finish,1000);
-      function finish(){clearTimeout(timer);signal.removeEventListener("abort",finish);resolve();}
-      signal.addEventListener("abort",finish,{once:true});
-    });
-    try {
-      const load = async () => {
-        const value = await readView("spar/review?"+new URLSearchParams(address),signal,3000);
-        if(signal.aborted || value.game!==game.id || value.revision!==game.revision)return null;
-        return value;
-      };
-      if (attempt===0) {
-        const saved=await load().catch(()=>null);
-        if(signal.aborted)return;
-        if(saved) {
-          setReview(saved);
-          if(!["not_started","pending"].includes(saved.status))return;
+  useEffect(() => {
+    let admissions = 0;
+    let settled = false;
+    const clear = () => { setReview(null); conceal(); };
+    return visibleOpeningReport(async signal => {
+      const address = {dataset, game:game.id};
+      const pause = () => new Promise(resolve=>{
+        const timer=setTimeout(finish,1000);
+        function finish(){clearTimeout(timer);signal.removeEventListener("abort",finish);resolve();}
+        signal.addEventListener("abort",finish,{once:true});
+      });
+      try {
+        const load = async () => {
+          const value = await readView("spar/review?"+new URLSearchParams(address),signal,3000);
+          if(signal.aborted)return null;
+          if(value.game!==game.id || value.revision!==game.revision)throw Error("Review changed");
+          return value;
+        };
+        if (attempt===0 || admissions || settled) {
+          const saved=await load();
+          if(signal.aborted)return;
+          if(saved) {
+            setReview(saved);
+            if(settled || !["not_started","pending"].includes(saved.status)){settled=true;return;}
+          }
+        }
+        let admission;
+        while (admissions<4 && !signal.aborted) {
+          admissions++;
+          const reply = await commandAttempt("spar/review", {...address,
+            ...(retry.current > 0 && {retry_generation:retry.current})},5000,signal).catch(()=>({status:"unavailable"}));
+          if(signal.aborted)return;
+          admission=reply.status;
+          if(Number.isInteger(reply.generation))setReview(previous=>({...previous,status:reply.status,generation:reply.generation}));
+          retry.current=null;
+          do {
+            const value=await load();
+            if(!value)return;
+            setReview({...value,admission});
+            if(value.status==="pending"){await pause();continue;}
+            if(admission==="busy" && value.status==="not_started"){await pause();break;}
+            settled=true;
+            return;
+          } while(!signal.aborted);
+        }
+      } catch (error) {
+        if(!signal.aborted) {
+          conceal();
+          settled=true;
+          setReview(previous=>({generation:previous?.generation,
+            status:error.code==="opening_answer_withheld" ? "withheld" : "failed"}));
         }
       }
-      let admission;
-      for (let attempt=0; attempt<4 && !signal.aborted; attempt++) {
-        const reply = await commandAttempt("spar/review", {...address,
-          ...(retry.current > 0 && {retry_generation:retry.current})},5000,signal).catch(()=>({status:"unavailable"}));
-        if(signal.aborted)return;
-        admission=reply.status;
-        if(Number.isInteger(reply.generation))setReview(previous=>({...previous,status:reply.status,generation:reply.generation}));
-        retry.current=null;
-        do {
-          const value=await load();
-          if(!value)return;
-          setReview({...value,admission});
-          if(value.status==="pending"){await pause();continue;}
-          if(admission==="busy" && value.status==="not_started"){await pause();break;}
-          return;
-        } while(!signal.aborted);
-      }
-    } catch {
-      if(!signal.aborted)setReview(previous=>({...previous,status:"failed"}));
-    }
-  }, undefined, {refreshOnReturn:true}), [dataset,game.id,game.revision,attempt]);
+    }, 3000, clear).stop;
+  }, [dataset,game.id,game.revision,attempt]);
   const status = review?.status;
   const moments = review?.moments ?? [];
   const grouped = new Map(moments.map(moment=>[moment.ply,moment]));
@@ -159,7 +172,8 @@ function GameReview({ dataset, game, onReplay, exactMates }) {
       {Object.entries(review.evaluation.failures??{}).map(([reason,count])=><p key={reason}>{count} evaluation {reason.replaceAll("_"," ")}</p>)}
       {Object.entries(review.material_tactics.failures??{}).map(([reason,count])=><p key={reason}>{count} tactics {reason.replaceAll("_"," ")}</p>)}
     </>}
-    {status && !["pending","complete","capped"].includes(status) && <>
+    {status==="withheld" && <p role="status">Finish the active Study exercise to view these moments.</p>}
+    {status && !["pending","complete","capped","withheld"].includes(status) && <>
       <p role="status">{review.admission==="busy" ? "Analysis is busy." : "Analysis is incomplete."}</p>
       <button onClick={()=>{retry.current=review.generation??null;setAttempt(n=>n+1);}}>Retry analysis</button>
     </>}
@@ -216,6 +230,12 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
   const [game, setGame] = useState(null);
   const [ply, setPly] = useState(null);
   const [reviewRoute, setReviewRoute] = useState(null);
+  const concealContinuation = useEffectEvent(() => {
+    if (!reviewRoute) return;
+    setReviewRoute(null);
+    setPly(null);
+    setAnalysisOpen(false);
+  });
   const [pending, setPending] = useState(null);
   const [recoveryGame, setRecoveryGame] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -469,11 +489,13 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         if (result?.game !== address.game || result.revision !== address.revision) throw new Error("Report unavailable");
         if (current()) setReport({...address, report:result});
       } catch (error) {
+        if (current()) concealContinuation();
         if (current()) setReport({...address, report:error.code === "opening_answer_withheld" ? {withheld:true} : {failed:true}});
       } finally {
         if (current()) setReportBusy(false);
       }
     }, 3000, () => {
+      concealContinuation();
       setReport(null);
       setReportBusy(!document.hidden);
     });
@@ -573,7 +595,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         {reportBusy && <p role="status">Preparing report…</p>}
         {report?.withheld && <p role="status">Finish the active Study exercise to view the repertoire report.</p>}
         {report?.failed && <><p>Report unavailable.</p><button onClick={()=>reportDelivery.current?.invalidate()}>Retry report</button></>}
-        <GameReview key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}
+        <GameReview conceal={concealContinuation} key={game.id} dataset={dataset} game={game} exactMates={report?.tactics?.missed}
           onReplay={(ply,continuation)=>{
             setReviewRoute(continuation?{...game.route,moves:[...game.route.moves.slice(0,ply),...continuation]}:null);
             setPly(ply);setAnalysisOpen(true);

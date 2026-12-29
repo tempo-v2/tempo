@@ -642,6 +642,22 @@ fn comparison_positions(game: &Game, value: &Value, stopped: &dyn Fn() -> bool) 
         }
         Ok(())
     })?;
+    // Exact mate evidence is independent of repertoire coverage. Bind each
+    // stored result to its actual pre-move position, including cache hits.
+    if let Some(tactics) = value.get("tactics") {
+        let missed = tactics["missed"].as_array().ok_or(crate::optional_read::Unavailable)?;
+        ensure!(missed.len() <= route.len(), crate::optional_read::Unavailable);
+        for entry in missed {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            let evidence = crate::spar_analysis::Evidence::deserialize(entry)?;
+            ensure!(route.get(evidence.ply) == Some(&evidence.position)
+                && game.route.moves.get(evidence.ply) == Some(&evidence.played)
+                && chess::position_id(&chess::position(&evidence.fen)?) == evidence.position,
+                crate::optional_read::Unavailable);
+            positions.push(evidence.ply);
+        }
+        positions.sort_unstable();
+    }
     Ok(route.into_iter().enumerate().filter_map(|(ply, position)| {
         (ply < prefix || positions.binary_search(&ply).is_ok()).then_some(position)
     }).collect())

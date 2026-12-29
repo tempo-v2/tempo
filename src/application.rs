@@ -271,9 +271,13 @@ owned_operation!(SparReviewStart { database: PathBuf, writer: writer::Writer, op
 owned_operation!(PastePreview { database: PathBuf }, crate::paste_book::read, (input: crate::paste_book::Input, received_at: std::time::Instant) -> ViewResult);
 owned_operation!(ReviewCommand { database: PathBuf, writer: writer::Writer }, crate::paste_review::command, (action: String, input: crate::paste_review::Input, start: Instant) -> ViewResult);
 owned_operation!(ReviewStatus { database: PathBuf }, crate::paste_review::status, (input: crate::paste_review::Address) -> ViewResult);
-owned_operation!(SparReviewStatus { database: PathBuf }, crate::spar::review::status, (input: crate::spar::review::Address) -> ViewResult);
+owned_operation!(SparReviewStatus { database: PathBuf }, spar_review_status, (input: crate::spar::review::Address) -> ViewResult);
 owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
 owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, spar_report, (input: crate::spar::ReportRequest) -> ViewResult);
+
+async fn spar_review_status(database: PathBuf, input: crate::spar::review::Address) -> ViewResult {
+    crate::spar::review::status(database, input, opening_reads::authorize_spar_report).await
+}
 
 async fn spar_report(
     database: PathBuf,

@@ -783,7 +783,11 @@ fn run_state(db: &Connection, game: &Game) -> Result<Option<(i64, String, String
         .optional()?)
 }
 
-fn report(db: &Connection, input: &Address) -> Result<Value> {
+fn report(
+    db: &Connection,
+    input: &Address,
+    authorize: impl FnOnce(&Game, &[&Observation]) -> Result<()>,
+) -> Result<Value> {
     let game = address(db, input)?;
     ensure!(game.result.is_some(), "Game still active");
     let run = run_state(db, &game)?;
@@ -956,6 +960,7 @@ fn report(db: &Connection, input: &Address) -> Result<Value> {
         }
     }
     chosen.sort_by_key(|item| item.ply);
+    authorize(&game, &chosen)?;
     for item in chosen {
         let mut moment = json!(item);
         moment["converted"] = json!(converted(item));
@@ -1360,9 +1365,61 @@ async fn start_admitted(
     ))
 }
 
-pub(crate) async fn status(path: PathBuf, input: Address) -> crate::http_result::ViewResult {
-    optional_read::read(Reader::SparReport, path, move |db| {
-        db::Database::with_read_snapshot(db, |tx| report(tx, &input))
+// Scope disclosure to the moments actually returned. Every alternative
+// starts at its own game ply. Subsequent proof moves can disclose later
+// positions even when the root is unrelated to the issued exercise.
+fn moment_positions(
+    game: &Game,
+    chosen: &[&Observation],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Vec<String>> {
+    let mut positions = Vec::new();
+    let mut board = chess::position(&game.route.fen)?;
+    let mut cursor = 0;
+    for item in chosen {
+        ensure!(item.ply < MAX_PLIES && game.route.moves.get(item.ply) == Some(&item.played),
+            optional_read::Unavailable);
+        while cursor < item.ply {
+            ensure!(!stopped(), optional_read::Unavailable);
+            board.play_unchecked(chess::parse_move(&board, &game.route.moves[cursor])?);
+            cursor += 1;
+        }
+        ensure!(positions.len() < chess::MAX_PLIES && item.position == chess::position_id(&board), optional_read::Unavailable);
+        positions.push(item.position.clone());
+        let mut visit = |moves: &[String]| -> Result<()> {
+            ensure!(!stopped() && moves.len() <= chess::MAX_PLIES, optional_read::Unavailable);
+            let mut branch = board.clone();
+            for movement in moves.iter().take(moves.len().saturating_sub(1)) {
+                ensure!(!stopped() && positions.len() < chess::MAX_PLIES, optional_read::Unavailable);
+                branch.play_unchecked(chess::parse_move(&branch, movement)?);
+                positions.push(chess::position_id(&branch));
+            }
+            Ok(())
+        };
+        if let Evaluation::Complete { continuation, illustration, .. } = &item.evaluation {
+            visit(continuation)?;
+            if let Some(line) = illustration { visit(line)?; }
+        }
+        if let Mate::Complete { routes, .. } = &item.mate {
+            for line in routes { visit(line)?; }
+        }
+        if let Material::Complete { finding: Some(finding), .. } = &item.material {
+            visit(&finding.moves)?;
+        }
+    }
+    Ok(positions)
+}
+
+pub(crate) async fn status(
+    path: PathBuf,
+    input: Address,
+    authorize: super::ReportAuthorization,
+) -> crate::http_result::ViewResult {
+    optional_read::read_until(Reader::SparReport, path, move |db, stopped| {
+        db::Database::with_read_snapshot(db, |tx| report(tx, &input, |game, chosen| {
+            if chosen.is_empty() { return Ok(()); }
+            authorize(tx, &moment_positions(game, chosen, stopped)?)
+        }))
     })
     .await
     .map(crate::json_view::json_view)
@@ -1496,7 +1553,7 @@ mod tests {
             "INSERT INTO spar_review_observations VALUES (?1,0,?2,'','e2e4',?3,1)",
             (&game.id, PROFILE, serde_json::to_string(&payload)?),
         )?;
-        let result = status(path, address).await;
+        let result = status(path, address, crate::db::interactive::opening_reads::authorize_spar_report).await;
         assert!(matches!(result, Err(e) if e.0.is::<optional_read::Unavailable>()));
         Ok(())
     }
@@ -1643,7 +1700,7 @@ mod tests {
             tokio::time::Instant::now() + Duration::from_secs(2),
         )
         .await?;
-        let view = report(&db::Database::read(&path)?, &addr)?;
+        let view = report(&db::Database::read(&path)?, &addr, |_, _| Ok(()))?;
         assert_eq!(view["status"], "capped");
         assert_eq!(view["processed"], MAX_PLIES);
         assert_eq!(view["evaluation"]["status"], "partial");
@@ -1747,7 +1804,7 @@ mod tests {
             dataset: dataset.clone(),
             game: game.id.clone(),
         };
-        assert_eq!(report(&db, &input)?["status"], "not_started");
+        assert_eq!(report(&db, &input, |_, _| Ok(()))?["status"], "not_started");
         let writer = writer::Writer::start(db, None)?;
         let started = start(
             path.clone(),
@@ -1768,7 +1825,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let db = db::Database::read(&path)?;
-                view = report(&db, &input)?;
+                view = report(&db, &input, |_, _| Ok(()))?;
                 if view["status"] != "pending" {
                     break;
                 }
@@ -1849,7 +1906,7 @@ mod tests {
         .await?;
         peer.abort();
         let db = db::Database::read(&path)?;
-        assert_eq!(report(&db, &input)?["evaluation"]["checked"], 1);
+        assert_eq!(report(&db, &input, |_, _| Ok(()))?["evaluation"]["checked"], 1);
         let current = generation + 1;
         let request = |expected| Start {
             dataset: dataset.clone(),
@@ -1866,7 +1923,7 @@ mod tests {
             .map_err(|e| e.0)?
             .0;
         assert_eq!(stale["generation"], current);
-        assert_eq!(report(&db, &input)?["status"], "interrupted");
+        assert_eq!(report(&db, &input, |_, _| Ok(()))?["status"], "interrupted");
         writer
             .submit(true, {
                 let game = game.id.clone();
@@ -1977,7 +2034,7 @@ mod tests {
                 }
             })
             .await?;
-            let view = report(&db::Database::read(&path)?, &input)?;
+            let view = report(&db::Database::read(&path)?, &input, |_, _| Ok(()))?;
             assert_eq!(view["status"], expected, "{view}");
             retry = view["generation"].as_i64();
             if expected == "partial" {

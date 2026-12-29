@@ -101,7 +101,9 @@ identifies the compared positions within the first 128 committed plies.
 The learner verdict covers that side through its first departure. An opponent
 membership verdict covers the exact prefix through the last comparison.
 No departure covers all compared moves. An unknown verdict confirms no
-move. Later unassessed positions do not block access. Application composition checks those positions against the current
+move. Independently, every reported exact mate contributes its position,
+including when both repertoire results are unknown. Later unassessed
+positions do not block access. Application composition checks against current
 Study disclosure facts in the same read snapshot. A matching position
 withholds the report with HTTP 409 and `opening_answer_withheld`, including
 when a no-departure verdict would confirm a move. Fresh publication checks
@@ -110,8 +112,13 @@ competing report wins publication, the caller makes one fresh read of the
 winner under the original deadline and checks its own compared positions.
 A missing winner or exhausted deadline yields unavailable. A saved
 report survives withholding and reads resume after settlement without a
-write. Replay, named-line departure, separate engine review and games
-without a matching position remain available.
+write. Replay and the named-line departure remain available.
+
+Engine status checks its own six selected moments and the positions
+before each move in returned mate, material and engine lines. The reader
+checks cancellation during replay and permits up to 1,024 positions across
+the selected proofs. A match withholds this status independently of the
+repertoire report. Status reads cannot start a job or mutate a game.
 
 ## Retained report bounds
 
@@ -162,11 +169,12 @@ panel is present during play. Disposable list/replay/report/model deliveries
 are aborted on scope departure. Physical model admission is retained
 until the subprocess exits.
 
-A visible finished game rechecks its repertoire report by dataset, game and
+A visible finished game rechecks both reports independently by dataset, game and
 revision three seconds after each delivery. A Study change hint or visibility
 loss clears the report and cancels its delivery. Returning to the page or
 receiving a hint while visible requests fresh authorization. There is one
-in-flight delivery and one timer. Leaving the game removes the listener,
+in-flight delivery and one timer per report. Invalidating a report clears
+its suggested continuation. Leaving the game removes the listener,
 timer and channel. A late response cannot restore a withheld verdict.
 
 
