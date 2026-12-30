@@ -23,6 +23,7 @@ mod explorer_provider;
 mod full_line;
 mod full_line_store;
 mod tactic_correction;
+mod tactic_family;
 mod tactic_lesson;
 mod game_departure;
 mod game_feedback;
@@ -1587,6 +1588,12 @@ async fn pack_start(
 ) -> ApiResult {
     api.pack_start(input).await
 }
+async fn random_game_puzzle(
+    State(api): State<application::RandomGamePuzzle>,
+    Query(input): Query<game_puzzles::random::Draw>,
+) -> ViewResult {
+    api.read(input).await
+}
 async fn game_puzzle_collection(
     State(api): State<application::GamePuzzleCollection>,
     Query(input): Query<game_puzzles::Browse>,
@@ -2431,6 +2438,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/packs", get(pack_index))
         .route("/api/tactics/packs/{theme}", get(pack_theme))
         .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
+        .route("/api/tactics/game-puzzles/random", get(random_game_puzzle))
         .route("/api/tactics/game-puzzles", get(game_puzzle_collection))
         .route("/api/tactics/game-puzzles/start", post(game_puzzle_start))
         .route("/api/tactics/game-puzzles/archive", get(game_puzzle_archive).post(game_puzzle_archive_control))

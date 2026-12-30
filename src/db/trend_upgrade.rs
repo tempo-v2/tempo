@@ -89,6 +89,7 @@ fn install(db: &mut Connection, until: Instant) -> Result<()> {
     super::install_exchange_layout(&tx)?;
     tx.execute_batch(super::DRILL_LAYOUT)?;
     super::install_practice_layout(&tx)?;
+    crate::db::random_index::install(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA)?;
     tx.commit()?;
     Ok(())

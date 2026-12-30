@@ -115,10 +115,83 @@ function readSet(key, dataset) {
   return null;
 }
 
+function decodeDraw(value, dataset) {
+  const { weights, entry } = value ?? {};
+  if (value?.dataset !== dataset || !Array.isArray(weights) || weights.length > 32 ||
+      weights.some(pair => !Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" ||
+        !pair[0] || pair[0].length > 80 || !Number.isSafeInteger(pair[1]) || pair[1] <= 0) ||
+      (entry !== null && (!weights.length || entry?.dataset !== dataset ||
+        ![entry.puzzle, entry.game, entry.revision, entry.motif].every(field => typeof field === "string" && field) ||
+        !Number.isSafeInteger(entry.ply) || entry.ply < 0 || entry.ply >= 1024))) {
+    throw new Error("Could not read the random game puzzle.");
+  }
+  return { entry, weights };
+}
+
+// Cache only the current address, not an answer or a list of prior draws.
+// A remount retries the same Start, even if its receipt was lost.
+function savedDraw(key, dataset) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key));
+    const draw = decodeDraw(saved, dataset);
+    if (/^[a-f0-9-]{36}$/i.test(draw.entry?.practiceRequest)) return draw;
+    if (!draw.entry && draw.weights.length && typeof saved.previous === "string" && saved.previous.length <= 100)
+      return { weights: draw.weights, previous: saved.previous };
+  } catch { /* The command journal remains authoritative. */ }
+  return {};
+}
+
+function RandomPractice({ dataset, leave, ...props }) {
+  const key = "tempo.random-game-puzzle." + dataset;
+  const [draw, setDraw] = useState(() => savedDraw(key, dataset));
+  const { entry, weights, previous, issue } = draw;
+  const pause = () => {
+    try { sessionStorage.removeItem(key); } catch {}
+    leave();
+  };
+  useEffect(() => {
+    if (entry || issue || props.overlayOpen) return;
+    return visibleRead(async signal => {
+      const params = new URLSearchParams({ dataset });
+      if (weights) params.set("weights", JSON.stringify(weights));
+      if (previous) params.set("previous", previous);
+      try {
+        const next = decodeDraw(await readViewWithRetry(base + "/random?" + params, signal), dataset);
+        if (signal.aborted) return;
+        if (!next.entry) {
+          setDraw({ ...draw, issue: "No game puzzles match your recent misses." });
+          return;
+        }
+        const selected = { dataset, weights: weights ?? next.weights,
+          entry: { ...next.entry, practiceRequest: crypto.randomUUID() } };
+        try { sessionStorage.setItem(key, JSON.stringify(selected)); } catch {}
+        setDraw(selected);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.code === "stale_dataset") props.onDatasetChanged();
+        else setDraw({ ...draw, issue: error.message });
+      }
+    });
+  }, [dataset, draw, props.overlayOpen]);
+  if (!entry) return <>
+    <button onClick={pause}>Back to dashboard</button>
+    {issue ? <p role="alert">{issue} <button onClick={() => setDraw({ weights, previous })}>Retry</button></p>
+      : <p role="status">Choosing a game puzzle…</p>}
+  </>;
+  function advance() {
+    const next = { dataset, weights, entry: null, previous: entry.puzzle };
+    try { sessionStorage.setItem(key, JSON.stringify(next)); } catch {}
+    setDraw(next);
+  }
+  return <Collection {...props} key={entry.practiceRequest} dataset={dataset} startAt={entry}
+    focus={{ continuous: true, pause, advance }} />;
+}
+
 function Dashboard({ dataset, openOpportunity, ...props }) {
   const key = "tempo.tactical-practice." + dataset;
   const [session, setSession] = useState(() => readSet(key, dataset));
   const [active, setActive] = useState(false);
+  const [random, setRandom] = useState(false);
   const [temporary, setTemporary] = useState(false);
   const current = session?.entries[session.results.length];
   function show(next) {
@@ -132,7 +205,11 @@ function Dashboard({ dataset, openOpportunity, ...props }) {
   function begin(entries) {
     show({ entries: entries.map(entry => ({ ...entry, practiceRequest: crypto.randomUUID() })), results: [] });
   }
+  if (random) return <RandomPractice {...props} dataset={dataset} leave={() => setRandom(false)} />;
   if (!active) return <>
+    <div className="controls">
+      <button className="primary" onClick={() => setRandom(true)}>Random game puzzle</button>
+    </div>
     {session && <div className="controls">
       <button onClick={() => setActive(true)}>{current ? "Resume practice set" : "View last set"}</button>
       <span>{session.results.length} of {session.entries.length} finished</span>
@@ -655,8 +732,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const focusedPlay = focus && play?.entry.practiceRequest === startAt.practiceRequest;
   const setControls = focus && <>
     <div className="page-heading">
-      <h2>{play && !focusedPlay ? "Previous puzzle" : `Practice · ${focus.number} of ${focus.total}`}</h2>
-      <button onClick={focus.pause}>Pause set</button>
+      <h2>{play && !focusedPlay ? "Previous puzzle" : focus.continuous ? "Random game puzzle" : `Practice · ${focus.number} of ${focus.total}`}</h2>
+      <button onClick={focus.pause}>{focus.continuous ? "Back to dashboard" : "Pause set"}</button>
     </div>
     {startState?.stale && <button onClick={() => focus.advance("Skipped")}>Skip unavailable puzzle</button>}
   </>;
@@ -685,6 +762,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       onSolved={hasNext && !startState && (focusedPlay || !startAt && startSlots < 2) ? advance : undefined}
+      onCorrected={focusedPlay && focus.continuous && !startState ? advance : undefined}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>
         {setControls || <>
           <button disabled={Boolean(view.correction?.guide)} onClick={leave}>Back to game puzzles</button>
@@ -701,10 +779,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         <p>{entry.motif}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {focus && !focusedPlay && !startState &&
-          <button disabled={startSlots >= 2} onClick={() => start(startAt)}>Continue practice set</button>}
-        {view.result?.rating === "Again" && hasNext && !startState &&
+          <button disabled={startSlots >= 2} onClick={() => start(startAt)}>{focus.continuous ? "Continue random practice" : "Continue practice set"}</button>}
+        {view.result?.rating === "Again" && hasNext && !startState && (!focus?.continuous || !view.correction) &&
           <button disabled={!focusedPlay && startSlots >= 2} onClick={advance}>
-            {focusedPlay && focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>}
+            {focusedPlay && !focus.continuous && focus.number === focus.total ? "Finish set" : "Next puzzle"}</button>}
       </>} />;
   }
 
