@@ -34,10 +34,14 @@ export function useTacticExplanation(address, visible, displayedPly, displayedFe
   return { shapes: frame.shapes, panel: <section className="tactic-lesson" aria-label="Tactical explanation">
     <div className="controls"><strong>{lesson.title}</strong>{toggle}</div>
     <p>{frame.text}</p>
+    {frame.replies.length > 0 && <div className="check-replies">
+      <strong>{frame.replies.length === 1 ? "Only reply" : frame.replies.length + " legal replies"}</strong>
+      {frame.replies.slice(0, details ? undefined : 3).map(reply => <p key={reply}>{reply}</p>)}
+    </div>}
     {frame.progress && <p aria-live="polite">{frame.progress}</p>}
     {lesson.contrast && displayedPly === 0 && <p><b>Your move</b> · {lesson.contrast}</p>}
     <p className="lesson-tip">{lesson.tip}</p>
-    {Boolean(frame.details.length || frame.extra.length) && <>
+    {Boolean(frame.details.length || frame.extra.length || frame.replies.length > 3) && <>
       <button type="button" aria-expanded={details} onClick={() => setOptions({ key, details: !details })}>
         {details ? "Hide details" : "Show details"}</button>
       {details && frame.details.map(item => <p key={item}>{item}</p>)}

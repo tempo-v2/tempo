@@ -116,6 +116,36 @@ fn legal_witnesses_and_issued_defenses() -> Result<()> {
     assert_eq!(net.flights, ["d8", "f8", "g8"]);
     assert_eq!(net.other_replies, 7);
     assert_eq!(castle.frames[3].net.as_ref().unwrap().king, "g8");
+    let queen = "rnbqkbnr/pppp2pp/8/4p3/8/2N1p3/PPPP1PPP/R1BQKBNR w KQkq - 0 1";
+    let fork = proof(queen, "d1h5", None)?;
+    assert!(matches!(fork.pattern, Pattern::Fork { .. }));
+    let frame = serde_json::to_value(&fork.frames[1])?;
+    let replies = frame["replies"].as_array().expect("all check evasions");
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert_eq!(reply["capture"], "h5e5");
+        match reply["reply"].as_str() {
+            Some("g7g6") => assert_eq!(reply["extra_target"], "h8"),
+            Some("e8e7") => {
+                assert_eq!(reply["forced"], "e7f7");
+                assert!(reply["extra_target"].is_null());
+            }
+            _ => panic!("unexpected defense"),
+        }
+    }
+    let retained = proof(queen, "d1h5 e8e7 h5e5", Some("d1e2"))?;
+    assert_eq!(serde_json::to_value(&retained.frames[1])?, frame);
+    assert_eq!(retained.moves, ["d1h5", "e8e7", "h5e5"]);
+    let quiet = proof("6k1/p7/8/3r4/5N2/8/8/6K1 w - - 0 1", "f4d5", None)?;
+    assert!(
+        serde_json::to_value(&quiet.frames[1])?
+            .get("replies")
+            .is_none()
+    );
+    let plain = proof("4k3/p7/8/8/8/8/8/R6K w - - 0 1", "a1e1", None)?;
+    assert!(matches!(plain.pattern, Pattern::Check));
+    assert_eq!(plain.frames[1].replies.len(), 4);
+    assert!(plain.frames[1].replies.iter().all(|r| r.capture.is_none()));
     let both = "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1";
     assert!(proof(both, "a1a8", Some("e1e8"))?.contrast.is_none());
     assert!(proof(both, "a1a8", Some("a1b8"))?.contrast.is_none());
