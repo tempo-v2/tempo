@@ -61,7 +61,13 @@ function contrast(fen, trial) {
 
 // Keep only the longest visible arrow on each ray. A king's own blocker
 // immediately beyond a covered exit makes the end of the line explicit.
-function guardArrows(board, net, color) {
+function guardArrows(position, net, color) {
+  // Chess proves exit coverage with the defending king off its starting
+  // square. Keep every other blocker and leave the replay position intact.
+  const board = new Chess(position.fen());
+  const king = board.get(net.king);
+  check(king?.type === "k" && king.color !== color);
+  board.remove(net.king);
   const rays = new Map();
   for (const [orig, exit] of net.covered) {
     if (!board.attackers(exit, color).includes(orig)) continue;
