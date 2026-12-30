@@ -59,6 +59,41 @@ function contrast(fen, trial) {
   }
 }
 
+// Keep only the longest visible arrow on each ray. A king's own blocker
+// immediately beyond a covered exit makes the end of the line explicit.
+function guardArrows(position, net, color) {
+  // Chess proves exit coverage with the defending king off its starting
+  // square. Keep every other blocker and leave the replay position intact.
+  const board = new Chess(position.fen());
+  const king = board.get(net.king);
+  check(king?.type === "k" && king.color !== color);
+  board.remove(net.king);
+  const rays = new Map();
+  for (const [orig, exit] of net.covered) {
+    if (!board.attackers(exit, color).includes(orig)) continue;
+    const type = board.get(orig).type;
+    if (!["b", "r", "q"].includes(type)) {
+      rays.set(orig + exit, { orig, dest: exit, brush: tacticalTarget });
+      continue;
+    }
+    const dx = exit.charCodeAt(0) - orig.charCodeAt(0);
+    const dy = exit[1] - orig[1];
+    const stepX = Math.sign(dx), stepY = Math.sign(dy);
+    const beyond = String.fromCharCode(exit.charCodeAt(0) + stepX) + (Number(exit[1]) + stepY);
+    const dest = net.blocked.includes(beyond) && board.attackers(beyond, color).includes(orig)
+      ? beyond : exit;
+    const key = [orig, stepX, stepY].join(",");
+    const previous = rays.get(key);
+    if (!previous || boardDistance(orig, dest) > boardDistance(orig, previous.dest))
+      rays.set(key, { orig, dest, brush: tacticalTarget });
+  }
+  return [...rays.values()];
+}
+
+function boardDistance(a, b) {
+  return Math.max(Math.abs(a.charCodeAt(0) - b.charCodeAt(0)), Math.abs(a[1] - b[1]));
+}
+
 function describe(pattern, before, after, move) {
   const shapes = [], extra = [], details = [];
   const ring = (orig, brush = tacticalTarget) => {
@@ -86,7 +121,6 @@ function describe(pattern, before, after, move) {
         const group = guards.get(from) ?? [];
         group.push(dest);
         guards.set(from, group);
-        extra.push({ orig: from, dest, brush: teaching });
         if (!flights.length) ring(dest);
       }
       title = "Mate in " + pattern.distance;
@@ -190,6 +224,10 @@ function describe(pattern, before, after, move) {
   const initial = shapes.filter(s => !s.dest ||
     (before.get(s.orig) && before.get(s.orig)?.type === after.get(s.orig)?.type &&
       before.get(s.orig)?.color === after.get(s.orig)?.color && before.attackers(s.dest, move.color).includes(s.orig)));
+  if (kind === "mate") {
+    initial.push(...guardArrows(before, pattern.net, move.color));
+    shapes.push(...guardArrows(after, pattern.net, move.color));
+  }
   if (move.isEnPassant()) {
     const victim = captureSquare(move);
     if (!initial.some(s => !s.dest && s.orig === victim)) initial.push({ orig: victim, brush: teaching });

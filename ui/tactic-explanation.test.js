@@ -461,3 +461,40 @@ test("pack repeat shows the accepted Study effect and first play keeps its learn
   assert.match(document.body.textContent,/Study scheduling is unavailable/);
   assert.doesNotMatch(document.body.textContent,/Queued for Study review/);
 });
+
+test("mate clues show one blue ray per guard direction up to the blocker", async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  const start="4rk2/p2p4/1p3B1P/2p2b2/2B5/8/PPP2PP1/2K1R2R w - - 0 1";
+  const line=["f6g7"], timeline=frames(start,line);
+  const net={king:"f8",flights:[],other_replies:0,blocked:["e8"],checkers:["g7"],
+    covered:[["e1","e7"],["c4","f7"],["h6","g7"],["c4","g8"]]};
+  timeline[1].net=net;
+  const reply={...evidence("study-play"),lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"mate",distance:1,net}}};
+  const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-play",17,0,start,line]));
+  for(const ply of [0,1]) for(const details of [false,true]){
+    const {shapes}=presentLessonFrame(lesson,ply,timeline[ply].fen,details);
+    assert.deepEqual(shapes.filter(s=>s.dest && s.brush==="blue").map(s=>s.orig+s.dest).sort(),
+      ["c4g8","e1e8","h6g7"]);
+    assert.ok(shapes.some(s=>s.orig==="f7" && !s.dest));
+    assert.equal(shapes.some(s=>s.orig==="g7" && s.dest==="f8"),ply===1);
+  }
+});
+
+test("mate guard ray continues through the king's vacated square after Re8#", async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  const start="6k1/5ppp/8/8/8/8/8/K3R3 w - - 0 1";
+  const line=["e1e8"], timeline=frames(start,line);
+  const net={king:"g8",flights:[],other_replies:0,blocked:["f7","g7","h7"],checkers:["e8"],
+    covered:[["e8","f8"],["e8","h8"]]};
+  timeline[1].net=net;
+  const reply={...evidence("study-play"),lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"mate",distance:1,net}}};
+  const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-play",17,0,start,line]));
+  for(const ply of [0,1]){
+    const {shapes}=presentLessonFrame(lesson,ply,timeline[ply].fen,false);
+    assert.deepEqual(shapes.filter(s=>s.dest && s.brush==="blue").map(s=>s.orig+s.dest),
+      ply===1 ? ["e8h8"] : []);
+    assert.equal(shapes.some(s=>s.orig==="e8" && s.dest==="g8"),ply===1);
+  }
+});
