@@ -30,7 +30,7 @@ pub(crate) fn compose(evidence: Evidence) -> Lesson {
         moves,
     } = evidence;
     let recognition = match pattern {
-        Pattern::Mate { .. } => Principle::CountEscapes,
+        Pattern::Check | Pattern::Mate { .. } => Principle::CountEscapes,
         Pattern::HangingPiece { .. } | Pattern::Pin { .. } => Principle::TestDefender,
         Pattern::Skewer { .. } => Principle::LookThroughTarget,
         Pattern::Fork { .. } => Principle::FindDoubleAttack,

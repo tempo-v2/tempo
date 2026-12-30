@@ -204,9 +204,29 @@ one piece from recapturing even when another piece can legally take back. Withho
 unverified trial or an equally successful mating alternative. Do not infer
 intent or loss from a different move alone.
 
-Gold indicates teaching lines and blue marks targets. Red marks king escapes
-and opponent play. Explain the effect of the correction in the text before
-it is made. Draw newly opened attack rays only on the resulting position.
+Gold indicates teaching lines. Blue shows targets and the attacks on them.
+Red marks king escapes and opponent play. From the green correction's
+destination, preview both fork attacks or a pin or skewer's front target.
+Draw the same arrows on the resulting board. An attack from a stationary
+piece stays hidden behind its blocker until the line actually opens.
+
+For a disclosed checking root that is not mate, Chess enumerates all legal
+replies. If no more specific pattern applies, the lesson is Check. The first
+resulting frame may include `replies` with each legal `reply` in UCI. A fork,
+skewer or discovered check may include one `capture` per reply when the
+existing connected payoff proof settles at that capture. If it checks again,
+`forced` is the unique legal response, if any. An `extra_target` names a rook
+or queen the same piece can legally take after every defense to that second
+check. This describes availability only. It makes no claim about the final
+evaluation. All examples share the original proof budget and deadline. On
+incomplete proof omit the optional list. Never alter the issued moves or
+grade an illustrated variation.
+
+Show replies only before and immediately after the checking correction.
+Use the legal replay for SAN and reject incomplete or duplicate lists.
+Show up to three replies inline and the rest under Show details. Old
+lessons without reply evidence keep their normal clues. Hide clues hides
+all explanations and blue arrows while retaining the correction guide.
 Recompute the visible step from the issued replay, including the actual
 defense and final mating net. Comparison scores and move glyphs keep their
 separate read paths. Saved game markup no longer supplies board clues.
