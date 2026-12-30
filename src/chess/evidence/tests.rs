@@ -87,7 +87,29 @@ fn legal_witnesses_and_issued_defenses() -> Result<()> {
     ] {
         let stop = AtomicBool::new(false);
         let limit = ProofBudget::new(Instant::now() + Duration::from_secs(2), &stop);
-        assert!(verify(&route(fen, root), None, &limit)?.is_none());
+        let board = strict_position(fen)?;
+        let movement = parse_move(&board, root)?;
+        let after = board.clone().play(movement)?;
+        let mut exchange = exchanges::Budget {
+            plies: exchanges::MAX_PLIES,
+            remaining: exchanges::MAX_NODES,
+            deadline: &limit,
+        };
+        assert!(identify(&board, &after, movement, &limit, &mut exchange)?.is_none());
+        let lesson = verify(&route(fen, root), None, &limit)?;
+        if root == "b5d4" {
+            let only_check = lesson.expect("Nd4+ still requires a reply");
+            assert!(matches!(only_check.pattern, Pattern::Check));
+            let replies = &only_check.frames[1].replies;
+            assert_eq!(replies.len(), after.legal_moves().len());
+            assert!(
+                replies
+                    .iter()
+                    .all(|r| r.capture.is_none() && r.forced.is_none() && r.extra_target.is_none())
+            );
+        } else {
+            assert!(lesson.is_none());
+        }
     }
     let fen = "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1";
     for line in ["c5d5 d8c8 d5a8", "c5d5 d8e8 d5g8"] {

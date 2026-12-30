@@ -405,7 +405,7 @@ fn identify(
             sequence: moves,
         }));
     }
-    Ok(after.is_check().then_some(Pattern::Check))
+    Ok(None)
 }
 
 fn difference(
@@ -497,8 +497,11 @@ pub(crate) fn verify(
         remaining: exchanges::MAX_NODES,
         deadline: limit,
     };
-    let Some(pattern) = identify(&board, &after, root, limit, &mut exchange)? else {
-        return Ok(None);
+    let pattern = match identify(&board, &after, root, limit, &mut exchange)? {
+        Some(pattern) => pattern,
+        // A legal check alone does not prove a fork or a material win.
+        None if after.is_check() && !after.is_game_over() => Pattern::Check,
+        None => return Ok(None),
     };
     let learner = board.turn();
     let baseline = exchanges::balance(&board, learner);
