@@ -1,7 +1,7 @@
 import { validateFen } from "chess.js";
 import { PuzzleStart, StartBoard, gameStarts } from "./puzzle_start.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { disposableAttempt, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
   dispatchTacticCapture, editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
@@ -115,9 +115,8 @@ export function TacticCapture({ onSaved, onViewSaved, onClose, solverDraft, with
     preview.current = controller;
     const timer = setTimeout(async () => {
       try {
-        const deadline = AbortSignal.timeout(10_000);
-        const options = await api("tactics/import-options", { pgn: input, puzzle_url: url, include_starts: true },
-          AbortSignal.any([controller.signal, deadline]), { requireJson: true });
+        const options = await disposableAttempt("tactics/import-options",
+          { pgn: input, puzzle_url: url, include_starts: true }, controller.signal, 10_000);
         if (!Object.hasOwn(importFormats, options?.format) || !Array.isArray(options.starts)
             || options.starts.length < 1 || options.starts.length > 2
             || options.starts.some(start => !start || typeof start.setup !== "boolean"

@@ -14,7 +14,10 @@ const prepared = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2"
 
 for (const puzzle of [false, true]) test(puzzle
   ? "Capture previews a prepared puzzle from its supplied FEN"
-  : "Capture switches between inferred and explicit starts without submitting", async t => {
+  : "Capture switches between inferred and explicit starts without submitting", t => exercisePreview(t, puzzle));
+test("mounted Capture preview holds its physical delivery through remount", t => exercisePreview(t, false, true));
+
+async function exercisePreview(t, puzzle, hold = false) {
   const { outputFiles: [bundle] } = await build({
     stdin: {
       contents: 'export { TacticCapture } from "./src/tactic_capture.jsx";'
@@ -44,6 +47,7 @@ for (const puzzle of [false, true]) test(puzzle
   const saves = [];
   let contexts = 0;
   let previews = 0;
+  const gate = Promise.withResolvers();
 
   try {
     const module = { exports: {} };
@@ -67,6 +71,7 @@ for (const puzzle of [false, true]) test(puzzle
         case "/api/tactics/import-options":
           assert.deepEqual(JSON.parse(init.body), { pgn, puzzle_url: "", include_starts: true });
           previews++;
+          if (hold && previews === 1) await gate.promise;
           if (puzzle && previews === 1) throw new DOMException("Timed out", "TimeoutError");
           if (puzzle) return Response.json({
             format: "generic_pgn", inferred_setup: false,
@@ -105,6 +110,20 @@ for (const puzzle of [false, true]) test(puzzle
     assert.equal(contexts, 2, "resuming the dialog restarts its visible read");
     await act(() => new Promise(resolve => setTimeout(resolve, 250)));
 
+    if (hold) {
+      assert.equal(previews, 1);
+      for (const key of [1,2]) {
+        await act(async () => root.render(createElement(Notifications, { key },
+          createElement(TacticCapture, { onSaved: puzzle => views.push(puzzle) }))));
+        await act(() => new Promise(resolve => setTimeout(resolve, 250)));
+      }
+      assert.equal(previews, 1, "obsolete import preview still holds the slot");
+      assert.deepEqual(saves, []);
+      await act(async () => gate.resolve());
+      assert.equal(previews, 2, "only the active preview resumes");
+      assert.equal(document.querySelector("textarea").value, pgn);
+      return;
+    }
     const click = text => act(async () =>
       [...document.querySelectorAll("button")].find(button => button.textContent.startsWith(text)).click());
     if (puzzle) {
@@ -158,11 +177,12 @@ for (const puzzle of [false, true]) test(puzzle
       setup_default: "main_line_parity",
     }]);
   } finally {
+    gate.resolve();
     await act(async () => { root.unmount(); });
     restoreGeometry();
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame"]) delete globalThis[key];
   }
-});
+}
 
 test("a chosen Black start keeps only the requested main-line suffix in importer notation", async () => {
   const { outputFiles: [bundle] } = await build({

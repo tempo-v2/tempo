@@ -1,7 +1,7 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ChessBoard, moveSquares, position, play } from "./board.jsx";
 import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
-import { commandAttempt, readView, readWorkspaceView, visibleRead, visibleOpeningReport } from "./api.js";
+import { automaticAttempt, commandAttempt, readView, readWorkspaceView, visibleRead, visibleOpeningReport } from "./api.js";
 import { useRepertoirePages } from "./repertoire_pages.js";
 
 const blank = color => ({ id: crypto.randomUUID(), color, repertoire: "", name: "", moves: [], revision: 0 });
@@ -406,7 +406,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
       if (!retry && command.kind === "move" && !result.result && !document.hidden && !evidenceDelivery.current) {
         const abort = new AbortController();
         evidenceDelivery.current = abort;
-        void commandAttempt("spar/evidence",{dataset,game:result.id,ply:result.route.moves.length-1},3000,abort.signal)
+        void automaticAttempt("spar/evidence", "spar/evidence",{dataset,game:result.id,ply:result.route.moves.length-1},3000,abort.signal)
           .catch(()=>{}).finally(()=>{if(evidenceDelivery.current===abort)evidenceDelivery.current=null;});
       }
       if (lineCommand) void refresh();
@@ -461,7 +461,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
         setOpponentStatus("waiting"); setError("");
         needsReload = true;
         try {
-          const result = await commandAttempt("spar", command, 12000, signal);
+          const result = await automaticAttempt("spar/opponent", "spar", command, 12000, signal);
           if (!current(signal)) return;
           if (result?.kind === "opponent_unavailable") {
             needsReload = false;

@@ -297,7 +297,7 @@ export function WorkspaceTools({ game, analysis, next = [], dataset, book, pract
 function findNearby(dataset, fen, book, signal) {
   return analysisRead("openings/similar-moves", {
     dataset, fen, repertoire_id: book.id, color: book.color, nearby: true,
-  }, 1500, signal).then(reply => ({ ...reply, kind: reply.status }));
+  }, 1500, signal, "openings/nearby").then(reply => ({ ...reply, kind: reply.status }));
 }
 
 function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited, onEditing, onExternal, retainedDraft }) {

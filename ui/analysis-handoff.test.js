@@ -752,7 +752,7 @@ for (const changed of [false, true]) test(`Study analysis opens a Black draft an
   let basis = "open", poll, parked;
   const arm = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-    if (delay === 5000) { poll = callback; return; }
+    if (delay === 5000 && callback.name === "poll") { poll = callback; return; }
     return arm(callback, delay, ...args);
   });
   const calls = [];
@@ -956,7 +956,15 @@ test("Library protects addressed opening handoffs and legacy Study saves without
   assert.ok(!calls.includes("/api/openings"));
 });
 
-for (const practice of [false, true]) test(`Visible ${practice ? "graded practice" : "similar positions"} follows Study disclosure through missed and overlapping hints`, async t => {
+for (const practice of [false, true]) test(`Visible ${practice ? "graded practice" : "similar positions"} follows Study disclosure through missed and overlapping hints`, t => exerciseDisclosure(t, practice));
+for (const operation of ["routes","offers"]) {
+  for (const decode of [false,true]) {
+    test(`Consistency holds physical ${operation} ${decode ? "decode" : "fetch"}`,
+      t => exerciseDisclosure(t, false, operation, decode));
+  }
+}
+
+async function exerciseDisclosure(t, practice, operation, decode) {
   const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
   const channels = new Set();
   const originalChannel = globalThis.BroadcastChannel;
@@ -984,7 +992,16 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
   let blocked = false, delayed, starts = 0, reads = 0, scans = 0;
   const basis = () => blocked ? "blocked" : "open";
   const check = practice ? "/api/study/contrast/practice/view" : "/api/openings/consistency/disclosure";
+  const gate = Promise.withResolvers();
+  const held = [];
+  const value = operation === "routes" ? { lines: ["A","B"], targets: [leftTarget,rightTarget] }
+    : { available: [], cross_pairs: [] };
   t.mock.method(globalThis, "fetch", (path, options) => {
+    if (operation && path.endsWith("/" + operation)) {
+      held.push(options.signal);
+      if (held.length === 1) return decode ? { ok:true, json: () => gate.promise } : gate.promise;
+      return reply(value);
+    }
     if (path === "/api/context") return reply({ dataset });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
     if (path === "/api/openings/consistency/scan") {
@@ -1015,6 +1032,24 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
   }
   const exposed = () => /Bc4/.test(screen.document.body.textContent);
   await screen.until(exposed, "initial answers");
+  if (operation) {
+    try {
+      assert.equal(held.length, 1);
+      for (let i = 0; i < 4; i++) {
+        await hint();
+        await screen.until(exposed, "same basis restores the page");
+      }
+      assert.equal(held[0].aborted, true);
+      assert.equal(held.length, 1, "obsolete physical " + operation + " must retain its slot");
+      await act(async () => gate.resolve(decode ? value : reply(value)));
+      await screen.until(() => held.length === 2, "one fresh read after settlement");
+      assert.equal(held.length, 2);
+      assert.ok(exposed());
+      await screen.clear();
+      assert.equal(channels.size, 0);
+    } finally { gate.resolve(decode ? value : reply(value)); }
+    return;
+  }
   delayed = Promise.withResolvers();
   await hint();
   assert.equal(exposed(), false, "hint immediately hides old answers");
@@ -1054,7 +1089,7 @@ for (const practice of [false, true]) test(`Visible ${practice ? "graded practic
   }
   await screen.clear();
   assert.equal(channels.size, 0);
-});
+}
 
 for (const outcome of ["route withheld", "busy once", "busy twice", "permanent"]) test(`Consistency restoration after ${outcome}`, async t => {
   const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
@@ -1164,7 +1199,7 @@ test("Visible Study card analysis conceals issued answers and restores the same 
   let poll;
   const arm = globalThis.setTimeout;
   t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
-    if (delay === 5000) { poll = callback; return; }
+    if (delay === 5000 && callback.name === "poll") { poll = callback; return; }
     return arm(callback, delay, ...args);
   });
   const dataset = "issued";
@@ -1242,4 +1277,32 @@ test("Visible Study card analysis conceals issued answers and restores the same 
   await screen.until(() => screen.button("Edit"), "freshly authorized editor");
   await screen.clear();
   assert.equal(channels.size, 0);
+});
+
+test("mounted reply preview retains its physical delivery after closing the editor", async t => {
+  const screen = await mount(t, 'export { EditOpening } from "./src/edit_opening.jsx";');
+  const gate = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/openings/edit/preview") {
+      requests.push(request.signal);
+      if (requests.length === 1) await gate.promise;
+      return reply({kind:"blind"});
+    }
+    return reply({status:"unavailable"});
+  });
+  const line = { dataset:"A", id:"line", repertoire_id:"opening", name:"First line",
+    color:"white", start_at:0, revision:1, route:{fen:new Chess().fen(),moves:["e2e4"]} };
+  try {
+    for (let key = 0; key < 3; key++) {
+      await screen.render("EditOpening", {key, line, initialPly:0, initialMovement:"d2d4",
+        sounds:{cancel(){},play(){}}});
+      await screen.click("Preview reply replacement");
+    }
+    assert.equal(requests.length, 1, "an unmounted editor still owns the earlier delivery");
+    assert.equal(requests[0].aborted, true);
+    await act(async () => gate.resolve());
+    assert.equal(requests.length, 2, "only the latest edit resumes");
+    assert.match(screen.document.body.textContent, /Finish the current Study exercise/);
+  } finally { gate.resolve(); }
 });

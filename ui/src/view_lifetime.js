@@ -68,6 +68,34 @@ function occupy(key, send) {
   });
 }
 
+export async function timedDelivery(load, timeoutMs, timeoutMessage, parentSignal, onDelivery) {
+  parentSignal?.throwIfAborted();
+  const controller = new AbortController();
+  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new DOMException(timeoutMessage, "TimeoutError")), timeoutMs);
+  let stop;
+  const expired = new Promise((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    const delivery = load(signal);
+    onDelivery?.(delivery);
+    return await Promise.race([delivery, expired]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+// Streamed and external sources have their own decoders. Give their full
+// physical operation the same admission and absolute budget as JSON reads.
+export function readSource(key, signal, timeoutMs, load) {
+  return admitView(key, signal, timeoutMs, (remaining, release) =>
+    timedDelivery(load, remaining, "The request timed out. Try again.", signal,
+      delivery => trackDelivery(signal, delivery, release)));
+}
+
 // A visible owner has one active read, including the physical work of a
 // cancelled request. Coalesce multiple invalidations into one fresh read.
 export function observeView(load, interval, refreshOnReturn, clear, subscribe) {

@@ -269,11 +269,12 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
       assert.equal(offerReads.length, 1);
       assert.deepEqual(offerReads[0].body, { selection: address.basis.selection, addresses: cross ? [] : [address] });
       await act(async () => button("Scan repertoire").click());
-      assert.equal(offerReads.length, 2);
+      assert.equal(offerReads.length, 1, "an aborted offer still owns the delivery until settlement");
       assert.ok(offerReads[0].signal.aborted);
       assertReport();
       await act(async () => delayed.resolve(Response.json({ available: [0],
         cross_pairs: [{ address: crossAddress, other_label: "Obsolete" }] })));
+      assert.equal(offerReads.length, 2, "one replacement starts after the old delivery settles");
       assertReport();
       await act(async () => button("Scan repertoire").click());
       assert.equal(offerReads.length, 3);

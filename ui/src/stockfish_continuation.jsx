@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api } from "./api.js";
+import { readWorkspaceView } from "./api.js";
 
 // Required authoring remains separate from this disposable proposed line.
 export function StockfishContinuation({ board, onUseLine }) {
@@ -26,7 +26,9 @@ export function StockfishContinuation({ board, onUseLine }) {
       const dispatchDeadline = performance.now() + 7000;
       while (draft.moveNumber() <= lastMove && draft.moves().length) {
         if (performance.now() >= dispatchDeadline) throw new Error("Stockfish continuation timed out.");
-        const reply = await api("openings/engine-moves", { fen: draft.fen() }, signal, { requireJson: true });
+        const reply = await readWorkspaceView("openings/engine-moves", signal, {
+          key: "openings/continuation", data: { fen: draft.fen() }, timeoutMs: 12000,
+        });
         if (reply?.status !== "ranked") throw new Error("Stockfish is unavailable. Try again.");
         const move = draft.moves({ verbose: true }).find(candidate => candidate.lan === reply.first_moves?.[0]);
         if (!move) throw new Error("Stockfish returned an illegal continuation.");

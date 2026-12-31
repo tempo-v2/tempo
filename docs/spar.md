@@ -173,8 +173,15 @@ delivery failure the page rereads the game before retry. For a visible active
 opponent turn, the browser retries automatically after 1, 2, 4, 8 and then
 10 seconds per unavailable outcome. It retains one exact command identity
 for each continuous retry loop scoped to the dataset/game/revision, and at
-most one delivery and one retry timer. A
-hidden page pauses new work; interrupted delivery is reconciled on return.
+most one delivery and one retry timer. Hiding pauses new work. Returning
+first reloads the game through a separate read so an already committed
+move is visible even if the old response has yet to arrive. The opponent
+command has a 12-second client deadline. Across visibility changes,
+timeouts and remounts the whole page admits just one physical opponent
+fetch including its decoder. A busy retry waits for the next visible
+backoff and rechecks the current game. Evidence has its own three-second
+attempt and slot. Drop an offer if an earlier one is still settling, even
+from another game. Neither slot gates a learner move, Finish or game reload.
 A changed revision, completed game, pending learner command, or leaving the
 game cancels the loop. If an uncertain outcome cannot be reconciled, the
 stale board closes until the saved game is refreshed. Finish remains

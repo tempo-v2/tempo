@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { readSource } from "./view_lifetime.js";
 import { analysisRead, useAnalysisSource, useWorkspaceDisclosure } from "./analysis_source.js";
 import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
@@ -18,8 +19,7 @@ function stockfish(reply) {
 }
 
 // One bounded delivery; each complete depth replaces the previous score set.
-async function streamStockfish(fen, signal, publish) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(91000)]);
+async function streamStockfish(fen, deadline, publish) {
   let latest = null;
   let reader;
   try {
@@ -61,7 +61,7 @@ async function streamStockfish(fen, signal, publish) {
       }
     }
   } catch (error) {
-    if (signal.aborted) throw error;
+    if (deadline.aborted) throw error;
   } finally {
     if (reader) await reader.cancel().catch(() => {});
   }
@@ -180,7 +180,8 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
-  const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish), pauseEngine);
+  const stock = useAnalysisSource(fen, playable, (signal, publish) =>
+    readSource("analysis/stockfish", signal, 91000, active => streamStockfish(fen, active, publish)), pauseEngine);
   const disclosure = useWorkspaceDisclosure(scopedReads && !similarChanged && Boolean(book));
   const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires, disclosure]), disclosure !== null, retryTransient(signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
@@ -193,7 +194,7 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     signal => checkDataset("lichess", analysisRead("openings/explorer",
       { dataset, fen, ...(allRatedMoves ? { all_moves: true } : {}) }, 5500, signal), signal));
   const masters = useAnalysisSource(fen, playable, async signal => ({
-    kind: "ready", ...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
+    kind: "ready", ...await readSource("analysis/masters", signal, 5000, active => mastersResults(fen, legal, active)),
   }));
   const unavailable = { value: { kind: "dataset_changed" } };
   const sources = { stockfish: stock, similar: similarChanged && active && book ? unavailable : matches,

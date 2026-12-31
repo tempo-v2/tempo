@@ -8,7 +8,12 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { assertOpponentArrow, installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
-test("mounted Spar confirms a Browse prefix, resumes a learner decision and finishes while Maia waits", async t => {
+test("mounted Spar confirms a Browse prefix, resumes a learner decision and finishes while Maia waits", t => exerciseSpar(t));
+for (const hold of ["opponent fetch", "opponent decode", "evidence decode"]) {
+  test("mounted Spar limits physical " + hold, t => exerciseSpar(t, hold));
+}
+
+async function exerciseSpar(t, hold) {
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Spar } from "./src/spar.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
@@ -20,6 +25,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   const restoreGeometry = installBoardGeometry(window);
   const storage = new Map();
   const model = Promise.withResolvers();
+  const evidence = Promise.withResolvers();
   const report = Promise.withResolvers();
   const calls = [];
   let reviewGeneration=0;
@@ -120,7 +126,10 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
           moments:retainedCapped ? [{ply:0,learner:true,played:"e2e4",
             mate:{missed:true,distance:1,routes:[["d2d4"]]}}] : []});
       }
-      if (url.pathname === "/api/spar/evidence") return Response.json({kind:"complete"});
+      if (url.pathname === "/api/spar/evidence") {
+        if (hold === "evidence decode") return { ok: true, json: () => evidence.promise };
+        return Response.json({kind:"complete"});
+      }
       assert.equal(url.pathname,"/api/spar");
       if (!body) {
         if (url.searchParams.has("departure")) {
@@ -129,7 +138,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
             expected:game.line.moves[game.departure]});
         }
         if (url.searchParams.has("game") && failLatest) throw new Error("Saved game unavailable");
-        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [protectedChoices ? {...savedLine,moves:[],withheld:true} : savedLine] : [],games:[{id:"saved",name:"King pawn",result:game.result}]});
+        return Response.json(url.searchParams.has("game") ? game : {lines:savedLine ? [protectedChoices ? {...savedLine,moves:[],withheld:true} : savedLine] : [],games:[{id:game.id,name:"King pawn",result:game.result}]});
       }
       const receipt = value => Response.json({...value,request:body.request,dataset:"profile"});
       if (body.kind === "save_line") {
@@ -204,6 +213,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       }
       if (body.kind === "opponent") {
         assert.equal(body.revision,1);
+        if (hold === "opponent decode") return { ok: true, json: () => model.promise };
         await model.promise;
         return Response.json({kind:"rejected",error:"Stale opponent turn"});
       }
@@ -319,6 +329,45 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await act(async()=>playBoardMove(window,board,"e2e4"));
     for (let attempt=0; attempt<20 && !calls.some(call=>call.body?.kind==="opponent"); attempt++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));
     assert.ok(calls.some(call=>call.body?.kind==="opponent"),JSON.stringify(calls)+" "+document.body.textContent);
+    if (hold === "evidence decode") {
+      const offers = () => calls.filter(c => c.path === "/api/spar/evidence");
+      assert.equal(offers().length, 1);
+      const another = async id => {
+        game = { ...game, id, revision:0, route:{fen:"",moves:[]}, free:false, departure:null, result:null };
+        await act(async () => root.render(createElement(mod.exports.Spar, {key:id})));
+        await click("King pawn · Resume");
+        await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "e2e4"));
+        for (let i = 0; i < 20 && !game.revision; i++) await act(async () => new Promise(r => setTimeout(r, 25)));
+        assert.equal(game.revision, 1, "fresh learner command proceeds independently");
+      };
+      await another("second");
+      assert.equal(offers().length, 1, "remount must drop optional evidence while decoding");
+      await act(async () => evidence.resolve({kind:"complete"}));
+      await another("third");
+      assert.deepEqual(offers().map(x => x.body.game), ["saved", "third"]);
+      return;
+    }
+    if (hold) {
+      const opponents = () => calls.filter(c => c.body?.kind === "opponent").map(c => c.body);
+      const original = opponents()[0];
+      t.mock.timers.enable({apis:["setTimeout"]});
+      const tick = ms => act(async () => t.mock.timers.tick(ms));
+      for (let i = 0; i < 3; i++) {
+        for (const hidden of [true, false]) {
+          Object.defineProperty(document, "hidden", {value:hidden, configurable:true});
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+        }
+        await tick(10000);
+      }
+      assert.equal(opponents().length, 1, "hidden opponent delivery has not physically settled");
+      await act(async () => model.resolve({kind:"opponent_unavailable"}));
+      await tick(10000);
+      assert.deepEqual(opponents().slice(0, 2), [original, original], "retry preserves request and game revision");
+      await click("End early for review");
+      assert.ok(document.body.textContent.includes("Ended early (unfinished)"));
+      t.mock.timers.reset();
+      return;
+    }
     assert.ok(!document.body.textContent.includes("Mate-in-one check"));
     assert.ok(!document.body.textContent.includes("Key moments"));
     await click("End early for review");
@@ -570,9 +619,9 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.ok(document.body.textContent.includes("Your move"));
     t.mock.timers.reset();
   } finally {
-    model.resolve(); report.resolve(); lateMove.resolve(); lateFinish.resolve(); heldAutomaticReply?.resolve();
+    evidence.resolve(); model.resolve(); report.resolve(); lateMove.resolve(); lateFinish.resolve(); heldAutomaticReply?.resolve();
     await act(async()=>root.unmount());
     restoreGeometry();
     Object.assign(globalThis,previous);
   }
-});
+}

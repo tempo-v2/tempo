@@ -1,6 +1,6 @@
 import { PracticePair, savedPractice } from "./contrast.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, commandAttempt, readView, readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
+import { disposableAttempt, commandAttempt, readView, readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { PositionAnalysis } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -39,10 +39,6 @@ async function journalSave(dataset, change) {
     window.dispatchEvent(new Event(saveEvent));
     return true;
   });
-}
-
-function timed(signal, millis) {
-  return AbortSignal.any([signal, AbortSignal.timeout(millis)]);
 }
 
 function scoreText(score, color) {
@@ -111,7 +107,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     return visibleRead(async signal => {
       setRoutesError("");
       try {
-        const result = await api(endpoint + "routes", pair.address, timed(signal, 3000), { requireJson: true });
+        const result = await disposableAttempt(endpoint + "routes", pair.address, signal, 3000);
         if (!signal.aborted) setRoutes(result);
       } catch (error) {
         if (!signal.aborted) {
@@ -141,7 +137,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     authoring.current = request;
     setAuthoringError("");
     try {
-      const result = await api(endpoint + "routes", pair.address, timed(request.signal, 3000), { requireJson: true });
+      const result = await disposableAttempt(endpoint + "routes", pair.address, request.signal, 3000);
       if (request.signal.aborted || document.hidden || authoring.current !== request) return;
       if (!Array.isArray(result.targets) || result.targets.length !== 2 || !result.targets.every(validTarget)) {
         throw new Error("The saved pair could not be verified. Scan again.");
@@ -163,8 +159,8 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     setPreviewError("");
     setPreviewing(true);
     try {
-      const result = await api(endpoint + "preview", { address: pair.address, keep },
-        timed(request.signal, 3000), { requireJson: true });
+      const result = await disposableAttempt(endpoint + "preview", { address: pair.address, keep },
+        request.signal, 3000);
       if (!request.signal.aborted && !document.hidden) setPreview(result);
     } catch (error) {
       if (!request.signal.aborted) setPreviewError(error.message);
@@ -245,9 +241,9 @@ function usePracticeOffers(report) {
     return visibleRead(async signal => {
       const { selection, pairs } = report;
       try {
-        const result = await api(endpoint + "offers", {
+        const result = await disposableAttempt(endpoint + "offers", {
           selection, addresses: pairs.map(pair => pair.address),
-        }, timed(signal, 3000), { requireJson: true });
+        }, signal, 3000);
         if (signal.aborted || document.hidden || !Array.isArray(result?.available) ||
             !Array.isArray(result.cross_pairs) || result.cross_pairs.length > 24) return;
         const cross = result.cross_pairs.filter(offer => {
@@ -451,7 +447,7 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
     setRefusal(null);
     void (async () => {
       try {
-        const routes = await api(endpoint + "routes", current.address, timed(request.signal, 3000), { requireJson: true });
+        const routes = await disposableAttempt(endpoint + "routes", current.address, request.signal, 3000);
         if (request.signal.aborted || document.hidden) return;
         if (!Array.isArray(routes.lines) || routes.lines.length !== 2 || !Array.isArray(routes.targets) ||
             routes.targets.length !== 2 || !routes.targets.every(validTarget)) throw new Error("Saved pair authorization is unavailable.");
@@ -519,7 +515,7 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
     try {
       for (const pair of batch) {
         request.signal.throwIfAborted();
-        const result = await api(endpoint + "engine", pair.address, timed(request.signal, 10500), { requireJson: true });
+        const result = await disposableAttempt(endpoint + "engine", pair.address, request.signal, 10500);
         if (request.signal.aborted || document.hidden) return;
         setEvidence(previous => ({ ...previous, [pairKey(pair)]: result }));
         if (result.status === "busy" || result.status === "unavailable") break;

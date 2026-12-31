@@ -41,7 +41,9 @@ async function gamesComponent(name = "Games") {
 test("mounted Games keeps archive browsing independent of Runner job status", exerciseArchive);
 test("mounted Games holds the physical job status read across visibility changes", t => exerciseArchive(t, true));
 
-async function exerciseArchive(t, holdJobs = false) {
+test("mounted Games retains the archive delivery across remounts", t => exerciseArchive(t, false, true));
+
+async function exerciseArchive(t, holdJobs = false, holdArchive = false) {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -53,6 +55,7 @@ async function exerciseArchive(t, holdJobs = false) {
     const Games = await gamesComponent();
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const archiveRequests = [];
+    const holdPage = Promise.withResolvers();
     let game = { id: "first-game", white: "Learner", black: "Opponent", played_on: "2026.11.01",
       learner_color: "white", dataset: "profile", route: { fen: "", moves: ["e2e4"] } };
     const loadedGames = Array.from({ length: 20 }, (_, index) => {
@@ -83,6 +86,9 @@ async function exerciseArchive(t, holdJobs = false) {
             : Response.json({ code: "view_unavailable" }, { status: 503 });
         case "/api/games": {
           archiveRequests.push(request.search);
+          if (holdArchive && archiveRequests.length === 1) {
+            return { ok: true, status: 200, headers:new Headers({"x-tempo-archive-basis":basis}), json: () => holdPage.promise };
+          }
           const headers = { "x-tempo-archive-basis": basis };
           return request.searchParams.get("known_basis") === basis
             ? new Response(null, { status: 204, headers })
@@ -107,6 +113,19 @@ async function exerciseArchive(t, holdJobs = false) {
     const advance = milliseconds => act(async () => { t.mock.timers.tick(milliseconds); });
 
     await act(async () => { root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })); });
+    if (holdArchive) {
+      try {
+        for (const key of ["a","b"]) await act(async () => {
+          root.render(createElement(Games, { key, sounds: {cancel(){},play(){}} }));
+        });
+        assert.equal(archiveRequests.length, 1, "unsettled page decoder outlives the previous Games mount");
+        assert.equal(jobDeliveries, 3, "job status remains independent");
+        await act(async () => holdPage.resolve([{ ...game, white:"Retired" }]));
+        assert.deepEqual(archiveRequests, ["",""]);
+        assert.equal(archivedGame(), "Learner vs Opponent");
+      } finally { holdPage.resolve([]); }
+      return;
+    }
     assert.equal(archivedGame(), "Learner vs Opponent");
     if (holdJobs) {
       for (const hidden of [true, false, true, false]) {

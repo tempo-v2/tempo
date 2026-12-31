@@ -4,7 +4,7 @@ import { ReplacementImpact } from "./replacement_impact.jsx";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { useWorkspaceDisclosure } from "./analysis_source.js";
-import { api, readViewWithRetry, visibleRead } from "./api.js";
+import { disposableAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -214,8 +214,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     setFailure("");
     try {
       const { kind, ...input } = entry.command;
-      const result = await api("openings/edit/preview", input,
-        AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]), { requireJson: true });
+      const result = await disposableAttempt("openings/edit/preview", input, controller.signal, 3000);
       if (controller.signal.aborted) return;
       if (result?.kind === "ready" && Array.isArray(result.affected) && /^[a-f0-9]{64}$/.test(result.basis ?? "")) {
         setImpact({ key: previewKey, entry: { ...entry, command: { ...entry.command, preview: result.basis } },

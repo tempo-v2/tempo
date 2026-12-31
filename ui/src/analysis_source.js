@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
+import { readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
 
 // One visible, disposable observation for all mounted workspace readers.
 // A hint, failed proof or changed basis can only invalidate. Even after a
@@ -96,7 +96,6 @@ const empty = { kind: "empty" };
 export function useAnalysisSource(key, enabled, load, pause = false) {
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState(null);
-  const delivery = useRef(null);
   const started = useRef(null);
   useEffect(() => {
     // A disclosure pause may interrupt an already requested engine read.
@@ -121,22 +120,15 @@ export function useAnalysisSource(key, enabled, load, pause = false) {
         const timer = setTimeout(resolve, 110);
         signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
       });
-      while (delivery.current) {
-        await delivery.current;
-        if (signal.aborted) return;
-      }
       if (signal.aborted) return;
       started.current = { key, attempt };
-      const pending = Promise.resolve().then(() => load(signal, value => { if (!signal.aborted) setResult({ key, value }); }));
-      delivery.current = pending.then(() => {}, () => {});
-      const settled = delivery.current;
       try {
-        const value = await pending;
+        const value = await load(signal, frame => {
+          if (!signal.aborted) setResult({ key, value: frame });
+        });
         if (!signal.aborted) setResult({ key, value });
       } catch {
         if (!signal.aborted) setResult({ key, value: { kind: "unavailable" } });
-      } finally {
-        if (delivery.current === settled) delivery.current = null;
       }
     }, undefined, { refreshOnReturn: true });
   }, [key, enabled, attempt, pause]);
@@ -146,6 +138,6 @@ export function useAnalysisSource(key, enabled, load, pause = false) {
   };
 }
 
-export function analysisRead(path, data, ms, signal) {
-  return api(path, data, AbortSignal.any([signal, AbortSignal.timeout(ms)]), { requireJson: true });
+export function analysisRead(path, data, ms, signal, key = path) {
+  return readWorkspaceView(path, signal, { key, data, timeoutMs: ms });
 }

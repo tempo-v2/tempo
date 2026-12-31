@@ -1,4 +1,5 @@
 import { retryView } from "./api.js";
+import { readSource } from "./view_lifetime.js";
 
 const PAGE_SIZE = 50;
 const POLL_MS = 5000;
@@ -10,10 +11,12 @@ async function readArchive({ after, basis, signal }) {
   if (after) query.set("after", after);
   else if (basis) query.set("known_basis", basis);
   const path = query.size ? "/api/games?" + query : "/api/games";
-  const response = await fetch(path, {
-    cache: "no-store",
-    signal: AbortSignal.any([signal, AbortSignal.timeout(1000)]),
-  });
+  return readSource("games/archive", signal, 1000, active => readPage(path, active, basis, after));
+}
+
+async function readPage(path, signal, basis, after) {
+  const response = await fetch(path, { cache: "no-store", signal });
+  signal.throwIfAborted();
   if (!response.ok) {
     const body = await response.json().catch(() => null);
     throw Object.assign(new Error(body?.error ?? `Could not load games (${response.status}).`), {

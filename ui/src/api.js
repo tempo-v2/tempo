@@ -1,4 +1,4 @@
-import { admitRetry, admitView, busy, observeView, trackDelivery } from "./view_lifetime.js";
+import { admitRetry, busy, observeView, readSource, timedDelivery, trackDelivery } from "./view_lifetime.js";
 
 export async function api(path, data, signal, { requireJson = data === undefined, keepalive = false } = {}) {
   const response = await fetch("/api/" + path, data === undefined ? { signal } : {
@@ -51,21 +51,10 @@ const disclosureCommands = new Set([
 
 async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal, onDelivery) {
   parentSignal?.throwIfAborted();
-  const controller = new AbortController();
-  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
-  const timer = setTimeout(() => controller.abort(new DOMException(timeoutMessage, "TimeoutError")), timeoutMs);
-  let stop;
-  const expired = new Promise((_, reject) => {
-    stop = () => reject(signal.reason);
-    signal.addEventListener("abort", stop, { once: true });
-  });
   try {
-    const delivery = api(path, data, signal, { requireJson });
-    onDelivery?.(delivery);
-    return await Promise.race([delivery, expired]);
+    return await timedDelivery(signal => api(path, data, signal, { requireJson }), timeoutMs,
+      timeoutMessage, parentSignal, onDelivery);
   } finally {
-    clearTimeout(timer);
-    signal.removeEventListener("abort", stop);
     if (data !== undefined && disclosureCommands.has(path.split("?")[0])) {
       // Even an uncertain delivery can have committed. Send no attempt data.
       const channel = openingChannel();
@@ -81,33 +70,32 @@ export function commandAttempt(path, data, timeoutMs = COMMAND_ATTEMPT_MS, signa
   return attemptApi(path, data, timeoutMs, "The request timed out. Its outcome is unknown. Retry to confirm.", false, signal);
 }
 
+// The caller rechecks scope before every automatic retry. A pending
+// transport cannot queue another send or prevent a separate status read.
+export function automaticAttempt(key, path, data, timeoutMs, signal,
+  { message = "The request timed out. Retry to confirm.", requireJson = false } = {}) {
+  return admitRetry("command:" + key, signal, release =>
+    attemptApi(path, data, timeoutMs, message, requireJson, signal,
+      delivery => trackDelivery(undefined, delivery, release)));
+}
+
 // Recovery shares one physical slot across journal types. A busy slot leaves
 // the intent parked for deliberate retry without blocking user input.
 export function recoveryAttempt(path, data) {
-  return admitRetry("command:study/recovery", undefined, release =>
-    attemptApi(path, data, COMMAND_ATTEMPT_MS, "The saved command is still unconfirmed.", false, undefined,
-      delivery => trackDelivery(undefined, delivery, release)));
+  return automaticAttempt("study/recovery", path, data, COMMAND_ATTEMPT_MS);
 }
 
 export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
-  return admitRetry("command:study/next", undefined, release =>
-    attemptApi(path, data, timeoutMs, "Study selection timed out. Retry to continue.", true, undefined,
-      delivery => trackDelivery(undefined, delivery, release)));
+  return automaticAttempt("study/next", path, data, timeoutMs, undefined,
+    { message: "Study selection timed out. Retry to continue.", requireJson: true });
 }
 
 export function additionAttempt(data, signal) {
-  return admitRetry("command:study/add-new", signal, release =>
-    attemptApi("study/add-new", data, COMMAND_ATTEMPT_MS, "The addition timed out. Retry to confirm.", false, signal,
-      delivery => trackDelivery(signal, delivery, release)));
+  return automaticAttempt("study/add-new", "study/add-new", data, COMMAND_ATTEMPT_MS, signal);
 }
 
 export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
   return readWorkspaceView(path, signal, { key: path.split("?")[0], data, timeoutMs });
-}
-
-function deliverView(path, data, signal, timeoutMs, onSettled) {
-  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal,
-    delivery => trackDelivery(signal, delivery, onSettled));
 }
 
 export function fileText(event, setter, setError, signal, maxMiB = 64) {
@@ -128,8 +116,7 @@ export function readView(path, signal, timeoutMs = 1000) {
 
 export function readWorkspaceView(path, signal = new AbortController().signal,
   { key = path, data, timeoutMs = 1000 } = {}) {
-  return admitView(key, signal, timeoutMs, (remaining, release) =>
-    deliverView(path, data, signal, remaining, release));
+  return readSource(key, signal, timeoutMs, active => api(path, data, active, { requireJson: true }));
 }
 
 export function readViewWithRetry(path, signal, key) {
