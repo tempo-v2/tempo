@@ -423,21 +423,30 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
     if (!dataset || !game || game.result || learnerTurn || pending || busy) return;
     const id = game.id, revision = game.revision;
     const command = { kind:"opponent", dataset, request:crypto.randomUUID(), game:id, revision };
-    let needsReload = false;
+    // Revalidate on every new visible interval. The retry deadline belongs
+    // to this turn and survives cancellation of its visible timer.
+    let reloadOnEntry = document.hidden;
+    let attempted = false;
+    let retryAt;
     let delay = 1000;
+    function scheduleRetry() {
+      retryAt = Date.now() + delay;
+      delay = Math.min(delay * 2, 10000);
+    }
     const current = signal => !signal.aborted && !inFlight.current &&
       view.current.dataset === dataset && view.current.game === id && view.current.revision === revision;
-    const pause = signal => new Promise(resolve => {
-      const timer = setTimeout(finish, delay);
+    const pause = (signal, remaining) => new Promise(resolve => {
+      const timer = setTimeout(finish, remaining);
       function finish() {
         clearTimeout(timer);
         signal.removeEventListener("abort", finish);
         resolve();
       }
       signal.addEventListener("abort", finish, {once:true});
-      delay = Math.min(delay * 2, 10000);
     });
     return visibleRead(async signal => {
+      let needsReload = reloadOnEntry;
+      reloadOnEntry = true;
       while (current(signal) && !document.hidden) {
         if (needsReload) {
           // An interrupted delivery may already have committed. Reconcile the
@@ -450,21 +459,26 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
               return;
             }
             needsReload = false;
-            setOpponentStatus("retrying");
-            await pause(signal);
+            if (attempted && retryAt === undefined) scheduleRetry();
           } catch {
             if (current(signal)) closeForRecovery(id, "Maia outcome unknown. Refresh the saved game to continue.");
             return;
           }
         }
+        if (retryAt !== undefined) {
+          setOpponentStatus("retrying");
+          const remaining = Math.min(10000, retryAt - Date.now());
+          if (remaining > 0) await pause(signal, remaining);
+        }
         if (!current(signal) || document.hidden) return;
+        retryAt = undefined;
         setOpponentStatus("waiting"); setError("");
-        needsReload = true;
+        attempted = true;
         try {
           const result = await automaticAttempt("spar/opponent", "spar", command, 12000, signal);
           if (!current(signal)) return;
           if (result?.kind === "opponent_unavailable") {
-            needsReload = false;
+            scheduleRetry();
           } else {
             if (result?.request !== command.request || result.dataset !== dataset || result.id !== id) {
               throw new Error(result?.kind === "rejected" ? result.error : "Unknown Maia outcome");
@@ -476,10 +490,8 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
           if (!current(signal)) return;
           setError(e.message);
           // Reconcile immediately on uncertain delivery, before waiting to retry.
-          continue;
+          needsReload = true;
         }
-        setOpponentStatus("retrying");
-        await pause(signal);
       }
     }, undefined, {refreshOnReturn:true});
   }, [dataset, game?.id, game?.revision, game?.result, pending, busy, learnerTurn]);

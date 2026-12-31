@@ -54,6 +54,7 @@ async function exerciseSpar(t, hold) {
   let automaticRetry = false;
   let unavailableAttempts = 0;
   const automaticRequests = [];
+  const turnEvents = [];
   let heldAutomaticReply;
   const recoveredTiming = [];
   const learnerTiming = [];
@@ -74,6 +75,10 @@ async function exerciseSpar(t, hold) {
       const url = new URL(path,"http://tempo.test");
       const body = options.body && JSON.parse(options.body);
       calls.push({path:url.pathname,body});
+      if (automaticRetry && url.pathname === "/api/spar") {
+        if (!body && url.searchParams.has("game")) turnEvents.push([url.searchParams.has("departure") ? "departure" : "read", url.searchParams.get("game")]);
+        if (body?.kind === "opponent") turnEvents.push(["opponent", body.revision]);
+      }
       if (["/api/study/next", "/api/study/opening-line"].includes(url.pathname)) return Response.json({});
       if (url.pathname === "/api/context") return Response.json({dataset:"profile"});
       if (url.pathname === "/api/openings/browse") {
@@ -553,7 +558,7 @@ async function exerciseSpar(t, hold) {
     assert.equal(recoveredTiming[2],"interrupted","Learner turn recovered after a lost Maia response must be interrupted");
     timingRecoveryCase=false;
     automaticRetry=true;
-    t.mock.timers.enable({apis:["setTimeout"]});
+    t.mock.timers.enable({apis:["setTimeout","Date"]});
     const advance = ms => act(async()=>t.mock.timers.tick(ms));
     Object.defineProperty(document,"hidden",{value:false,writable:true,configurable:true});
     const visibility = async hidden => act(async()=>{
@@ -591,7 +596,9 @@ async function exerciseSpar(t, hold) {
     await visibility(true);
     await advance(10000);
     assert.equal(automaticRequests.length,8,"Hidden Spar must not retry");
+    const beforeReturn = turnEvents.length;
     await visibility(false);
+    const unchanged = turnEvents.slice(beforeReturn);
     assert.equal(automaticRequests.length,9,"Visibility return resumes Maia");
     assert.ok(document.body.textContent.includes("Your move"));
 
@@ -617,6 +624,38 @@ async function exerciseSpar(t, hold) {
     assert.equal(automaticRequests.length,12,"Accepted interrupted delivery must not cause another inference");
     await act(async()=>heldAutomaticReply.resolve());
     assert.ok(document.body.textContent.includes("Your move"));
+
+    // Neither the backoff nor a completed inference grants the next turn.
+    // Capture all return paths so a missing GET and an early POST are both visible.
+    const observations = { unchanged };
+    heldAutomaticReply=undefined;
+    for (const change of ["advanced", "finished", "brief", "failed"]) {
+      unavailableAttempts=1;
+      await resumeAtOpponentTurn("paused-"+change);
+      const command = automaticRequests.at(-1);
+      await visibility(true);
+      if (change === "advanced") game={...game, revision:2, route:{fen:"",moves:["e2e4","e7e5"]}};
+      if (change === "finished") game={...game, revision:2, result:"Ended early (unfinished)"};
+      await advance(change === "brief" ? 1 : 10000);
+      failLatest=change === "failed";
+      const start = turnEvents.length;
+      await visibility(false);
+      if (change === "brief") await advance(998);
+      observations[change] = turnEvents.slice(start);
+      await advance(1);
+      if (change === "brief") {
+        observations.atDeadline = turnEvents.slice(start);
+        assert.equal(automaticRequests.at(-1),command);
+      }
+      if (change === "failed") assert.ok(document.body.textContent.includes("Maia outcome unknown"));
+      if (change === "brief") assert.ok(document.body.textContent.includes("Your move"));
+      if (change === "advanced") assert.ok(document.body.textContent.includes("Your move"));
+    }
+    const read = ["read", game.id];
+    const opponent = ["opponent", 1];
+    assert.deepEqual(observations, {
+      unchanged: [read, opponent], advanced: [read], finished: [read, ["departure", game.id]], brief: [read], atDeadline: [read, opponent], failed: [read],
+    }, "return must reload the addressed game first and retain the remaining retry delay");
     t.mock.timers.reset();
   } finally {
     evidence.resolve(); model.resolve(); report.resolve(); lateMove.resolve(); lateFinish.resolve(); heldAutomaticReply?.resolve();

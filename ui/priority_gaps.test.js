@@ -2143,6 +2143,7 @@ for (const mode of ["priority", "scan"]) for (const withheld of [false, true]) t
   await screen.click(/^Edit reply with draft branches$/);
   await screen.click(/^Add imported branches to repertoire$/);
   assert.deepEqual(handoffs, [{ fen, moves: ["e2e4", "e7e5", "g1f3", "d7d6"], variations: [["e2e4", "e7e5", "g1f3", "b8c6"]],
+    savedRef: { kind: "edit", dataset: line.dataset, ...target, id: line.id, revision: line.revision },
     start_at: 2, dataset: "profile", color: "white", destination: { id: comparison.id, color: "white", example_line: line.name } }]);
 
   const editorLink = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn a'), "addressed editor Lichess link");

@@ -175,8 +175,11 @@ opponent turn, the browser retries automatically after 1, 2, 4, 8 and then
 for each continuous retry loop scoped to the dataset/game/revision, and at
 most one delivery and one retry timer. Hiding pauses new work. Returning
 first reloads the game through a separate read so an already committed
-move is visible even if the old response has yet to arrive. The opponent
-command has a 12-second client deadline. Across visibility changes,
+move is visible even if the old response has yet to arrive. This includes
+returning during a retry delay. Keep the original deadline for that turn
+and wait only the remaining time after a successful unchanged reload.
+If that read fails, stop retries and offer saved game recovery. The
+opponent command has a 12-second client deadline. Across visibility changes,
 timeouts and remounts the whole page admits just one physical opponent
 fetch including its decoder. A busy retry waits for the next visible
 backoff and rechecks the current game. Evidence has its own three-second

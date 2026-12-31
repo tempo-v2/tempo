@@ -858,6 +858,7 @@ test("mounted Games preserves the addressed comparison repertoire when authoring
     await click("Add imported branches to repertoire");
     assert.deepEqual(handoffs, [{ fen: line.route.fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6"],
       variations: [["e2e4", "c7c5", "g1f3", "e7e6"]], start_at: 2, dataset: game.dataset, color: "white",
+      savedRef: { kind: "edit", dataset: game.dataset, ...similar, id: line.id, revision: line.revision },
       destination: { id: second.id, color: "white", example_line: line.name }, source: "game" }]);
   } finally {
     await act(async () => root.unmount());
