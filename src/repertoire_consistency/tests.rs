@@ -2,6 +2,13 @@ use super::*;
 use crate::db::Database;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+// These fixtures deliberately contend for the same process-wide route permits.
+static COMPARISON_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn route_admission() -> Result<optional_read::Admission> {
+    optional_read::Admission::new(optional_read::Reader::RepertoireReviewRoutes, Instant::now() + READ_TIME)
+}
+
 fn opening(db: &Connection, name: &str, pgn: &str, destination: Option<&str>) -> Result<String> {
     let input = catalog::OpeningInput {
         name: name.into(),
@@ -52,6 +59,7 @@ async fn save_and_replay_survive_busy_optional_projections() -> Result<()> {
 
 #[tokio::test]
 async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     let folder = tempfile::tempdir()?;
     let database = folder.path().join("review-disclosure.sqlite");
     let mut db = Database::init(&database)?;
@@ -59,10 +67,11 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     opening(&db, "Second", "1. Nf3 Nf6 2. d4 e5 3. dxe5 *", Some(&repertoire))?;
     let input = request(&db, repertoire.clone())?;
     let report = scan_repertoire(&mut db, input, &|| false)?;
+    let before = serde_json::to_value(&report)?;
     let pair = report.pairs.into_iter().find(|pair| pair.replies.iter().any(|reply| reply.san == "e4")
         && pair.replies.iter().any(|reply| reply.san == "d4")).context("comparison fixture")?;
     let replies = load_pair(&db, &pair.address)?;
-    assert!(routes(database.clone(), pair.address.clone()).await.is_ok());
+    assert!(routes(database.clone(), route_admission()?, pair.address.clone()).await.is_ok());
     let protected_route = chess::Route { fen: replies[0].fen.clone(), moves: vec![replies[0].movement.clone()] };
     let tx = db.transaction()?;
     let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
@@ -77,15 +86,36 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     let input = request(&db, repertoire)?;
     let filtered = scan_repertoire(&mut db, input, &|| false)?;
     assert!(filtered.pairs.iter().all(|pair| !pair.address.positions.contains(protected)));
-    let result = routes(database.clone(), pair.address.clone()).await;
+    let result = routes(database.clone(), route_admission()?, pair.address.clone()).await;
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
-    let result = analyze(database, None, pair.address).await;
+    let result = analyze(database.clone(), None, ComparisonTurn::reserve().unwrap(), pair.address).await;
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
+    let dataset = db::dataset(&db)?;
+    let writer = writer::Writer::start(db, None)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let app = std::sync::Arc::new(crate::Runtime::new(database, writer.clone(), None));
+    let server = tokio::spawn(axum::serve(listener, crate::router(folder.path(), port, app)).into_future());
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
+    let current = async || -> Result<Value> {
+        let response = client.get(format!("http://127.0.0.1:{port}/api/openings/consistency/disclosure")).send().await?;
+        assert_eq!(response.status().as_u16(), 200);
+        Ok(response.json().await?)
+    };
+    let hidden = current().await?;
+    assert_eq!(hidden, json!({"dataset":dataset, "disclosure_basis":crate::opening_disclosure::basis(&withheld), "legacy_drafts_allowed":false}));
+    assert_eq!(serde_json::to_value(filtered)?["disclosure_basis"], hidden["disclosure_basis"]);
+    assert_ne!(before["disclosure_basis"], hidden["disclosure_basis"]);
+    writer.foreground(|db| crate::study_store::issue(db, None)).await?;
+    assert_eq!(current().await?, json!({"dataset":dataset, "disclosure_basis":before["disclosure_basis"], "legacy_drafts_allowed":true}));
+    server.abort();
+    writer.close();
     Ok(())
 }
 
 #[tokio::test]
 async fn engine_comparison_withholds_a_protected_downstream_variation() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::io::{AsyncBufReadExt, BufReader};
     let folder = tempfile::Builder::new().prefix("tc").tempdir_in("/tmp")?;
@@ -122,7 +152,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
             let mut text = String::new();
             BufReader::new(&mut stream).read_line(&mut text).await.unwrap();
             let request: wire::EngineRequest = serde_json::from_str(&text).unwrap();
-            let wire::EngineMode::CompareReplies { moves } = request.mode else { panic!("unexpected engine mode") };
+            let wire::EngineMode::CompareReplies { moves, .. } = request.mode else { panic!("unexpected engine mode") };
             let score = wire::Score::Centipawns { white: 0 };
             let lines = moves.iter().map(|movement| wire::ReplyLine {
                 first_move: movement.clone(), score, variation: variation(&request.fen, movement).unwrap(),
@@ -134,7 +164,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
         }
     });
     let endpoint = opening_engine::Endpoint::new(&database, owner);
-    let response = analyze(database.clone(), Some(endpoint.clone()), pair.address.clone()).await.map_err(|error| error.0)?;
+    let response = analyze(database.clone(), Some(endpoint.clone()), ComparisonTurn::reserve().unwrap(), pair.address.clone()).await.map_err(|error| error.0)?;
     let payload: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await?)?;
     assert_eq!(payload["status"], "compared");
     let tx = db.transaction()?;
@@ -145,7 +175,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
     crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
     tx.commit()?;
     assert!(load_pair(&db, &pair.address).is_ok(), "roots stay authorized");
-    let result = analyze(database, Some(endpoint), pair.address).await;
+    let result = analyze(database, Some(endpoint), ComparisonTurn::reserve().unwrap(), pair.address).await;
     server.abort();
     assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
     Ok(())
@@ -153,6 +183,7 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
 
 #[tokio::test]
 async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     let folder = tempfile::tempdir()?;
     let database = folder.path().join("review-target-basis.sqlite");
     let mut db = Database::init(&database)?;
@@ -162,7 +193,7 @@ async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> R
     let pair = scan_repertoire(&mut db, input, &|| false)?.pairs.into_iter()
         .find(|pair| pair.replies.iter().any(|reply| reply.san == "e4") && pair.replies.iter().any(|reply| reply.san == "d4"))
         .context("comparison fixture")?;
-    let reply = routes(database.clone(), pair.address.clone()).await.map_err(|e| e.0)?;
+    let reply = routes(database.clone(), route_admission()?, pair.address.clone()).await.map_err(|e| e.0)?;
     let payload: Value = serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 64 * 1024).await?)?;
     let targets: [catalog::OpeningReplyTarget; 2] = serde_json::from_value(payload["targets"].clone())?;
     let replies = load_pair(&db, &pair.address)?;
@@ -172,7 +203,7 @@ async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> R
         assert_eq!(addressed.movement, replies[index].movement);
     }
     opening(&db, "Changed report basis", "1. Nf3 d5 2. g3", Some(&repertoire))?;
-    let denied = routes(database, pair.address).await;
+    let denied = routes(database, route_admission()?, pair.address).await;
     assert!(matches!(denied, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Stale))));
     Ok(())
 }
@@ -394,6 +425,7 @@ fn addressed_pairs_and_cursors_cannot_escape_scan_scope() -> Result<()> {
 
 #[tokio::test]
 async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
     use axum::body::to_bytes;
     let folder = tempfile::tempdir()?;
     let path = folder.path().join("fixture.sqlite");
@@ -415,11 +447,15 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     let different = chess::parse_gap_pgn(&second)?.main;
     let different_fen = chess::fen(&chess::board_at(&different, 15)?);
     let dataset = db::dataset(&db)?;
+    let admit = || {
+        let reader = optional_read::Reader::RepertoireSimilarity;
+        optional_read::Admission::new(reader, reader.deadline())
+    };
     let nearby = || async {
         let request = serde_json::from_value(json!({
             "dataset": dataset, "fen": fen, "repertoire_id": book, "color": "black", "nearby": true,
         }))?;
-        let response = crate::application::read_similar_openings(path.clone(), request).await.map_err(|error| error.0)?;
+        let response = crate::application::read_similar_openings(path.clone(), admit()?, request).await.map_err(|error| error.0)?;
         let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
         Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
     };
@@ -465,11 +501,11 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     assert_eq!(read.total_changes(), 0);
 
     let compare = |targets| CompareTargets { dataset: dataset.clone(), targets };
-    let stale_response = crate::application::compare_published_replies(path.clone(), None, compare([current.clone(), stale])).await;
+    let stale_response = crate::application::compare_published_replies(path.clone(), None, ComparisonTurn::reserve().unwrap(), compare([current.clone(), stale])).await;
     assert!(stale_response.err().is_some_and(|error| matches!(error.0.downcast_ref(), Some(Rejected::Stale))));
     let target = serde_json::from_value(match_d5["target"].clone())?;
     let without_worker = crate::application::compare_published_replies(
-        path.clone(), None, compare([current.clone(), target]),
+        path.clone(), None, ComparisonTurn::reserve().unwrap(), compare([current.clone(), target]),
     ).await.map_err(|error| error.0)?;
     let bytes = to_bytes(without_worker.into_body(), 1024).await?;
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?["status"], "unavailable");
@@ -523,12 +559,12 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     assert_eq!(filtered["current"], expected["current"]);
     assert!(filtered["nearby"].as_array().unwrap().iter()
         .all(|example| example["example"]["fen"] != hidden_fen));
-    let withheld = crate::application::read_similar_openings(path.clone(), input(hidden_fen)?)
+    let withheld = crate::application::read_similar_openings(path.clone(), admit()?, input(hidden_fen)?)
         .await.map_err(|error| error.0)?;
     let bytes = to_bytes(withheld.into_body(), 1024).await?;
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"status":"withheld"}));
     let target = serde_json::from_value(match_d5["target"].clone())?;
-    let hidden = crate::application::compare_published_replies(path, None, compare([current, target])).await;
+    let hidden = crate::application::compare_published_replies(path, None, ComparisonTurn::reserve().unwrap(), compare([current, target])).await;
     assert!(hidden.err().is_some_and(|error| matches!(error.0.downcast_ref(), Some(Rejected::Withheld))));
     assert_eq!(db.total_changes(), changes);
     assert_eq!(crate::study_store::blind_position(&db)?.map(|(_, value)| value),
@@ -792,5 +828,123 @@ async fn same_book_practice_requires_both_selected_introductions() -> Result<()>
     assert_eq!(started["contrast"]["practice"], true);
     assert_eq!(practice(&db, &serde_json::to_value(&a)?)?.id, pair.id);
     assert_eq!(schedule(&db)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_bounds_incomplete_bodies_before_dispatch() -> Result<()> {
+    let _exclusive = COMPARISON_FIXTURE.lock().await;
+    use axum::{body::Body, extract::Request, http::{StatusCode, header}, response::Response};
+    use optional_read::Reader::*;
+    async fn send<S>(mut router: S, request: Request) -> Result<Response>
+    where
+        S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+    {
+        Ok(router.call(request).await?)
+    }
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("admission.sqlite");
+    let db = Database::init(&database)?;
+    let app = std::sync::Arc::new(crate::Runtime::new(database, writer::Writer::start(db, None)?, None));
+    let router = crate::router(directory.path(), 0, app);
+    let opening_post = |path: &str, body| {
+        let request = Request::post(format!("/api/openings/{path}"))
+            .header(header::HOST, "127.0.0.1:0")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body).unwrap();
+        send(router.clone(), request)
+    };
+    let incomplete = || Body::from_stream(futures_util::stream::pending::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >());
+    for (path, other) in [
+        ("similar-moves", "consistency/reply"),
+        ("consistency/reply", "similar-moves"),
+    ] {
+        let mut pending = Box::pin(opening_post(path, incomplete()));
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        let slot = RepertoireSimilarity.slot();
+        assert_eq!(slot.available_permits(), 0, "unadmitted {path} body");
+        let busy = tokio::time::timeout(Duration::from_millis(100), opening_post(other, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(slot.available_permits(), 0);
+        drop(pending);
+        assert_eq!(slot.available_permits(), 1, "cancelled {path} body");
+        let expired = tokio::time::timeout(
+            optional_read::DEADLINE + Duration::from_millis(500),
+            opening_post(path, incomplete()),
+        ).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(slot.available_permits(), 1, "expired {path} body");
+        assert_eq!(opening_post(other, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    let post = |suffix: &str, body| opening_post(&format!("consistency/{suffix}"), body);
+    let mut reads = Vec::new();
+    for (suffix, reader) in [
+        ("scan", RepertoireReviewScan),
+        ("offers", RepertoireReviewOffers),
+        ("routes", RepertoireReviewRoutes),
+        ("preview", RepertoireReviewPreview),
+    ] {
+        let mut pending = Box::pin(post(suffix, incomplete()));
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        assert_eq!(reader.slot().available_permits(), 0, "unadmitted {suffix} body");
+        let busy = tokio::time::timeout(Duration::from_millis(100), post(suffix, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        reads.push((suffix, reader, pending));
+    }
+    for (suffix, reader, pending) in reads {
+        let expired = tokio::time::timeout(READ_TIME + Duration::from_millis(500), pending).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reader.slot().available_permits(), 1);
+        assert_eq!(post(suffix, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    for (suffix, other) in [("engine", "compare"), ("compare", "engine")] {
+        let mut pending = Box::pin(post(suffix, incomplete()));
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        let busy = tokio::time::timeout(Duration::from_millis(100), post(other, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(busy.into_body(), 256).await?;
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes)?["status"], "busy");
+        if suffix == "compare" {
+            let expired = tokio::time::timeout(ANALYSIS_TIME + Duration::from_millis(500), pending).await??;
+            assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            drop(pending);
+        }
+        assert_eq!(post(suffix, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn comparison_forwards_remaining_budget() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let folder = tempfile::Builder::new().prefix("tc").tempdir_in("/tmp")?;
+    let database = folder.path().join("budget.sqlite");
+    std::fs::File::create(&database)?;
+    let socket = wire::engine_path(&database);
+    std::fs::create_dir(socket.parent().unwrap())?;
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    let endpoint = opening_engine::Endpoint::new(&database, std::fs::metadata(&database)?.uid());
+    let peer = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut text = String::new();
+        BufReader::new(&mut stream).read_line(&mut text).await?;
+        wire::send(&mut stream, &wire::ReplyComparison::Unavailable).await?;
+        Ok::<_, anyhow::Error>(serde_json::from_str::<Value>(&text)?)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(750);
+    let (_, frame) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            opening_engine::compare_replies(
+                Some(&endpoint), "fixture".into(), ["e2e4".into(), "d2d4".into()], deadline,
+            ),
+            peer,
+        )
+    }).await?;
+    let mode = &frame?["mode"]["compare_replies"];
+    assert!(matches!(mode["remaining_ms"].as_u64(), Some(1..=750)), "{mode}");
     Ok(())
 }

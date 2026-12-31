@@ -60,6 +60,7 @@ fn load(db: &Connection, kind: &str, id: i64) -> Result<Option<(chess::Route, us
 
 fn project(route: &chess::Route, step: usize) -> Result<CorrectionView> {
     Ok(CorrectionView {
+        replayed: false,
         step,
         fen: chess::fen(&chess::board_at(route, step)?),
         guide: route.moves.get(step).cloned(),
@@ -115,7 +116,9 @@ pub fn replay(tx: &Transaction<'_>, kind: &str, input: &Command) -> Result<Optio
     saved
         .map(|(played, reply)| {
             ensure!(played == input.played, Conflict::Submission);
-            Ok(serde_json::from_str(&reply)?)
+            let mut view: CorrectionView = serde_json::from_str(&reply)?;
+            view.replayed = true;
+            Ok(view)
         })
         .transpose()
 }

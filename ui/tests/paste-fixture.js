@@ -54,7 +54,7 @@ export async function submitPreview(t, headers, serve, custom, preview) {
     if (path === "/api/games/preview") return preview?.(JSON.parse(options.body), options.signal) ?? Response.json({kind:"miss", ply:0, revision:"v1", answers:[]});
     return serve(path, options);
   });
-  await act(async () => root.render(createElement(Component,{dataset:"demo",sounds:{play(){}}})));
+  await act(async () => root.render(createElement(Component,{dataset:"demo",sounds:{play(){},cancel(){}}})));
   const tap = label => act(async () => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label).click());
   await tap("Review a game");
   await act(async () => {

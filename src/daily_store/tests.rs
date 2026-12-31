@@ -790,13 +790,6 @@
                         _ => {}
                     }
                 }
-                if matches!((lane, writer, table_name, column_name),
-                    (Lane::AddNew, false, "opening_catalog_head", "study_label")
-                ) {
-                    // SQLite expands the reply epoch view's unused label.
-                    // The priority query itself is authorized only for card and epoch.
-                    return event.accessor == Some("current_opening_catalog_reply");
-                }
                 // SQLite expands Catalog's eligibility view even when the
                 // worker selects only its card ID. An unrelated trigger or
                 // view must not inherit the metadata read.

@@ -5,9 +5,15 @@ use crate::{
     review,
     study::{AnswerAction, AnswerIntentV1},
 };
+use rusqlite::Connection;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
+
+// Inspect the correction read in isolation from Study disclosure authorization.
+fn capture(db: &mut Connection, kind: Kind, id: i64, address: &Address) -> Result<Option<Miss>> {
+    super::capture(&db.transaction()?, kind, id, address)
+}
 
 fn limited(path: &Path) -> Result<Connection> {
     let reader = Database::read_with_busy_timeout(path, Duration::ZERO)?;
@@ -276,6 +282,43 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
     let path = dir.path().join("db");
     let mut db = Database::init(&path)?;
     let dataset = db::dataset(&db)?;
+    let mut plays = Vec::new();
+    for (name, fen, answer) in [
+        ("matching", "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1", "a1a8"),
+        ("other", "6k1/5ppp/8/8/8/8/8/1R2R1K1 w - - 0 1", "b1b8"),
+    ] {
+        let route = chess::Route {
+            fen: fen.into(),
+            moves: vec![answer.into()],
+        };
+        let exercise = PublishedExercise::from_source("game", name, "v".into(), route)?;
+        let tx = db.transaction()?;
+        full_line_store::publish(&tx, &exercise)?;
+        let play = full_line_store::start_practice(
+            &tx,
+            &format!("{:032}", plays.len()),
+            exercise.key(),
+            "v",
+            "v",
+        )?
+        .play;
+        tx.commit()?;
+        review::move_full_line(
+            &mut db,
+            full_line::Move {
+                dataset: dataset.clone(),
+                play,
+                step: 0,
+                played: None,
+            },
+            review::FullLineSurface::Tactics {
+                first_card: |_| panic!("unexpected enrollment"),
+            },
+        )?;
+        plays.push(format!(
+            "/api/tactics/explanations/tactics-play/{play}?dataset={dataset}&miss_ply=0"
+        ));
+    }
     let attempt = issue(&db)?;
     let writer = crate::writer::Writer::start(Database::init(&path)?, None)?;
     let routes = crate::router(
@@ -286,6 +329,18 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
     let url = |id: &str| {
         format!("/api/tactics/explanations/study-answer/{attempt}?dataset={id}&miss_ply=0")
     };
+    {
+        let _slot = optional_read::optional_read_fixture().await?;
+        let writes = db.total_changes();
+        let (status, hidden) = get(routes.clone(), plays[0].clone()).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(hidden["code"], "opening_answer_withheld");
+        assert!(!hidden.to_string().contains("a1a8"));
+        let (status, other) = get(routes.clone(), plays[1].clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(other["lesson"]["moves"][0], "b1b8");
+        assert_eq!(writes, db.total_changes());
+    }
     let held = optional_read::hold_optional_projections(&path).await?;
     review::answer(
         &mut db,
@@ -306,6 +361,9 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
         get(routes.clone(), url("old")).await?.0,
         StatusCode::CONFLICT
     );
+    let (status, restored) = get(routes.clone(), plays[0].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored["lesson"]["moves"][0], "a1a8");
     let (status, value) = get(routes.clone(), url(&dataset)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["lesson"]["pattern"]["kind"], "mate");
@@ -352,5 +410,186 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
     );
     assert_eq!(get(routes, path).await?.1, answer);
     review::complete_test_correction(&mut db, &dataset, fork)?;
+    Ok(())
+}
+
+async fn variant(
+    fen: &str,
+    answer: &str,
+    attempted: Option<&str>,
+    prefix: &[&str],
+    reply: &str,
+    exposed: Option<(&str, &str)>,
+) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("variant");
+    let mut db = Database::init(&path)?;
+    let dataset = db::dataset(&db)?;
+    let exercise = PublishedExercise::from_source(
+        "game",
+        "variant",
+        "v".into(),
+        chess::Route {
+            fen: fen.into(),
+            moves: vec![answer.into()],
+        },
+    )?;
+    let tx = db.transaction()?;
+    full_line_store::publish(&tx, &exercise)?;
+    let play = full_line_store::start_practice(
+        &tx,
+        "01234567890123456789012345678901",
+        exercise.key(),
+        "v",
+        "v",
+    )?
+    .play;
+    tx.commit()?;
+    review::move_full_line(
+        &mut db,
+        full_line::Move {
+            dataset: dataset.clone(),
+            play,
+            step: 0,
+            played: attempted.map(str::to_owned),
+        },
+        review::FullLineSurface::Tactics {
+            first_card: |_| panic!("unexpected enrollment"),
+        },
+    )?;
+    let _slot = optional_read::optional_read_fixture().await?;
+    let read = || {
+        query(path.clone()).execute(
+            Kind::TacticsPlay,
+            play,
+            Address {
+                dataset: dataset.clone(),
+                miss_ply: 0,
+            },
+        )
+    };
+    let initial = read().await?;
+    let view: Value = serde_json::from_slice(&initial)?;
+    if let Some((pointer, expected)) = exposed {
+        assert_eq!(view.pointer(pointer), Some(&Value::from(expected)), "{view}");
+    } else {
+        assert_eq!(view, Value::Null);
+    }
+    let branch = chess::Route {
+        fen: fen.into(),
+        moves: prefix.iter().copied().map(str::to_owned).collect(),
+    };
+    let blind = chess::fen(&chess::board_at(&branch, prefix.len())?);
+    db.execute(
+        "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+        VALUES('blind','tactic','Blind',?1,?2,'blind',?3)",
+        (
+            if prefix.len() % 2 == 1 {
+                "black"
+            } else {
+                "white"
+            },
+            blind,
+            serde_json::to_string(&[reply])?,
+        ),
+    )?;
+    study_store::issue(&db, Some(("blind", "tactic")))?;
+    let attempt = study_store::state(&db)?.unwrap();
+    if exposed.is_none() {
+        assert_eq!(read().await?, initial);
+        return Ok(());
+    }
+    let hidden = read().await.expect_err("variant revealed a blind move");
+    assert!(
+        hidden.is::<crate::study_disclosure::OpeningAnswerWithheld>(),
+        "{hidden}"
+    );
+    review::answer(
+        &mut db,
+        AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt,
+            action: AnswerAction::Play(reply.into()),
+        },
+    )?;
+    assert_eq!(read().await?, initial);
+    Ok(())
+}
+
+#[tokio::test]
+async fn trial_defense_respects_blind_study() -> Result<()> {
+    variant(
+        "6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1",
+        "a1a8",
+        Some("a1a2"),
+        &["a1a2"],
+        "f7f6",
+        Some(("/lesson/contrast/defense", "f7f6")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn winning_exchange_respects_blind_study() -> Result<()> {
+    variant(
+        "6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1",
+        "f4d5",
+        None,
+        &["f4d5"],
+        "e6d5",
+        Some(("/lesson/pattern/sequence/1", "e6d5")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn cheaper_exchange_respects_blind_study() -> Result<()> {
+    variant(
+        "6k1/p7/4p3/3r4/5N2/8/8/3R2K1 w - - 0 1",
+        "f4d5",
+        Some("d1d5"),
+        &["d1d5", "e6d5"],
+        "f4d5",
+        Some(("/lesson/contrast/sequence/2", "f4d5")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn final_king_flight_respects_blind_study() -> Result<()> {
+    variant(
+        "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1",
+        "c5d5",
+        None,
+        &["c5d5"],
+        "d8c8",
+        Some(("/lesson/frames/1/net/flights/0", "c8")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn empty_lesson_respects_blind_study() -> Result<()> {
+    variant(
+        "6k1/8/8/3r4/5N2/8/8/6K1 w - - 0 1",
+        "f4d5",
+        None,
+        &[],
+        "f4d5",
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn alternative_check_replies_respect_blind_study() -> Result<()> {
+    let start = "rnbqkbnr/pppp2pp/8/4p3/8/2N1p3/PPPP1PPP/R1BQKBNR w KQkq - 0 1";
+    for (prefix, reply) in [
+        (vec!["d1h5"], "e8e7"),
+        (vec!["d1h5", "e8e7"], "h5e5"),
+        (vec!["d1h5", "e8e7", "h5e5"], "e7f7"),
+    ] {
+        variant(start, "d1h5", Some("d1e2"), &prefix, reply, Some(("/lesson/moves/0","d1h5"))).await?;
+    }
     Ok(())
 }

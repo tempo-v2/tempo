@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { api, readWorkspaceView } from "./api.js";
 import { scanRules } from "./paste_review.js";
 import { decodeLegacyRecords, decodeLegacyReview } from "./paste_legacy.js";
 
@@ -113,12 +113,14 @@ async function deliver(dataset, entry, signal) {
   }
   let result;
   try {
-    // Hiding the tab cancels disposable status only. Already journaled
-    // commands may finish delivery within the original attempt budget.
-    const timeout = AbortSignal.timeout(6000);
-    const delivery = entry.pending ? timeout : AbortSignal.any([signal, timeout]);
-    const keepalive = Boolean(entry.pending) && new Blob([JSON.stringify(body)]).size <= 60 * 1024;
-    result = await api("games/review/" + action, body, delivery, { requireJson: true, keepalive });
+    if (entry.pending) {
+      // Once journaled, commands keep their original delivery budget even on hide.
+      const keepalive = new Blob([JSON.stringify(body)]).size <= 60 * 1024;
+      result = await api("games/review/" + action, body, AbortSignal.timeout(6000), { requireJson: true, keepalive });
+    } else {
+      // Abort releases the journal lock. The next status still waits for physical settlement.
+      result = await readWorkspaceView("games/review/status", signal, { data: body, timeoutMs: 6000 });
+    }
   } catch (error) {
     // A different library or predecessor server cannot settle this journal.
     const owned = { 404: "review_absent", 409: "review_conflict", 410: "review_expired", 422: "review_invalid" };
@@ -152,7 +154,7 @@ async function deliver(dataset, entry, signal) {
     return result;
   }
   if (!["running","waiting","paused","complete","failed"].includes(result.state) ||
-      !Array.isArray(result.records) || !result.command) throw Error("Invalid review receipt");
+      (result.withheld !== true && !Array.isArray(result.records)) || !result.command) throw Error("Invalid review receipt");
   const confirmed = { browser: entry.browser, review: entry.review, command: result.command };
   if (entry.pending || entry.command !== result.command) write(dataset, confirmed);
   return result;
@@ -229,6 +231,18 @@ export function syncReview(session, book, plan, history, signal, action, onJourn
   return locked(dataset, signal, async () => {
     let latest = read(dataset);
     const basis = { kind: book.kind, ply: book.ply, revision: book.revision };
+    // A protected Resume has no comparison basis. Recover the same address
+    // before deciding whether a changed repertoire calls for replacement.
+    if (saved?.review && !saved.boundary) {
+      const current = currentReview(dataset, saved);
+      const report = await deliver(dataset, current, signal);
+      signal.throwIfAborted();
+      if (report.withheld) return report;
+      if (!report.boundary) throw stale();
+      saved.boundary = report.boundary;
+      if (boundary(book) === boundary(saved.boundary)) return report;
+      latest = read(dataset);
+    }
     const reuse = saved?.review && boundary(book) === boundary(saved.boundary);
     const target = reuse ? saved.review : session.review;
     const atTarget = matches(latest, browser, target);

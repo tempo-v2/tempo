@@ -503,6 +503,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let withheld = false;
   let analysisBoards;
   let captureFeedbackReads = 0;
+  const openingReads = [];
   const dataset = "test-dataset";
   const day = "2026-12-03";
   const card = {
@@ -516,6 +517,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let current = () => buries.length ? null : card;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname.startsWith("/api/openings/")) openingReads.push(path);
     switch (url.pathname) {
       case "/api/study": return Response.json(current());
       case "/api/context": return Response.json({ dataset });
@@ -570,6 +572,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       }
       case "/api/study/tactic-title":
         return new Promise(resolve => titles.push({ address: Object.fromEntries(url.searchParams), signal: options.signal, resolve }));
+      case "/api/openings/consistency/disclosure":
+        return Response.json({ dataset: "test-dataset", disclosure_basis: "current" });
       case "/api/study/card-notes":
         return Response.json({ error: "Optional notes unavailable" }, { status: 503 });
       case "/api/study/tactic-feedback/23":
@@ -838,6 +842,17 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     assert.ok(button("Reveal answer"));
     assert.doesNotMatch(studyText(), /Bxh3|Qxh3|Engine preference/);
     assert.equal(captureFeedbackReads, 0);
+    // This remount also retries the retained Mark. Deliver its disclosure
+    // hint separately so initial hydration and revalidation have exact budgets.
+    const receivers = new Set();
+    const hints = [];
+    const channel = globalThis.BroadcastChannel;
+    globalThis.BroadcastChannel = class {
+      constructor(name) { this.name = name; receivers.add(this); }
+      postMessage() { if (this.name === "tempo-opening-disclosure") hints.push(this.name); }
+      close() { receivers.delete(this); }
+    };
+    t.after(() => { globalThis.BroadcastChannel = channel; });
     current = () => ({ ...missedCapture, result: { rating: "Again", display_move: "f1h3",
       answers: ["f1h3", "d3h3"], played_in_game: "d2d1" } });
     await remount();
@@ -846,6 +861,14 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
     const submitted = [...document.querySelectorAll("p.feedback")].find(row => row.textContent.includes("Played in Study"));
     assert.deepEqual([...submitted.querySelectorAll("img")].map(node => node.alt), ["White is winning"]);
     assert.equal(captureFeedbackReads, 1);
+    assert.deepEqual(hints, ["tempo-opening-disclosure"]);
+    await act(async () => {
+      for (const peer of receivers) if (peer.name === hints[0]) peer.onmessage?.({data:null});
+    });
+    globalThis.BroadcastChannel = channel;
+    assert.equal(captureFeedbackReads, 2);
+    assert.deepEqual(openingReads, [], "accepted puzzle feedback never queries Openings");
+    assert.match(studyText(), /Engine preference · Bxh3 · \+6\.52/);
     await t.test("analysis requires a confirmed miss and retains the completed address after Next", async () => {
       current=()=>({...card,attempt:22});
       await remount();
@@ -1144,6 +1167,7 @@ test("marked notes draw and save by position with exact recovery and revision co
   const submissions = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.pathname === "/api/openings/consistency/disclosure") return Response.json({ dataset: "test-dataset", disclosure_basis: "current" });
     if (url.pathname === "/api/study/marked") return Response.json([mark]);
     if (url.pathname === "/api/study/marked/card") {
       if (blind) return Response.json({ code: "card_answer_hidden", error: "Blind exercise",
@@ -1202,6 +1226,11 @@ test("marked notes draw and save by position with exact recovery and revision co
     await draw("e2");
     await draw("a3", "a3", 0);
     await draw("e4", "e4", 0);
+    for (const hidden of [true, false]) await act(async () => {
+      document.hidden = hidden;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.deepEqual(await boardShapes(), ["circle"], "authorized return restores unsaved markings");
     persisted = { revision: 1, notes: remote };
     await click("Save notes");
     assert.equal(submissions[0].action.revision, 0);
@@ -1299,7 +1328,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
   try {
     const { outputFiles: [bundle] } = await build({
       absWorkingDir: uiDir,
-      stdin: { contents: `export { MarkedCards } from "./src/marked_cards.jsx";
+      stdin: { contents: `export { MarkedCards, CardAnnotations, useCardFeedback } from "./src/marked_cards.jsx";
         export { DeleteOpeningCard, PersonalTacticEditor } from "./src/card_editors.jsx";`, resolveDir: uiDir },
       bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
       loader: { ".svg": "dataurl" }, write: false,
@@ -1321,12 +1350,163 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
 
+    function Feedback() {
+      const annotation = module.exports.useCardFeedback({ dataset: target.dataset, attempt: 19, result: {} }, true);
+      return createElement(module.exports.CardAnnotations, { annotation });
+    }
+    for (const editor of ["MarkedCards", "PersonalTacticEditor", "DeleteOpeningCard", "Feedback"]) {
+      await t.test(editor + " clears retained answers on peer Study, hide and missed hints", async sub => {
+        const channels = new Set();
+        const timers = new Set();
+        const timeout = globalThis.setTimeout;
+        sub.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+          if (ms !== 5000) return timeout(callback, ms, ...args);
+          timers.add(callback);
+          return callback;
+        });
+        const cancel = globalThis.clearTimeout;
+        sub.mock.method(globalThis, "clearTimeout", id => { if (!timers.delete(id)) cancel(id); });
+        const previousChannel = globalThis.BroadcastChannel;
+        globalThis.BroadcastChannel = class {
+          constructor(name) { if (name === "tempo-opening-disclosure") channels.add(this); }
+          close() { channels.delete(this); }
+        };
+        const hint = () => act(async () => { for (const channel of [...channels]) channel.onmessage?.({ data: null }); });
+        const visibility = hidden => act(async () => {
+          document.hidden = hidden;
+          document.dispatchEvent(new window.Event("visibilitychange"));
+        });
+        const poll = () => act(async () => {
+          for (const tick of [...timers]) { timers.delete(tick); tick(); }
+        });
+        let blind = false;
+        let reads = 0;
+        let wait, pendingSignal;
+        let active = 0, peak = 0, unavailable = false, conflict = false;
+        const feedback = editor === "Feedback";
+        const mark = { id: 3, title: "Marked puzzle", current: true };
+        const paths = { Feedback: "/api/study/card-notes", MarkedCards: "/api/study/marked/card", PersonalTacticEditor: "/api/tactics/edit",
+          DeleteOpeningCard: "/api/openings/removal-preview" };
+        const unexpected = [];
+        sub.mock.method(globalThis, "fetch", async (path, options) => {
+          const url = new URL(path, "http://tempo.test");
+          if (url.pathname === "/api/openings/consistency/disclosure") {
+            if (feedback) unexpected.push(path);
+            return Response.json({ dataset: target.dataset, disclosure_basis: blind ? "issued" : "settled" });
+          }
+          if (url.pathname === "/api/study/marked") return Response.json([mark]);
+          if (url.pathname !== paths[editor] || options.body || url.searchParams.get("dataset") !== target.dataset ||
+              (editor === "Feedback" ? url.searchParams.get("attempt") !== "19" :
+               editor === "MarkedCards" ? url.searchParams.get("mark") !== String(mark.id) :
+                url.searchParams.get("card") !== card.card || url.searchParams.get("version") !== card.version)) {
+            unexpected.push(path);
+          }
+          reads++;
+          peak = Math.max(peak, ++active);
+          pendingSignal = options.signal;
+          const response = unavailable ? Response.json({ code: "view_unavailable" }, { status: 503 })
+            : conflict ? denied()
+            : blind ? (feedback ? Response.json(null) : denied())
+            : Response.json({ target: card, kind: "tactic", title: "Private puzzle", route,
+              saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "Private annotation", shapes: [] } },
+              affected: [{ name: "Private line", route, keep: null }], removed_cards: 1, basis: "opening-basis" });
+          const decode = response.json.bind(response);
+          response.json = async () => {
+            try {
+              await wait;
+              return await decode();
+            } finally {
+              active--;
+            }
+          };
+          return response;
+        });
+        const visible = () => {
+          if (editor === "Feedback") assert.match(document.querySelector("main").textContent, /Private notes/);
+          else if (editor === "DeleteOpeningCard") assert.ok(button("Confirm delete from repertoire"));
+          else assert.ok(document.querySelector(".card-annotation-board") && document.querySelector("textarea"));
+        };
+        const withheld = () => {
+          assert.doesNotMatch(document.querySelector("main").textContent, /Private|e4/);
+          assert.ok(!document.querySelector(".card-annotation-board, textarea, input"));
+          assert.ok(!button("Confirm delete from repertoire"));
+        };
+        try {
+          await act(async () => { root.render(createElement(editor === "Feedback" ? Feedback : module.exports[editor], { dataset: target.dataset, target })); });
+          if (editor === "MarkedCards") await click(mark.title);
+          visible();
+          if (editor !== "DeleteOpeningCard" && editor !== "Feedback") await click("Next position");
+          assert.equal(reads, 1);
+          let release;
+          wait = new Promise(resolve => { release = resolve; });
+          await hint();
+          withheld();
+          blind = true;
+          await hint();
+          await hint();
+          assert.ok(pendingSignal.aborted);
+          assert.equal(reads, 2, "wait for obsolete delivery to finish");
+          await act(async () => { release(); });
+          withheld();
+          assert.equal(reads, 3);
+          blind = false;
+          await hint();
+          visible();
+          await visibility(true);
+          withheld();
+          await hint();
+          assert.equal(reads, 4);
+          await visibility(false);
+          visible();
+          blind = true;
+          await poll();
+          withheld();
+          blind = false;
+          await poll();
+          visible();
+          assert.equal(reads, 7);
+          await poll();
+          assert.equal(reads, feedback ? 8 : 7, "only Study notes refresh without a basis change");
+          unavailable = true;
+          await hint();
+          withheld();
+          unavailable = false;
+          await poll();
+          visible();
+          assert.equal(reads, feedback ? 10 : 9, "recover a transient failure on the same basis");
+          blind = true;
+          await hint();
+          withheld();
+          const deniedReads = reads;
+          conflict = feedback;
+          await poll();
+          assert.equal(reads, deniedReads + Number(feedback), "terminal denials wait for invalidation");
+          if (feedback) {
+            withheld();
+            conflict = blind = false;
+            await poll();
+            visible();
+            assert.equal(reads, deniedReads + 2, "Study rechecks its own address after a conflict");
+          }
+          assert.equal(peak, 1);
+          assert.deepEqual(unexpected, []);
+        } finally {
+          await act(async () => { root.render(null); });
+          globalThis.BroadcastChannel = previousChannel;
+          document.hidden = false;
+          assert.equal(channels.size, 0);
+          assert.equal(timers.size, 0);
+        }
+      });
+    }
+
     await t.test("marked removal hides loaded details and recovers without a selected card", async sub => {
       const mark = { id: 3, title: "Supplied tactic", current: true };
       const posts = [];
       let authorized = false;
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         const { pathname } = new URL(path, "http://tempo.test");
+        if (pathname === "/api/openings/consistency/disclosure") return Response.json({ dataset: target.dataset, disclosure_basis: "current" });
         if (pathname === "/api/study/marked") return Response.json(authorized ? [] : [mark]);
         if (pathname === "/api/study/marked/card") return Response.json({ target: card, kind: "tactic",
           route, saved_notes: { revision: 0, notes: { explanation: "Private notes", annotation: "", shapes: [] } } });
@@ -1371,6 +1551,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
       const posts = [];
       sub.mock.method(globalThis, "fetch", async (path, options) => {
         const { pathname } = new URL(path, "http://tempo.test");
+        if (pathname === "/api/openings/consistency/disclosure") return Response.json({ dataset: target.dataset, disclosure_basis: "current" });
         if (pathname === "/api/tactics/edit") return Response.json({ title: "Personal tactic", route });
         const body = JSON.parse(options.body);
         if (pathname === "/api/study/card-action") {
@@ -1406,6 +1587,7 @@ test("authoring denial withholds loaded solutions and recovers exact mutations",
     await t.test("opening removal withholds a retained preview after a denied refresh", async sub => {
       let reads = 0;
       sub.mock.method(globalThis, "fetch", async path => {
+        if (path === "/api/openings/consistency/disclosure") return Response.json({ dataset: target.dataset, disclosure_basis: "current" });
         assert.equal(new URL(path, "http://tempo.test").pathname, "/api/openings/removal-preview");
         return ++reads === 1 ? Response.json({ affected: [{ name: "Private line", route, keep: null }],
           removed_cards: 1, basis: "opening-basis" }) : denied();

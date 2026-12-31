@@ -8,6 +8,12 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
+// A transport which acknowledges cancellation frees the retry slot.
+// The uncooperative transport has its own repeated-poll regression below.
+function settleOnAbort(signal) {
+  return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+}
+
 function deferred() {
   let resolve;
   const response = new Promise(done => { resolve = done; });
@@ -1055,7 +1061,7 @@ test("failed Priority list refreshes allow one addressed recheck to reach its de
     list: fixture => reportReads++ === 0 ? Response.json(fixture) : new Response(null, { status: 500 }),
     inspect: (_index, signal) => {
       checks.push(signal);
-      if (checks.length > 1) return new Promise(() => {});
+      if (checks.length > 1) return settleOnAbort(signal);
     },
   });
   assert.ok(screen.button(/^e4 c5$/));
@@ -1154,7 +1160,8 @@ test("a recovered ranked disclosure basis revokes a board with an addressed retr
     },
     inspect: (_index, signal) => {
       probes.push(signal);
-      if (probes.length > 1) return recheck.response;
+      if (probes.length === 2) return settleOnAbort(signal);
+      if (probes.length > 2) return recheck.response;
     },
   });
   await screen.click(/^e4 c5$/);
@@ -2301,4 +2308,35 @@ test("coverage defaults survive a late refresh failure after a shortcut save on 
   assert.match(screen.document.body.textContent, /Default for 1.e4 c5/);
   assert.equal(screen.document.querySelector(".priority-gap-destination select").value, "b");
   assert.equal(reads, 2);
+});
+test("a held Priority gap delivery survives repeated failed polls without duplicate physical reads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = ms => act(async () => { t.mock.timers.tick(ms); });
+  const held = deferred();
+  let lists = 0;
+  const signals = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => lists++ === 0 ? Response.json(fixture) : new Response(null, { status: 500 }),
+    inspect: (_index, signal) => {
+      signals.push(signal);
+      if (signals.length > 1) return held.response;
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await advance(110);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/)?.disabled, false);
+  await advance(1690);
+  for (let i = 0; i < 4; i++) {
+    await advance(1000);
+    await advance(300);
+    await advance(500);
+  }
+  assert.ok(lists >= 4);
+  assert.equal(signals[1].reason.name, "TimeoutError");
+  assert.equal(signals.length, 2, "an expired UI deadline cannot free a physical request");
+  assert.ok(!screen.button(/^Confirm Nf3 and next$/));
+  await act(async () => held.resolve({ status: "withheld" }));
+  await advance(1800);
+  assert.ok(signals.length > 2, "the next poll can deliver after physical settlement");
 });

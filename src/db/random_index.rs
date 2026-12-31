@@ -44,7 +44,7 @@ pub(crate) fn check(db: &Connection) -> Result<()> {
         let name = statement.split_whitespace().nth(2).unwrap();
         let sql: String = schema.query_row([name], |row| row.get(0))?;
         ensure!(
-            sql == statement.trim_end_matches(';'),
+            super::layout_tokens(&sql) == super::layout_tokens(statement.trim_end_matches(';')),
             "Unexpected random practice layout for {name}"
         );
     }

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ReplacementImpact } from "./replacement_impact.jsx";
-import { readView, visibleRead } from "./api.js";
+import { useCardDetail, useWorkspaceDisclosure } from "./analysis_source.js";
+import { visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
 import { position } from "./board.jsx";
@@ -8,14 +9,19 @@ import { deliverLineEdit, retryLineEditCleanup, useLineEditStatus, usePendingLin
 import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction } from "./study_card_actions.js";
 
 export function PersonalTacticEditor({ target, onBack, onSaved }) {
-  const [detail, setDetail] = useState(null);
-  const [name, setName] = useState("");
-  const [pgn, setPgn] = useState("");
+  const [loaded, setDetail] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [ready, setReady] = useState(null);
   const [ply, setPly] = useState(0);
   const [issue, setIssue] = useState(null);
   const [pending, setPending] = useState(false);
   const [reload, setReload] = useState(0);
   const [attempt, setAttempt] = useState(null);
+  const query = new URLSearchParams({ dataset: target.dataset, card: target.card, version: target.version }).toString();
+  const disclosure = useWorkspaceDisclosure(ready === query && !attempt);
+  const detail = loaded?.disclosure === disclosure && loaded.query === query ? loaded.view : null;
+  const name = draft?.query === query ? draft.name : detail?.title;
+  const pgn = draft?.query === query ? draft.pgn : loaded?.pgn;
   const mounted = useRef(false);
   const busy = useRef(false);
   useEffect(() => {
@@ -23,7 +29,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
-    const query = new URLSearchParams({ dataset: target.dataset, card: target.card, version: target.version });
+    if (attempt || ready === query) return;
     return visibleRead(async signal => {
       try {
         const saved = await pendingCardAction(target.dataset, "manage");
@@ -35,20 +41,19 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
           setAttempt(saved);
           return;
         }
-        const view = await readView("tactics/edit?" + query, signal);
-        if (!signal.aborted) {
-          setDetail(view);
-          setName(view.title);
-          setPgn(position(view.route).pgn());
-        }
+        setReady(query);
       } catch (error) {
-        if (!signal.aborted) {
-          if (error.code === "card_answer_hidden") setDetail(null);
-          setIssue(error);
-        }
+        if (!signal.aborted) setIssue(error);
       }
     });
-  }, [target, reload]);
+  }, [target, query, ready, attempt, reload]);
+  useCardDetail(disclosure === null ? null : "tactics/edit?" + query, view => {
+    setDetail({ view, query, disclosure, pgn: position(view.route).pgn() });
+    setIssue(null);
+  }, error => {
+    setDetail(null);
+    setIssue(error);
+  }, [disclosure, reload]);
   async function save(event) {
     event.preventDefault();
     if (busy.current) return;
@@ -65,7 +70,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
     } catch (error) {
       if (mounted.current) {
         if (error.code === "card_answer_hidden") setDetail(null);
-        setIssue(!detail && /^capture_/.test(error.code ?? "")
+        setIssue(/^capture_/.test(error.code ?? "")
           ? new Error("Tempo could not verify the saved replacement.") : error);
         if (cardActionRejected(error, command.action.kind)) {
           setAttempt(null);
@@ -105,9 +110,9 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
       onClick={save}>Retry saved change</button>}
     {detail && <form onSubmit={save}>
       <label>Name <input value={name} maxLength={160} required disabled={pending || Boolean(attempt)}
-        onChange={event => setName(event.target.value)} /></label>
+        onChange={event => setDraft({ query, name: event.target.value, pgn })} /></label>
       <label>Solution PGN <textarea rows={8} value={pgn} required disabled={pending || Boolean(attempt)}
-        onChange={event => setPgn(event.target.value)} /></label>
+        onChange={event => setDraft({ query, name, pgn: event.target.value })} /></label>
       <p>Enter the solver’s move first. Changes to the solution require verification.</p>
       <button className="primary" disabled={pending}>{pending ? "Saving…" : attempt ? "Retry save" : "Save puzzle"}</button>
     </form>}
@@ -116,7 +121,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
 }
 
 export function DeleteOpeningCard({ target, onBack, onSaved }) {
-  const [preview, setPreview] = useState(null);
+  const [loaded, setPreview] = useState(null);
   const [attempt, setAttempt] = useState(null);
   const [pending, setPending] = useState(false);
   const [issue, setIssue] = useState(null);
@@ -125,27 +130,22 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
   const recovered = recovery.entry?.command.kind === "remove_reply" &&
     recovery.entry.command.card === target.card ? recovery.entry : null;
   const entry = recovered ?? attempt;
+  const disclosure = useWorkspaceDisclosure(!entry);
+  const preview = loaded?.disclosure === disclosure && loaded.target === target ? loaded.result : null;
   const mounted = useRef(false);
   const busy = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  useEffect(() => {
-    if (entry) return;
-    const query = new URLSearchParams({ dataset: target.dataset, card: target.card, version: target.version });
-    return visibleRead(async signal => {
-      try {
-        const result = await readView("openings/removal-preview?" + query, signal);
-        if (!signal.aborted) setPreview(result);
-      } catch (error) {
-        if (!signal.aborted) {
-          if (error.code === "card_answer_hidden") setPreview(null);
-          setIssue(error);
-        }
-      }
-    });
-  }, [target, entry, reload]);
+  const query = new URLSearchParams({ dataset: target.dataset, card: target.card, version: target.version });
+  useCardDetail(disclosure === null ? null : "openings/removal-preview?" + query, result => {
+    setPreview({ disclosure, target, result });
+    setIssue(null);
+  }, error => {
+    setPreview(null);
+    setIssue(error);
+  }, [target, disclosure, reload]);
   const checking = useLineEditStatus(entry, {
     onSaved, onRead: message => setIssue(message || null),
     onRejected: error => { setAttempt(null); setPreview(null); setIssue(error); },

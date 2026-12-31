@@ -174,9 +174,10 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
         case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
         case "/api/study/counts": return Response.json({ dataset, day: "2026-12-16", reviews: 2, new: 1, captured: 0, games: 0, immediate: 0 });
         case "/api/openings/repertoires": return Response.json([repertoire]);
+        case "/api/openings/consistency/disclosure": return Response.json({ dataset, disclosure_basis: "open" });
         case "/api/openings/consistency/scan": return Response.json(cross ? {
-          positions: 2, matches: 0, pairs: [],
-        } : { positions: 2, matches: 1, pairs: [
+          disclosure_basis: "open", positions: 2, matches: 0, pairs: [],
+        } : { disclosure_basis: "open", positions: 2, matches: 1, pairs: [
           { address, distance: 4, replies: boards.map(({ fen }, i) => ({ fen, san: i ? "d4" : "c3" })) },
         ] });
         case "/api/openings/consistency/offers":
@@ -187,6 +188,9 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
             cross_pairs: cross ? [{ address: crossAddress, other_label: "French" }] : [] });
         case "/api/openings/consistency/routes": return Response.json({ lines: ["Italian", "Two Knights"],
           targets: [{ card: "a", version: "v1" }, { card: "b", version: "v2" }], limited: false });
+        case "/api/study/contrast/practice/view":
+          assert.deepEqual(JSON.parse(options.body), start);
+          return Response.json(view);
         case "/api/study/contrast/practice":
           start ??= JSON.parse(options.body);
           assert.deepEqual(start.address, cross ? crossAddress : address);

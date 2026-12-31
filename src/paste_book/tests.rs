@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::Database;
+use crate::{application::paste_preview as read, study_disclosure::withheld_opening_positions};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 fn input(db: &Connection, color: &str, pgn: &str) -> Result<Input> {
@@ -162,11 +163,27 @@ fn cold_rejoin_uses_position_edges_without_named_witnesses() -> Result<()> {
     );
     let reader = restricted()?;
     let game = input(&db, "white", "1. Nf3 d5 2. d4 Nf6 3. g3 e6 4. Bg2")?;
-    let Lookup::Cold(basis, game) = snapshot(&reader, path.clone(), game, None, &|| false)? else {
+    let Lookup::Cold(basis, game) = snapshot(
+        &reader,
+        path.clone(),
+        game,
+        None,
+        withheld_opening_positions,
+        &|| false,
+    )?
+    else {
         panic!("expected cold preparation")
     };
     let ready = prepare(&reader, basis, &|| false)?;
-    let Lookup::Complete(view) = snapshot(&reader, path, game, Some(ready), &|| false)? else {
+    let Lookup::Complete(view) = snapshot(
+        &reader,
+        path,
+        game,
+        Some(ready),
+        withheld_opening_positions,
+        &|| false,
+    )?
+    else {
         panic!("expected prepared result")
     };
     assert_eq!(view.kind, Kind::Covered);
@@ -374,13 +391,20 @@ async fn linked_choices_and_revision_through_real_read() -> Result<()> {
     changed.dataset.push('x');
     let start = Instant::now();
     let cutoff = start + Duration::from_secs(4);
-    let lookup_error = read_with_clock(path.clone(), changed, start, |_| cutoff)
-        .await
-        .unwrap_err();
+    let lookup_error = read_with_clock(
+        path.clone(),
+        changed,
+        start,
+        withheld_opening_positions,
+        |_| cutoff,
+    )
+    .await
+    .unwrap_err();
     let preparation_error = read_with_clock(
         path.clone(),
         input(&db, "black", "1. e4 e5")?,
         start,
+        withheld_opening_positions,
         |reader| {
             if matches!(reader, Reader::PasteBranches) {
                 cutoff

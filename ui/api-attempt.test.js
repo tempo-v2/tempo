@@ -39,3 +39,52 @@ test("a disposable read releases ignored headers and body on cancellation or dea
   assert.equal(requests[1].signal.aborted, true);
   assert.deepEqual(await readView("context"), { dataset: "active" });
 });
+
+test("visibility changes wait for an aborted body without holding unrelated deliveries", async t => {
+  const { visibleRead, readViewWithRetry } = await import("./src/api.js");
+  const page = new EventTarget();
+  page.hidden = false;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { value: page, configurable: true });
+  t.after(() => {
+    stop();
+    if (original) Object.defineProperty(globalThis, "document", original);
+    else delete globalThis.document;
+  });
+  let release, count = 0, live = 0, peak = 0;
+  const rendered = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/context") return Response.json({dataset: "active"});
+    count++;
+    return { ok: true, json: async () => {
+      peak = Math.max(peak, ++live);
+      try {
+        if (count === 1) return await new Promise(resolve => { release = resolve; });
+        return { revision: 2 };
+      } finally { live--; }
+    }};
+  });
+  const stop = visibleRead(async signal => {
+    try {
+      const view = await readViewWithRetry("settings/learning", signal);
+      if (!signal.aborted) rendered.push(view.revision);
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    }
+  }, undefined, { refreshOnReturn: true });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  await tick();
+  for (let i = 0; i < 10; i++) {
+    for (const hidden of [true, false]) {
+      page.hidden = hidden;
+      page.dispatchEvent(new Event("visibilitychange"));
+      await tick();
+    }
+  }
+  assert.deepEqual(await readView("context"), { dataset: "active" });
+  const pending = { count, peak, rendered: rendered.slice() };
+  release({ revision: 1 });
+  await tick();
+  assert.deepEqual(pending, {count: 1, peak: 1, rendered: []});
+  assert.deepEqual({count, live, rendered}, {count: 2, live: 0, rendered: [2]});
+});

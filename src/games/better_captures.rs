@@ -1,4 +1,5 @@
 //! Games reads the immutable review facts committed by tactic qualification.
+use super::report_positions::{Address, Report};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -24,9 +25,14 @@ struct BetterCapture {
     movement: String,
 }
 
-pub(crate) fn read(db: &mut Connection, game: String, query: Query) -> Result<Review> {
-    let snapshot = db.transaction()?;
-    let dataset = crate::db::dataset(&snapshot)?;
+impl Report for Review {
+    fn addresses(&self) -> impl Iterator<Item = Address<'_>> {
+        self.moves.iter().map(|row| Address::root(&self.game, row.ply))
+    }
+}
+
+pub(crate) fn read(snapshot: &Connection, game: String, query: Query) -> Result<Review> {
+    let dataset = crate::db::dataset(snapshot)?;
     ensure!(dataset == query.dataset, super::DatasetChanged);
     let moves = snapshot
         .prepare(

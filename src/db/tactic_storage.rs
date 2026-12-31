@@ -108,7 +108,7 @@ impl Database {
         let db = Self::open(path)?;
         if matches!(
             Self::version(&db)?,
-            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA
+            TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | super::DAILY_ENCOUNTER_SCHEMA | super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA | super::RANDOM_SCHEMA
         ) {
             drop(db);
             return Self::migrate_games(path);
@@ -149,12 +149,13 @@ impl Database {
         Self::migrate_prior(path)?;
         let mut db = Self::open(path)?;
         let prior = Self::version(&db)?;
-        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA) {
+        if matches!(prior, super::TREND_SCHEMA | super::REVIEW_SCHEMA | super::DEFAULTS_SCHEMA | super::IMPACT_SCHEMA | super::EXCHANGE_SCHEMA | super::MOTIF_SCHEMA | super::PRACTICE_SCHEMA | super::RANDOM_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(Self::version(&tx)? == prior);
             super::check_capture_grant(&tx)?;
             super::check_daily_encounter(&tx)?;
             super::check_contrast_layout(&tx)?;
+            super::install_schema_127(&tx)?;
             super::trend_upgrade::check(&tx)?;
             if prior == super::TREND_SCHEMA {
                 super::install_review_layout(&tx)?;
@@ -181,12 +182,16 @@ impl Database {
             } else {
                 tx.execute_batch(super::DRILL_LAYOUT)?;
             }
-            if prior == super::PRACTICE_SCHEMA {
+            if prior >= super::PRACTICE_SCHEMA {
                 super::check_practice_layout(&tx)?;
             } else {
                 super::install_practice_layout(&tx)?;
             }
-            crate::db::random_index::install(&tx)?;
+            if prior >= super::RANDOM_SCHEMA {
+                super::random_index::check(&tx)?;
+            } else {
+                super::random_index::install(&tx)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());

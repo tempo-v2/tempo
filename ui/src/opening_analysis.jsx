@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { analysisRead, useAnalysisSource } from "./analysis_source.js";
+import { analysisRead, useAnalysisSource, useWorkspaceDisclosure } from "./analysis_source.js";
 import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
 const sourceLabels = {
@@ -165,7 +165,7 @@ function SourceStatus({ source, state, onSettings }) {
 }
 
 export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged,
-  active = true, allRepertoires = false, allRatedMoves = false }) {
+  active = true, pauseEngine = false, allRepertoires = false, allRatedMoves = false }) {
   const fen = game.fen();
   const bookKey = book ? book.id + "/" + book.color : "";
   const routeKey = JSON.stringify([route.fen, route.moves]);
@@ -180,8 +180,9 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
-  const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish));
-  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), scopedReads && !similarChanged && Boolean(book), retryTransient(signal =>
+  const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish), pauseEngine);
+  const disclosure = useWorkspaceDisclosure(scopedReads && !similarChanged && Boolean(book));
+  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires, disclosure]), disclosure !== null, retryTransient(signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
       ...(allRepertoires ? { all_repertoires: true } : {}),

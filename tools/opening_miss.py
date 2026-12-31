@@ -26,7 +26,7 @@ GOALS = "/api/openings/introduction-priorities"
 BACKFILL = "/api/openings/book-backfill"
 PAUSE_CARD = {"learning_changed", "eligibility_changed",
               "target_changed", "authoring_changed"}
-STOP_BATCH = {"stale_dataset", "idempotency_conflict"}
+STOP_BATCH = {"stale_dataset", "idempotency_conflict", "opening_answer_withheld"}
 
 
 class ClientError(Exception):
@@ -349,6 +349,11 @@ def read_journal(stream, entries):
 def check_delivery(reply, command):
     delivery = reply.get("delivery")
     receipt = reply.get("receipt")
+    if (delivery in {"accepted", "replayed", "already_processed"}
+            and receipt is None and reply.get("request_id") == command["request_id"]
+            and reply.get("dataset") == command["dataset"]
+            and reply.get("code") in {"opening_answer_withheld", "view_unavailable"}):
+        raise ClientError("Tempo accepted this event. Resume the same journal when the receipt is available.")
     if (delivery not in {"accepted", "replayed", "already_processed"}
             or not isinstance(receipt, dict) or receipt.get("dataset") != command["dataset"]
             or reply.get("request_id") != command["request_id"]
@@ -521,7 +526,7 @@ def backfill(tempo, args):
                     raise
         result = wait_backfill(tempo, dataset, "applying", request["run"])
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    if result["state"] in {"preparing", "applying"}:
+    if result["state"] in {"preparing", "applying"} or result.get("counts_withheld"):
         return 3
     return 2 if (result["state"] == "stale" or
                  result.get("counts", {}).get("backfill", {}).get("needs_review", 0)) else 0

@@ -1,3 +1,5 @@
+import { admitView, busy, observeView, trackDelivery } from "./view_lifetime.js";
+
 export async function api(path, data, signal, { requireJson = data === undefined, keepalive = false } = {}) {
   const response = await fetch("/api/" + path, data === undefined ? { signal } : {
     method: "POST",
@@ -41,7 +43,13 @@ const SELECTION_ATTEMPT_MS = 3000;
 // Authored commands can consume the server's ten-second request budget.
 export const AUTHORING_ATTEMPT_MS = 15000;
 
-async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal) {
+// Application routes that can change which opening moves are protected.
+const disclosureCommands = new Set([
+  "study/next", "study/opening-line", "study/contrast", "study/contrast/practice",
+  "study/answer", "study/puzzle-move", "study/card-action", "study/opening-focus",
+]);
+
+async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal, onDelivery) {
   parentSignal?.throwIfAborted();
   const controller = new AbortController();
   const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
@@ -52,10 +60,18 @@ async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, pa
     signal.addEventListener("abort", stop, { once: true });
   });
   try {
-    return await Promise.race([api(path, data, signal, { requireJson }), expired]);
+    const delivery = api(path, data, signal, { requireJson });
+    onDelivery?.(delivery);
+    return await Promise.race([delivery, expired]);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
+    if (data !== undefined && disclosureCommands.has(path.split("?")[0])) {
+      // Even an uncertain delivery can have committed. Send no attempt data.
+      const channel = openingChannel();
+      try { channel?.postMessage(null); } catch { /* Visible reports also poll. */ }
+      channel?.close();
+    }
   }
 }
 
@@ -70,7 +86,12 @@ export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
 }
 
 export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
-  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal);
+  return deliverView(path, data, signal, timeoutMs);
+}
+
+function deliverView(path, data, signal, timeoutMs, onSettled) {
+  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal,
+    delivery => trackDelivery(signal, delivery, onSettled));
 }
 
 export function fileText(event, setter, setError, signal, maxMiB = 64) {
@@ -89,15 +110,22 @@ export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);
 }
 
-export function readViewWithRetry(path, signal) {
-  return retryView(() => readView(path, signal), signal);
+export function readWorkspaceView(path, signal, { key = path, data, timeoutMs = 1000 } = {}) {
+  return admitView(key, signal, timeoutMs, (remaining, release) =>
+    deliverView(path, data, signal, remaining, release));
+}
+
+export function readViewWithRetry(path, signal, key) {
+  return retryView(() => key === undefined ? readView(path, signal) : readWorkspaceView(path, signal, { key }), signal);
 }
 
 // Only retry disposable reads with a transient delivery failure.
 export async function retryView(deliver, signal) {
+  let failure;
   try {
     return await deliver();
   } catch (error) {
+    failure = error;
     const unavailable = error.status === 503 && error.code === "view_unavailable";
     if (signal?.aborted || globalThis.document?.hidden ||
         (!unavailable && error.name !== "TimeoutError")) throw error;
@@ -114,40 +142,27 @@ export async function retryView(deliver, signal) {
   });
   signal?.throwIfAborted();
   if (globalThis.document?.hidden) throw new DOMException("View is hidden.", "AbortError");
+  if (busy(signal)) throw failure;
   return deliver();
 }
 
-export function visibleRead(load, refreshMs, { refreshOnReturn = false } = {}) {
-  let request;
-  let timer;
-  let settled = false;
-  const refresh = () => {
-    if (document.hidden) {
-      clearTimeout(timer);
-      request?.abort();
-      if (refreshMs || refreshOnReturn) settled = false;
-    } else if (!request && !settled) {
-      const current = new AbortController();
-      request = current;
-      void load(current.signal).finally(() => {
-        request = undefined;
-        settled = !current.signal.aborted && !(refreshOnReturn && document.hidden);
-        if (!active || document.hidden) return;
-        if (!settled) refresh();
-        else if (refreshMs) timer = setTimeout(() => {
-          settled = false;
-          refresh();
-        }, refreshMs);
-      });
-    }
-  };
-  let active = true;
-  document.addEventListener("visibilitychange", refresh);
-  refresh();
-  return () => {
-    active = false;
-    clearTimeout(timer);
-    request?.abort();
-    document.removeEventListener("visibilitychange", refresh);
-  };
+export function visibleRead(load, refreshMs, { refreshOnReturn = false, clearOnDisclosure } = {}) {
+  return observeView(load, refreshMs, refreshOnReturn, clearOnDisclosure,
+    clearOnDisclosure && subscribeOpeningDisclosure).stop;
+}
+
+// A hint only invalidates. Only a new addressed server read can authorize reuse.
+function openingChannel() {
+  try { return new BroadcastChannel("tempo-opening-disclosure"); }
+  catch { return null; }
+}
+
+export function subscribeOpeningDisclosure(invalidate) {
+  const channel = openingChannel();
+  if (channel) channel.onmessage = invalidate;
+  return () => channel?.close();
+}
+
+export function visibleOpeningReport(load, interval, clear) {
+  return observeView(load, interval, true, clear, subscribeOpeningDisclosure);
 }

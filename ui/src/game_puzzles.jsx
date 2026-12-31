@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 import { TacticalTrends } from "./tactical_trends.jsx";
 
@@ -427,8 +427,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   }
 
   function remember(view, entry) {
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) })); } catch { /* Journal remains authoritative. */ }
-    setPlay({ view, entry });
+    const saved = { play: view.play, entry, ...(!view.result || view.correction?.guide ? { checkCorrection: true } : {}) };
+    try { sessionStorage.setItem(storageKey, JSON.stringify(saved)); } catch { /* Retain the address in this mount. */ }
+    if (view.acceptedRequest) {
+      setPlay(null);
+      setRestoreRetry({ saved, confirmed: selection.current });
+    } else setPlay({ view, entry });
   }
 
   function leave() {
@@ -603,9 +607,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
               if (!signal.aborted && mounted.current && selection.current === generation &&
                   !requested.current && !hasSelection.current) {
                 restoreCollection(step.value.command.entry);
-                remember(accepted, step.value.command.entry);
                 hasSelection.current = true;
                 selection.current++;
+                remember(accepted, step.value.command.entry);
               }
             });
             decision = true;
@@ -639,7 +643,9 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const generation = selection.current;
     let saved;
     try {
-      if (requested.current?.dataset === dataset) return;
+      if (restoreRetry?.confirmed !== undefined) {
+        if (generation !== restoreRetry.confirmed) return;
+      } else if (requested.current?.dataset === dataset) return;
       saved = restoreRetry?.saved ?? JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") {
         hasSelection.current = true;
@@ -667,7 +673,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     } catch (error) {
       if (signal.aborted || selection.current !== generation) return;
       if (error.code === "stale_dataset") onDatasetChanged();
-      else setRestoreIssue({ message: error.message, saved });
+      else setRestoreIssue({ code: error.code, message: error.message, saved, confirmed: restoreRetry?.confirmed });
     }
   }), [dataset, restoreRetry]);
 
@@ -714,7 +720,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
           if (controller.signal.aborted) return;
           if (previous?.correction?.guide || resumingSet) return;
         } catch (error) {
-          if (mounted.current && !controller.signal.aborted) setRestoreIssue({ message: error.message, saved });
+          if (mounted.current && !controller.signal.aborted) setRestoreIssue({ code: error.code, message: error.message, saved });
           return;
         } finally {
           if (jumpRead.current === controller) jumpRead.current = null;
@@ -725,6 +731,12 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     void openRequested().finally(() => onJumpSettled?.(startAt));
   }, [startAt, dataset, startSlots, deliveries.recovery, restoreRetry]);
 
+  function retryRestore() {
+    if (restoreIssue.confirmed === undefined) openedAddress.current = null;
+    setRestoreIssue(null);
+    setRestoreRetry({ saved: restoreIssue.saved, confirmed: restoreIssue.confirmed });
+  }
+  useWithheldResume(overlayOpen || play ? null : restoreIssue, retryRestore);
   const rows = visible?.page?.rows ?? [];
   const motifs = snapshot?.page?.motifs ?? [];
   const themeOptions = theme && !motifs.includes(theme) ? [...motifs, theme] : motifs;
@@ -789,11 +801,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   if (focus) return <>
     {setControls}
     {restoreIssue ? <p role="alert">{restoreIssue.message} <button
-      onClick={() => {
-        openedAddress.current = null;
-        setRestoreIssue(null);
-        setRestoreRetry({});
-      }}>Retry saved play</button></p>
+      onClick={retryRestore}>Retry saved play</button></p>
       : startState?.issue ? <p role="alert">{startState.issue} {startState.command &&
         <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</p>
       : <p role="status">Opening puzzle…</p>}
@@ -846,7 +854,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
     </p>}
     {restoreIssue && <p role="alert">{restoreIssue.message} <button
-      onClick={() => setRestoreRetry({ saved: restoreIssue.saved })}>Retry saved play</button></p>}
+      onClick={retryRestore}>Retry saved play</button></p>}
     {recoveryIssue && <p role="alert">{recoveryIssue} <button onClick={retrySavedStarts}>Retry saved starts</button></p>}
     {moveIssue && <p role="alert">{moveIssue} <button onClick={() => {
       moveCursor.current = null;

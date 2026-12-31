@@ -1,6 +1,6 @@
 import { PracticePair, savedPractice } from "./contrast.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, commandAttempt, readView, visibleRead } from "./api.js";
+import { api, commandAttempt, readView, readWorkspaceView, visibleOpeningReport, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { PositionAnalysis } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -92,7 +92,7 @@ function PositionEvaluations({ board, reply, color, index }) {
   </>;
 }
 
-function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
+function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, reportAuthorized, authorized, verifiedRoutes, onDisclosureLost }) {
   const { color, dataset, repertoire } = pair.address.basis.selection;
   const [activePosition, setActivePosition] = useState(null);
   const [routes, setRoutes] = useState(null);
@@ -115,8 +115,8 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
         if (!signal.aborted) setRoutes(result);
       } catch (error) {
         if (!signal.aborted) {
-          setRoutesError(error.message);
-          if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost();
+          if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost(error);
+          else setRoutesError(error.message);
         }
       }
     });
@@ -150,7 +150,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     } catch (error) {
       if (!request.signal.aborted) {
         setAuthoringError(error.message);
-        if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost();
+        if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost(error);
       }
     } finally { if (authoring.current === request) authoring.current = null; }
   }
@@ -165,7 +165,7 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     try {
       const result = await api(endpoint + "preview", { address: pair.address, keep },
         timed(request.signal, 3000), { requireJson: true });
-      setPreview(result);
+      if (!request.signal.aborted && !document.hidden) setPreview(result);
     } catch (error) {
       if (!request.signal.aborted) setPreviewError(error.message);
     } finally {
@@ -175,7 +175,10 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
   }
 
   useLayoutEffect(() => {
-    if (!authorized) { reviewing.current?.abort(); authoring.current?.abort(); setPreview(null); setPreviewError(""); setAuthoringError(""); }
+    if (!reportAuthorized) { reviewing.current?.abort(); setPreview(null); setPreviewError(""); }
+  }, [reportAuthorized]);
+  useLayoutEffect(() => {
+    if (!authorized) { authoring.current?.abort(); setRoutes(null); setAuthoringError(""); }
   }, [authorized]);
   const visibleRoutes = verifiedRoutes ?? routes;
   const preferred = recommendation(evidence);
@@ -205,8 +208,8 @@ function ReviewPair({ pair, practise, evidence, analyze, analyzing, keepBoth, sa
     {authorized && <>{authoringError && <p role="alert">{authoringError}</p>}
     {routesError && <p className="error" role="alert">{routesError}{" "}
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
-    </p>}
-    <div className="repertoire-review-actions">
+    </p>}</>}
+    {reportAuthorized && <><div className="repertoire-review-actions">
       {practise && <button onClick={practise} disabled={saveDisabled}>Practise this pair</button>}
       <button onClick={keepBoth} disabled={saveDisabled}>Keep both replies</button>
       {canCompare(pair) && evidence?.status !== "compared" &&
@@ -272,7 +275,10 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
   const [contextFresh, setContextFresh] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [verified, setVerified] = useState(null);
-  const [verificationError, setVerificationError] = useState("");
+  const [refusal, setRefusal] = useState(null);
+  const [staleReport, setStaleReport] = useState(null);
+  const disclosure = useRef(null);
+  const [refreshError, setRefreshError] = useState("");
   const [verificationAttempt, retryVerification] = useState(0);
   const [selection, setSelection] = useState("");
   const [practice, setPractice] = useState(null);
@@ -336,7 +342,7 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
       engineRequest.current?.abort();
     }
     function visibilityChanged() {
-      if (document.hidden) { cancelReads(); setContextFresh(false); setResuming(true); setVerified(null); setVerificationError(""); }
+      if (document.hidden) { cancelReads(); setContextFresh(false); setResuming(true); setVerified(null); setRefusal(null); }
     }
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
@@ -351,35 +357,126 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
   const currentCandidate = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
   const current = currentCandidate?.address.basis.selection.dataset === dataset ? currentCandidate : null;
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
-  const authorized = contextFresh && !document.hidden && (!resuming || verified?.pair === current);
-  const offers = usePracticeOffers(authorized && !practice && !authorEditor &&
+  const [confirmed, setConfirmed] = useState(null);
+  const display = authorEditor ?? report;
+  const verificationError = refusal?.pair === current ? refusal.message : "";
+  function refuseDetail(failure) {
+    setVerified(null);
+    setResuming(true);
+    setRefusal({ pair: current, message: failure.message || "Saved pair authorization is unavailable." });
+    if (failure.code === "stale_repertoire_review") setStaleReport(report);
+    // A refusal can also race a new protected answer. Recheck the page basis
+    // before showing any rows, without requesting the refused route again.
+    if (failure.code === "repertoire_reply_withheld" && !authorEditor) disclosure.current?.invalidate();
+  }
+  // One visible disclosure read at a time. Never poll the similarity search,
+  // engine, preview or save. Rebuild the page only on a changed basis.
+  useLayoutEffect(() => {
+    if (!report || practice || !contextFresh || report.selection.dataset !== dataset) return;
+    let checkedBasis = report.disclosure_basis;
+    let retry;
+    function hide() {
+      engineRequest.current?.abort();
+      setConfirmed(null);
+      setVerified(null);
+    }
+    const subscription = visibleOpeningReport(async signal => {
+      try {
+        const state = await readWorkspaceView(endpoint + "disclosure", signal);
+        if (signal.aborted || document.hidden) return;
+        if (state?.dataset !== dataset || typeof state.disclosure_basis !== "string" || !state.disclosure_basis) {
+          throw new Error("Saved reply disclosure unavailable.");
+        }
+        if (state.disclosure_basis === checkedBasis) {
+          retry = undefined;
+          setRefreshError("");
+          setConfirmed(display);
+          return;
+        }
+        hide();
+        setEvidence({});
+        // An open editor must keep its draft and verify its original pair.
+        if (authorEditor) {
+          setResuming(true);
+          checkedBasis = state.disclosure_basis;
+          setConfirmed(authorEditor);
+          setRefusal(null);
+          retryVerification(count => count + 1);
+          return;
+        }
+        // Only a still-changed basis can retry. Reuse the single visible
+        // disclosure loop, with 5, 10, then at most 20 seconds between attempts.
+        if (retry?.basis !== state.disclosure_basis) retry = undefined;
+        if (retry && Date.now() < retry.after) return;
+        let result;
+        try {
+          result = await readWorkspaceView(endpoint + "scan", signal, {
+            data: { selection: report.selection, after: report.after }, timeoutMs: 3000,
+          });
+        } catch (failure) {
+          if (!signal.aborted) {
+            const transient = failure.status >= 500 || [408, 429].includes(failure.status) ||
+              failure.name === "TimeoutError" || failure instanceof TypeError;
+            const delay = Math.min((retry?.delay ?? 2500) * 2, 20000);
+            retry = { basis: state.disclosure_basis, delay, after: transient ? Date.now() + delay : Infinity };
+            setRefreshError(failure.message);
+          }
+          return;
+        }
+        if (signal.aborted || document.hidden || result?.disclosure_basis !== state.disclosure_basis) return;
+        setResuming(false);
+        setRefusal(null);
+        setRefreshError("");
+        setReport({ ...result, selection: report.selection, after: report.after });
+      } catch {
+        if (!signal.aborted) hide();
+      }
+    }, 5000, hide);
+    disclosure.current = subscription;
+    return () => { disclosure.current = null; subscription.stop(); };
+  }, [report, dataset, contextFresh, practice, authorEditor, display]);
+  // The disclosure read authorizes scan rows independently of the selected
+  // historical lead-in. A stale repertoire revision invalidates the whole page.
+  const reportAuthorized = contextFresh && !document.hidden && confirmed === display && report !== staleReport;
+  const authorized = reportAuthorized && (!resuming || verified?.pair === current);
+  const offers = usePracticeOffers(reportAuthorized && !practice && !authorEditor &&
     report?.selection.dataset === dataset ? report : null);
   useEffect(() => {
-    if (practice || !resuming || !contextFresh || document.hidden) return;
-    if (!current) { clearReport(); return; }
+    if (practice || !resuming || !contextFresh || document.hidden || confirmed !== display) return;
+    if (!current) { setResuming(false); return; }
+    if (verificationError) return;
     const request = new AbortController();
     const cancel = () => { if (document.hidden) request.abort(); };
     document.addEventListener("visibilitychange", cancel);
-    setVerificationError("");
+    setRefusal(null);
     void (async () => {
       try {
         const routes = await api(endpoint + "routes", current.address, timed(request.signal, 3000), { requireJson: true });
         if (request.signal.aborted || document.hidden) return;
         if (!Array.isArray(routes.lines) || routes.lines.length !== 2 || !Array.isArray(routes.targets) ||
             routes.targets.length !== 2 || !routes.targets.every(validTarget)) throw new Error("Saved pair authorization is unavailable.");
-        setReport(prior => prior && { ...prior, pairs: [current], matches: 1, positions: 2, next: null });
+        setStaleReport(null);
         setVerified({ pair: current, routes });
       } catch (failure) {
-        if (!request.signal.aborted) setVerificationError(failure.message);
+        if (!request.signal.aborted) refuseDetail(failure);
       }
     })();
     return () => { request.abort(); document.removeEventListener("visibilitychange", cancel); };
-  }, [practice, resuming, contextFresh, current, verificationAttempt]);
+  }, [practice, resuming, contextFresh, current, verificationAttempt, confirmed, display, verificationError]);
+
+  function leaveDetail() {
+    setResuming(false);
+    setVerified(null);
+    setRefusal(null);
+  }
 
   function clearReport() {
-    setResuming(false); setVerified(null); setVerificationError("");
+    setStaleReport(null);
+    setRefreshError("");
+    leaveDetail();
     setAuthorEditor(null);
     engineRequest.current?.abort();
+    setConfirmed(null);
     setReport(null);
     setSelected("");
     setEvidence({});
@@ -396,11 +493,11 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
     setScanning(true);
     try {
       const scope = { dataset, repertoire: repertoire.id, color: repertoire.color };
-      const result = await api(endpoint + "scan",
-        { selection: scope, after },
-        timed(request.signal, 3000), { requireJson: true });
+      const result = await readWorkspaceView(endpoint + "scan", request.signal, {
+        data: { selection: scope, after }, timeoutMs: 3000,
+      });
       if (request.signal.aborted || document.hidden) return;
-      setReport({ ...result, selection: scope });
+      setReport({ ...result, selection: scope, after });
       setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");
     } catch (failure) {
       if (!request.signal.aborted) {
@@ -476,6 +573,7 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
 
   function practise(address) {
     engineRequest.current?.abort();
+    setConfirmed(null);
     setPractice({ dataset, request: crypto.randomUUID(), address });
   }
 
@@ -495,7 +593,7 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
           {contextError || verificationError || (targetChanged ? "The saved reply changed. Return to comparison to reopen it." : "Rechecking saved position disclosure…")}
         </p>
         {contextError && <button onClick={() => setContextAttempt(count => count + 1)}>Retry context</button>}
-        {verificationError && <button onClick={() => retryVerification(count => count + 1)}>Retry saved pair</button>}
+        {verificationError && <button onClick={() => setRefusal(null)}>Retry saved pair</button>}
         <button onClick={() => setAuthorEditor(null)}>Back to comparison</button>
       </section>}
     </>;
@@ -528,11 +626,12 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
     {pending && <p role="status">{saving ? "Saving repertoire change…" : "A repertoire save is awaiting confirmation. "}
       {!saving && <button onClick={() => save(pending)}>Retry the same save</button>}
     </p>}
-    {report && !authorized && <p role="status">{verificationError || "Rechecking saved position disclosure…"}{" "}
-      {verificationError && <button onClick={() => retryVerification(count => count + 1)}>Retry saved pair</button>}
+    {refreshError && <p role="alert">{refreshError}</p>}
+    {report && !authorized && !refreshError && <p role="status">{verificationError || "Rechecking saved position disclosure…"}{" "}
+      {verificationError && <button onClick={() => setRefusal(null)}>Retry saved pair</button>}
     </p>}
     {report && <>
-      {authorized && !resuming && <div className="repertoire-review-actions">
+      {reportAuthorized && <div className="repertoire-review-actions">
         <p>{report.matches === 0 ? `No different replies among similar positions within this repertoire (${report.positions} saved positions).`
           : `${report.matches} ${report.matches === 1 ? "pair uses" : "pairs use"} different replies across ${report.positions} saved positions.`}
         </p>
@@ -542,7 +641,7 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
           {analyzing ? "Checking with Stockfish…" : `Check ${Math.min(engineBatch, unchecked.length)} ${Math.min(engineBatch, unchecked.length) === 1 ? "pair" : "pairs"} with Stockfish`}
         </button>}
       </div>}
-      {authorized && !resuming && offers?.cross.length > 0 && <section aria-label="Across repertoires">
+      {reportAuthorized && offers?.cross.length > 0 && <section aria-label="Across repertoires">
         <h2>Across repertoires</h2>
         <p>Compare this repertoire with another one for the same color. Both moves stay hidden until you answer.</p>
         <div className="repertoire-review-actions">
@@ -553,23 +652,26 @@ export function RepertoireConsistency({ onCreate, renderEditor, overlayOpen } = 
         </div>
       </section>}
       {current ? <div className="repertoire-review-layout">
-        {authorized && !resuming && <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
+        {reportAuthorized && <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
           maxRows={24} sortBy={pairSort} onSortChange={setPairSort}
           columnOrder={["replies", "distance", "assessment"]} columns={{
             replies: { label: "Replies",
               compare: (a, b) => replyNames(a).localeCompare(replyNames(b)),
               render: pair => <button type="button" aria-pressed={pair === current}
-                onClick={() => setSelected(pairKey(pair))}>{replyNames(pair)}</button> },
+                onClick={() => {
+                  if (pair !== current) leaveDetail();
+                  setSelected(pairKey(pair));
+                }}>{replyNames(pair)}</button> },
             distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
           }} />}
         <ReviewPair practise={offers?.eligible.has(current) ? () => practise(current.address) : null} key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
-          authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
-          onDisclosureLost={() => { setVerified(null); setResuming(true); }}
+          reportAuthorized={reportAuthorized} authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
+          onDisclosureLost={refuseDetail}
           analyzing={analyzing} analyze={() => compare([current])} save={save}
           saveDisabled={saving || Boolean(pending)}
           onAuthor={renderEditor && ((target, draft, index) => { if (activeDataset.current === target.dataset) setAuthorEditor({ target, draft, index }); })}
-          keepBoth={() => setKept(previous => [...previous, pairKey(current)])} />
+          keepBoth={() => { leaveDetail(); setKept(previous => [...previous, pairKey(current)]); }} />
       </div> : authorized && kept.length > 0 && <p role="status">You kept both replies for every displayed pair.</p>}
     </>}
   </section>;

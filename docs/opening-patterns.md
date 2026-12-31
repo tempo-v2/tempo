@@ -77,3 +77,55 @@ read transaction before reading the game or repertoire. The explicit Compare
 command checks the same dataset in the writer transaction before checking the
 revision, generation or job admission. A mismatch retires the feedback panel
 while the replay remains available.
+
+## Blind Study
+
+Application composition reads Study's withheld positions in the report's
+own read transaction. Games checks the matched prefix and first departure.
+Completed feedback checks assessed decisions even for a known generation.
+When no complete comparison exists, status and Compare omit any verdict.
+A retained mismatch-only observation supplies neither a denominator nor a
+status hint. The observation stays in storage.
+Patterns checks the filtered evidence contributing to the selected report or
+detail, including rows beyond the current page. Evaluated totals include fully
+matched games and correct Study plays even when no mistake is listed. A later first departure also
+confirms earlier matched moves. Schema 127 retains those positions in the
+prepared Games evidence and changes its basis so older rows are rebuilt.
+The worker retains a comparison trie only for the same dataset, repertoire,
+color and numeric line revision. It reads the revision from Catalog in the
+same snapshot as the routes. These checks share the
+existing SQL and time limits. The background workers need no Study visibility
+decision. An affected delivery returns HTTP 409 with
+`opening_answer_withheld`, including revalidation of a previously shown
+answer. Unrelated reports and game replay remain available. The visible
+browser clears denied and obsolete results, rechecks after Study changes and
+reloads the report after settlement. No report read changes the exercise.
+
+A backfill verdict such as “followed book” can confirm moves visible in
+replay. During blind Study, the status page replaces an affected verdict
+with its ordinal and a withheld marker. Unrelated entries remain usable.
+Verdict totals are hidden unless the page proves the whole cohort safe.
+The CLI exits with status 3 while totals are withheld. Read status again
+after settlement. Neither prepare nor apply returns verdict counts.
+
+Status reads decode at most 32 KiB per detail. An unreadable, malformed
+or oversized detail stays withheld even after settlement. The stored bytes
+remain intact. The other rows and the next page remain available.
+
+The same prefix check applies to a retained authored-book receipt and to
+a preview that resolves to that event. A withheld receipt leaves the
+accepted request identity intact for recovery without a second assessment.
+
+Every stored detail includes the five archived origin fields, including
+null dates, times, precision or URL where appropriate. Chronology exclusions
+carry only origin. Evaluated items also carry a zero-based departure ply,
+null for no book or a followed line. A followed line may lack a matched
+length in older data. Misses require a target, played move and planned
+effect. A selected miss has no terminal evidence. A conflict requires the
+opening-miss rejection code. Completed effects require a request ID and
+priority. A previously processed event found during preparation has just
+the request ID. One encountered during apply also has priority.
+
+These checks validate the stored format and intrinsic values. They cannot
+reconstruct historical legality from a position ID. Status never consults
+the current repertoire to reinterpret a prior decision.

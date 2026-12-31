@@ -1,0 +1,111 @@
+// One place owns the lifetime of disposable browser work. UI cancellation
+// can finish before the actual fetch or decoder. Never cache the result.
+const deliveries = new WeakMap();
+
+export function busy(signal) {
+  return Boolean(deliveries.get(signal)?.size);
+}
+
+export function trackDelivery(signal, delivery, release) {
+  const pending = deliveries.get(signal);
+  if (!pending && !release) return;
+  pending?.add(delivery);
+  const settled = () => {
+    pending?.delete(delivery);
+    release?.();
+  };
+  delivery.then(settled, settled);
+}
+
+// A workspace read can outlive its last reader. Pages and changing prefixes
+// share their operation's key. Admission and delivery use one attempt budget.
+// Keep only the physical delivery slot, never an old authorization or result.
+// Each mounted waiter leaves immediately on cancellation, even during a burst.
+const workspaceReads = new Map();
+export async function admitView(key, signal, timeoutMs, send) {
+  signal.throwIfAborted();
+  const deadline = performance.now() + timeoutMs;
+  // The monotonic clock may pause during system sleep.
+  const wallDeadline = Date.now() + timeoutMs;
+  let remaining = timeoutMs;
+  while (workspaceReads.has(key)) {
+    const waiting = workspaceReads.get(key);
+    await new Promise(resolve => {
+      const timer = setTimeout(wake, Math.ceil(remaining));
+      function wake() {
+        clearTimeout(timer);
+        waiting.delete(wake);
+        signal.removeEventListener("abort", wake);
+        resolve();
+      }
+      waiting.add(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+    signal.throwIfAborted();
+    remaining = Math.min(deadline - performance.now(), wallDeadline - Date.now());
+    if (remaining <= 0) throw new DOMException("The request timed out. Try again.", "TimeoutError");
+  }
+  const waiting = new Set();
+  workspaceReads.set(key, waiting);
+  // The UI timeout may win the race before fetch or JSON decoding settles.
+  return send(remaining, () => {
+    workspaceReads.delete(key);
+    for (const wake of waiting) wake();
+  });
+}
+
+// A visible owner has one active read, including the physical work of a
+// cancelled request. Coalesce multiple invalidations into one fresh read.
+export function observeView(load, interval, refreshOnReturn, clear, subscribe) {
+  const page = document;
+  let request, timer;
+  let active = true;
+  let due = true;
+  async function run() {
+    if (!active || page.hidden || request || !due) return;
+    due = false;
+    const current = new AbortController();
+    request = current;
+    const pending = new Set();
+    deliveries.set(current.signal, pending);
+    try {
+      await load(current.signal);
+    } finally {
+      if (pending.size) await Promise.allSettled(pending);
+      deliveries.delete(current.signal);
+      request = null;
+      if (active && !page.hidden) {
+        if (due) void run();
+        else if (interval) timer = setTimeout(function poll() {
+          due = true;
+          return run();
+        }, interval);
+      }
+    }
+  }
+  function invalidate() {
+    if (!active) return;
+    clearTimeout(timer);
+    due = true;
+    request?.abort();
+    clear?.();
+    void run();
+  }
+  function visibility() {
+    if (clear || (page.hidden && (interval || request || refreshOnReturn))) invalidate();
+    else if (!page.hidden) void run();
+  }
+  const unsubscribe = subscribe?.(invalidate);
+  page.addEventListener("visibilitychange", visibility);
+  void run();
+  return {
+    invalidate,
+    stop() {
+      active = false;
+      clearTimeout(timer);
+      request?.abort();
+      unsubscribe?.();
+      page.removeEventListener("visibilitychange", visibility);
+    },
+  };
+}

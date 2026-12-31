@@ -211,6 +211,7 @@ impl AnswerReceipt {
             Self::Legacy(result) => (result, None),
         };
         Ok(AcceptedView {
+            replay_fen: None,
             correction: None,
             result,
             display_move,
@@ -279,8 +280,6 @@ pub struct OpeningFeedback {
 
 #[derive(Serialize)]
 pub struct OpeningLineView {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) repertoire_label: Option<String>,
     pub run: i64,
     pub revision: i64,
     pub phase: Phase,
@@ -327,6 +326,8 @@ pub struct CorrectionPlayback {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CorrectionView {
+    #[serde(skip)]
+    pub(crate) replayed: bool,
     pub step: usize,
     pub fen: String,
     pub guide: Option<String>,
@@ -365,6 +366,9 @@ pub struct Accepted {
 // The accepted reply keeps the predecessor wire encoding.
 #[derive(Serialize)]
 pub struct AcceptedView {
+    // Delivery metadata only. Never serialized into the receipt or wire view.
+    #[serde(skip)]
+    pub(crate) replay_fen: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correction: Option<CorrectionView>,
     #[serde(flatten)]

@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { readView, visibleRead } from "./api.js";
+import { tacticalReport, useTacticalReport } from "./tactical_report.js";
+import React, { useMemo, useState } from "react";
+import { readViewWithRetry } from "./api.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const pieces = ["Knight", "Bishop", "Rook", "Queen", "Pawn", "King"];
@@ -20,45 +21,30 @@ function matchesFork(row, selection) {
 
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
-export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged }) {
+export function ForkReview({ dataset, selected, retained, open, onFilter, onDatasetChanged }) {
   const [filters, setFilters] = useState({});
   const [page, setPage] = useState(0);
-  const [retry, setRetry] = useState(0);
   const [sortBy, setSortBy] = useState(null);
   const query = new URLSearchParams({ dataset, ...filters, page }).toString();
-  const [result, setResult] = useState(null);
-  useEffect(() => {
-    let cancel;
-    const start = setTimeout(() => {
-      cancel = visibleRead(async signal => {
-        const endpoint = "games/forks?" + query;
-        try {
-          let data;
-          try {
-            data = await readView(endpoint, signal);
-          } catch (error) {
-            if (signal.aborted || error.code !== "view_unavailable") throw error;
-            await new Promise(resolve => setTimeout(resolve, 275));
-            signal.throwIfAborted();
-            data = await readView(endpoint, signal);
-          }
-          if (!signal.aborted) setResult({ query, data });
-        } catch (error) {
-          if (signal.aborted) return;
-          if (error.code === "game_dataset_changed") onDatasetChanged();
-          else setResult({ query, error: error.message });
-        }
-      }, 5000);
-    }, 100);
-    return () => {
-      clearTimeout(start);
-      cancel?.();
-    };
-  }, [query, retry]);
+  const pageReport = useMemo(() => {
+    let debounce = true;
+    return tacticalReport(query, async signal => {
+      if (debounce) {
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, 100);
+          signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        signal.throwIfAborted();
+        debounce = false;
+      }
+      return readViewWithRetry("games/forks?" + query, signal, "games/forks");
+    });
+  }, [query]);
+  const report = retained?.query === query ? retained : pageReport;
+  const visible = useTacticalReport(report, onDatasetChanged);
 
   function update(key, value) {
     onFilter();
-    setResult(null);
     setPage(0);
     setFilters(prior => {
       const next = { ...prior };
@@ -73,11 +59,6 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
       {entries.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
     </select></label>;
   }
-  function turn(next) {
-    setResult(null);
-    setPage(next);
-  }
-  const visible = result?.query === query ? result : null;
   const data = visible?.data;
   return <section aria-label="Forks from imported games">
     <div className="fork-filters">
@@ -88,11 +69,9 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
       {select("Time control", "time", options(clocks))}
     </div>
     {Object.keys(filters).length > 0 && <button onClick={() => {
-      onFilter(); setResult(null); setFilters({}); setPage(0);
+      onFilter(); setFilters({}); setPage(0);
     }}>Clear filters</button>}
-    {visible?.error && <p role="alert">{visible.error} <button onClick={() => {
-      setResult(null); setRetry(n => n + 1);
-    }}>Retry</button></p>}
+    {visible?.error && <p role="alert">{visible.error} <button onClick={report.retry}>Retry</button></p>}
     {!visible && <p role="status">Loading forks…</p>}
     {data && <>
       <p role="status">{data.moves} fork {data.moves === 1 ? "move" : "moves"} · {data.games} {data.games === 1 ? "game" : "games"}</p>
@@ -105,7 +84,7 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
           fork: { label: "Fork", compare: (a, b) => forkLabel(a.piece).localeCompare(forkLabel(b.piece)) ||
             a.ply - b.ply || a.movement.localeCompare(b.movement),
             render: row => <button type="button" aria-pressed={matchesFork(row, selected)}
-              onClick={() => open({ ...row, dataset })}>
+              onClick={() => open({ id: row.id, ply: row.ply, forkMove: row.movement, dataset, report })}>
               {forkLabel(row.piece)} · {row.white} vs {row.black}{" "}
               <small>Ply {row.ply + 1} · {row.movement}</small>
             </button> },
@@ -117,9 +96,9 @@ export function ForkReview({ dataset, selected, open, onFilter, onDatasetChanged
           clock: { label: "Time control", render: row => row.time_control || "Unknown" },
         }} />}
       {(page > 0 || data.next !== null) && <div className="controls">
-        <button disabled={page === 0} onClick={() => turn(page - 1)}>Previous page</button>
+        <button disabled={page === 0} onClick={() => setPage(page - 1)}>Previous page</button>
         <span>Page {page + 1}</span>
-        <button disabled={data.next === null} onClick={() => turn(data.next)}>Next page</button>
+        <button disabled={data.next === null} onClick={() => setPage(data.next)}>Next page</button>
       </div>}
     </>}
   </section>;

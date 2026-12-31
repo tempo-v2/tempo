@@ -1,4 +1,5 @@
 //! Games archive review of qualified fork moves. Review never schedules work.
+use super::report_positions::{Address, Report};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, named_params};
 use serde::{Deserialize, Serialize};
@@ -127,7 +128,13 @@ fn key<T: Serialize>(value: Option<T>) -> Result<Option<String>> {
         .transpose()
 }
 
-pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
+impl Report for Page {
+    fn addresses(&self) -> impl Iterator<Item = Address<'_>> {
+        self.rows.iter().map(|row| Address::root(&row.id, row.ply))
+    }
+}
+
+pub(crate) fn browse(snapshot: &Connection, filter: Filter) -> Result<Page> {
     ensure!(filter.page <= 10_000, "Fork review page is out of range");
     ensure!(
         filter
@@ -139,9 +146,8 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
     let source = key(filter.source)?;
     let website = key(filter.website)?;
     let time_class = key(filter.time)?;
-    let snapshot = db.transaction()?;
     ensure!(
-        crate::db::dataset(&snapshot)? == filter.dataset,
+        crate::db::dataset(snapshot)? == filter.dataset,
         super::DatasetChanged
     );
     let offset = filter.page * PAGE_SIZE;
@@ -197,7 +203,6 @@ pub(crate) fn browse(db: &mut Connection, filter: Filter) -> Result<Page> {
             }
         }
     }
-    snapshot.commit()?;
     Ok(Page {
         moves,
         games,

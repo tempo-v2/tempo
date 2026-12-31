@@ -333,3 +333,65 @@ for (const staleCase of ["obsolete", "current"]) test(`mounted Pack handles ${st
     for(const [key,descriptor] of Object.entries(original)) descriptor?Object.defineProperty(globalThis,key,descriptor):delete globalThis[key];
   }
 });
+
+test("mounted Pack restores accepted Start by play even when the board is unavailable", {timeout:10000}, async t => {
+  const dir = fileURLToPath(new URL(".",import.meta.url));
+  const {outputFiles:[bundle]} = await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
+  const {document,window} = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => Object.assign(new window.EventTarget(),{matches:true});
+  t.after(installBoardGeometry(window));
+  const journal = puzzleJournal([]);
+  const sessions = new Map([["tempo.tactic-pack-session", JSON.stringify({dataset:"A", revision:"R", theme:"hangingPiece", band:1})]]);
+  const storage = {getItem:key=>sessions.get(key)??null,setItem:(key,value)=>sessions.set(key,value),removeItem:key=>sessions.delete(key)};
+  const globals = {window,document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,sessionStorage:storage,localStorage:storage,...journal,
+    requestAnimationFrame:callback=>setTimeout(callback,0),cancelAnimationFrame:clearTimeout,getComputedStyle:()=>({getPropertyValue:()=>""}),ResizeObserver:class{observe(){} disconnect(){}}};
+  const original=Object.fromEntries(Object.keys(globals).map(key=>[key,Object.getOwnPropertyDescriptor(globalThis,key)]));
+  for(const [key,value] of Object.entries(globals)) Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+  const module={exports:{}};
+  new Function("require","module","exports",bundle.text)(createRequire(import.meta.url),module,module.exports);
+  const {TacticPacks,Notifications}=module.exports;
+  const root=createRoot(document.querySelector("main"));
+  const board=new Chess();
+  const view={dataset:"A",mode:"first",play:7,puzzle:"p7",color:"white",fen:board.fen(),legal:board.moves({verbose:true}).map(move=>move.lan),step:0,result:null,solution:null,last_move:null};
+  const starts = [];
+  let withheld = true, reads = 0;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    switch (new URL(path, "http://tempo.test").pathname) {
+      case "/api/context": return Response.json({dataset:"A"});
+      case "/api/tactics/packs": return Response.json({dataset:"A", revision:"R", themes:[{key:"hangingPiece"}]});
+      case "/api/tactics/packs/hangingPiece": return Response.json({revision:"R", packs:[{band:1,done:0}]});
+      case "/api/tactics/packs/hangingPiece/1": return Response.json({revision:"R", puzzles:[{puzzle:"p7",done:false}]});
+      case "/api/tactics/plays":
+        if (!options.body) return Response.json([]);
+        starts.push(JSON.parse(options.body));
+        return Response.json({dataset:"A", play:7, request:starts.length === 1 ? crypto.randomUUID() : starts.at(-1).request, accepted:true, code:"view_unavailable"});
+      case "/api/tactics/plays/7":
+        reads++;
+        return withheld ? Response.json({code:"opening_answer_withheld"}, {status:409}) : Response.json(view);
+      default: return Response.json(null);
+    }
+  });
+  const mount = () => act(async () => root.render(createElement(Notifications,null,createElement(TacticPacks,{sounds:{play(){},cancel(){}}}))));
+  const button = label => [...document.querySelectorAll("button")].find(el => el.textContent === label);
+  try {
+    await mount();
+    await act(async () => button("Play next puzzle").click());
+    assert.equal(reads, 0, "a mismatched request never authorizes a play read");
+    assert.equal(JSON.parse(storage.getItem("tempo.tactic-pack-session")).request, starts[0].request);
+    await act(async () => button("Retry").click());
+    assert.deepEqual(starts[1], starts[0]);
+    assert.equal(reads, 1, "accepted receipt must lead to an addressed read");
+    assert.equal(JSON.parse(storage.getItem("tempo.tactic-pack-session")).play, 7);
+    assert.ok(button("Retry"));
+    assert.equal(button("Reveal answer"), undefined);
+    await act(async () => root.render(null));
+    withheld = false;
+    await mount();
+    assert.ok(button("Reveal answer"));
+    assert.equal(starts.length, 2, "only the mismatched receipt required redelivery");
+    assert.equal(reads, 2);
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key,descriptor] of Object.entries(original)) descriptor ? Object.defineProperty(globalThis,key,descriptor) : delete globalThis[key];
+  }
+});

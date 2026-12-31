@@ -1,4 +1,4 @@
-use super::{Command, Writer};
+use super::{Command, Writer, practice};
 use crate::{
     book_miss, catalog, db, full_line, game_feedback, job_store, jobs, lichess_play, opening_miss,
     coverage_defaults, opening_playback, queue, queue_store, review, tactic_capture, tactic_import, uploads,
@@ -45,24 +45,23 @@ command!(
         })
     }
 );
-command!(
-    pack_start,
-    lichess_play::Start,
-    crate::study::FullLineView,
-    lichess_play::start
-);
-command!(
-    pack_move,
-    full_line::Move,
-    full_line::MoveReply,
-    |db, input| review::move_full_line(
-        db,
-        input,
-        review::FullLineSurface::Tactics {
-            first_card: lichess_play::first_card
-        }
-    )
-);
+pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<Vec<u8>> {
+    let request = input.request().to_owned();
+    let view = writer.foreground(move |db| lichess_play::start(db, input)).await?;
+    practice::start(database, request, view).await
+}
+
+pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<Vec<u8>> {
+    let address = practice::Address::Move { play: input.play, step: input.step };
+    let dataset = input.dataset.clone();
+    let reply = writer.foreground(move |db| review::move_full_line(
+        db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
+    )).await?;
+    practice::deliver(database, dataset, address, reply, |tx, reply, stopped| {
+        crate::study_disclosure::check_play(tx, &reply.view, stopped)
+    }).await
+}
+
 command!(
     prepare_book_misses,
     book_miss::RunCommand,
@@ -176,15 +175,7 @@ pub(crate) fn apply_repertoire_rename(
     input: (String, String, catalog::RenameRepertoire),
 ) -> Result<catalog::RenameResult> {
     let tx = db.transaction()?;
-    let (result, accepted) = catalog::rename_repertoire_in(&tx, input)?;
-    if let Some(name) = accepted {
-        crate::opening_line::refresh_issued_repertoire_label(
-            &tx,
-            &name.repertoire,
-            &name.color,
-            &name.name,
-        )?;
-    }
+    let result = catalog::rename_repertoire_in(&tx, input)?;
     tx.commit()?;
     Ok(result)
 }
@@ -351,5 +342,9 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     Ok(json!({"id":id}))
 });
 
-command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, crate::game_puzzles::start);
+pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<Vec<u8>> {
+    let request = input.request().to_owned();
+    let view = writer.foreground(move |db| crate::game_puzzles::start(db, input)).await?;
+    practice::start(database, request, view).await
+}
 command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

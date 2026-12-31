@@ -131,6 +131,10 @@ export function decodeOpeningLine(body, dataset) {
 function openingReceipt(body, { version, intent, issued }) {
   const invalid = () => new Error("The opening exercise receipt was incomplete. Retry.");
   const { dataset, run, revision, action } = intent;
+  if (body?.accepted === true && action.kind !== "leave" &&
+      ["opening_answer_withheld", "view_unavailable"].includes(body.code) &&
+      body.dataset === dataset && body.run === run && body.revision === revision &&
+      !Object.hasOwn(body, "view") && !Object.hasOwn(body, "action")) return undefined;
   if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
       body.action?.kind !== action.kind || body.action.movement !== action.movement ||
       body.action.repertoire_retry !== action.repertoire_retry ||
@@ -224,6 +228,8 @@ async function settleOpeningAction(entry, key, recovering) {
   try {
     await resolveOpeningAction(intent);
   } catch (cause) {
+    // Keep the acknowledgement, never a previously authorized board.
+    resolvedOpeningActions.set(key, undefined);
     throw new Error("Tempo received the opening response. Retry to finish saving it.", { cause });
   }
   resolvedOpeningActions.delete(key);
@@ -311,26 +317,22 @@ function useGameDeparture(card, visible) {
 
 const repertoireName = value => typeof value === "string" ? value.trim() : "";
 
-function useOpeningLabel(dataset, run, overlay, issuedValue) {
-  const issued = repertoireName(issuedValue);
-  const [fallback, setFallback] = useState(null);
+function useOpeningLabel(dataset, run, overlay) {
+  const [name, setName] = useState(null);
   useEffect(() => {
-    if (issued) {
-      setFallback(null);
-      return;
-    }
-    if (overlay || fallback !== null) return;
+    if (overlay) return;
     const query = new URLSearchParams({ dataset, run });
     return visibleRead(async signal => {
+      let label = null;
       try {
-        const value = await readView("study/opening-label?" + query, signal);
-        if (!signal.aborted) setFallback(repertoireName(value));
+        label = repertoireName(await readView("study/opening-label?" + query, signal));
       } catch {
-        // The issued board and color are sufficient to practise the line.
+        // The board and color are sufficient to practise the line.
       }
-    });
-  }, [dataset, run, overlay, issued, fallback]);
-  return issued || fallback;
+      if (!signal.aborted) setName({ dataset, run, label });
+    }, undefined, { refreshOnReturn: true });
+  }, [dataset, run, overlay]);
+  return name?.dataset === dataset && name.run === run ? name.label : null;
 }
 
 export function OpeningLineBoard({
@@ -363,7 +365,7 @@ export function OpeningLineBoard({
     },
   });
   const { held, moving, animating } = motion;
-  const label = useOpeningLabel(card.dataset, line.run, overlay, line.repertoire_label);
+  const label = useOpeningLabel(card.dataset, line.run, overlay);
   const locked = held || blocked || moving || !interactive || motion.previewed;
 
   useLayoutEffect(() => {

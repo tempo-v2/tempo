@@ -13,6 +13,7 @@ class ExplanationGuard(unittest.TestCase):
             ('ui/src/tactic_lesson.js', 'import "./api.js";'),
             ('ui/src/tactic_lesson.js', 'import {\n api,\n} from "./api.js";'),
             ('ui/src/tactic_lesson.js', 'export * from "./api.js";'),
+            ('ui/src/tactic_explanation.jsx', 'import { commandAttempt } from "./api.js";'),
             ('ui/src/tactic_explanation.jsx', 'const post = () => fetch("/api/study/answer");'),
             ('ui/src/tactic_lesson.js', 'const online = navigator.onLine;'),
             ('ui/src/tactic_explanation.jsx', 'const offline = !navigator.onLine;'),

@@ -77,8 +77,8 @@ test("Review saves only on submit, retries the exact opening, and captures solve
     }
   });
   let closed = 0;
-  const render = (mode, key = mode) => act(async () => root.render(createElement(Notifications, null, createElement(PasteSave, {
-    key, mode, fen: new Chess().fen(), dataset: "test", moves: ["e2e4"], color: "black",
+  const render = (mode, key = mode, withheld = false) => act(async () => root.render(createElement(Notifications, null, createElement(PasteSave, {
+    key, mode, withheld, fen: new Chess().fen(), dataset: "test", moves: ["e2e4"], color: "black",
     line: ["c7c5", "g1f3", "d7d6"], onClose: () => { closed++; },
   }))));
   const submit = () => act(async () => {
@@ -98,6 +98,9 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   assert.deepEqual(saves[0].route.moves, ["e2e4", "c7c5", "g1f3", "d7d6"]);
   assert.equal(saves[0].start_at, 1);
   assert.deepEqual(saves[0].destination, { kind: "existing", repertoire_id: "book" });
+  await render("gap", "gap", true);
+  assert.ok(!document.querySelector("dialog"));
+  await render("gap");
   await submit();
   assert.deepEqual(saves[1], saves[0]);
   assert.equal(local.size, 0);
@@ -105,6 +108,9 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   await render("card");
   await act(() => new Promise(resolve => setTimeout(resolve, 270)));
   assert.equal(saves.length, 2);
+  await render("card", "card", true);
+  assert.ok(!document.querySelector("dialog"));
+  await render("card");
   assert.equal(document.querySelector(".board-display")?.dataset.fen, game.fen());
   assert.equal(document.querySelector("button.primary").disabled, false);
   // A rejected command in a different tab has just left an editable draft.
@@ -186,9 +192,9 @@ test("Review saves only on submit, retries the exact opening, and captures solve
   await submit();
   assert.equal(saves.length, 5, "superseded command must never be dispatched");
   assert.match(document.querySelector('[role="alert"]').textContent, /another tab/);
-  receipt = { request: unresolved.request, id: "accepted", puzzle: { id: "accepted" } };
+  receipt = { request: unresolved.request, id: "accepted", withheld: true };
   await submit();
-  assert.equal(closed, 3, "an accepted receipt remains readable after journal settlement");
+  assert.equal(closed, 3, "a withheld puzzle still confirms acceptance after journal settlement");
   assert.equal(saves.length, 5);
   journal.pendingTacticCapture = async () => ({ request: "previous", input: { pgn: "1. d4 *" } });
   await render("card", "another");

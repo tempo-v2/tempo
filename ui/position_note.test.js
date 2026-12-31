@@ -138,8 +138,10 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     assert.equal(decodeTacticFeedback(discovered, discoveredFen, "a2b4").differentBest, true);
 
     const calls = [];
+    let denied = false;
     t.mock.method(globalThis, "fetch", async url => {
       calls.push(url);
+      if (denied) return Response.json({code:"opening_answer_withheld"}, {status:409});
       if (url.includes("/8?")) return new Response(null, { status: 503 });
       if (url.includes("/12?")) return Response.json(discovered);
       if (!url.includes("/7?")) {
@@ -186,6 +188,14 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     await render({ ...firstDecisionAgain, solution: { fen: discoveredFen, moves: ["a2c3"] } }, 12);
     assert.deepEqual(shapes, []);
     assert.match(content(), /Best move · Nc3\+/);
+    for (denied of [true, false]) {
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      assert.equal(content().includes("Best move"), !denied);
+      assert.deepEqual(shapes, [], "only the verified lesson supplies board clues");
+      assert.equal(calls.at(-1), "/api/study/tactic-feedback/12?dataset=test");
+      if (denied) assert.equal(content(), "");
+      else assert.match(content(), /Best move · Nc3\+/);
+    }
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
@@ -341,7 +351,19 @@ test("mounted puzzle requires the remaining guided line before Next", async t =>
     correction:{step:0,fen,guide:moves[0],last_move:null} };
   try {
     const { PuzzleBoard } = await loadExport("src/puzzle_play.jsx");
+    let withheld = true;
+    const practiceCommands = [];
     t.mock.method(globalThis,"fetch",async (path,options) => {
+      if (path === "/api/tactics/plays/correction") {
+        const body = JSON.parse(options.body);
+        practiceCommands.push(body);
+        return Response.json({dataset:body.dataset, activity:body.activity, step:body.step,
+          accepted:true, code:"opening_answer_withheld"});
+      }
+      if (path === "/api/tactics/plays/18") {
+        if (withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
+        return Response.json({...view, correction:{step:5,fen:position(5),guide:null,last_move:moves[4]}});
+      }
       if (!options.body) return Response.json(null);
       assert.equal(path,"/api/study/puzzle-correction");
       const input = JSON.parse(options.body);
@@ -352,7 +374,7 @@ test("mounted puzzle requires the remaining guided line before Next", async t =>
         playback:{before:position(input.step),moves:moves.slice(input.step,step)}});
     });
     const sounds = {cancel(){},play(){}};
-    const render = () => root.render(createElement(PuzzleBoard,{view,scope:"study",sounds,
+    const render = () => root.render(createElement(PuzzleBoard,{key:view.play, view,scope:view.mode === "study" ? "study" : "game-puzzles",sounds,
        onView: next => {view=next;render();}, continuation:createElement("button",null,"Next puzzle")}));
     await act(async () => render());
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
@@ -379,6 +401,19 @@ test("mounted puzzle requires the remaining guided line before Next", async t =>
     assert.equal(board().dataset.fen,position(5));
     assert.equal(board().querySelectorAll(".cg-shapes g path[filter]").length,0,
       "the correction completion never draws an arrow for the original missed position");
+    view = { ...view, play:18, mode:"practice",
+      correction:{step:4,fen:position(4),guide:moves[4],last_move:moves[3]} };
+    await act(async () => render());
+    await until(() => board().getAttribute("aria-disabled")==="false");
+    await act(async () => playBoardMove(window,board(),moves[4]));
+    await until(() => board() === null);
+    assert.match(document.body.textContent, /Finish the active Study/);
+    assert.equal(board(), null);
+    withheld = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await until(next);
+    assert.equal(board().dataset.fen, position(5));
+    assert.deepEqual(practiceCommands, [{dataset:"fixture", activity:18, step:4, played:moves[4]}]);
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis,previous);

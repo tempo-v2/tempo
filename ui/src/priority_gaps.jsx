@@ -232,7 +232,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
       const pageSignal = AbortSignal.any([signal, request.signal]);
       initialPage.current = request;
       try {
-        const page = await readViewWithRetry(endpoint + "?" + new URLSearchParams({ dataset }), pageSignal);
+        const page = await readViewWithRetry(endpoint + "?" + new URLSearchParams({ dataset }), pageSignal, endpoint);
         if (initialPage.current === request) initialPage.current = null;
         if (pageSignal.aborted || revision !== authorization.current || epoch !== receiptEpoch.current) return;
         adopt(page);
@@ -364,7 +364,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outs
     setAppending(true);
     try {
       const query = new URLSearchParams({ dataset, generation: snapshot.generation, offset });
-      const page = await readViewWithRetry(endpoint + "?" + query, request.signal);
+      const page = await readViewWithRetry(endpoint + "?" + query, request.signal, endpoint + "/page");
       const current = latest.current;
       if (request.signal.aborted || current?.generation !== snapshot.generation) return;
       if (page.dataset === dataset && page.status === "changed") {
@@ -668,7 +668,7 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
     boardRead.current = read;
     try {
       const query = new URLSearchParams({ dataset, generation: active.snapshot.generation, ordinal: active.index });
-      const page = await readViewWithRetry(endpoint + "/gap?" + query, signal);
+      const page = await readViewWithRetry(endpoint + "/gap?" + query, signal, endpoint + "/gap");
       if (signal.aborted) return;
       if (page.status === "withheld" || page.disclosure_basis !== active.snapshot.disclosure_basis) onWithheld();
       else if (page.position !== active.row.position || page.color !== active.row.color) setResult({ error: "The selected position changed." });

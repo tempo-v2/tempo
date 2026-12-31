@@ -7,6 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use crate::study_disclosure::withheld_opening_positions as spar_protected_positions;
+
+pub(crate) fn authorize_spar_report(
+    db: &rusqlite::Connection,
+    positions: &[String],
+) -> Result<()> {
+    let withheld = crate::study_disclosure::withheld_opening_positions(db)?;
+    crate::study_disclosure::check_opening_positions(positions, &withheld)
+}
+
 pub(crate) fn authorize_spar_prefix(
     db: &rusqlite::Connection,
     repertoire: &str,
@@ -158,19 +168,24 @@ pub(crate) async fn game_review(
     optional_read::read_until(
         optional_read::Reader::GameOpeningReview,
         database,
-        move |db, stopped| crate::game_opening_review::read(db, pair, query, stopped),
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            crate::game_opening_review::read(&tx, &withheld, pair, query, stopped)
+        },
     )
     .await
 }
 
 pub(crate) async fn similar(
     database: PathBuf,
+    admission: optional_read::Admission,
     request: crate::repertoire_similarity::BrowseRequest,
 ) -> Result<Vec<u8>> {
     use crate::repertoire_similarity::{BrowseReply, BrowseStatus};
-    optional_read::read_until(
-        optional_read::Reader::RepertoireSimilarity,
+    admission.project(
         database,
+        optional_read::VM_BUDGET,
         move |db, stopped| {
             let tx = db.transaction()?;
             if !request.matches_dataset(&tx)? {
@@ -181,18 +196,20 @@ pub(crate) async fn similar(
             let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             request.read(&tx, &withheld, stopped)
         },
+        optional_read::encode,
     )
     .await
 }
 
 pub(crate) async fn position_reply(
     database: PathBuf,
+    admission: optional_read::Admission,
     request: crate::repertoire_similarity::PositionReplyRequest,
 ) -> Result<Vec<u8>> {
     use crate::repertoire_similarity::PositionReply;
-    optional_read::read_until(
-        optional_read::Reader::RepertoireSimilarity,
+    admission.project(
         database,
+        optional_read::VM_BUDGET,
         move |db, _| {
             let tx = db.transaction()?;
             if db::dataset(&tx)? != request.dataset {
@@ -201,6 +218,7 @@ pub(crate) async fn position_reply(
             let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             request.read(&tx, &withheld)
         },
+        optional_read::encode,
     )
     .await
 }
@@ -223,7 +241,11 @@ impl Patterns {
         optional_read::read(
             optional_read::Reader::OpeningPatterns,
             self.0.clone(),
-            move |db| crate::opening_patterns::read(db, query),
+            move |db| {
+                let tx = db.transaction()?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                crate::opening_patterns::read(&tx, &withheld, query)
+            },
         )
         .await
     }

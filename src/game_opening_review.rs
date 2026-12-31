@@ -37,7 +37,8 @@ pub struct Query {
 }
 
 pub fn read(
-    db: &mut Connection,
+    snapshot: &rusqlite::Transaction<'_>,
+    withheld: &[String],
     pair: Pair,
     query: Query,
     stopped: &dyn Fn() -> bool,
@@ -51,29 +52,29 @@ pub fn read(
                 .is_none_or(|basis| basis.len() == 64),
         "Invalid review address or basis"
     );
-    let snapshot = db.transaction()?;
-    db::check_dataset(&snapshot, &query.dataset)?;
-    let color = games::learner_color(&snapshot, &pair.game)?;
-    let revision = catalog::game_review_revision(&snapshot, &pair.repertoire, &color)?;
+    db::check_dataset(snapshot, &query.dataset)?;
+    let color = games::learner_color(snapshot, &pair.game)?;
+    let revision = catalog::game_review_revision(snapshot, &pair.repertoire, &color)?;
     let basis = chess::id(&[
-        "games-opening-review-v1",
+        "games-opening-review-v2",
+        &crate::opening_disclosure::basis(withheld),
         &query.dataset,
         &pair.game,
         &pair.repertoire,
         &revision.to_string(),
     ]);
-    if query.known_basis.as_ref() == Some(&basis) {
+    if withheld.is_empty() && query.known_basis.as_ref() == Some(&basis) {
         return Ok(Review {
             pair,
             basis,
             result: Outcome::Unchanged,
         });
     }
-    let (game, learner) = games::book_game(&snapshot, &pair.game)?;
-    let book = PatternBook::capture(&snapshot, &pair.repertoire, &color, stopped)?;
-    let result = match book.observe(&game, learner, stopped)? {
+    let (game, learner) = games::book_game(snapshot, &pair.game)?;
+    let book = PatternBook::capture(snapshot, &pair.repertoire, &color, stopped)?;
+    let result = match book.observe(&game, learner, withheld, stopped)? {
         BookOutcome::Unmatched => Outcome::NoMatchingLine,
-        BookOutcome::Followed => Outcome::Followed,
+        BookOutcome::Followed(_) => Outcome::Followed,
         BookOutcome::Observed(found) if found.kind == "extension" => Outcome::Followed,
         BookOutcome::Observed(found) => Outcome::Departure {
             ply: found.observed_ply,
@@ -181,7 +182,8 @@ mod tests {
                 _ => Authorization::Deny,
             }));
             let view = read(
-                &mut reader,
+                &reader.transaction()?,
+                &[],
                 Pair {
                     game: game.clone(),
                     repertoire: repertoire.into(),
@@ -260,12 +262,13 @@ struct PatternNode {
 
 pub(crate) enum BookOutcome {
     Unmatched,
-    Followed,
+    Followed(Vec<String>),
     Observed(OpeningObservation),
 }
 
 
 pub(crate) struct OpeningObservation {
+    pub(crate) matched_positions: Vec<String>,
     pub(crate) kind: &'static str,
     pub(crate) position: String,
     pub(crate) fen: String,
@@ -343,6 +346,7 @@ impl PatternBook {
         &self,
         game: &crate::game_ir::Mainline,
         learner: Color,
+        withheld: &[String],
         stopped: &dyn Fn() -> bool,
     ) -> Result<BookOutcome> {
         let mut board = chess::position(game.start())?;
@@ -351,11 +355,18 @@ impl PatternBook {
         };
         let mut node = root;
         let mut moves = game.moves().enumerate();
+        let mut matched_positions = Vec::new();
         while let Some((ply, played)) = moves.next() {
             ensure!(!stopped(), Unavailable);
             let matched = &self.nodes[node];
             let edges = &matched.edges;
+            // A matched prefix confirms the moves just as a departure reveals alternatives.
+            ensure!(
+                edges.is_empty() || withheld.is_empty() || !withheld.contains(&chess::position_id(&board)),
+                crate::opening_disclosure::OpeningAnswerWithheld
+            );
             if let Some(&next) = edges.get(&played) {
+                matched_positions.push(chess::position_id(&board));
                 node = next;
                 board.play_unchecked(chess::parse_move(&board, &played)?);
                 continue;
@@ -385,7 +396,7 @@ impl PatternBook {
             if observing_opponent {
                 board.play_unchecked(movement);
                 if kind == "extension" && moves.next().is_none() {
-                    return Ok(BookOutcome::Followed);
+                    return Ok(BookOutcome::Followed(matched_positions));
                 }
             }
             let anchor = chess::position_id(&board);
@@ -395,6 +406,7 @@ impl PatternBook {
                 position
             };
             return Ok(BookOutcome::Observed(OpeningObservation {
+                matched_positions,
                 kind,
                 position,
                 fen: chess::fen(&board),
@@ -411,6 +423,6 @@ impl PatternBook {
                     && !board.legal_moves().is_empty(),
             }));
         }
-        Ok(BookOutcome::Followed)
+        Ok(BookOutcome::Followed(matched_positions))
     }
 }

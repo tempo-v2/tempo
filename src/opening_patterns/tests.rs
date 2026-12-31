@@ -1,3 +1,8 @@
+mod disclosure;
+
+fn read(db: &mut Connection, query: Query) -> Result<Value> {
+    super::read(&db.transaction()?, &[], query)
+}
 use super::*;
 
 fn save_main_line(db: &Connection) -> Result<String> {
@@ -428,13 +433,13 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<105001)
         INSERT INTO opening_pattern_evidence
         SELECT 'unrelated','black','study',n,'other','2026-12-04','','miss','other',
-               'other','','e4','d4','','',NULL FROM seq",
+               'other','','e4','d4','','',NULL,'[]' FROM seq",
     )?;
     db.execute(
         "WITH RECURSIVE seq(n) AS (
         VALUES(2) UNION ALL SELECT n+1 FROM seq WHERE n<105002)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'study',n,?3,?4,'','miss','earlier','earlier','','e4','d4','','',NULL
+        SELECT ?1,?2,'study',n,?3,?4,'','miss','earlier','earlier','','e4','d4','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -531,7 +536,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         "WITH RECURSIVE seq(n) AS (
         VALUES(100) UNION ALL SELECT n+1 FROM seq WHERE n<105100)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'games',n,?3,?4,'lichess','miss',?5,'other-source','','e4','d4','','',NULL
+        SELECT ?1,?2,'games',n,?3,?4,'lichess','miss',?5,'other-source','','e4','d4','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -554,7 +559,7 @@ fn prepared_patterns_group_repeated_moves_and_keep_sources_independent() -> Resu
         "WITH RECURSIVE seq(n) AS (
         VALUES(106000) UNION ALL SELECT n+1 FROM seq WHERE n<211000)
         INSERT INTO opening_pattern_evidence
-        SELECT ?1,?2,'study',n,?3,?4,'','none',?5,'same-position','','Nf3','Nf3','','',NULL
+        SELECT ?1,?2,'study',n,?3,?4,'','none',?5,'same-position','','Nf3','Nf3','','',NULL,'[]'
           FROM seq",
         params![
             scope.repertoire,
@@ -763,7 +768,8 @@ fn route_setup_moves_are_not_prepared_answers() -> Result<()> {
     );
     assert_eq!(rows[2].expected, "O-O");
     let replay = crate::game_opening_review::read(
-        &mut db::Database::read(&path)?,
+        &db::Database::read(&path)?.transaction()?,
+        &[],
         crate::game_feedback::Pair {
             game: setup_game,
             repertoire: transposed.repertoire.clone(),
@@ -840,7 +846,8 @@ fn game_preparation_requires_an_authored_continuation_for_gaps() -> Result<()> {
     assert_eq!((rows[1].played.as_str(), rows[1].ply), ("Nf6", Some(6)));
 
     let replay = crate::game_opening_review::read(
-        &mut db::Database::read(&path)?,
+        &db::Database::read(&path)?.transaction()?,
+        &[],
         crate::game_feedback::Pair {
             game: setup_departure,
             repertoire: scope.repertoire.clone(),
@@ -958,7 +965,7 @@ async fn opening_patterns_writer_rejects_a_different_dataset_with_the_same_basis
     let seed_expired = |db: &Connection, scope: &Scope| -> Result<()> {
         db.execute(
             "INSERT INTO opening_pattern_evidence
-             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL,'[]')",
             (&scope.repertoire, &scope.color),
         )?;
         Ok(())
@@ -1120,7 +1127,7 @@ async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Resul
         )?);
         db.execute(
             "INSERT INTO opening_pattern_evidence
-             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL)",
+             VALUES (?1,?2,'study',1,'expired','2000-01-01','','none','','','','','','','',NULL,'[]')",
             (&scope.repertoire, &scope.color),
         )?;
         let shutdown = writer::report_tests::cancel_on_write(&db, "opening_pattern_evidence");
@@ -1147,4 +1154,42 @@ async fn optional_writer_patterns_shutdown_preserves_expired_evidence() -> Resul
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn retained_worker_recaptures_routes_after_edit() -> Result<()> {
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("retained-book.sqlite");
+        let db = db::Database::init(&path)?;
+        let scope = Scope {
+            dataset: db::dataset(&db)?,
+            repertoire: save_main_line(&db)?,
+            color: "white".into(),
+        };
+        let game = archive(&db, "Opponent", "1. e4 c5 2. Nc3")?;
+        let editor = db::Database::open(&path)?;
+        let reader = db::Database::read(&path)?;
+        let writer = writer::Writer::start(db, None)?;
+        let (_keep, shutdown) = watch::channel(false);
+        let mut cache = BookCache(None);
+        let mut prepare = || -> Result<(String, String)> {
+            assert!(turn(&reader, &writer, &scope, Source::Games,
+                &mut cache, &shutdown, Instant::now() + TURN)?);
+            let current = basis(&reader, &scope, Source::Games)?;
+            Ok(reader.query_row(
+                "SELECT kind,played FROM opening_pattern_evidence
+                 WHERE reference=?1 AND basis=?2",
+                (&game, current.revision), |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        assert_eq!(prepare()?, ("gap".into(), "c5".into()));
+        catalog::save_opening(&editor, &catalog::OpeningInput {
+            name: "Sicilian".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 c5 2. Nf3 *")?.main,
+            start_at: 0,
+        }, Some(&scope.repertoire))?;
+        assert_eq!(prepare()?, ("miss".into(), "Nc3".into()));
+        Ok(())
+    }).await?
 }

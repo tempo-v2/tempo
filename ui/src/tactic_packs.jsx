@@ -3,7 +3,7 @@ import { readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -172,7 +172,8 @@ function rememberAcceptedStart(reply, { intent }) {
   const session = savedPackSession();
   if (session?.request === intent.request && session.dataset === intent.dataset &&
       session.revision === intent.revision) {
-    savePackSession({ ...session, play: reply.play, request: null, acceptedRequest: intent.request });
+    savePackSession({ ...session, play: reply.play, request: null, acceptedRequest: intent.request,
+      puzzle: intent.puzzle, practice: intent.practice });
   }
 }
 
@@ -263,11 +264,12 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
     setIndex(next);
     return next;
   }
-  async function resume(id, dataset, signal) {
+  async function resume(id, dataset, signal, expected) {
     const observation = observePackSettlement(packPlayKey(dataset, id), signal);
     try {
       const reply = await readViewWithRetry(`${playsUrl}/${id}`, signal);
-      const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id });
+      const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id,
+        puzzle: expected?.puzzle, practice: expected?.practice });
       if (dataset !== undefined && resumed.dataset !== dataset) {
         const error = new Error("This puzzle belongs to a different Tempo dataset.");
         error.code = "stale_dataset";
@@ -360,7 +362,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
       return contextRead;
     }
     async function readPlay(address, signal) {
-      try { return await resume(address.play, address.dataset, signal); }
+      try { return await resume(address.play, address.dataset, signal, address); }
       catch (error) {
         if (!["stale_attempt", "stale_dataset"].includes(error.code)) throw error;
         return { view: null, deliveries: [] };
@@ -558,7 +560,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
           return;
         }
       } catch (error) {
-        if (!signal.aborted) setPlayIssue({ message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
+        if (!signal.aborted) setPlayIssue({ code: error.code, message: error.message, decision, retry: () => restorePlay(address, pending, onResumed) });
       } finally {
         if (signal.aborted && claim.step === undefined) claim.step = null;
         finishRead();
@@ -998,6 +1000,12 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
       const saved = await admitPackCommand({ kind: "start", intent });
       const reply = await deliver(saved);
       if (!mounted.current) return;
+      if (reply?.acceptedRequest) {
+        currentView.current = null;
+        setView(null);
+        void restoreAddressedPlay.current?.(reply, null, () => setPendingSuccessor(null));
+        return;
+      }
       setPendingSuccessor(null);
       // The receipt credits Start. Input resumes after reading that play's current view.
       if (reply) void activatePuzzle({ view: reply, verifyStart: true });
@@ -1044,6 +1052,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
     onClick={() => run(indexIssue.retry)}>Retry</button></p>;
   const commandRecovery = recoveryIssue && <p role="alert">{recoveryIssue.message} <button disabled={recovering || busy}
     onClick={() => void recoveryIssue.retry()}>Retry</button></p>;
+  useWithheldResume(overlayOpen ? null : playIssue, playIssue?.retry);
   const playRecovery = playIssue && <p role="alert">{playIssue.message} <button onClick={playIssue.retry}>Retry</button></p>;
   const startRecovery = startIssue && <p role="alert">{startIssue.message} <button onClick={startIssue.retry}>Retry</button></p>;
   const displayedDecision = view && moveDecision(view);
