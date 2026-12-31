@@ -975,22 +975,7 @@ async fn report_write<T: Send + 'static>(
     deadline: tokio::time::Instant,
     apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let end = deadline.into_std();
-    writer
-        .submit_before(
-            true,
-            end.min(Instant::now() + Duration::from_secs(2)),
-            None,
-            move |db| {
-                writer::bounded_transaction(
-                    db,
-                    end.min(Instant::now() + Duration::from_millis(250)),
-                    apply,
-                )
-            },
-        )?
-        .wait()
-        .await
+    writer.optional_transaction(deadline.into_std(), apply).await
 }
 
 async fn save(
@@ -1470,6 +1455,51 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_writer_late_spar_review_preserves_pending_generation() -> Result<()> {
+        let _lock = TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("finish.sqlite");
+        let db = db::Database::init(&path)?;
+        let game = fixture("white", 0, None);
+        let address = Address {
+            dataset: db::dataset(&db)?,
+            game: game.id.clone(),
+        };
+        db.execute(
+            "INSERT INTO spar_games VALUES (?1,0,?2)",
+            (&game.id, serde_json::to_string(&game)?),
+        )?;
+        db.execute(
+            "INSERT INTO spar_review_runs VALUES (?1,?2,0,1,?3,'pending')",
+            (&game.id, PROFILE, PROCESS.as_str()),
+        )?;
+        let (sent, entered) = std::sync::mpsc::channel();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "spar_review_runs" {
+                let _ = sent.send(());
+                std::thread::sleep(Duration::from_millis(75));
+            }
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let result = finish(
+            &writer,
+            address,
+            0,
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        entered.try_recv()?;
+        let read = db::Database::read(&path)?;
+        assert_eq!(
+            run_state(&read, &game)?,
+            Some((1, PROCESS.clone(), "pending".into()))
+        );
+        assert!(result.unwrap_err().is::<writer::Unavailable>());
         Ok(())
     }
 

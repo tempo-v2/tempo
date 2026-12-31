@@ -877,6 +877,15 @@ case "${1:-develop}" in
     check_boundary tests::review_slot_is_independent_of_live_analysis -p tempo-stockfish-analysis --bin tempo-tactic-worker
     time npm --prefix ui test -- paste-review.test.js paste-save.test.js
     time npm --prefix ui test -- tactic-explanation.test.js contrast.test.js mistake-export.test.js mistake-pgn.test.js spar.test.js board-shortcuts.test.js position_note.test.js games.test.js tactical_trends.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js board-owner-boundary.test.js board-style-boundary.test.js pack-recovery-boundary.test.js study-journal-recovery-boundary.test.js tactic-backlogs.test.js
+    check_boundary opening_patterns::tests::optional_writer_patterns_expire_with_study_waiting
+    check_boundary opening_patterns::tests::optional_writer_patterns_shutdown_preserves_expired_evidence
+    check_boundary opening_study_branches::tests::optional_writer_shutdown_preserves_head
+    check_boundary contrast_discovery::tests::optional_writer_shutdown_preserves_head
+    check_boundary book_miss::tests::optional_writer_late_cue_preserves_cursor
+    check_boundary book_miss::tests::optional_publication_fails_fast_under_lock_and_rolls_back_on_expiry
+    check_boundary spar::tests::optional_writer_late_spar_reports_preserve_game
+    check_boundary spar::review::tests::optional_writer_late_spar_review_preserves_pending_generation
+    check_boundary writer::report_tests::settings_rollback_reports_uncommitted_changes
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

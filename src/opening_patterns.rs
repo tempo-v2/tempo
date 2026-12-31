@@ -299,30 +299,6 @@ fn study_page(
     Ok((next, evidence))
 }
 
-fn write_before<T>(
-    db: &mut Connection,
-    deadline: Instant,
-    scope: &Scope,
-    work: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    use crate::optional_read::Unavailable;
-    ensure!(Instant::now() < deadline, Unavailable);
-    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-    db.busy_timeout(Duration::ZERO)?;
-    db.progress_handler(100, Some(move || Instant::now() >= deadline));
-    let result = (|| {
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        scope.verify(&tx)?;
-        let output = work(&tx)?;
-        ensure!(Instant::now() < deadline, Unavailable);
-        tx.commit()?;
-        Ok(output)
-    })();
-    db.progress_handler(0, None::<fn() -> bool>);
-    db.busy_timeout(Duration::from_millis(wait))?;
-    result
-}
-
 fn publish(
     db: &Connection,
     scope: &Scope,
@@ -454,13 +430,12 @@ fn turn(
         }
         drop(tx);
         let scope = scope.clone();
-        return writer.recovery_until(deadline, shutdown, move |db| {
-            write_before(db, deadline, &scope, |tx| {
-                if basis(tx, &scope, source)? != current {
-                    return Ok(false);
-                }
-                reclaim(tx, &scope, source, &current)
-            })
+        return writer.publish_optional(deadline, shutdown, move |tx| {
+            scope.verify(tx)?;
+            if basis(tx, &scope, source)? != current {
+                return Ok(false);
+            }
+            reclaim(tx, &scope, source, &current)
         });
     }
     let cursor = saved
@@ -491,10 +466,9 @@ fn turn(
         }
     };
     let scope = scope.clone();
-    let published = writer.recovery_until(deadline, shutdown, move |db| {
-        write_before(db, deadline, &scope, |tx| {
-            publish(tx, &scope, source, &current, next, state, &rows)
-        })
+    let published = writer.publish_optional(deadline, shutdown, move |tx| {
+        scope.verify(tx)?;
+        publish(tx, &scope, source, &current, next, state, &rows)
     })?;
     Ok(published && state != "unavailable")
 }
