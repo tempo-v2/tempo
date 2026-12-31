@@ -1084,7 +1084,7 @@ impl Offer {
         }
         if let Ok(slot) = SLOT.clone().try_acquire_owned() {
             tokio::spawn(async move {
-                let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
+                let _ = start_admitted(path, writer, endpoint, input, slot, end, None).await;
             });
         } else if input.ply.is_none() {
             if let Ok(queued) = FINISHED_WAIT.clone().try_acquire_owned() {
@@ -1096,7 +1096,7 @@ impl Offer {
                     )
                     .await
                     {
-                        let _ = start_admitted(path, writer, endpoint, input, slot, end).await;
+                        let _ = start_admitted(path, writer, endpoint, input, slot, end, None).await;
                     }
                 });
             }
@@ -1118,13 +1118,15 @@ pub(crate) async fn start(
     path: PathBuf,
     writer: writer::Writer,
     endpoint: Option<opening_engine::Endpoint>,
+    received: tokio::time::Instant,
+    admission: optional_read::Admission,
     input: Start,
 ) -> crate::http_result::ApiResult {
-    let end = tokio::time::Instant::now() + JOB_LIMIT;
+    let end = received + JOB_LIMIT;
     let Ok(slot) = SLOT.clone().try_acquire_owned() else {
         return Ok(axum::Json(json!({"status":"busy"})));
     };
-    start_admitted(path, writer, endpoint, input, slot, end).await
+    start_admitted(path, writer, endpoint, input, slot, end, Some(admission)).await
 }
 
 async fn start_admitted(
@@ -1134,6 +1136,7 @@ async fn start_admitted(
     input: Start,
     slot: tokio::sync::OwnedSemaphorePermit,
     end: tokio::time::Instant,
+    request: Option<optional_read::Admission>,
 ) -> crate::http_result::ApiResult {
     let deadline = end - FINALIZE_RESERVE;
     let address = Address {
@@ -1143,8 +1146,16 @@ async fn start_admitted(
     let query = address.clone();
     let ply = input.ply;
     let retry = input.retry_generation;
+    // An internal offer has no HTTP body. Its own clock already includes the
+    // finished-game wait. An HTTP request must keep its original permit.
+    let admission = match request {
+        Some(admitted) => admitted,
+        None => optional_read::Admission::new(
+            Reader::SparReport, deadline.into_std().min(Reader::SparReport.deadline()),
+        ).map_err(crate::http_result::ApiError)?,
+    };
     let (game, observed, prior) =
-        optional_read::project_before(Reader::SparReport, path, deadline.into_std().min(Instant::now() + optional_read::DEADLINE), optional_read::VM_BUDGET, move |db, _| {
+        admission.project(path, optional_read::VM_BUDGET, move |db, _| {
             let game = self::address(db, &query)?;
             let (observed,prior)=if let Some(ply)=ply {
                 (observation(db, &game.id, ply)?.into_iter().collect(), None)
@@ -1721,7 +1732,7 @@ mod tests {
         let reply = start(
             path,
             writer,
-            None,
+            None, tokio::time::Instant::now(), super::super::tests::report_admission()?,
             Start {
                 dataset,
                 game: game.id,
@@ -1823,7 +1834,7 @@ mod tests {
         let started = start(
             path.clone(),
             writer.clone(),
-            None,
+            None, tokio::time::Instant::now(), super::super::tests::report_admission()?,
             Start {
                 dataset: dataset.clone(),
                 game: game.id.clone(),
@@ -1900,7 +1911,7 @@ mod tests {
         let retry = start(
             path.clone(),
             writer.clone(),
-            Some(endpoint),
+            Some(endpoint), tokio::time::Instant::now(), super::super::tests::report_admission()?,
             Start {
                 dataset: dataset.clone(),
                 game: game.id.clone(),
@@ -1932,7 +1943,7 @@ mod tests {
             db.execute("UPDATE spar_review_runs SET status='pending',process='prior-process' WHERE game=?1",[game])?;
             Ok(())
         }})?.wait().await?;
-        let stale = start(path.clone(), writer.clone(), None, request(generation))
+        let stale = start(path.clone(), writer.clone(), None, tokio::time::Instant::now(), super::super::tests::report_admission()?, request(generation))
             .await
             .map_err(|e| e.0)?
             .0;
@@ -1951,7 +1962,7 @@ mod tests {
             })?
             .wait()
             .await?;
-        let complete = start(path.clone(), writer.clone(), None, request(current))
+        let complete = start(path.clone(), writer.clone(), None, tokio::time::Instant::now(), super::super::tests::report_admission()?, request(current))
             .await
             .map_err(|e| e.0)?
             .0;
@@ -2035,7 +2046,7 @@ mod tests {
             let accepted = start(
                 path.clone(),
                 writer.clone(),
-                Some(endpoint.clone()),
+                Some(endpoint.clone()), tokio::time::Instant::now(), super::super::tests::report_admission()?,
                 request(retry),
             )
             .await

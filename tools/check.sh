@@ -44,6 +44,9 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary http_analysis::disposable_posts_reserve_before_receiving_a_body
+    check_boundary db::random_layout_does_not_require_draw_readiness
+    check_boundary paste_review::tests::scheduled_but_unevaluated_turns_do_not_withhold_the_report
     check_boundary paste_review::tests::retained_report_respects_current_blind_positions
     check_boundary db::interactive::tactic_feedback::retained::retained_tactic_details_and_retries_wait_for_matching_study_settlement
     check_boundary opening_line::tests::historical_opening_receipt_obeys_current_disclosure

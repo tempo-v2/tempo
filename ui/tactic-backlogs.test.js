@@ -75,7 +75,7 @@ function puzzleJournal() {
 test("mounted Tactics keeps schedule and blind game practice independent and recovers exact commands", async t => {
   const { outputFiles: [bundle] } = await build({
     stdin: {
-      contents: `export { Tactics } from "./src/library.jsx";
+      contents: `export { readWorkspaceView } from "./src/api.js"; export { Tactics } from "./src/library.jsx";
                  export { Notifications } from "./src/notifications.jsx";`,
       resolveDir: fileURLToPath(new URL(".", import.meta.url)),
     },
@@ -167,6 +167,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let candidates = [];
     let stalePuzzle = false, withheld = false, demoBlocked = false;
     let failMotifList = false;
+    let heldPlay;
     let holdCursor = false;
     let loseCursorStart = false;
     let releaseCursor;
@@ -253,6 +254,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json({ ...exchangeView, legal: [], result: { rating: "Again" },
             solution: { fen: exchangeBoard.fen(), moves: ["d1d5"] }, payoff: true });
         case "/api/tactics/plays/73":
+          if (heldPlay) return { ok: true, json: () => heldPlay.promise };
           if (withheld) return Response.json({code:"opening_answer_withheld", error:"Finish Study"}, {status:409});
           if (restoreSolved) return Response.json(solved);
           if (restoreCorrected) return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
@@ -685,6 +687,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     // An accepted play pointer uses a distinct addressed restore and retry.
     await act(async () => root.render(null));
     globals.indexedDB.clear();
+    // Another mounted view has cancelled this play, but its decoder is still running.
+    heldPlay = Promise.withResolvers();
+    const oldPlay = new AbortController();
+    const cancelledPlay = module.exports.readWorkspaceView("tactics/plays/73", oldPlay.signal, { key: "tactics/plays" });
+    await flush();
+    oldPlay.abort();
+    await assert.rejects(cancelledPlay, { name: "AbortError" });
     restoreFailures = 2;
     storage.setItem("tempo.game-puzzle-play." + dataset, JSON.stringify({ play: 73, entry: firstPuzzle }));
     requests.splice(0);
@@ -693,6 +702,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     }))));
     await flush();
     await click("From your games");
+    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/73").length, 0,
+      "a game restore must wait for the previous play decoder");
+    await act(async () => { heldPlay.resolve(gameView); heldPlay = null; });
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 400)); });
     assert.ok(button("Retry saved play"), "a failed restore exposes its exact retry independently");
     await click("Retry saved play");

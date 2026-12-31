@@ -10,7 +10,7 @@ import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { readWorkspaceView, commandAttempt, visibleOpeningReport, subscribeOpeningDisclosure } from "./api.js";
+import { readWorkspaceView, readViewWithRetry, commandAttempt, visibleOpeningReport, subscribeOpeningDisclosure } from "./api.js";
 import { MoveSteps, AnalysisBoard, play, position, useBoardPlayback } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
@@ -240,6 +240,14 @@ export async function* iteratePuzzleRecovery(scope, input) {
 
 // Re-enter the selected resume path once, never a fresh Start. The next
 // withheld response schedules its own retry, or navigation retires it.
+// An addressed play has one physical delivery slot across both collections,
+// including after a component remounts or switches to another play.
+export function readPracticePlay(id, signal, retry = true) {
+  const key = "tactics/plays";
+  const path = key + "/" + id;
+  return retry ? readViewWithRetry(path, signal, key) : readWorkspaceView(path, signal, { key });
+}
+
 export function useWithheldResume(issue, retry) {
   const latest = useRef(retry);
   latest.current = retry;
@@ -311,7 +319,7 @@ function usePracticeReport(view, scope, onView) {
     return visibleOpeningReport(async signal => {
       if (fresh) { fresh = false; return; }
       try {
-        const next = decodePuzzle(await readWorkspaceView("tactics/plays/" + view.play, signal, { key: "tactics/plays" }), scope,
+        const next = decodePuzzle(await readPracticePlay(view.play, signal, false), scope,
           { dataset: view.dataset, play: view.play, puzzle: view.puzzle });
         if (signal.aborted) return;
         if (waiting && (view.correction ? !(next.correction?.step > view.correction.step) :

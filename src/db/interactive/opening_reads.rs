@@ -228,14 +228,9 @@ impl Patterns {
     pub(crate) fn new(database: PathBuf) -> Self {
         Self(database)
     }
-    pub(crate) async fn verify(&self, scope: crate::opening_patterns::Scope) -> Result<()> {
-        optional_read::read(
-            optional_read::Reader::OpeningPatterns,
-            self.0.clone(),
-            move |db| scope.verify_admission(db),
-        )
-        .await?;
-        Ok(())
+    pub(crate) async fn verify(&self, admission: optional_read::Admission, scope: crate::opening_patterns::Scope) -> Result<()> {
+        admission.project(self.0.clone(), optional_read::VM_BUDGET,
+            move |db, _| scope.verify_admission(db), |_, _, _| Ok(())).await
     }
     pub(crate) async fn read(&self, query: crate::opening_patterns::Query) -> Result<Vec<u8>> {
         optional_read::read(

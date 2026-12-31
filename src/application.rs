@@ -267,7 +267,7 @@ macro_rules! store_capability {
     };
 }
 
-owned_operation!(SparReviewStart { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> }, crate::spar::review::start, (input: crate::spar::review::Start) -> ApiResult);
+owned_operation!(SparReviewStart { database: PathBuf, writer: writer::Writer, opening_engine: Option<opening_engine::Endpoint> }, crate::spar::review::start, (received: tokio::time::Instant, admission: crate::optional_read::Admission, input: crate::spar::review::Start) -> ApiResult);
 pub(super) async fn paste_preview(path: PathBuf, input: crate::paste_book::Input, received_at: Instant) -> ViewResult {
     crate::paste_book::read(path, input, received_at, crate::study_disclosure::withheld_opening_positions).await
 }
@@ -284,8 +284,8 @@ owned_operation!(PastePreview { database: PathBuf }, paste_preview, (input: crat
 owned_operation!(ReviewCommand { database: PathBuf, writer: writer::Writer }, review_command, (action: String, input: crate::paste_review::Input, start: Instant) -> ViewResult);
 owned_operation!(ReviewStatus { database: PathBuf }, review_status, (input: crate::paste_review::Address) -> ViewResult);
 owned_operation!(SparReviewStatus { database: PathBuf }, spar_review_status, (input: crate::spar::review::Address) -> ViewResult);
-owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
-owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, spar_report, (input: crate::spar::ReportRequest) -> ViewResult);
+owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (admission: crate::optional_read::Admission, input: crate::spar::EvidenceRequest) -> ApiResult);
+owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, spar_report, (admission: crate::optional_read::Admission, input: crate::spar::ReportRequest) -> ViewResult);
 
 async fn spar_review_status(database: PathBuf, input: crate::spar::review::Address) -> ViewResult {
     crate::spar::review::status(database, input, opening_reads::authorize_spar_report).await
@@ -294,9 +294,10 @@ async fn spar_review_status(database: PathBuf, input: crate::spar::review::Addre
 async fn spar_report(
     database: PathBuf,
     writer: writer::Writer,
+    admission: crate::optional_read::Admission,
     input: crate::spar::ReportRequest,
 ) -> ViewResult {
-    crate::spar::prepare_report(database, writer, input, opening_reads::authorize_spar_report)
+    crate::spar::prepare_report(database, writer, admission, input, opening_reads::authorize_spar_report)
         .await
         .map(crate::json_view::json_view)
 }
@@ -649,8 +650,8 @@ impl SaveOpeningOperation {
 store_capability!(PreviewOpeningMiss, queries::MissRead<opening_miss::Preview>, queries::preview_opening_miss, database);
 
 impl PreviewOpeningMiss {
-    pub(super) async fn preview_opening_miss(&self, input: opening_miss::Preview) -> ViewResult {
-        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    pub(super) async fn preview_opening_miss(&self, admission: crate::optional_read::Admission, input: opening_miss::Preview) -> ViewResult {
+        self.0.admitted(admission, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2475,13 +2476,17 @@ impl FromRef<App> for OpeningPatterns {
 }
 
 impl OpeningPatterns {
-    pub(super) async fn prepare(&self, scope: crate::opening_patterns::Scope) -> ApiResult {
+    pub(super) async fn prepare(&self, admission: crate::optional_read::Admission, scope: crate::opening_patterns::Scope) -> ApiResult {
         let worker = self
             .worker
             .as_ref()
             .ok_or(crate::optional_read::Unavailable)
             .map_err(|error| ApiError(error.into()))?;
-        self.patterns.verify(scope.clone()).await.map_err(ApiError)?;
+        let deadline = admission.expires_at();
+        self.patterns.verify(admission, scope.clone()).await.map_err(ApiError)?;
+        if Instant::now() >= deadline {
+            return Err(ApiError(crate::optional_read::Unavailable.into()));
+        }
         worker.admit(scope).map_err(ApiError)?;
         Ok(Json(serde_json::json!({"status":"preparing"})))
     }

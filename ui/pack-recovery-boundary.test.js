@@ -75,7 +75,7 @@ function puzzleJournal(initial, holdFirstScan = false, holdFirstKey = false, hol
 
 test("mounted Pack keeps selected claims separate and parks unrelated failures", {timeout:10000}, async t => {
   const dir = fileURLToPath(new URL(".",import.meta.url));
-  const {outputFiles:[bundle]} = await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
+  const {outputFiles:[bundle]} = await build({stdin:{contents:'export { readWorkspaceView } from "./src/api.js"; export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
   const {document,window} = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => Object.assign(new window.EventTarget(),{matches:true});
   t.after(installBoardGeometry(window));
@@ -94,19 +94,31 @@ test("mounted Pack keeps selected claims separate and parks unrelated failures",
   const board=new Chess();
   const view={dataset:"A",mode:"practice",play:7,puzzle:"p7",color:"white",fen:board.fen(),legal:board.moves({verbose:true}).map(move=>move.lan),step:0,result:null,solution:null,last_move:null};
   const held=Promise.withResolvers(), read=Promise.withResolvers();
+  const decoding=Promise.withResolvers(), started=Promise.withResolvers();
+  let reads=0;
   const posts=[];
   t.mock.method(globalThis,"fetch",async (path,options)=>{
     const url=new URL(path,"http://tempo.test");
     if(url.pathname==="/api/context") return Response.json({dataset:"A"});
     if(url.pathname==="/api/tactics/packs") return Response.json({dataset:"A",revision:"R",themes:[]});
-    if(url.pathname==="/api/tactics/plays/7") {read.resolve(); await held.promise; return Response.json(view);}
+    if(url.pathname==="/api/tactics/plays/7") {
+      if (++reads === 1) return { ok:true, json:()=>{started.resolve(); return decoding.promise;} };
+      read.resolve(); await held.promise; return Response.json(view);}
     if(url.pathname==="/api/tactics/plays/move") {posts.push(JSON.parse(options.body)); return Response.json({error:"retry"},{status:503});}
     if(url.pathname==="/api/tactics/plays") return Response.json([]);
     return Response.json(null);
   });
   const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   try {
+    const prior=new AbortController();
+    const retired=module.exports.readWorkspaceView("tactics/plays/7",prior.signal,{key:"tactics/plays"});
+    await started.promise;
+    prior.abort();
+    await assert.rejects(retired,{name:"AbortError"});
     await act(async()=>root.render(createElement(Notifications,null,createElement(TacticPacks,{sounds:{play(){},cancel(){}}}))));
+    await act(async()=>{await delay(100)});
+    assert.equal(reads,1,"a pack restore must wait for the previous play decoder");
+    await act(async()=>decoding.resolve(view));
     await Promise.race([read.promise,delay(2000).then(()=>{throw new Error("selected claim was not read");})]);
     await act(async()=>{await delay(100)});
     assert.deepEqual(posts.map(p=>p.play),[9],"background recovery skips the unresolved selected play");
@@ -116,6 +128,7 @@ test("mounted Pack keeps selected claims separate and parks unrelated failures",
     await act(async()=>{await delay(100)});
     assert.equal(posts.filter(p=>p.play===9).length,1,"failed unrelated recovery stays parked without automatic retry");
   } finally {
+    decoding.resolve(view);
     held.resolve();
     await act(async()=>root.unmount());
     for(const [key,descriptor] of Object.entries(original)) descriptor?Object.defineProperty(globalThis,key,descriptor):delete globalThis[key];

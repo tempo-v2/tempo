@@ -500,7 +500,11 @@ impl Admission {
         })
     }
 
-    // Drill commands reserve the same route before taking a request body.
+    pub(crate) fn expires_at(&self) -> Instant {
+        self.deadline
+    }
+
+    // Reserve the operation's slot before reading a request body.
     pub fn new(reader: Reader, deadline: Instant) -> Result<Self> {
         let mut admission = Self::enqueue(reader, deadline)?;
         admission.reserved = Some(
@@ -761,7 +765,7 @@ pub(crate) async fn hold_optional_projections(
 }
 
 #[cfg(test)]
-async fn hold_projection(
+pub(crate) async fn hold_projection(
     database: &std::path::Path,
     reader: Reader,
     ownership: impl Send + 'static,

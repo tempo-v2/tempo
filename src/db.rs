@@ -4714,3 +4714,33 @@ fn upgrade_126_preserves_random_and_receipt_state() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn random_layout_does_not_require_draw_readiness() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("random-seed.db");
+    let db = Database::init(&path)?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read { table_name: "game_puzzle_random_seed", .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    random_index::check(&db)?;
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let identity = dataset(&db)?;
+    db.execute("DELETE FROM game_puzzle_random_seed", [])?;
+    drop(db);
+    let mut db = Database::init(&path)?;
+    assert_eq!(dataset(&db)?, identity);
+    let input = serde_json::from_value(serde_json::json!({"dataset":identity}))?;
+    let writes = db.total_changes();
+    let error = crate::game_puzzles::random::draw(&mut db, input).err().unwrap();
+    assert!(error.is::<crate::optional_read::Unavailable>(), "{error:#}");
+    assert_eq!(writes, db.total_changes());
+    db.execute_batch("DROP TRIGGER random_close_gap")?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
+    Ok(())
+}

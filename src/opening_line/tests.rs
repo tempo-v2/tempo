@@ -1734,6 +1734,20 @@ async fn historical_opening_receipt_obeys_current_disclosure() -> Result<()> {
             Ok(())
         })
         .await?;
+    let before = changes(writer.clone()).await?;
+    let (release, held) = crate::optional_read::hold_projection(
+        &path, crate::optional_read::Reader::OpeningReceipt, (), std::time::Duration::from_secs(5)
+    ).await?;
+    let leave = || command(1, json!({"kind":"leave"}));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&commands.execute(leave()).await?)?,
+        json!({"dataset":dataset,"run":run,"revision":1,"accepted":true,"code":"view_unavailable"})
+    );
+    assert!(commands.execute(command(1, json!({"kind":"reveal"}))).await.is_err());
+    drop(release);
+    held.await??;
+    assert_eq!(changes(writer.clone()).await?, before);
+    assert!(serde_json::from_slice::<Value>(&commands.execute(leave()).await?)?["view"].is_null());
     let unavailable =
         db::interactive::study::opening_line(writer.clone(), directory.path().join("missing"));
     assert_eq!(

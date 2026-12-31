@@ -232,10 +232,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance, withheld } of [
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited, preparingAdvance, withheld, leaveAck } of [
       { withheld: true },
       {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
+      { interrupted: true }, { interrupted: true, leaveAck: true }, { interrupted: true, retained: true }, { edited: true }, { preparingAdvance: true }, { preparingAdvance: "reload" }, { preparingAdvance: "focus-change" },
     ]) {
       let baseline;
       for (const title of earlyLeave || edited || preparingAdvance ? titles.slice(0, 1) : titles) {
@@ -369,6 +369,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 const receipt = lostOpeningReceipt;
                 lostOpeningReceipt = null;
                 await retryOpeningReply.promise;
+                if (leaveAck && intent.action.kind === "leave") {
+                  return Response.json({ dataset, run, revision: intent.revision, accepted: true, code: "view_unavailable" });
+                }
                 return Response.json(receipt);
               }
               if (lostReviewReceipt?.revision === intent.revision) {
@@ -502,6 +505,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
             await openMenu();
             await act(async () => retryOpeningReply.resolve());
             await until(() => globalThis.openingJournal.leave, "the original Leave was acknowledged");
+            assert.deepEqual(globalThis.openingJournal.leave, trace.posted.at(-1));
+            assert.equal(trace.resolved.filter(i => i.action.kind === "leave").length, 1);
+            assert.equal(globalThis.openingJournal.pending, null);
             assert.equal(trace.next.length, 0, "accepted Leave holds Next while the menu is open");
             assert.deepEqual(trace.posted.at(-1), trace.posted.at(-2));
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());

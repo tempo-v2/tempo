@@ -980,9 +980,11 @@ async fn save_book_miss_settings(
 
 async fn preview_opening_miss(
     State(api): State<application::PreviewOpeningMiss>,
-    Json(input): Json<opening_miss::Preview>,
-) -> ViewResult {
-    api.preview_opening_miss(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::OpeningMissPreview;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(api.preview_opening_miss(admission, input).await.into_response())
 }
 
 async fn accept_opening_miss(
@@ -1221,9 +1223,11 @@ async fn opening_patterns_read(
 
 async fn opening_patterns_prepare(
     State(api): State<application::OpeningPatterns>,
-    Json(scope): Json<opening_patterns::Scope>,
-) -> ApiResult {
-    api.prepare(scope).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::OpeningPatterns;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(api.prepare(admission, input).await.into_response())
 }
 
 async fn feedback_view(
@@ -2375,17 +2379,33 @@ async fn spar_read(State(op): State<application::SparRead>, axum::extract::Query
 async fn spar_command(State(op): State<application::SparCommand>, Json(command): Json<spar::Command>) -> ApiResult {
     op.call(command).await
 }
-async fn spar_evidence(State(op): State<application::SparEvidence>, Json(input): Json<spar::EvidenceRequest>) -> ApiResult {
-    op.call(input).await
+async fn spar_evidence(
+    State(op): State<application::SparEvidence>,
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::SparReport;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(op.call(admission, input).await.into_response())
 }
-async fn spar_review_start(State(op): State<application::SparReviewStart>, Json(input): Json<spar::review::Start>) -> ApiResult {
-    op.call(input).await
+async fn spar_review_start(
+    State(op): State<application::SparReviewStart>,
+    request: Request,
+) -> Result<Response, Response> {
+    let received = tokio::time::Instant::now();
+    let reader = optional_read::Reader::SparReport;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(op.call(received, admission, input).await.into_response())
 }
 async fn spar_review_status(State(op): State<application::SparReviewStatus>, Query(input): Query<spar::review::Address>) -> ViewResult {
     op.call(input).await
 }
-async fn spar_report(State(op): State<application::SparReport>, Json(input): Json<spar::ReportRequest>) -> ViewResult {
-    op.call(input).await
+async fn spar_report(
+    State(op): State<application::SparReport>,
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::SparReport;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(op.call(admission, input).await.into_response())
 }
 fn browser_routes(app: &App) -> Router<App> {
     let preparation = app.study_preparation();

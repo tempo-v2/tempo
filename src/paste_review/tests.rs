@@ -483,3 +483,39 @@ async fn paste_projection_stops_at_ply_and_expired_admission_preserves_acceptanc
     assert_eq!(get(&db, &input.address)?.unwrap().command, input.command);
     Ok(())
 }
+
+#[test]
+fn scheduled_but_unevaluated_turns_do_not_withhold_the_report() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::init(&root.path().join("partial.db"))?;
+    let mut input = request(&db)?;
+    let mut job = Job::prepare(&mut input)?;
+    assert_eq!(job.turns, [0, 2]);
+    job.records[0].done = true;
+    let route = chess::Route { fen: job.fen.clone(), moves: job.moves.clone() };
+    let position = |ply| -> Result<String> { Ok(chess::position_id(&chess::board_at(&route, ply)?)) };
+    let initial = decide(&db, "start", &input, "partial".into(), Some(job))?.unwrap();
+    let mut retained: Job = serde_json::from_str(&initial.payload)?;
+    let writes = db.total_changes();
+    let deliver = |job: &Job, ply| -> Result<Value> {
+        let mut row = get(&db, &input.address)?.unwrap();
+        row.payload = serde_json::to_string(job)?;
+        row.response(Some(vec![position(ply)?]), &|| false)
+    };
+    for failures in [0, 2] {
+        retained.records[1].failures = failures;
+        let result = deliver(&retained, 2)?;
+        assert_eq!(result["records"], json!([{"done":true,"hit":null},null]));
+        assert_eq!(result["command"], initial.command);
+        assert_eq!(deliver(&retained, 0)?["withheld"], true);
+    }
+    for confirm in [true, false] {
+        retained.records[1] = Record { confirm, done: !confirm, ..Record::default() };
+        assert_eq!(deliver(&retained, 2)?["withheld"], true);
+        assert!(deliver(&retained, 3)?["records"].is_array());
+    }
+    retained.turns.pop();
+    assert_eq!(deliver(&retained, 2)?["withheld"], true);
+    assert_eq!(db.total_changes(), writes);
+    Ok(())
+}

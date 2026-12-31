@@ -182,16 +182,29 @@ impl Job {
             fen: self.fen.clone(),
             moves: self.moves.clone(),
         };
+        ensure!(self.turns.len() == self.records.len() && self.boundary.ply <= self.moves.len());
+        ensure!(matches!(self.boundary.kind.as_str(), "gap" | "miss" | "covered"));
+        let start = self.boundary.ply + usize::from(self.boundary.kind == "miss");
+        let mut index = 0;
         let mut hidden = false;
         chess::visit_route(&route, |ply, board, _| {
             ensure!(!stopped(), optional_read::Unavailable);
-            if (ply <= self.boundary.ply || self.turns.binary_search(&ply).is_ok())
+            let evaluated = if ply >= start && chess::color_name(board.turn()) == self.color {
+                ensure!(self.turns.get(index) == Some(&ply));
+                let entry = &self.records[index];
+                index += 1;
+                entry.done || entry.confirm
+            } else {
+                false
+            };
+            if (ply <= self.boundary.ply || evaluated)
                 && positions.contains(&chess::position_id(board))
             {
                 hidden = true;
             }
             Ok(())
         })?;
+        ensure!(index == self.turns.len());
         Ok(hidden)
     }
 

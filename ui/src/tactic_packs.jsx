@@ -3,7 +3,7 @@ import { readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { readPracticePlay, useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -267,7 +267,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
   async function resume(id, dataset, signal, expected) {
     const observation = observePackSettlement(packPlayKey(dataset, id), signal);
     try {
-      const reply = await readViewWithRetry(`${playsUrl}/${id}`, signal);
+      const reply = await readPracticePlay(id, signal);
       const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id,
         puzzle: expected?.puzzle, practice: expected?.practice });
       if (dataset !== undefined && resumed.dataset !== dataset) {

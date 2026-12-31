@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
-import { useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { readPracticePlay, useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 import { TacticalTrends } from "./tactical_trends.jsx";
 
@@ -349,6 +349,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const foregroundRequest = useRef(null);
   const hasSelection = useRef(false);
   const mounted = useRef(false);
+  const refreshPlay = useRef(null);
   const [moveRecovery, setMoveRecovery] = useState(0);
   const [moveIssue, setMoveIssue] = useState(null);
   const moveCursor = useRef(null);
@@ -373,7 +374,14 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; selection.current++; };
+    const hide = () => { if (document.hidden) refreshPlay.current?.abort(); };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      mounted.current = false;
+      selection.current++;
+      refreshPlay.current?.abort();
+      document.removeEventListener("visibilitychange", hide);
+    };
   }, []);
 
   function retrySavedStarts() {
@@ -473,7 +481,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   async function loadPlay(id, entry, signal, generation = selection.current) {
     const addressed = { dataset, play: id, puzzle: entry.puzzle };
-    const read = async () => decodePuzzle(await readViewWithRetry("tactics/plays/" + id, signal), scope, addressed);
+    const read = async () => decodePuzzle(await readPracticePlay(id, signal), scope, addressed);
     let view = await read();
     const item = await nextPuzzleCommand(scope, undefined, dataset, { play: id });
     signal?.throwIfAborted();
@@ -772,7 +780,13 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
       }
     }
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
-      onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
+      onView={next => remember(next, entry)} onRefresh={() => {
+        refreshPlay.current?.abort();
+        const request = new AbortController();
+        refreshPlay.current = request;
+        if (document.hidden) request.abort();
+        return loadPlay(view.play, entry, request.signal);
+      }}
       onSolved={hasNext && !startState && (focusedPlay || !startAt && startSlots < 2) ? advance : undefined}
       onCorrected={focusedPlay && focus.continuous && !startState ? advance : undefined}
       blocked={Boolean(startState?.pending)} holdContinuation={overlayOpen} heading={<>

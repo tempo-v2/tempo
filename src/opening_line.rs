@@ -1054,10 +1054,9 @@ pub(crate) fn require_accepted_leave(db: &Connection, step: StepQuery) -> Result
         revision: step.revision,
         action: serde_json::json!({"kind": "leave"}),
     };
-    ensure!(
-        retained_reply(db, &command)?.get("view").is_some_and(Value::is_null),
-        Conflict::Attempt
-    );
+    // A handoff proves acceptance, never permission to show a retained board.
+    study::check_dataset(Some(&command.dataset), &db::dataset(db)?)?;
+    ensure!(accepted_action(db, &command)?, Conflict::Attempt);
     Ok(())
 }
 

@@ -178,15 +178,19 @@ pub(crate) struct MissRead<Input> {
 
 impl<Input: Send + 'static> MissRead<Input> {
     pub(crate) async fn execute(&self, input: Input) -> anyhow::Result<Vec<u8>> {
+        self.admitted(optional_read::Admission::new(self.lane, self.lane.deadline())?, input).await
+    }
+
+    pub(crate) async fn admitted(&self, admission: optional_read::Admission, input: Input) -> anyhow::Result<Vec<u8>> {
         let read = self.read;
-        optional_read::read_until(self.lane, self.database.clone(), move |db, stopped| {
+        admission.project(self.database.clone(), optional_read::VM_BUDGET, move |db, stopped| {
             let tx = db.transaction()?;
             let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             read(&tx, input, &withheld, &|| {
                 anyhow::ensure!(!stopped(), optional_read::Unavailable);
                 Ok(())
             })
-        }).await
+        }, optional_read::encode).await
     }
 }
 

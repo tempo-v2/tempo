@@ -131,10 +131,13 @@ export function decodeOpeningLine(body, dataset) {
 function openingReceipt(body, { version, intent, issued }) {
   const invalid = () => new Error("The opening exercise receipt was incomplete. Retry.");
   const { dataset, run, revision, action } = intent;
-  if (body?.accepted === true && action.kind !== "leave" &&
+  if (body?.accepted === true &&
       ["opening_answer_withheld", "view_unavailable"].includes(body.code) &&
       body.dataset === dataset && body.run === run && body.revision === revision &&
-      !Object.hasOwn(body, "view") && !Object.hasOwn(body, "action")) return undefined;
+      !Object.hasOwn(body, "view") && !Object.hasOwn(body, "action")) {
+    // The writer verified the exact command. Leave never needs a board.
+    return action.kind === "leave" ? null : undefined;
+  }
   if (body?.dataset !== dataset || body.run !== run || body.revision !== revision ||
       body.action?.kind !== action.kind || body.action.movement !== action.movement ||
       body.action.repertoire_retry !== action.repertoire_retry ||

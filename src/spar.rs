@@ -810,18 +810,17 @@ fn compare_game(
 pub(crate) async fn prepare_report(
     path: PathBuf,
     writer: writer::Writer,
+    admission: crate::optional_read::Admission,
     input: ReportRequest,
     authorize: ReportAuthorization,
 ) -> Result<Vec<u8>, crate::http_result::ApiError> {
     let reader = crate::optional_read::Reader::SparReport;
-    let deadline = reader.deadline();
+    let deadline = admission.expires_at();
     let dataset = input.dataset.clone();
-    let load = || {
+    let load = |admitted: crate::optional_read::Admission| {
         let input = input.clone();
-        crate::optional_read::project_before(
-            reader,
+        admitted.project(
             path.clone(),
-            deadline,
             crate::optional_read::VM_BUDGET,
             move |db, stopped| {
                 db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped, authorize))
@@ -838,7 +837,7 @@ pub(crate) async fn prepare_report(
             },
         )
     };
-    let (bytes, publication) = load().await.map_err(crate::http_result::ApiError)?;
+    let (bytes, publication) = load(admission).await.map_err(crate::http_result::ApiError)?;
     let Some((revision, positions)) = publication else {
         return Ok(bytes);
     };
@@ -869,7 +868,8 @@ pub(crate) async fn prepare_report(
     }
     // A competing snapshot may have compared a different prefix. Only
     // authorize the actual winner, once, within the original deadline.
-    match load().await.map_err(crate::http_result::ApiError)? {
+    let retry = crate::optional_read::Admission::new(reader, deadline).map_err(crate::http_result::ApiError)?;
+    match load(retry).await.map_err(crate::http_result::ApiError)? {
         (bytes, None) => Ok(bytes),
         (_, Some(_)) => Err(crate::http_result::ApiError(crate::optional_read::Unavailable.into())),
     }
@@ -885,16 +885,14 @@ pub(crate) struct EvidenceRequest {
 pub(crate) async fn prepare_evidence(
     path: PathBuf,
     writer: writer::Writer,
+    admission: crate::optional_read::Admission,
     input: EvidenceRequest,
 ) -> crate::http_result::ApiResult {
-    let reader = crate::optional_read::Reader::SparReport;
-    let deadline = reader.deadline();
+    let deadline = admission.expires_at();
     let dataset = input.dataset.clone();
     let id = input.game.clone();
-    let evidence = crate::optional_read::project_before(
-        reader,
+    let evidence = admission.project(
         path,
-        deadline,
         crate::optional_read::VM_BUDGET,
         move |db, _| {
             ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
@@ -938,6 +936,11 @@ pub(crate) async fn prepare_evidence(
 
 #[cfg(test)]
 mod tests {
+    pub(super) fn report_admission() -> anyhow::Result<crate::optional_read::Admission> {
+        let reader = crate::optional_read::Reader::SparReport;
+        crate::optional_read::Admission::new(reader, reader.deadline())
+    }
+
     use super::*;
     fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
         apply_authorized(db, command, selected, crate::db::interactive::opening_reads::authorize_spar_prefix).map(|(reply, _)| reply)
@@ -1809,7 +1812,7 @@ mod tests {
         for _ in 0..2 {
             let result = prepare_report(
                 path.clone(),
-                writer.clone(),
+                writer.clone(), report_admission()?,
                 ReportRequest { dataset: dataset.clone(), game: "game".into() },
                 |_, positions| {
                     let route = Route { fen: String::new(), moves: vec!["d2d4".into(), "d7d5".into()] };
@@ -1896,7 +1899,7 @@ mod tests {
             ["é".repeat(1024 * 1024)],
         )?;
         let writer = writer::Writer::start(db, None)?;
-        let result = prepare_evidence(path.clone(), writer, EvidenceRequest {
+        let result = prepare_evidence(path.clone(), writer, report_admission()?, EvidenceRequest {
             dataset, game: "game".into(), ply: 0,
         }).await;
         assert!(matches!(result, Err(e) if e.0.is::<crate::optional_read::Unavailable>()));
@@ -1943,12 +1946,12 @@ mod tests {
             db.execute("INSERT INTO spar_reports VALUES('game',2,?1)", [payload])?;
             Ok(())
         })?;
-        let blocked = prepare_report(path.clone(), writer.clone(), input(), |_, positions| {
+        let blocked = prepare_report(path.clone(), writer.clone(), report_admission()?, input(), |_, positions| {
             ensure!(!positions.contains(&chess::position_id(&chess::position("")?)), "protected root");
             Ok(())
         }).await;
         first.wait().await?;
-        let restored = prepare_report(path, writer, input(), |_, _| Ok(())).await.map_err(|e| e.0)?;
+        let restored = prepare_report(path, writer, report_admission()?, input(), |_, _| Ok(())).await.map_err(|e| e.0)?;
         assert_eq!(serde_json::from_slice::<Value>(&restored)?, winner);
         assert_eq!(blocked.unwrap_err().0.to_string(), "protected root");
         Ok(())
@@ -1972,7 +1975,7 @@ mod tests {
         let writer = writer::Writer::start(db, None)?;
         let evidence = prepare_evidence(
             path.clone(),
-            writer.clone(),
+            writer.clone(), report_admission()?,
             EvidenceRequest {
                 dataset: dataset.clone(),
                 game: "game".into(),
@@ -1982,7 +1985,7 @@ mod tests {
         .await;
         let report = prepare_report(
             path.clone(),
-            writer,
+            writer, report_admission()?,
             ReportRequest {
                 dataset,
                 game: "game".into(),

@@ -221,7 +221,7 @@ pub(super) async fn repertoire_review_disclosure(
     app.call().await
 }
 
-async fn comparison_body<T: serde::de::DeserializeOwned>(
+async fn read_json_before<T: serde::de::DeserializeOwned>(
     request: Request,
     deadline: tokio::time::Instant,
 ) -> Result<T, Response> {
@@ -243,14 +243,14 @@ async fn review_read_input<T: serde::de::DeserializeOwned>(
     admitted_read_input(request, reader, deadline).await
 }
 
-async fn admitted_read_input<T: serde::de::DeserializeOwned>(
+pub(super) async fn admitted_read_input<T: serde::de::DeserializeOwned>(
     request: Request,
     reader: crate::optional_read::Reader,
     deadline: std::time::Instant,
 ) -> Result<(crate::optional_read::Admission, T), Response> {
     let admission = crate::optional_read::Admission::new(reader, deadline)
         .map_err(|error| ApiError(error).into_response())?;
-    Ok((admission, comparison_body(request, deadline.into()).await?))
+    Ok((admission, read_json_before(request, deadline.into()).await?))
 }
 
 pub(super) async fn repertoire_review_scan(
@@ -285,7 +285,7 @@ pub(super) async fn repertoire_review_engine(
     request: Request,
 ) -> Result<Response, Response> {
     let admission = repertoire_consistency::ComparisonTurn::reserve()?;
-    let input = comparison_body(request, admission.deadline).await?;
+    let input = read_json_before(request, admission.deadline).await?;
     Ok(app.call(admission, input).await.into_response())
 }
 
@@ -294,7 +294,7 @@ pub(super) async fn repertoire_reply_comparison(
     request: Request,
 ) -> Result<Response, Response> {
     let admission = repertoire_consistency::ComparisonTurn::reserve()?;
-    let input = comparison_body(request, admission.deadline).await?;
+    let input = read_json_before(request, admission.deadline).await?;
     Ok(app.call(admission, input).await.into_response())
 }
 
@@ -460,3 +460,51 @@ pub(super) async fn opening_anchor(
 #[cfg(test)]
 #[path = "http_analysis_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()> {
+    use crate::optional_read::Reader;
+    use axum::{body::Body, http::{StatusCode, header}};
+    async fn send<S>(mut router: S, request: Request) -> anyhow::Result<Response>
+    where S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible> {
+        Ok(router.call(request).await?)
+    }
+    let root = tempfile::tempdir()?;
+    let database = root.path().join("ingress.sqlite");
+    let db = crate::db::Database::init(&database)?;
+    let writer = crate::writer::Writer::start(db, None)?;
+    let app = std::sync::Arc::new(crate::Runtime::new(database, writer.clone(), None));
+    let router = crate::router(root.path(), 0, app);
+    let post = |path: &str, body| send(router.clone(), Request::post(format!("/api/{path}"))
+        .header(header::HOST, "127.0.0.1:0")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body).unwrap());
+    let incomplete = || Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    let mut unreserved = Vec::new();
+    for (path, reader) in [
+        ("spar/report", Reader::SparReport), ("spar/evidence", Reader::SparReport),
+        ("spar/review", Reader::SparReport), ("openings/misses/preview", Reader::OpeningMissPreview),
+        ("openings/patterns", Reader::OpeningPatterns),
+    ] {
+        let mut pending = Box::pin(post(path, incomplete()));
+        assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+        let slot = reader.slot();
+        if slot.available_permits() != 0 {
+            unreserved.push(path);
+            continue;
+        }
+        let busy = tokio::time::timeout(std::time::Duration::from_millis(100), post(path, incomplete())).await??;
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        drop(pending);
+        assert_eq!(slot.available_permits(), 1);
+        let expired = tokio::time::timeout(std::time::Duration::from_secs(2), post(path, incomplete())).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(slot.available_permits(), 1);
+        assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(slot.available_permits(), 1);
+    }
+    writer.close();
+    assert!(unreserved.is_empty(), "held body outside admission: {unreserved:?}");
+    Ok(())
+}

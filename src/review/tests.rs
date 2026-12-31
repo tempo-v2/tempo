@@ -1697,6 +1697,8 @@
         let reply = opening_command(&mut db, leave)?;
         assert!(reply["view"].is_null());
         assert!(status.execute(step(revision + 1)).await.is_err());
+        // An accepted Leave is authoritative even if the optional projection is unreadable.
+        db.execute("UPDATE opening_session_receipt SET reply='not-json' WHERE run=?1 AND revision=?2", (run,revision))?;
         assert_eq!(status.execute(step(revision)).await?, b"false");
         daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
         let successor = serde_json::to_value(next(&mut db, next_command())?.unwrap())?;
