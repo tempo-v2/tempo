@@ -17,6 +17,46 @@ export function trackDelivery(signal, delivery, release) {
   delivery.then(settled, settled);
 }
 
+// Headers can arrive after a caller has gone away. A transport slot
+// still belongs to that delivery until its unread body has settled.
+export async function discardBody(response) {
+  await response.body?.cancel().catch(() => {});
+}
+
+export async function fetchResponse(url, options) {
+  const response = await fetch(url, options);
+  if (options.signal?.aborted) {
+    await discardBody(response);
+    options.signal.throwIfAborted();
+  }
+  return response;
+}
+
+// An abort can resolve a pending read before the underlying cancel finishes.
+// Await the original acknowledgment, including on early exit from the loop.
+export async function* responseChunks(response, signal) {
+  const reader = response.body.getReader();
+  let cancellation;
+  function cancel() {
+    cancellation ??= reader.cancel().catch(() => {});
+  }
+  signal?.addEventListener("abort", cancel, { once: true });
+  try {
+    signal?.throwIfAborted();
+    while (true) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) return;
+      yield value;
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    cancel();
+    await cancellation;
+    reader.releaseLock();
+  }
+}
+
 // A workspace read can outlive its last reader. Pages and changing prefixes
 // share their operation's key. Admission and delivery use one attempt budget.
 // Keep only the physical delivery slot, never an old authorization or result.

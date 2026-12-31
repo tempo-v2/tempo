@@ -1,14 +1,13 @@
-import { admitRetry, busy, observeView, readSource, timedDelivery, trackDelivery } from "./view_lifetime.js";
+import { admitRetry, busy, fetchResponse, observeView, readSource, timedDelivery, trackDelivery } from "./view_lifetime.js";
 
 export async function api(path, data, signal, { requireJson = data === undefined, keepalive = false } = {}) {
-  const response = await fetch("/api/" + path, data === undefined ? { signal } : {
+  const response = await fetchResponse("/api/" + path, data === undefined ? { signal } : {
     method: "POST",
     ...(keepalive && { keepalive: true }),
     signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  signal?.throwIfAborted();
   const body = await response.json().catch((error) => {
     if (response.ok && requireJson) throw error;
     return null;

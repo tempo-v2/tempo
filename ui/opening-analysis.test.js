@@ -844,3 +844,60 @@ test("mounted analysis retains physical provider slots across remounts", async t
     delete globalThis.window;
   }
 });
+
+for (const reason of ["HTTP error", "unexpected type", "late Stockfish", "late Masters",
+  "interrupted Stockfish", "interrupted Masters"]) {
+  test("mounted analysis holds the discarded response through cancellation for " + reason, async t => {
+    const { useOpeningAnalysis } = await analysisModule();
+    const { document, window } = parseHTML("<html><body><main></main></body></html>");
+    Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT:true });
+    const root = createRoot(document.querySelector("main"));
+    const game = new Chess();
+    const masters = reason.endsWith("Masters");
+    const late = reason.startsWith("late");
+    const headers = Promise.withResolvers(), cleanup = Promise.withResolvers();
+    let calls = 0, cancelled = 0, pending = 0, peak = 0, retry, stream;
+    function Consumer() {
+      const { sources } = useOpeningAnalysis({ game, route:{fen:game.fen(),moves:[]} });
+      retry = (masters ? sources.masters : sources.stockfish).retry;
+      return null;
+    }
+    t.mock.method(globalThis, "fetch", async path => {
+      const route = new URL(path, "http://tempo.test").pathname;
+      if (route !== (masters ? "/masters" : "/api/openings/engine-moves")) {
+        return Response.json({kind:"ready",status:"ranked", moves:[], probabilities:{}});
+      }
+      calls++;
+      peak = Math.max(peak, ++pending);
+      if (calls > 1) {
+        pending--;
+        return Response.json({white:0,draws:0,black:0,moves:[]});
+      }
+      if (late) await headers.promise;
+      return new Response(new ReadableStream({
+        start(controller) { stream = controller; },
+        async cancel() { cancelled++; await cleanup.promise; pending--; },
+      }), { status:reason === "HTTP error" ? 503 : 200,
+        headers:{"Content-Type":reason.endsWith("Stockfish") ? "application/x-ndjson" : "application/json"} });
+    });
+    try {
+      await act(async () => root.render(createElement(Consumer)));
+      await settleSources();
+      assert.equal(calls, 1);
+      await act(async () => retry());
+      await act(async () => headers.resolve());
+      await settleSources();
+      assert.deepEqual({calls,cancelled,pending,peak}, {calls:1,cancelled:1,pending:1,peak:1});
+      await act(async () => cleanup.resolve());
+      assert.deepEqual({calls,pending,peak}, {calls:2,pending:0,peak:1});
+    } finally {
+      await act(async () => root.unmount());
+      headers.resolve();
+      cleanup.resolve();
+      if (!cancelled) stream?.close();
+      delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+      delete globalThis.document;
+      delete globalThis.window;
+    }
+  });
+}

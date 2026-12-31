@@ -97,3 +97,52 @@ test("visibility changes wait for an aborted body without holding unrelated deli
   assert.deepEqual(pending, {count: 1, peak: 1, rendered: []});
   assert.deepEqual({count, live, rendered}, {count: 2, live: 0, rendered: [2]});
 });
+
+for (const archive of [false, true]) {
+  test("discarded response keeps late headers reserved for " + (archive ? "Games archive" : "API"), async t => {
+    const { observeGameArchive } = await import("./src/game_archive.js");
+    const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+    Object.defineProperty(globalThis, "document", {value:new EventTarget(), configurable:true});
+    const headers = Promise.withResolvers(), cleanup = Promise.withResolvers();
+    let calls = 0, cancelled = 0, closed = 0, stream;
+    t.mock.method(globalThis, "fetch", async path => {
+      if (path === "/api/context") return Response.json({ dataset:"active" });
+      if (++calls === 1) {
+        await headers.promise;
+        return new Response(new ReadableStream({
+          start(controller) { stream = controller; },
+          async cancel() { cancelled++; await cleanup.promise; closed++; },
+        }));
+      }
+      return Response.json([], {headers:{"x-tempo-archive-basis":"current"}});
+    });
+    const owner = new AbortController();
+    const first = archive ? observeGameArchive(() => {}) : readView("games/jobs", owner.signal);
+    let next;
+    try {
+      assert.equal(calls, 1);
+      if (archive) first.close();
+      else {
+        owner.abort();
+        await assert.rejects(first, {name:"AbortError"});
+      }
+      headers.resolve();
+      next = archive ? observeGameArchive(() => {}) : readView("games/jobs");
+      assert.deepEqual(await readView("context"), {dataset:"active"});
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual({calls,cancelled,closed}, {calls:1,cancelled:1,closed:0});
+      cleanup.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      if (!archive) assert.deepEqual(await next, []);
+      assert.deepEqual({calls,closed}, {calls:2,closed:1});
+    } finally {
+      first.close?.();
+      next?.close?.();
+      headers.resolve();
+      cleanup.resolve();
+      if (!cancelled) stream?.close();
+      if (original) Object.defineProperty(globalThis, "document", original);
+      else delete globalThis.document;
+    }
+  });
+}

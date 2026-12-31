@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { readSource } from "./view_lifetime.js";
+import { discardBody, fetchResponse, readSource, responseChunks } from "./view_lifetime.js";
 import { analysisRead, useAnalysisSource, useWorkspaceDisclosure } from "./analysis_source.js";
 import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
@@ -21,24 +21,18 @@ function stockfish(reply) {
 // One bounded delivery; each complete depth replaces the previous score set.
 async function streamStockfish(fen, deadline, publish) {
   let latest = null;
-  let reader;
   try {
-    const response = await fetch("/api/openings/engine-moves", {
+    const response = await fetchResponse("/api/openings/engine-moves", {
       method: "POST", signal: deadline, headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
       body: JSON.stringify({ fen, move_analysis: true }),
     });
-    deadline.throwIfAborted();
-    if (!response.ok) throw new Error("Stockfish unavailable");
-    if (response.headers.get("content-type")?.split(";")[0].trim() !== "application/x-ndjson") {
+    if (!response.ok || response.headers.get("content-type")?.split(";")[0].trim() !== "application/x-ndjson") {
+      await discardBody(response);
       return { kind: "unavailable" };
     }
-    reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let buffer = "", bytes = 0, frameBytes = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      deadline.throwIfAborted();
-      if (done) break;
+    for await (const value of responseChunks(response, deadline)) {
       bytes += value.byteLength;
       if (bytes > 7 * (65536 + 1)) throw new Error("Oversized analysis");
       for (let start = 0; start < value.length;) {
@@ -62,8 +56,6 @@ async function streamStockfish(fen, deadline, publish) {
     }
   } catch (error) {
     if (deadline.aborted) throw error;
-  } finally {
-    if (reader) await reader.cancel().catch(() => {});
   }
   return latest ? { ...latest, pending: false, incomplete: true } : { kind: "unavailable" };
 }
