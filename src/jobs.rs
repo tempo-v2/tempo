@@ -122,7 +122,7 @@ pub fn worker(
     if *shutdown.borrow() {
         return Ok(());
     }
-    let feed = Feed::new(shutdown.clone())?;
+    let feed = Feed::new(shutdown.clone());
     ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
     let mut deferred = None;
@@ -1366,7 +1366,7 @@ mod tests {
         let read = JobReads::open(&database)?;
         let writer = Writer::start(db, None)?;
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(shutdown)?;
+        let feed = Feed::new(shutdown);
         let staging = Staging::start(&database)?;
         let deadline = || Instant::now() + Duration::from_secs(8);
         let mut pacing = None;
@@ -1537,7 +1537,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let _enter = runtime.enter();
         let writer = Writer::start(Database::open(&database)?, None)?;
-        let feed = Feed::new(writer.stopping())?;
+        let feed = Feed::new(writer.stopping());
         let staging = Staging::start(&database)?;
         let read = JobReads::open(&database)?;
         let deadline = || Instant::now() + Duration::from_secs(5);
@@ -1708,7 +1708,7 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
             let _enter = runtime.enter();
             let writer = Writer::start(Database::open(&database)?, None)?;
-            let feed = Feed::new(writer.stopping())?;
+            let feed = Feed::new(writer.stopping());
             let staging = Staging::default();
             let read = JobReads::open(&database)?;
             let deadline = || Instant::now() + Duration::from_secs(5);
@@ -2659,7 +2659,7 @@ mod tests {
         let read = JobReads::open(&database)?;
         let staging = Staging::start(&database)?;
         let (_shutdown, stop) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(stop)?;
+        let feed = Feed::new(stop);
         let deadline = Instant::now() + Duration::from_secs(3);
         let result = provider_turn(&read, &writer, &feed, &staging, &job, Provider::named(&job.provider).unwrap(), deadline);
         assert!(matches!(result, Err(ref e) if e.to_string().contains("inventory exceeds")), "{result:?}");
@@ -2667,6 +2667,24 @@ mod tests {
         assert!(read.checkpoint("chesscom", "learner")?.is_none());
         let lichess = Provider::named("lichess").unwrap();
         assert!(lichess.windows(&feed, "learner", 0, 4_000_000_000_000, deadline).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provider_fixture_reads_fragmented_headers() -> Result<()> {
+        use std::{io::Write, net::{TcpListener, TcpStream}};
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        client.write_all(b"GET /empty ")?;
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            client.write_all(b"HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        });
+        let request = fixture_get(listener, Instant::now() + Duration::from_secs(3), b"GET /empty ");
+        let sent = finish.join().expect("fixture client panicked");
+        request?;
+        sent?;
         Ok(())
     }
 
@@ -2683,6 +2701,9 @@ mod tests {
                 Err(error) => return Err(error.into()),
             }
         };
+        // macOS inherits the listener's nonblocking mode. Honor the remaining
+        // read timeout even when the client sends its headers in fragments.
+        request.set_nonblocking(false)?;
         let mut bytes = [0; 4096];
         let mut used = 0;
         while !bytes[..used].windows(4).any(|w| w == b"\r\n\r\n") {
@@ -2695,7 +2716,115 @@ mod tests {
             used += count;
         }
         ensure!(bytes[..used].starts_with(prefix));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "provider response timed out");
+        request.set_write_timeout(Some(remaining))?;
         Ok(request)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn local_upload_survives_provider_client_failure() -> Result<()> {
+        use axum::extract::FromRef;
+        use crate::application::{Runtime, UploadGames};
+        use tokio::sync::watch;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("local-upload.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        job_store::save_settings(&mut db, [("lichess".into(), "Learner".into())].into())?;
+        let reader = crate::Database::read(&path)?;
+        let writer = Writer::start(db, None)?;
+        let staging = Staging::start(&path)?;
+        staging.wait_until_ready_for_test().await?;
+        let (ready, mut observed) = watch::channel(false);
+        let (stopping, stop) = watch::channel(false);
+        let app = std::sync::Arc::new(
+            Runtime::new(path.clone(), writer.clone(), Some(staging.clone())).with_games_worker(observed.clone()),
+        );
+        let upload = UploadGames::from_ref(&app);
+        let body = axum::body::Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000006",
+            "username":"Learner",
+            "pgn":"[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0",
+        }))?);
+        let submit = || upload.upload_games(body.clone(), Instant::now() + Duration::from_secs(5));
+        let runner = writer.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            providers::CLIENT_FAILURES.set(Some(0));
+            let outcome = worker(&path, runner, staging, stop, ready);
+            (outcome, providers::CLIENT_FAILURES.take())
+        });
+        let result = async {
+            tokio::time::timeout(Duration::from_secs(5), observed.wait_for(|ready| *ready)).await??;
+            let admission = Admission::Worker(observed.clone());
+            let remote = writer.foreground(move |db| job_store::start(
+                db, NewJob::Command(StartJob { provider: "lichess".into(), operation: "all".into() }),
+                &admission,
+            )).await?;
+            let wait_for = |id, status: &'static str| {
+                let reader = &reader;
+                async move {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !reader.query_row("SELECT status=?2 FROM jobs WHERE id=?1", (id, status),
+                        |row| row.get::<_, bool>(0))? {
+                        ensure!(Instant::now() < deadline, "job {id} did not reach {status}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }
+            };
+            wait_for(remote, "failed").await?;
+            ensure!(reader.query_row(
+                "SELECT error='injected provider client failure' AND cursor IS NULL FROM jobs WHERE id=?1",
+                [remote], |r| r.get::<_, bool>(0),
+            )?, "provider failed away from the original checkpoint");
+            let receipt = submit().await.map_err(|error| error.0)?.0;
+            wait_for(receipt["id"].as_i64().context("upload job")?, "done").await?;
+            ensure!(reader.query_row("SELECT count(*) FROM games", [], |r| r.get::<_, i64>(0))? == 1);
+            Ok::<_, anyhow::Error>(receipt)
+        }.await;
+        stopping.send_replace(true);
+        let (outcome, failures) = task.await?;
+        outcome?;
+        let receipt = result?;
+        assert_eq!(failures, Some(1));
+        assert!(Admission::Worker(observed).check().is_err());
+        assert_eq!(submit().await.map_err(|error| error.0)?.0, receipt);
+        writer.close();
+        Ok(())
+    }
+
+    #[test]
+    fn provider_client_failure_retries_same_window() -> Result<()> {
+        use std::{io::Write, net::TcpListener};
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _entered = runtime.enter();
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let window: providers::Window = serde_json::from_value(serde_json::json!(
+            format!("http://{}/window", listener.local_addr()?)
+        ))?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        providers::CLIENT_FAILURES.set(Some(0));
+        let feed = Feed::new(stop);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(window.retrieve(&feed, Instant::now()).is_err());
+        assert_eq!(providers::CLIENT_FAILURES.get(), Some(0));
+        shutdown.send_replace(true);
+        assert!(window.retrieve(&feed, deadline).unwrap_err().is::<providers::Stopping>());
+        assert_eq!(providers::CLIENT_FAILURES.get(), Some(0));
+        shutdown.send_replace(false);
+        assert_eq!(window.retrieve(&feed, deadline).unwrap_err().to_string(), "injected provider client failure");
+        assert_eq!(providers::CLIENT_FAILURES.take(), Some(1));
+        let server = std::thread::spawn(move || -> Result<()> {
+            let mut request = fixture_get(listener, deadline, b"GET /window ")?;
+            request.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\npgn")?;
+            Ok(())
+        });
+        assert_eq!(window.retrieve(&feed, deadline)?, b"pgn");
+        server.join().expect("fixture provider panicked")?;
+        Ok(())
     }
 
     #[test]
@@ -2725,7 +2854,7 @@ mod tests {
         let read = JobReads::open(&database)?;
         let staging = Staging::start(&database)?;
         let (_shutdown, stop) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(stop)?;
+        let feed = Feed::new(stop);
         let deadline = Instant::now() + Duration::from_secs(3);
         let server = std::thread::spawn(move || -> Result<()> {
             let mut request = fixture_get(listener, deadline, b"GET /empty ")?;
@@ -2808,7 +2937,7 @@ mod tests {
         let read = JobReads::open(&database)?;
         let staging = Staging::start(&database)?;
         let (_shutdown, stop) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(stop)?;
+        let feed = Feed::new(stop);
         let turn = |job: &Job| provider_turn(&read, &writer, &feed, &staging, job,
             Provider::named(&job.provider).unwrap(), Instant::now() + CLAIM_WAIT);
         let db = crate::Database::read(&database)?;
@@ -2890,7 +3019,7 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let _runtime = runtime.enter();
         let (_shutdown, stop) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(stop)?;
+        let feed = Feed::new(stop);
         let pgn = b"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0\n";
         let size = pgn.len();
         let mut advanced = Vec::new();
@@ -2985,7 +3114,7 @@ mod tests {
         let read = JobReads::open(&database)?;
         let staging = Staging::start(&database)?;
         let (_shutdown, stop) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(stop)?;
+        let feed = Feed::new(stop);
         provider_turn(&read, &writer, &feed, &staging, &job, Provider::named(&job.provider).unwrap(), Instant::now() + CLAIM_WAIT)?;
         let db = Database::read(&database)?;
         assert_eq!(db.query_row("SELECT added FROM jobs WHERE id=21", [], |r| r.get::<_, i64>(0))?, 1);
@@ -3029,7 +3158,7 @@ mod tests {
         let read = JobReads::open(&database)?;
         let staging = Staging::start(&database)?;
         let (_feed_shutdown, feed_stop) = tokio::sync::watch::channel(false);
-        let feed = Feed::new(feed_stop)?;
+        let feed = Feed::new(feed_stop);
         let provider = Provider::named(&job.provider).unwrap();
         for _ in 0..2 {
             let failed = provider_turn(&read, &writer, &feed, &staging, &job, provider, Instant::now() + CLAIM_WAIT);
