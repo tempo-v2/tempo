@@ -1,4 +1,4 @@
-import { admitView, busy, observeView, trackDelivery } from "./view_lifetime.js";
+import { admitRetry, admitView, busy, observeView, trackDelivery } from "./view_lifetime.js";
 
 export async function api(path, data, signal, { requireJson = data === undefined, keepalive = false } = {}) {
   const response = await fetch("/api/" + path, data === undefined ? { signal } : {
@@ -81,12 +81,28 @@ export function commandAttempt(path, data, timeoutMs = COMMAND_ATTEMPT_MS, signa
   return attemptApi(path, data, timeoutMs, "The request timed out. Its outcome is unknown. Retry to confirm.", false, signal);
 }
 
+// Recovery shares one physical slot across journal types. A busy slot leaves
+// the intent parked for deliberate retry without blocking user input.
+export function recoveryAttempt(path, data) {
+  return admitRetry("command:study/recovery", undefined, release =>
+    attemptApi(path, data, COMMAND_ATTEMPT_MS, "The saved command is still unconfirmed.", false, undefined,
+      delivery => trackDelivery(undefined, delivery, release)));
+}
+
 export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
-  return attemptApi(path, data, timeoutMs, "Study selection timed out. Retry to continue.", true);
+  return admitRetry("command:study/next", undefined, release =>
+    attemptApi(path, data, timeoutMs, "Study selection timed out. Retry to continue.", true, undefined,
+      delivery => trackDelivery(undefined, delivery, release)));
+}
+
+export function additionAttempt(data, signal) {
+  return admitRetry("command:study/add-new", signal, release =>
+    attemptApi("study/add-new", data, COMMAND_ATTEMPT_MS, "The addition timed out. Retry to confirm.", false, signal,
+      delivery => trackDelivery(signal, delivery, release)));
 }
 
 export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
-  return deliverView(path, data, signal, timeoutMs);
+  return readWorkspaceView(path, signal, { key: path.split("?")[0], data, timeoutMs });
 }
 
 function deliverView(path, data, signal, timeoutMs, onSettled) {
@@ -110,7 +126,8 @@ export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);
 }
 
-export function readWorkspaceView(path, signal, { key = path, data, timeoutMs = 1000 } = {}) {
+export function readWorkspaceView(path, signal = new AbortController().signal,
+  { key = path, data, timeoutMs = 1000 } = {}) {
   return admitView(key, signal, timeoutMs, (remaining, release) =>
     deliverView(path, data, signal, remaining, release));
 }

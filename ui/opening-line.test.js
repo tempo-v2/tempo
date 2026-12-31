@@ -349,7 +349,15 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
               if (edited) return Response.json({ code: "stale_dataset" }, { status: 409 });
-              if (trace.next.length === 1) return loseDelivery(3000)();
+              if (trace.next.length === 1) {
+                // The timeout rejects delivery. Only physical settlement permits the retry.
+                assert.equal(attemptDeadline?.delay, 3000);
+                const { expire } = attemptDeadline;
+                return new Promise((_, reject) => {
+                  options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+                  queueMicrotask(expire);
+                });
+              }
               if (nextReply) await nextReply.promise;
               return Response.json(interrupted ? {
                 ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 },

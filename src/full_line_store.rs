@@ -472,7 +472,7 @@ pub fn replay_start(
         ensure!(
             puzzle == puzzle_key
                 && practice == practice_requested
-                && revision.is_none_or(|revision| revision == catalog_revision),
+                && revision.as_deref() == Some(catalog_revision),
             Conflict::Submission
         );
         return Ok(Some(id));

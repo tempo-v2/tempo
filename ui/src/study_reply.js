@@ -57,10 +57,10 @@ export function decodeStudyReply(body, dataset) {
 }
 
 // A typed terminal reply ends this exact intent. Transport failure keeps it pending.
-export async function deliverAnswer(intent, fen, onStaleDataset) {
+export async function deliverAnswer(intent, fen, onStaleDataset, send = commandAttempt) {
   let result;
   try {
-    const body = await commandAttempt("study/answer", answerPayload(intent));
+    const body = await send("study/answer", answerPayload(intent));
     const incomplete = "The Answer reply was incomplete. Retry.";
     if (body?.accepted === true) {
       if (!["opening_answer_withheld", "view_unavailable"].includes(body.code) ||

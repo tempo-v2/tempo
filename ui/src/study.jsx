@@ -27,7 +27,7 @@ import { deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_p
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { commandAttempt, readView, retryView, selectionAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, recoveryAttempt, retryView, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   nextOpeningAction, nextSavedAnswer, openingKey,
@@ -941,21 +941,21 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
       await recover("answer", after => nextSavedAnswer(dataset, after), {
         keyFor: answerKey,
         applies: entry => answerDecision(shownCard.current, entry),
-        deliver: (entry, refresh) => deliverAnswer(entry, undefined, refresh),
+        deliver: (entry, refresh) => deliverAnswer(entry, undefined, refresh, recoveryAttempt),
         pending: hasPendingAnswer,
         prepare: signal => importPredecessorAnswer(dataset, undefined, signal),
       });
       await recover("puzzle", after => nextPuzzleCommand("study", after?.key, dataset), {
         keyFor: entry => entry.key,
         applies: entry => puzzleDecision(shownCard.current, entry.command.intent),
-        deliver: (entry, refresh) => deliverPuzzleCommand("study", entry.command, undefined, refresh),
+        deliver: (entry, refresh) => deliverPuzzleCommand("study", entry.command, undefined, refresh, recoveryAttempt),
         pending: entry => hasPendingPuzzleCommand("study", entry.command),
         prepare: signal => importPuzzleCommand("study", dataset, undefined, signal),
       });
       await recover("opening", after => nextOpeningAction(dataset, after), {
         keyFor: entry => openingKey(entry.intent),
         applies: entry => openingDecision(shownCard.current, entry.intent),
-        deliver: (entry, refresh) => deliverOpeningAction(entry, true, refresh),
+        deliver: (entry, refresh) => deliverOpeningAction(entry, true, refresh, recoveryAttempt),
         pending: entry => hasPendingOpeningAction(entry.intent),
       });
       // Reconciliation visits each parked entry once per sweep. If a scan

@@ -506,6 +506,38 @@ mod tests {
     }
 
     #[test]
+    fn retained_start_requires_proof_of_the_issued_revision() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let file = files.path().join("pack.db");
+        artifact(&file, "e7e5", 0, 20)?;
+        let mut db = db::Database::init(&files.path().join("tempo.db"))?;
+        let pack = import(&mut db, &file)?;
+        let dataset = db::dataset(&db)?;
+        let request = "00000000-0000-0000-0000-000000000011";
+        let command = |revision: &str| serde_json::from_value(serde_json::json!({
+            "dataset":dataset, "request":request, "revision":revision,
+            "puzzle":"00000", "practice":false,
+        }));
+        let play = lichess_play::accept_start(&mut db, command(&pack.artifact)?)?;
+        let writes = db.total_changes();
+        assert_eq!(lichess_play::accept_start(&mut db, command(&pack.artifact)?)?, play);
+        assert!(lichess_play::accept_start(&mut db, command("different")?).is_err());
+        assert_eq!(db.total_changes(), writes);
+        // The pre-13 ALTER left existing Start revisions unknown.
+        assert_eq!(db.execute("UPDATE lichess_starts SET revision=NULL WHERE request=?1", [request])?, 1);
+        let writes = db.total_changes();
+        for revision in ["different", &pack.artifact, ""] {
+            let result = lichess_play::accept_start(&mut db, command(revision)?);
+            assert!(matches!(result.as_ref().err().and_then(|e| e.downcast_ref::<crate::study::Conflict>()),
+                Some(crate::study::Conflict::Submission)), "unproven revision {revision:?} returned {result:?}");
+        }
+        assert_eq!(full_line_store::resume_tactics(&db, play)?.play, play);
+        assert_eq!(full_line_store::pending(&db, 0)?.len(), 1);
+        assert_eq!(db.total_changes(), writes);
+        Ok(())
+    }
+
+    #[test]
     fn pack_first_learns_and_practice_only_grades_misses() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let files = tempfile::tempdir()?;

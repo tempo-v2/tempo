@@ -21,23 +21,32 @@ test("command attempt bounds both headers and body and permits exact retry", asy
 });
 
 
-test("a disposable read releases ignored headers and body on cancellation or deadline", async t => {
-  let calls = 0;
+test("a disposable read holds its operation through ignored aborts and partial decoding", async t => {
+  const headers = Promise.withResolvers(), decoded = Promise.withResolvers();
   const requests = [];
-  t.mock.method(globalThis, "fetch", async (_, request) => {
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/status") return Response.json({ ready: true });
     requests.push(request);
-    calls++;
-    if (calls === 1) return new Promise(() => {});
-    if (calls === 2) return { ok: true, json: () => new Promise(() => {}) };
+    if (requests.length === 1) return headers.promise;
+    if (requests.length === 2) return { ok: true, json: () => decoded.promise };
     return Response.json({ dataset: "active" });
   });
   const owner = new AbortController();
-  const cancelled = readView("context", owner.signal);
+  const cancelled = readView("context?filter=one", owner.signal);
   owner.abort();
   await assert.rejects(cancelled, { name: "AbortError" });
-  await assert.rejects(readView("context", undefined, 10), { name: "TimeoutError" });
+  await assert.rejects(readView("context?filter=two", undefined, 10), { name: "TimeoutError" });
+  assert.equal(requests.length, 1, "changing filters cannot bypass held headers");
+  assert.equal(requests[0].signal.aborted, true);
+  headers.resolve(Response.json({ dataset: "obsolete" }));
+  await assert.rejects(readView("context", undefined, 30), { name: "TimeoutError" });
   assert.equal(requests[1].signal.aborted, true);
-  assert.deepEqual(await readView("context"), { dataset: "active" });
+  const latest = readView("context");
+  assert.deepEqual(await readView("status"), { ready: true });
+  assert.equal(requests.length, 2, "unresolved decoder still occupies the operation");
+  decoded.resolve({ dataset: "obsolete" });
+  assert.deepEqual(await latest, { dataset: "active" });
+  assert.equal(requests.length, 3);
 });
 
 test("visibility changes wait for an aborted body without holding unrelated deliveries", async t => {

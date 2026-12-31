@@ -2059,13 +2059,15 @@ for (const linked of [false, true]) test(`scoped Coverage (${linked ? "linked va
     assert.equal(scans.length, 1);
     await playAndSave("exd5");
     await wait(() => document.body.textContent.includes("Gap 4 of 4") && button("Show all legal moves"), "another gap while refresh is held");
-    assert.equal(scans.length, 2);
+    assert.equal(scans.length, 1, "an aborted scan still owns its physical slot");
     assert.deepEqual(saves.map(save => address(save).gap), [0, 2]);
+    await act(async () => scans[0].finish());
+    assert.equal(scans.length, 2, "admit the latest refresh after the stale delivery settles");
     assert.deepEqual(scans[1].input, { ...scopedPage(gaps).scan, dataset: "B" });
     await click("Show all legal moves");
     await act(async () => document.querySelector('.analysis-move-row[data-san="d4"]').click());
     assert.match(document.body.textContent, /1 added plies.*d4/);
-    await act(async () => { scans[0].finish(); scans[1].finish(); refreshed = true; });
+    await act(async () => { scans[1].finish(); refreshed = true; });
     await wait(() => refreshed && !document.body.textContent.includes("Refreshing the repertoire scan"), "background result");
     assert.match(document.body.textContent, /Gap 4 of 4/);
     assert.match(document.body.textContent, /1 added plies.*d4/);

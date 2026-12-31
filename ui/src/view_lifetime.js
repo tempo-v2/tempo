@@ -1,4 +1,4 @@
-// One place owns the lifetime of disposable browser work. UI cancellation
+// Track physical browser work independently of the visible result. UI cancellation
 // can finish before the actual fetch or decoder. Never cache the result.
 const deliveries = new WeakMap();
 
@@ -21,15 +21,15 @@ export function trackDelivery(signal, delivery, release) {
 // share their operation's key. Admission and delivery use one attempt budget.
 // Keep only the physical delivery slot, never an old authorization or result.
 // Each mounted waiter leaves immediately on cancellation, even during a burst.
-const workspaceReads = new Map();
+const activeDeliveries = new Map();
 export async function admitView(key, signal, timeoutMs, send) {
   signal.throwIfAborted();
   const deadline = performance.now() + timeoutMs;
   // The monotonic clock may pause during system sleep.
   const wallDeadline = Date.now() + timeoutMs;
   let remaining = timeoutMs;
-  while (workspaceReads.has(key)) {
-    const waiting = workspaceReads.get(key);
+  while (activeDeliveries.has(key)) {
+    const waiting = activeDeliveries.get(key);
     await new Promise(resolve => {
       const timer = setTimeout(wake, Math.ceil(remaining));
       function wake() {
@@ -45,11 +45,25 @@ export async function admitView(key, signal, timeoutMs, send) {
     remaining = Math.min(deadline - performance.now(), wallDeadline - Date.now());
     if (remaining <= 0) throw new DOMException("The request timed out. Try again.", "TimeoutError");
   }
+  return occupy(key, release => send(remaining, release));
+}
+
+// An automatic command retry must check its controller's current visibility,
+// scope and journal again before sending. Never queue a stale command here.
+export async function admitRetry(key, signal, send) {
+  signal?.throwIfAborted();
+  if (activeDeliveries.has(key)) {
+    throw new DOMException("Previous delivery still in progress.", "TimeoutError");
+  }
+  return occupy(key, send);
+}
+
+function occupy(key, send) {
   const waiting = new Set();
-  workspaceReads.set(key, waiting);
+  activeDeliveries.set(key, waiting);
   // The UI timeout may win the race before fetch or JSON decoding settles.
-  return send(remaining, () => {
-    workspaceReads.delete(key);
+  return send(() => {
+    activeDeliveries.delete(key);
     for (const wake of waiting) wake();
   });
 }

@@ -38,7 +38,10 @@ async function gamesComponent(name = "Games") {
   return module.exports[name];
 }
 
-test("mounted Games keeps archive browsing independent of Runner job status", async t => {
+test("mounted Games keeps archive browsing independent of Runner job status", exerciseArchive);
+test("mounted Games holds the physical job status read across visibility changes", t => exerciseArchive(t, true));
+
+async function exerciseArchive(t, holdJobs = false) {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -64,6 +67,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const jobReplies = [[job], [{ ...job, status: "done", added: 3 }], { invalid: true }, [null]];
     let jobsReads = 0;
     let jobDeliveries = 0;
+    const heldJobs = Promise.withResolvers();
     let networkDeliveries = 0;
     const threatRequests = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -73,6 +77,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
         case "/api/context": return Response.json({ dataset: "profile" });
         case "/api/games/jobs":
           jobDeliveries += 1;
+          if (holdJobs && jobDeliveries === 1) await heldJobs.promise;
           return jobsReads < jobReplies.length
             ? Response.json(jobReplies[jobsReads++])
             : Response.json({ code: "view_unavailable" }, { status: 503 });
@@ -103,6 +108,21 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
 
     await act(async () => { root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })); });
     assert.equal(archivedGame(), "Learner vs Opponent");
+    if (holdJobs) {
+      for (const hidden of [true, false, true, false]) {
+        await act(async () => {
+          document.hidden = hidden;
+          document.dispatchEvent(new window.Event("visibilitychange"));
+        });
+        await advance(1);
+      }
+      assert.equal(jobDeliveries, 1, "an aborted header wait still holds its slot");
+      assert.equal(archivedGame(), "Learner vs Opponent");
+      await act(async () => heldJobs.resolve());
+      assert.equal(jobDeliveries, 2);
+      assert.match(scanStatus(), /3 new|3 added|Added 3|3 games/);
+      return;
+    }
     assert.match(scanStatus(), /Scanning archive/);
     assert.deepEqual(archiveRequests, [""]);
 
@@ -173,7 +193,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     delete globalThis.requestAnimationFrame;
     delete globalThis.cancelAnimationFrame;
   }
-});
+}
 
 test("mounted Games requests a new replay threat independently of its automatic Stockfish review", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");

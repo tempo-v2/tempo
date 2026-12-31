@@ -274,6 +274,16 @@ The accepted result remains visible with a nonblocking reconnect/preparation
 status. Explicit retry remains for non-transient errors or a changed scope.
 A lost Next never repeats an accepted Answer or opening Leave.
 
+The browser holds the delivery slot through actual fetch and JSON completion,
+including after a timeout, an abort or a remount. Current, Context, Next,
+counts, correction counts and Add more have separate slots. A cancelled
+display cannot authorize an old result. Read admission and transport share
+one timeout. A busy automatic command slot never queues a later send. The
+controller rechecks scope and visibility on its next scheduled attempt.
+Background Answer, puzzle and opening journal recovery share one additional
+slot. A busy or uncertain delivery leaves the envelopes available to Retry
+saved command. Foreground play has independent delivery.
+
 Add more retains its immutable dataset/day/request journal. An uncertain
 submission replays the original POST; after acknowledgement it polls only the
 addressed receipt (missing receipt reconciles using the original POST).

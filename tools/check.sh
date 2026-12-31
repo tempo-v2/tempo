@@ -191,6 +191,7 @@ case "${1:-develop}" in
     check_boundary contrast::tests::purpose_survives_request_changes_and_withheld_replay
     check_boundary practice::tests::only_learning_grades_success_and_guidance_never_grades
     check_boundary db::practice_upgrade_preserves_pending_motif_and_ordinary_starts
+    check_boundary lichess_catalog::tests::retained_start_requires_proof_of_the_issued_revision
     check_boundary lichess_catalog::tests::pack_first_learns_and_practice_only_grades_misses
     check_boundary contrast_discovery::tests::practice_again_reaches_daily_once_after_spacing
     check_boundary game_puzzles::tests::drill_miss_survives_restart_and_a_correct_drill

@@ -1,4 +1,4 @@
-import { readView } from "./api.js";
+import { readWorkspaceView } from "./api.js";
 
 // Required Current and Context deliveries share a visibility-aware retry policy.
 export function watchStudyAvailability(coverChanges, notify) {
@@ -54,7 +54,9 @@ export async function readRequiredView(path, signal, availability, consume, reco
         }
         let payload;
         try {
-          payload = await readView(path, visibleSignal, requiredReadTimeoutMs);
+          payload = await readWorkspaceView(path, visibleSignal, {
+            key: "study/required/" + path, timeoutMs: requiredReadTimeoutMs,
+          });
         } catch (error) {
           const unavailable = error.status === 503 && error.code === "view_unavailable";
           const transportFailed = error.name === "TimeoutError" || error instanceof TypeError;

@@ -111,12 +111,12 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
     position(solution, step).fen() === beforeFen;
 }
 
-export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset) {
+export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset, send = commandAttempt) {
   let reply = null;
   try {
     const start = scope === "game-puzzles" ? "tactics/game-puzzles/start" : "tactics/plays";
     const url = command.kind === "start" ? start : endpoint[scope];
-    const body = await commandAttempt(url, command.intent);
+    const body = await send(url, command.intent);
     const { dataset, play, step } = command.intent;
     if (command.kind === "move" && body?.accepted === true) {
       if (!["opening_answer_withheld", "view_unavailable"].includes(body.code) ||

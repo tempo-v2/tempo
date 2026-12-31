@@ -1,7 +1,7 @@
 import { lichessPgnUrl } from "./lichess_analysis.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, readWorkspaceView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { play, position } from "./board.jsx";
 import {
@@ -236,7 +236,7 @@ function subscribeGapPage(requests, dataset, view, id, offset) {
   let request = requests.get(key);
   if (!request || request.controller.signal.aborted) {
     const controller = new AbortController();
-    const result = readViewWithRetry("coverage/" + id + "/gaps?offset=" + offset, controller.signal)
+    const result = readViewWithRetry("coverage/" + id + "/gaps?offset=" + offset, controller.signal, "coverage/append")
       .then(page => requireReportPage(page, id, dataset)).finally(() => {
         if (requests.get(key)?.controller === controller) requests.delete(key);
       });
@@ -1185,7 +1185,8 @@ function DatasetGaps({
     if (!report) return;
     await run(async () => {
       const generation = reportGeneration.current;
-      const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
+      const proof = await readWorkspaceView("coverage/" + encodeURIComponent(report) + "/gaps", undefined,
+        { key: "coverage/recovery" });
       if (!mounted.current) return;
       if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
       if (proof.dataset === dataset) {
@@ -1238,7 +1239,7 @@ function DatasetGaps({
     readingReportPages.current.add(reading);
     try {
       const page = await readViewWithRetry("coverage/" + encodeURIComponent(id) + "/gaps",
-        AbortSignal.any([signal, controller.signal]));
+        AbortSignal.any([signal, controller.signal]), mutate ? "coverage/scan-result" : "coverage/first-page");
       const deliver = () => {
         if (controller.signal.aborted || signal.aborted) return;
         let denial = reading.denial;

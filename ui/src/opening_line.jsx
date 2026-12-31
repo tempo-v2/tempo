@@ -194,9 +194,9 @@ function openingReceipt(body, { version, intent, issued }) {
   return view;
 }
 
-async function postOpeningAction(entry) {
+async function postOpeningAction(entry, send) {
   try {
-    const body = await commandAttempt("study/opening-line", entry.intent);
+    const body = await send("study/opening-line", entry.intent);
     return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;
@@ -204,20 +204,20 @@ async function postOpeningAction(entry) {
   }
 }
 
-async function deliverOpeningLeave(entry, key) {
+async function deliverOpeningLeave(entry, key, send) {
   const { intent } = entry;
   if (knownOpeningLeave(intent)) return await settleOpeningLeave(intent) ? null : settledOpeningLeave;
   // A journal cursor can outlive the entry it read during another mount.
   if (!resolvedOpeningActions.has(key) && !await hasPendingOpeningLeave(intent)) return settledOpeningLeave;
-  return settleOpeningAction(entry, key, false);
+  return settleOpeningAction(entry, key, false, send);
 }
 
-async function settleOpeningAction(entry, key, recovering) {
+async function settleOpeningAction(entry, key, recovering, send) {
   const { intent } = entry;
   if (!resolvedOpeningActions.has(key)) {
     // Recovery may have read an entry while another mount was settling it.
     if (recovering && !await hasPendingOpeningAction(intent)) return undefined;
-    resolvedOpeningActions.set(key, await postOpeningAction(entry));
+    resolvedOpeningActions.set(key, await postOpeningAction(entry, send));
   }
   const view = resolvedOpeningActions.get(key);
   if (view === staleOpeningDataset) {
@@ -239,13 +239,13 @@ async function settleOpeningAction(entry, key, recovering) {
   return view;
 }
 
-export async function deliverOpeningAction(entry, recovering = false, onStaleDataset) {
+export async function deliverOpeningAction(entry, recovering = false, onStaleDataset, send = commandAttempt) {
   const { dataset, run, revision, action } = entry.intent;
   const key = JSON.stringify([dataset, run, revision, action.kind, action.movement ?? ""]);
   let delivery = openingDeliveries.get(key);
   if (!delivery) {
-    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key)
-      : settleOpeningAction(entry, key, recovering);
+    const operation = action.kind === "leave" ? deliverOpeningLeave(entry, key, send)
+      : settleOpeningAction(entry, key, recovering, send);
     delivery = operation.finally(() => openingDeliveries.delete(key));
     openingDeliveries.set(key, delivery);
   }
