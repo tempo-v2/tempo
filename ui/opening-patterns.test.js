@@ -92,10 +92,13 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     let results = document.querySelector('table[aria-label="Opening pattern results"]');
     assert.deepEqual([...results.querySelectorAll("thead th")].map(cell => cell.textContent), ["Pattern", "Games", "Study", "Last seen"]);
     assert.equal(exampleReads, 0);
-    assert.equal(admissions, 1);
+    assert.equal(admissions, 0, "reading a report may not start a job");
     basis = "tomorrow";
     await act(async () => { t.mock.timers.tick(2500); });
-    assert.equal(admissions, 2, "a ready scope still gives the worker a bounded reclamation turn at rollover");
+    assert.equal(admissions, 0, "day rollover is only a read");
+    await act(async () => document.querySelector(".prepare-patterns").click());
+    await act(async () => { t.mock.timers.tick(2500); });
+    assert.equal(admissions, 1, "only an explicit preparation may admit work");
     await act(async () => { results.querySelector('th[scope="row"] button').click(); });
     assert.equal(exampleReads, 1);
     const detail = results.querySelector('table[aria-label="Pattern move counts"]')?.closest("td");
@@ -221,10 +224,8 @@ for (const switchBy of ["visibility", "stale report", "stale repertoire page", "
       assert.equal(replacementPeriod, switchBy === "visibility" ? "7" : "30");
       assert.ok(reportRequests.every(([dataset, repertoire]) => books[dataset].id === repertoire),
         JSON.stringify(reportRequests));
-      assert.deepEqual(reportRequests.slice(-2), [
-        [replacement, books[replacement].id, false],
-        [replacement, books[replacement].id, true],
-      ]);
+      assert.deepEqual(reportRequests.at(-1), [replacement, books[replacement].id, false]);
+      assert.ok(reportRequests.every(([, , post]) => !post));
       const choices = [...document.querySelectorAll("select option")].map(option => option.textContent);
       assert.ok(choices.includes("Current repertoire · white"));
       assert.ok(!choices.includes("Previous repertoire · white"));
@@ -325,6 +326,7 @@ for (const stage of ["fetch", "decode", "preparation"]) {
       period.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     if (stage === "preparation") {
+      await act(async () => document.querySelector(".prepare-patterns")?.click());
       await act(async () => { t.mock.timers.tick(1000); });
       await act(async () => { t.mock.timers.tick(2500); });
       assert.equal(reads.length, 2, "a timed-out preparation cannot stall disclosure checks");
@@ -345,6 +347,8 @@ for (const stage of ["fetch", "decode", "preparation"]) {
       await act(async () => held.resolve(stage === "fetch" ? Response.json(page(1)) : page(1)));
       assert.deepEqual(periods(), [30, 7]);
     }
+    assert.equal(preparations.length, stage === "preparation" ? 1 : 0);
+    await act(async () => document.querySelector(".prepare-patterns").click());
     assert.equal(preparations.length, stage === "preparation" ? 2 : 1);
     assert.match(document.querySelector("main").textContent, /Games · 9 games evaluated/);
   });

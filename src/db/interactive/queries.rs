@@ -578,17 +578,18 @@ impl CaptureReceipt {
     /// Authorize only the immutable receipt's optional puzzle in a fresh
     /// snapshot. Neither writer nor receipt recovery waits on a Study read
     /// to establish acceptance. A failed projection still settles the journal.
-    pub(crate) async fn deliver(&self, dataset: String, reply: Value, deadline: std::time::Instant) -> Vec<u8> {
-        let held = json!({"request":reply["request"], "id":reply["id"], "withheld":true});
+    pub(crate) async fn deliver(&self, dataset: String, receipt: crate::tactic_capture::Receipt, deadline: std::time::Instant) -> Vec<u8> {
+        let held = json!({"request":receipt.request, "id":receipt.id, "withheld":true});
         optional_read::project_before(
             Reader::Tactics,
             self.0.clone(),
             deadline.min(Reader::Tactics.deadline()),
             optional_read::VM_BUDGET,
             move |db, stopped| {
-                let route: crate::chess::Route = serde::Deserialize::deserialize(&reply["puzzle"]["route"])?;
                 let tx = db.transaction()?;
                 anyhow::ensure!(db::dataset(&tx)? == dataset, optional_read::Unavailable);
+                let reply = receipt.detail(&tx)?;
+                let route: crate::chess::Route = serde::Deserialize::deserialize(&reply["puzzle"]["route"])?;
                 let hidden = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 let affected = crate::chess::route_crosses_positions(&route, &hidden, &|| {
                     anyhow::ensure!(!stopped(), optional_read::Unavailable);

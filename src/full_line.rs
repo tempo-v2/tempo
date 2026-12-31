@@ -181,8 +181,6 @@ pub struct Move {
 }
 #[derive(Serialize)]
 pub struct MoveReply {
-    #[serde(skip)]
-    pub(crate) replayed: bool,
     #[serde(flatten)]
     pub view: FullLineView,
     pub before_fen: String,

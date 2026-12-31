@@ -61,9 +61,12 @@ pub(super) async fn inspect_priority_gap(
 
 pub(super) async fn refresh_priority_gaps(
     State(app): State<application::RefreshPriorityGaps>,
-    Json(input): Json<PriorityRefresh>,
-) -> ApiResult {
-    app.call(input.dataset).await
+    request: Request,
+) -> Result<Response, Response> {
+    let received = std::time::Instant::now();
+    let reader = crate::optional_read::Reader::CoverageGaps;
+    let (admission, input) = admitted_read_input::<PriorityRefresh>(request, reader, reader.deadline()).await?;
+    Ok(app.call(admission, input.dataset, received).await.into_response())
 }
 
 pub(super) async fn coverage_exclusions(
@@ -485,7 +488,7 @@ async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()
     for (path, reader) in [
         ("spar/report", Reader::SparReport), ("spar/evidence", Reader::SparReport),
         ("spar/review", Reader::SparReport), ("openings/misses/preview", Reader::OpeningMissPreview),
-        ("openings/patterns", Reader::OpeningPatterns),
+        ("openings/patterns", Reader::OpeningPatterns), ("coverage/priority", Reader::CoverageGaps),
     ] {
         let mut pending = Box::pin(post(path, incomplete()));
         assert!(pending.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());

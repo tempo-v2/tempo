@@ -39,7 +39,10 @@ color. The existing Study receipt records that scope on acceptance. Migration
 captures a fixed legacy receipt boundary and preparation verifies those older
 receipts in bounded pages. New pages use the accepted play scope index.
 Preparation is an explicit, coalesced command for one dataset, repertoire, and
-color. It has one physical worker, four admitted scopes, and a 60-second
+color. Choose **Prepare patterns** to start or resume work. Page loads,
+status checks, basis changes and returning to the tab only read the latest
+report. A failed preparation keeps authorized results visible.
+Preparation has one physical worker, four admitted scopes, and a 60-second
 deadline including queue waits. Each scoped turn reads at most 16 archived games
 or 16 retained Study receipts, uses the existing authored route capture limits,
 and has a two-second deadline including writer delivery. Each publication owns

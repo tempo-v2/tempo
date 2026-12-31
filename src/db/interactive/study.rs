@@ -1,7 +1,8 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
 pub(crate) use super::{Command, Query, StudyCommand};
-use super::practice::{Address, deliver};
+use super::practice::{self, Address, deliver};
+use crate::review::Acceptance;
 use crate::study::{AnswerIntentV1, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
@@ -62,13 +63,13 @@ pub(crate) async fn answer(
 ) -> anyhow::Result<Vec<u8>> {
     let address = Address::Answer { attempt: input.attempt };
     let dataset = input.dataset.clone();
-    let reply = writer.study(move |db| review::answer(db, input)).await?;
-    if let Some(fen) = reply.replay_fen.clone() {
-        return deliver(database, dataset, address, reply, move |tx, _, _| {
-            crate::study_disclosure::check_tactic_root(tx, &fen)
-        }).await;
+    match writer.study(move |db| review::accept_answer(db, input)).await? {
+        Acceptance::Fresh(view) => Ok(serde_json::to_vec(&view)?),
+        Acceptance::Replay(receipt) => deliver(database, dataset, address, move |tx, _| {
+            crate::study_disclosure::check_tactic_root(tx, &receipt.fen)?;
+            study_store::retained_answer(tx, receipt)
+        }).await,
     }
-    Ok(serde_json::to_vec(&reply)?)
 }
 
 pub(crate) struct OpeningDelivery {
@@ -124,17 +125,15 @@ impl OpeningDelivery {
 pub(crate) async fn puzzle_move(
     writer: Writer, database: PathBuf, input: full_line::Move,
 ) -> anyhow::Result<Vec<u8>> {
-    let address = Address::Move { play: input.play, step: input.step };
+    let (play, step) = (input.play, input.step);
     let dataset = input.dataset.clone();
-    let reply = writer.study(move |db| {
-        review::move_full_line(db, input, review::FullLineSurface::Study)
+    let accepted = writer.study(move |db| {
+        review::accept_move(db, input, review::FullLineSurface::Study, chrono::Utc::now().timestamp())
     }).await?;
-    if reply.replayed {
-        return deliver(database, dataset, address, reply, |tx, reply, stopped| {
-            crate::study_disclosure::check_play(tx, &reply.view, stopped)
-        }).await;
+    match accepted {
+        Acceptance::Fresh(view) => Ok(serde_json::to_vec(&view)?),
+        replay => practice::movement(database, dataset, play, step, replay).await,
     }
-    Ok(serde_json::to_vec(&reply)?)
 }
 
 pub(crate) struct AddNew(Writer);
@@ -648,15 +647,13 @@ async fn deliver_correction(
     input: crate::tactic_correction::Command,
     kind: &'static str,
 ) -> anyhow::Result<Vec<u8>> {
-    let address = Address::Correction { activity: input.activity, step: input.step };
+    let (activity, step) = (input.activity, input.step);
     let dataset = input.dataset.clone();
-    let reply = writer.study(move |db| review::correct_tactic(db, input, kind, true)).await?;
-    if reply.replayed {
-        return deliver(
-            database, dataset, address, reply, crate::study_disclosure::check_correction,
-        ).await;
+    let accepted = writer.study(move |db| review::accept_correction(db, input, kind, true)).await?;
+    match accepted {
+        Acceptance::Fresh(view) => Ok(serde_json::to_vec(&view)?),
+        replay => practice::correction(database, dataset, kind, activity, step, replay).await,
     }
-    Ok(serde_json::to_vec(&reply)?)
 }
 
 pub(crate) async fn answer_correction(
@@ -674,12 +671,10 @@ pub(crate) async fn study_correction(
 pub(crate) async fn practice_correction(
     writer: Writer, database: PathBuf, input: crate::tactic_correction::Command,
 ) -> anyhow::Result<Vec<u8>> {
-    use super::practice;
-    let activity = input.activity;
-    let address = practice::Address::Correction { activity, step: input.step };
+    let (activity, step) = (input.activity, input.step);
     let dataset = input.dataset.clone();
-    let reply = writer.foreground(move |db| review::correct_tactic(db, input, "puzzle", false)).await?;
-    practice::deliver(database, dataset, address, reply, crate::study_disclosure::check_correction).await
+    let accepted = writer.foreground(move |db| review::accept_correction(db, input, "puzzle", false)).await?;
+    practice::correction(database, dataset, "puzzle", activity, step, accepted).await
 }
 
 #[cfg(test)]

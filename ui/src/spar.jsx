@@ -106,12 +106,18 @@ function NamedDeparture({ game, dataset, onReplay }) {
 
 function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
   const [review, setReview] = useState(null);
-  const [attempt, setAttempt] = useState(0);
-  const retry = useRef(null);
+  const [request, setRequest] = useState(null);
+  const offered = useRef(null);
   useEffect(() => {
     let admissions = 0;
-    let settled = false;
-    const clear = () => { setReview(null); conceal(); };
+    // The server offers automatic work at first commit. Only a button
+    // press can request another generation, even after a cold restart.
+    let settled = !request || offered.current === request;
+    const clear = () => {
+      if (document.hidden) settled = true;
+      setReview(null);
+      conceal();
+    };
     return visibleOpeningReport(async signal => {
       const address = {dataset, game:game.id};
       const pause = () => new Promise(resolve=>{
@@ -126,29 +132,33 @@ function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
           if(value.game!==game.id || value.revision!==game.revision)throw Error("Review changed");
           return value;
         };
-        if (attempt===0 || admissions || settled) {
+        if (admissions || settled) {
           const saved=await load();
           if(signal.aborted)return;
           if(saved) {
             setReview(saved);
-            if(settled || !["not_started","pending"].includes(saved.status)){settled=true;return;}
+            if (settled || saved.status !== "not_started") { settled = true; return; }
           }
         }
         let admission;
         while (admissions<4 && !signal.aborted) {
           admissions++;
-          const reply = await commandAttempt("spar/review", {...address,
-            ...(retry.current > 0 && {retry_generation:retry.current})},5000,signal).catch(()=>({status:"unavailable"}));
+          offered.current = request;
+          settled = true;
+          const reply = await readWorkspaceView("spar/review", signal, {
+            key: "spar/review/start", timeoutMs: 5000,
+            data: { ...address, ...(request.generation > 0 && { retry_generation: request.generation }) },
+          }).catch(()=>({status:"unavailable"}));
           if(signal.aborted)return;
           admission=reply.status;
+          settled = admission !== "busy" || admissions === 4;
           if(Number.isInteger(reply.generation))setReview(previous=>({...previous,status:reply.status,generation:reply.generation}));
-          retry.current=null;
           do {
             const value=await load();
             if(!value)return;
             setReview({...value,admission});
-            if(value.status==="pending"){await pause();continue;}
-            if(admission==="busy" && value.status==="not_started"){await pause();break;}
+            if(value.status==="pending"){settled=true;await pause();continue;}
+            if (!settled && value.status === "not_started") { await pause(); break; }
             settled=true;
             return;
           } while(!signal.aborted);
@@ -162,7 +172,7 @@ function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
         }
       }
     }, 3000, clear).stop;
-  }, [dataset,game.id,game.revision,attempt]);
+  }, [dataset,game.id,game.revision,request]);
   const status = review?.status;
   const moments = review?.moments ?? [];
   const grouped = new Map(moments.map(moment=>[moment.ply,moment]));
@@ -193,7 +203,9 @@ function GameReview({ dataset, game, onReplay, exactMates, conceal }) {
     {status==="withheld" && <p role="status">Finish the active Study exercise to view these moments.</p>}
     {status && !["pending","complete","capped","withheld"].includes(status) && <>
       <p role="status">{review.admission==="busy" ? "Analysis is busy." : "Analysis is incomplete."}</p>
-      <button onClick={()=>{retry.current=review.generation??null;setAttempt(n=>n+1);}}>Retry analysis</button>
+      <button onClick={()=>setRequest({generation:review.generation})}>
+        {status==="not_started" && !request ? "Start analysis" : "Retry analysis"}
+      </button>
     </>}
     {status==="capped" && <p>Scan limit reached · first {review.total} of {review.game_plies} plies reviewed.</p>}
     {status==="complete" && !grouped.size && <p>No qualifying moments in this scan.</p>}
@@ -391,7 +403,7 @@ export function Spar({ onOpenings, initialRoute, onInitialRouteUsed } = {}) {
           catch { closeForRecovery(result.id, "Command accepted. Refresh the saved game to continue."); }
         } else adopt(result,true);
       }
-      if (command.kind === "move" && !result.result && !document.hidden && !evidenceDelivery.current) {
+      if (!retry && command.kind === "move" && !result.result && !document.hidden && !evidenceDelivery.current) {
         const abort = new AbortController();
         evidenceDelivery.current = abort;
         void commandAttempt("spar/evidence",{dataset,game:result.id,ply:result.route.moves.length-1},3000,abort.signal)

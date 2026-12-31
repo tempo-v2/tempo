@@ -25,6 +25,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
   let reviewGeneration=0;
   let busyAdmissions=0;
   let retainedCapped=false;
+  let heldPending=false;
   let loseSecondStatus=true;
   let reportFails = true;
   let withheld = false;
@@ -96,6 +97,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
       if (url.pathname === "/api/spar/review") {
         if (body) {
           if (retainedCapped) throw Error("admission offline");
+          if (heldPending) return Response.json({status:"pending",generation:1});
           if (body.ply!==undefined) return Response.json({status:"pending"});
           if (!reviewGeneration && busyAdmissions<4) {
             busyAdmissions++;
@@ -110,7 +112,7 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
         }
         if(retainedCapped && withheld) return Response.json({code:"opening_answer_withheld"}, {status:409});
         if(reviewGeneration===2 && loseSecondStatus){loseSecondStatus=false;throw Error("status delivery failed");}
-        return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:retainedCapped?"capped":!reviewGeneration?"not_started":reviewGeneration===1?"partial":"complete",
+        return Response.json({game:game.id,revision:game.revision,generation:reviewGeneration,status:heldPending && reviewGeneration?"pending":retainedCapped?"capped":!reviewGeneration?"not_started":reviewGeneration===1?"partial":"complete",
           processed:game.route.moves.length,total:retainedCapped?128:game.route.moves.length,game_plies:retainedCapped?129:game.route.moves.length,
           evaluation:{status:"complete",checked:0,eligible:0,failures:{}},
           short_mates:{status:"complete",checked:1,eligible:1},
@@ -334,6 +336,8 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     await click("Retry report");
     assert.ok(document.body.textContent.includes("Mate-in-one check"));
     assert.match(document.body.textContent, /Learner repertoire · No identified departure/);
+    assert.equal(busyAdmissions, 0, "the command owner offers automatic review");
+    await click("Start analysis");
     const changeStudy = async blind => {
       withheld = blind;
       await act(async () => { for (const channel of channels) channel.onmessage?.(); });
@@ -367,6 +371,28 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     assert.ok(document.body.textContent.includes("No qualifying moments"));
     assert.equal(calls.filter(call=>call.body?.kind==="move").length,1);
     assert.equal(storage.size,0);
+    const savedGeneration=reviewGeneration;
+    reviewGeneration=0;
+    const priorPosts=calls.filter(call=>call.path==="/api/spar/review" && call.body).length;
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"interrupted-report"})));
+    await click("King pawn · "+game.result);
+    await changeStudy(false);
+    const coldPosts=calls.filter(call=>call.path==="/api/spar/review" && call.body).length-priorPosts;
+    if (button("Start analysis")) await click("Start analysis");
+    const startedPosts=calls.filter(call=>call.path==="/api/spar/review" && call.body).length-priorPosts;
+    // A pending status after peer invalidation cannot offer another job.
+    reviewGeneration=0;
+    heldPending=true;
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"pending-report"})));
+    await click("King pawn · "+game.result);
+    const pendingPosts=calls.filter(call=>call.path==="/api/spar/review" && call.body).length;
+    reviewGeneration=1;
+    await click("Start analysis");
+    await changeStudy(false);
+    assert.equal(calls.filter(call=>call.path==="/api/spar/review" && call.body).length,pendingPosts+1,
+      "a pending review cannot be reissued on disclosure refresh");
+    heldPending=false;
+    reviewGeneration=savedGeneration;
     retainedCapped=true;
     const beforeCold=calls.filter(call=>call.path==="/api/spar/review" && call.body).length;
     await act(async()=>root.render(createElement(mod.exports.Spar,{key:"cold-report"})));
@@ -458,8 +484,12 @@ test("mounted Spar confirms a Browse prefix, resumes a learner decision and fini
     failLatest=false;
     game={...game,revision:2,route:{fen:"",moves:["e2e4","e7e5"]},result:null};
     storage.set("tempo-spar-command:profile",JSON.stringify({kind:"move",dataset:"profile",request:"lost-timing-receipt",game:"saved",revision:0,movement:"e2e4",timing:{status:"active",ms:10}}));
+    const evidenceBefore=calls.filter(call=>call.path==="/api/spar/evidence").length;
+    assert.ok(evidenceBefore > 0, "a fresh move still offers evidence");
     await act(async()=>root.render(createElement(mod.exports.Spar,{key:"timing-recovery"})));
     await click("Retry saved request");
+    const retryEvidence=calls.filter(call=>call.path==="/api/spar/evidence").length-evidenceBefore;
+    assert.deepEqual({coldPosts,startedPosts,retryEvidence},{coldPosts:0,startedPosts:1,retryEvidence:0});
     assert.ok(document.body.textContent.includes("Your move"));
     await act(async()=>playBoardMove(window,document.querySelector('[aria-label="Interactive chessboard"]'),"g1f3"));
     for(let n=0;n<20&&!document.body.textContent.includes("Stale revision");n++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));

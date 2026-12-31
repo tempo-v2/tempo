@@ -1308,7 +1308,10 @@ for (const fromBrowse of [true, false]) {
     assert.equal(reports, beforeOutside, "Outside must not read Priority");
     outside = false;
     await screen.click(/^Back to priority gaps$/);
-    await screen.until(() => admissions.length > 0, "forecast admission on return to Priority gaps");
+    await screen.until(() => reports > beforeOutside, "read on return to Priority gaps");
+    assert.deepEqual(admissions, [], "navigation may not start preparation");
+    await screen.click(/^Refresh priorities$/);
+    await screen.until(() => admissions.length > 0, "explicit forecast admission");
     assert.deepEqual(admissions, [{ dataset: "profile" }]);
   });
 }
@@ -1944,7 +1947,7 @@ test("priority confirmation reports conflicting learner branches even when there
   assert.equal(saves, 0);
 });
 
-test("a changed archive basis requests one background refresh per input version", async t => {
+test("Priority polling and visibility cannot request preparation after an input change or refresh", async t => {
   let revision = 1;
   let reads = 0;
   const refreshes = [];
@@ -1959,13 +1962,19 @@ test("a changed archive basis requests one background refresh per input version"
     },
   });
   assert.deepEqual(refreshes, []);
-  revision++;
-  await screen.until(() => refreshes.length === 1, "refresh after import");
-  const prior = reads;
-  await screen.until(() => reads > prior, "same input version");
-  revision++;
-  await screen.until(() => refreshes.length === 2, "refresh after second import");
-  assert.deepEqual(refreshes, [{ dataset: "profile" }, { dataset: "profile" }]);
+  for (const manual of [false, true]) {
+    if (manual) {
+      await screen.click(/^Refresh priorities$/);
+      await screen.until(() => refreshes.length === 1, "explicit refresh");
+    }
+    const prior = reads;
+    revision++;
+    await screen.until(() => reads > prior, "stale priority order");
+    await screen.visibility(true);
+    await screen.visibility(false);
+    await screen.until(() => reads > prior + 1, "read on return");
+    assert.deepEqual(refreshes, manual ? [{ dataset: "profile" }] : []);
+  }
 });
 
 test("Priority saves advance through the prepared order while refresh is held and preserve the next draft when it publishes", async t => {

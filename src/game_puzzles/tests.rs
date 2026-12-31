@@ -335,9 +335,18 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
 
     let settling = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let study_accepting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let issuing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let issuance = issuing.clone();
     let phase = settling.clone();
     let study_phase = study_accepting.clone();
     let deny = move |ctx: AuthContext<'_>| {
+        // The publication and play identity suffice to accept Start. Board
+        // detail is resolved independently after the writer returns.
+        if issuance.load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(ctx.action, AuthAction::Read { table_name: "lichess_versions", column_name: "moves" })
+        {
+            return Authorization::Deny;
+        }
         let terminal = phase.load(std::sync::atomic::Ordering::Relaxed);
         // Only the later real Study acceptance may advance the bounded
         // completion facts used by the unrelated waiting confirmation.
@@ -418,6 +427,7 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
     assert!(guarded.prepare("SELECT card_id FROM capture_recall_candidates").is_err());
     assert!(guarded.prepare("DELETE FROM capture_recall_candidates").is_err());
     settling.store(false, std::sync::atomic::Ordering::Relaxed);
+    guarded.flush_prepared_statement_cache();
     let writer = crate::writer::Writer::start(guarded, None)?;
     let app = Arc::new(crate::application::Runtime::new(
         path.clone(),
@@ -462,6 +472,7 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
     let start = json!({"dataset":dataset,"puzzle":row["puzzle"],"revision":row["revision"],
         "practice":true,"request":"01234567-0123-4567-89ab-0123456789ab"});
     let held = crate::optional_read::Reader::TacticReceipt.slot().acquire().await?;
+    issuing.store(true, std::sync::atomic::Ordering::SeqCst);
     let accepted_start = send("/api/tactics/game-puzzles/start".into(), Some(start.clone())).await?;
     drop(held);
     let first = send(
@@ -471,6 +482,7 @@ async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_stu
     .await?;
     assert_eq!(accepted_start, json!({"dataset":dataset,"accepted":true,
         "code":"view_unavailable","request":start["request"],"play":first["play"]}));
+    issuing.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(first["solution"].is_null());
     assert_eq!(first["mode"], "practice");
     assert_eq!(

@@ -5987,7 +5987,7 @@
             let writes = connection.total_changes();
             assert_eq!(key.apply_with(connection, &prepared, |_, _| panic!("replayed capture"))?, accepted);
             assert_eq!(connection.total_changes(), writes);
-            Ok(accepted["id"].as_str().unwrap().to_owned())
+            Ok(accepted.id)
         };
         let latest = capture(&mut db, "00000000-0000-4000-8000-000000000001", "1. h4 d5 2. h5 *")?;
         let older = capture(&mut db, "00000000-0000-4000-8000-000000000002", "1. a4 d5 2. a5 *")?;

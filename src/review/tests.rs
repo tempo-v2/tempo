@@ -1145,7 +1145,7 @@
         )?;
         let tx = db.transaction()?;
         full_line_store::publish(&tx, &exercise)?;
-        let first = full_line_store::start_published(
+        let play = full_line_store::start_published(
             &tx,
             "start",
             exercise.key(),
@@ -1154,6 +1154,7 @@
             "fixture",
         )?;
         tx.commit()?;
+        let first = full_line_store::resume_tactics(&db, play)?;
         let deliver = |db: &mut Connection| {
             move_full_line(
                 db,

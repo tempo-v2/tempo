@@ -6855,9 +6855,24 @@ mod preview_tests {
             .await?;
         assert_eq!(capture["id"], id);
         assert_eq!(capture["puzzle"]["route"]["fen"], FEN);
+        // A failed optional projection must never erase the authoritative Capture address.
+        let fixture = rusqlite::Connection::open(&database)?;
+        let token = capture["request"].as_str().unwrap();
+        let stored: String = fixture.query_row(
+            "SELECT reply FROM tactic_capture_receipts WHERE command=?1", [token], |row| row.get(0))?;
+        let replace = "UPDATE tactic_capture_receipts SET reply=?2 WHERE command=?1";
+        fixture.execute(replace, (token, "{}"))?;
+        let recovered: Value = client.get(format!("{base}/tactics/capture-receipts/{token}"))
+            .query(&[("dataset", &dataset)]).send().await?.error_for_status()?.json().await?;
+        let confirmed: Value = post("tactics/capture", command.clone()).await?.error_for_status()?.json().await?;
+        let held = json!({"request":token, "id":id, "withheld":true});
+        assert_eq!((recovered, confirmed), (held.clone(), held));
+        fixture.execute(replace, (token, stored))?;
         // The projection may reopen a different database after acceptance.
         let crossed = db::interactive::queries::capture_receipt(database.clone())
-            .deliver("different-library".into(), capture.clone(), Instant::now() + Duration::from_secs(1))
+            .deliver("different-library".into(), tactic_capture::Receipt {
+                request: token.into(), id: id.to_owned(),
+            }, Instant::now() + Duration::from_secs(1))
             .await;
         assert_eq!(serde_json::from_slice::<Value>(&crossed)?,
             json!({"request":capture["request"],"id":capture["id"],"withheld":true}));

@@ -3,7 +3,7 @@
 use crate::{
     db,
     optional_read::{self, Reader},
-    study::FullLineView,
+    review::Acceptance,
     study_disclosure,
 };
 use anyhow::Result;
@@ -16,27 +16,52 @@ use std::path::PathBuf;
 pub(super) async fn authorize<T: Serialize + Send + 'static>(
     database: PathBuf,
     dataset: String,
-    reply: T,
-    check: impl FnOnce(&Connection, &T, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
+    project: impl FnOnce(&Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<Vec<u8>> {
     optional_read::read_until(Reader::TacticReceipt, database, move |db, stopped| {
         let tx = db.transaction()?;
         db::check_dataset(&tx, &dataset)?;
-        check(&tx, &reply, stopped)?;
-        Ok(reply)
+        project(&tx, stopped)
     })
     .await
 }
 
-pub(super) async fn start(database: PathBuf, request: String, view: FullLineView) -> Result<Vec<u8>> {
-    deliver(
-        database,
-        view.dataset.clone(),
-        Address::Start { request, play: view.play },
-        view,
-        study_disclosure::check_play,
-    )
-    .await
+pub(super) async fn start(
+    database: PathBuf, dataset: String, request: String, play: i64,
+) -> Result<Vec<u8>> {
+    deliver(database, dataset, Address::Start { request, play }, move |tx, stopped| {
+        let view = crate::full_line_store::resume_tactics(tx, play)?;
+        study_disclosure::check_play(tx, &view, stopped)?;
+        Ok(view)
+    }).await
+}
+
+pub(super) async fn movement(
+    database: PathBuf, dataset: String, play: i64, step: i64,
+    accepted: Acceptance<crate::full_line::MoveReply>,
+) -> Result<Vec<u8>> {
+    deliver(database, dataset, Address::Move { play, step }, move |tx, stopped| {
+        let reply = match accepted {
+            Acceptance::Fresh(reply) => reply,
+            Acceptance::Replay(()) => crate::full_line_store::retained_move(tx, play, step)?,
+        };
+        study_disclosure::check_play(tx, &reply.view, stopped)?;
+        Ok(reply)
+    }).await
+}
+
+pub(super) async fn correction(
+    database: PathBuf, dataset: String, kind: &'static str, activity: i64, step: usize,
+    accepted: Acceptance<crate::study::CorrectionView>,
+) -> Result<Vec<u8>> {
+    deliver(database, dataset, Address::Correction { activity, step }, move |tx, stopped| {
+        let reply = match accepted {
+            Acceptance::Fresh(reply) => reply,
+            Acceptance::Replay(()) => crate::tactic_correction::retained(tx, kind, activity, step)?,
+        };
+        study_disclosure::check_correction(tx, &reply, stopped)?;
+        Ok(reply)
+    }).await
 }
 
 #[derive(Serialize)]
@@ -61,10 +86,9 @@ pub(super) async fn deliver<T: Serialize + Send + 'static>(
     database: PathBuf,
     dataset: String,
     address: Address,
-    reply: T,
-    check: impl FnOnce(&Connection, &T, &dyn Fn() -> bool) -> Result<()> + Send + 'static,
+    project: impl FnOnce(&Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
 ) -> Result<Vec<u8>> {
-    match authorize(database, dataset.clone(), reply, check).await {
+    match authorize(database, dataset.clone(), project).await {
         Ok(reply) => Ok(reply),
         Err(error) => Ok(serde_json::to_vec(&Held {
             dataset,

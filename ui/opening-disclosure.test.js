@@ -77,6 +77,7 @@ async function fixture(t, { unavailableWorker = false } = {}) {
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const { pathname, searchParams } = new URL(path, "http://tempo.test");
     if (options.method === "POST" && pathname === "/api/openings/patterns" && unavailableWorker) {
+      state.attempts = (state.attempts || 0) + 1;
       return Response.json({ code: "view_unavailable" }, { status: 503 });
     }
     if (options.method === "POST") return Response.json({});
@@ -214,7 +215,11 @@ test("Games times out a retained comparison but waits for JSON settlement before
 });
 
 test("worker admission failure leaves a freshly authorized report available", async t => {
-  await fixture(t, { unavailableWorker: true });
+  const state = await fixture(t, { unavailableWorker: true });
+  assert.equal(state.attempts, undefined);
+  await act(async () => document.querySelector(".prepare-patterns").click());
+  assert.equal(state.attempts, 1);
+  assert.deepEqual(state.visible(), [true, true, true, true]);
 });
 
 test("contrast and puzzle changes invalidate reports without interpreting attempts", async t => {

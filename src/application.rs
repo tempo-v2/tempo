@@ -906,7 +906,7 @@ impl CaptureReceipt {
 }
 
 pub(super) struct SavePgnCapture {
-    save: Command<commands::Capture, Value>,
+    save: Command<commands::Capture, tactic_capture::Receipt>,
     receipts: commands::CaptureReceipts,
     delivery: queries::CaptureReceipt,
     engine: Option<opening_engine::VerificationEndpoint>,
@@ -1038,7 +1038,7 @@ impl ReplacePersonalTactic {
 }
 
 pub(super) struct SaveLichessCapture {
-    save: Command<commands::Capture, Value>,
+    save: Command<commands::Capture, tactic_capture::Receipt>,
     receipts: commands::CaptureReceipts,
     delivery: queries::CaptureReceipt,
     content_preparation: Arc<Semaphore>,
@@ -2226,7 +2226,7 @@ impl StartCoverage {
 
 owned_operation!(PriorityGaps { database: PathBuf }, priority_gaps, (page: crate::coverage::priority::Page) -> ViewResult);
 owned_operation!(InspectPriorityGap { database: PathBuf }, inspect_priority_gap, (address: crate::coverage::priority::Address) -> ViewResult);
-owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (dataset: String) -> ApiResult);
+owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (admission: crate::optional_read::Admission, dataset: String, received: std::time::Instant) -> ApiResult);
 
 #[cfg(test)]
 #[test]

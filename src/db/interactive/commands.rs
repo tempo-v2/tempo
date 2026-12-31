@@ -47,19 +47,19 @@ command!(
 );
 pub(crate) async fn pack_start(writer: Writer, database: PathBuf, input: lichess_play::Start) -> Result<Vec<u8>> {
     let request = input.request().to_owned();
-    let view = writer.foreground(move |db| lichess_play::start(db, input)).await?;
-    practice::start(database, request, view).await
+    let dataset = input.dataset().to_owned();
+    let play = writer.foreground(move |db| lichess_play::accept_start(db, input)).await?;
+    practice::start(database, dataset, request, play).await
 }
 
 pub(crate) async fn pack_move(writer: Writer, database: PathBuf, input: full_line::Move) -> Result<Vec<u8>> {
-    let address = practice::Address::Move { play: input.play, step: input.step };
+    let (play, step) = (input.play, input.step);
     let dataset = input.dataset.clone();
-    let reply = writer.foreground(move |db| review::move_full_line(
+    let accepted = writer.foreground(move |db| review::accept_move(
         db, input, review::FullLineSurface::Tactics { first_card: lichess_play::first_card },
+        chrono::Utc::now().timestamp(),
     )).await?;
-    practice::deliver(database, dataset, address, reply, |tx, reply, stopped| {
-        crate::study_disclosure::check_play(tx, &reply.view, stopped)
-    }).await
+    practice::movement(database, dataset, play, step, accepted).await
 }
 
 command!(
@@ -244,7 +244,7 @@ pub(crate) struct Capture {
     pub(crate) permit: Option<SemaphorePermit<'static>>,
 }
 
-command!(capture, Capture, Value, |db, capture| {
+command!(capture, Capture, tactic_capture::Receipt, |db, capture| {
     let Capture {
         key,
         puzzle,
@@ -271,7 +271,7 @@ impl CaptureReceipts {
         &self,
         key: &tactic_capture::Key,
         stopped: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<tactic_capture::Receipt>> {
         key.receipt(&preparation_reader(&self.0, stopped)?)
     }
 }
@@ -344,7 +344,8 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
 
 pub(crate) async fn game_puzzle_start(writer: Writer, database: PathBuf, input: crate::game_puzzles::Start) -> Result<Vec<u8>> {
     let request = input.request().to_owned();
-    let view = writer.foreground(move |db| crate::game_puzzles::start(db, input)).await?;
-    practice::start(database, request, view).await
+    let dataset = input.dataset().to_owned();
+    let play = writer.foreground(move |db| crate::game_puzzles::accept_start(db, input)).await?;
+    practice::start(database, dataset, request, play).await
 }
 command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

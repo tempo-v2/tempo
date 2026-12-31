@@ -43,15 +43,14 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         "INSERT INTO game_tactic_demonstrations VALUES('abcde','v','e2e4',?1)",
         [json!({"moves":["e2e4","e7e5","g1f3"],"gain":1}).to_string()],
     )?;
-    let play = full_line_store::start_practice(&tx, request, "abcde", "v", "v")?.play;
+    let play = full_line_store::start_practice(&tx, request, "abcde", "v", "v")?;
     let pending = full_line_store::start_practice(
         &tx,
         "22222222-2222-2222-2222-222222222222",
         "abcde",
         "v",
         "v",
-    )?
-    .play;
+    )?;
     let line = chess::Route {
         fen: fen.clone(),
         moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"].map(String::from).to_vec(),
@@ -70,7 +69,7 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     )?;
     let long = full_line_store::start_practice(
         &tx, "33333333-3333-3333-3333-333333333333", "fghij", "v", "v",
-    )?.play;
+    )?;
     tx.execute(
         "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
          SELECT 'line',kind,title,color,fen,position_id,answers FROM cards WHERE id='root'",
@@ -85,7 +84,14 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     // each matching exercise and its subsequent settlement.
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     db.flush_prepared_statement_cache();
-    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let replay_only = Arc::new(AtomicBool::new(false));
+    let guard = replay_only.clone();
+    db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
+        AuthAction::Read { table_name: "study_answer_archive", .. }
+        | AuthAction::Read { table_name: "lichess_versions", column_name: "moves", .. }
+        | AuthAction::Read { table_name: "lichess_moves" | "tactic_correction_receipt", column_name: "reply", .. }
+            if guard.load(SeqCst) => Authorization::Deny,
         AuthAction::Read { table_name: "opening_session_current", .. } => Authorization::Deny,
         _ => Authorization::Allow,
     }));
@@ -185,6 +191,17 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         assert_eq!(changes().await?, before);
         Ok(())
     };
+    // Once the command is known, the writer must not reconstruct the view.
+    writer.foreground(|db| { db.flush_prepared_statement_cache(); Ok(()) }).await?;
+    replay_only.store(true, SeqCst);
+    let mut lost = vec![];
+    for (path, body) in cases.iter().take(commands.len()) {
+        let (status, reply) = call(path, body).await?;
+        if status != 200 || reply["accepted"] != true {
+            lost.push((path.to_owned(), status));
+        }
+    }
+    assert!(lost.is_empty(), "writer required replay detail: {lost:?}");
     check_accepted("opening_answer_withheld").await?;
     {
         let _held = crate::optional_read::Reader::TacticReceipt.slot().acquire().await?;
@@ -203,6 +220,24 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     }
     assert_eq!(changes().await?, before);
     let mut failures = vec![];
+    replay_only.store(false, SeqCst);
+    // Authenticated malformed detail is unavailable. Never run the command again.
+    let fixture = rusqlite::Connection::open(dir.path().join("retained.sqlite"))?;
+    for (index, table, key) in [(1, "tactic_correction_receipt", "kind='answer' AND activity"),
+        (2, "lichess_moves", "play"), (4, "lichess_moves", "play"),
+        (5, "tactic_correction_receipt", "kind='puzzle' AND activity")] {
+        let (path, body) = &cases[index];
+        let id = body["activity"].as_i64().or_else(|| body["play"].as_i64()).unwrap();
+        let row = format!("{table} WHERE {key}=?1 AND step=0");
+        let saved: String = fixture.query_row(&format!("SELECT reply FROM {row}"), [id], |r| r.get(0))?;
+        let update = format!("UPDATE {table} SET reply=?2 WHERE {key}=?1 AND step=0");
+        fixture.execute(&update, (id, "{}"))?;
+        let mut held = json!({"dataset":dataset,"accepted":true,"code":"view_unavailable"});
+        held.as_object_mut().unwrap().extend(commands[index].as_object().unwrap().clone());
+        assert_eq!(call(path, body).await?, (200, held));
+        fixture.execute(&update, (id, saved))?;
+    }
+    assert_eq!(changes().await?, before);
     let miss = json!({"dataset":dataset,"play":pending,"step":0,"played":null});
     for (path, body) in cases
         .iter().skip(commands.len())
@@ -360,7 +395,6 @@ fn ordinary_tactic_disclosure_needs_only_active_position_facts() -> Result<()> {
         moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"].map(String::from).to_vec(),
     };
     let view = crate::study::CorrectionView {
-        replayed: true,
         step: 4,
         fen: chess::fen(&chess::board_at(&issued, 4)?),
         guide: Some(issued.moves[4].clone()),

@@ -4412,7 +4412,7 @@ fn motif_drill_upgrade_keeps_ordinary_practice() -> Result<()> {
     )?;
     crate::full_line_store::publish(&tx, &exercise)?;
     let request = "01234567-0123-4567-89ab-0123456789ab";
-    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?.play;
+    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?;
     tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [request])?;
     tx.commit()?;
     let identity = dataset(&prior)?;
@@ -4448,7 +4448,7 @@ fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> 
     let mut launches = Vec::new();
     for n in 0..3 {
         let request = format!("00000000-0000-0000-0000-{n:012}");
-        let play = crate::full_line_store::start_game_practice(&tx, &request, exercise.key(), "v1")?.play;
+        let play = crate::full_line_store::start_game_practice(&tx, &request, exercise.key(), "v1")?;
         tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [&request])?;
         if n == 1 {
             tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
@@ -4616,7 +4616,7 @@ fn integrity_drill_predecessor_preserves_play() -> Result<()> {
     )?;
     crate::full_line_store::publish(&tx, &exercise)?;
     let request = "01234567-0123-4567-89ab-0123456789ab";
-    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?.play;
+    let play = crate::full_line_store::start_game_practice(&tx, request, exercise.key(), "v1")?;
     tx.execute("INSERT INTO game_puzzle_drills VALUES(?1)", [play])?;
     tx.commit()?;
     let identity = dataset(&prior)?;

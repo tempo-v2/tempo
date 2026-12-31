@@ -460,7 +460,7 @@ pub fn replay_start(
     puzzle_key: &str,
     practice_requested: bool,
     catalog_revision: &str,
-) -> Result<Option<FullLineView>> {
+) -> Result<Option<i64>> {
     let prior: Option<(String, bool, i64, Option<String>)> = db
         .query_row(
             "SELECT puzzle,practice,play,revision FROM lichess_starts WHERE request=?1",
@@ -475,7 +475,7 @@ pub fn replay_start(
                 && revision.is_none_or(|revision| revision == catalog_revision),
             Conflict::Submission
         );
-        return view(db, id).map(Some);
+        return Ok(Some(id));
     }
     Ok(None)
 }
@@ -487,7 +487,7 @@ pub fn start_published(
     version: &str,
     practice: bool,
     revision: &str,
-) -> Result<FullLineView> {
+) -> Result<i64> {
     let existing = if practice {
         None
     } else {
@@ -523,7 +523,7 @@ pub(crate) const START_PRACTICE_SQL: &str =
 /// Issue an addressed, already-published exercise without enrollment.
 pub(crate) fn start_practice(
     db: &Transaction<'_>, request: &str, puzzle: &str, version: &str, revision: &str,
-) -> Result<FullLineView> {
+) -> Result<i64> {
     db.execute(
         START_PRACTICE_SQL,
         params![puzzle, version],
@@ -537,19 +537,19 @@ pub(crate) const START_GAME_PRACTICE_SQL: &str =
 /// Issue an already validated game publication with durable grading intent.
 pub(crate) fn start_game_practice(
     db: &Transaction<'_>, request: &str, puzzle: &str, version: &str,
-) -> Result<FullLineView> {
+) -> Result<i64> {
     db.execute(START_GAME_PRACTICE_SQL, params![puzzle, version])?;
     save_start(db, request, puzzle, true, version, db.last_insert_rowid())
 }
 
 fn save_start(
     db: &Transaction<'_>, request: &str, puzzle: &str, practice: bool, revision: &str, id: i64,
-) -> Result<FullLineView> {
+) -> Result<i64> {
     db.execute(
         "INSERT INTO lichess_starts(request,puzzle,practice,play,revision) VALUES (?1,?2,?3,?4,?5)",
         params![request, puzzle, practice, id, revision],
     )?;
-    view(db, id)
+    Ok(id)
 }
 
 /// Read only the addressed canonical route of one game puzzle for stopped backfill.
@@ -779,30 +779,28 @@ pub fn admit(
     Ok((card, review))
 }
 
-pub fn replay_move(
-    db: &Connection,
-    play: i64,
-    step: i64,
-    action: &str,
-) -> Result<Option<MoveReply>> {
-    let saved: Option<(String, String)> = db
-        .query_row(
-            "SELECT action,reply FROM lichess_moves WHERE play=?1 AND step=?2",
-            params![play, step],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((prior, reply)) = saved {
+pub fn replay_move(db: &Connection, play: i64, step: i64, action: &str) -> Result<bool> {
+    let prior: Option<String> = db.query_row(
+        "SELECT action FROM lichess_moves WHERE play=?1 AND step=?2",
+        params![play, step], |r| r.get(0),
+    ).optional()?;
+    if let Some(prior) = prior {
         ensure!(prior == action, Conflict::Submission);
-        let route = load(db, play)?.route;
-        let before = chess::board_at(&route, step.try_into()?)?;
-        return Ok(Some(MoveReply {
-            replayed: true,
-            view: serde_json::from_str(&reply)?,
-            before_fen: chess::fen(&before),
-        }));
+        return Ok(true);
     }
-    Ok(None)
+    Ok(false)
+}
+
+pub(crate) fn retained_move(db: &Connection, play: i64, step: i64) -> Result<MoveReply> {
+    let reply: String = db.query_row(
+        "SELECT reply FROM lichess_moves WHERE play=?1 AND step=?2 AND length(CAST(reply AS BLOB))<=2097152",
+        params![play, step], |r| r.get(0),
+    )?;
+    let view: FullLineView = serde_json::from_str(&reply)?;
+    ensure!(view.play == play && view.dataset == db::dataset(db)?, Conflict::Attempt);
+    let route = load(db, play)?.route;
+    let before = chess::board_at(&route, step.try_into()?)?;
+    Ok(MoveReply { view, before_fen: chess::fen(&before) })
 }
 
 /// The published primary move addresses the saved game comparison even when

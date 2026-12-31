@@ -450,9 +450,9 @@ pub fn begin_answer(db: &Connection, input: &AnswerIntentV1) -> Result<AnswerSta
     if let Some(saved) = accepted {
         let receipt: AnswerReceipt = serde_json::from_str(&saved)?;
         receipt.verify(&fen, submission.as_deref(), &input.action)?;
-        let mut view = accepted_view(db, input.attempt, receipt, &fen, submission.as_deref())?;
-        view.replay_fen = Some(fen);
-        return Ok(AnswerState::Replayed(view));
+        return Ok(AnswerState::Replayed(AnswerReplay {
+            attempt: input.attempt, receipt, fen, submission,
+        }));
     }
     ensure!(state(db)? == Some(input.attempt), Conflict::Attempt);
     let action = input.action.canonical(&fen)?;
@@ -502,6 +502,10 @@ pub fn accept_answer(
     let mut view = receipt.view(&issued.fen, None, None)?;
     if view.missed() { view.correction = crate::tactic_correction::view(db, "answer", input.attempt, true)?; }
     Ok(view)
+}
+
+pub(crate) fn retained_answer(db: &Connection, replay: AnswerReplay) -> Result<AcceptedView> {
+    accepted_view(db, replay.attempt, replay.receipt, &replay.fen, replay.submission.as_deref())
 }
 
 fn accepted_view(

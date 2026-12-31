@@ -179,8 +179,7 @@ fn later_miss_uses_the_accepted_branch_across_sources() -> Result<()> {
             exercise.key(),
             "v",
             "v",
-        )?
-        .play;
+        )?;
         tx.commit()?;
         let mut reader = limited(&path)?;
         let get = |reader: &mut Connection, kind, miss_ply| {
@@ -300,8 +299,7 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
             exercise.key(),
             "v",
             "v",
-        )?
-        .play;
+        )?;
         tx.commit()?;
         review::move_full_line(
             &mut db,
@@ -442,8 +440,7 @@ async fn variant(
         exercise.key(),
         "v",
         "v",
-    )?
-    .play;
+    )?;
     tx.commit()?;
     review::move_full_line(
         &mut db,

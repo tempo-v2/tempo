@@ -88,7 +88,8 @@ position analysis remain available if a report fails.
 Spar only checks confirmed exact mate-in-one opportunities in v1. The pure
 Chess proof enumerates every legal mating root. Evidence is keyed by game,
 ply, canonical position, played move and algorithm version. The UI starts
-at most one optional evidence request after a committed learner move. A
+at most one optional evidence request after a newly committed learner move.
+Retrying an uncertain receipt refreshes the game without offering evidence. A
 busy lane drops disposable work and the report can check missing positions.
 The report caps scanning at 128 plies and declares partial results or
 unavailable status. Legacy exact mate-in-one and repertoire comparison reports remain available independently of the richer review described below.
@@ -205,8 +206,9 @@ work only on the first successful Spar command commit. An exact receipt
 replay returns the saved response without offering another review or taking
 a report slot. If the process exits after acceptance but before automatic
 review, the explicit finished-game review starts from saved observations.
-The browser can reopen a
-retained finished game, read its last generation and retry a partial generation.
+Reopening a finished game reads its saved generation. With no prior
+generation, choose **Start analysis**. A pending review is polled without
+a second start. Choose **Retry analysis** to retry a partial generation.
 An exact retry names the generation to prevent duplicate starts. A process
 restart interrupts a pending generation and the next explicit start continues
 from the saved observations. Active-game observations fence against the exact

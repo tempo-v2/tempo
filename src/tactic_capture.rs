@@ -65,21 +65,35 @@ fn check_request(request: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct Receipt {
+    pub request: String,
+    pub id: String,
+}
+
+impl Receipt {
+    pub(crate) fn detail(&self, connection: &Connection) -> Result<Value> {
+        let bytes: String = connection.query_row(
+            "SELECT reply FROM tactic_capture_receipts WHERE command=?1 AND card_id=?2
+             AND length(CAST(reply AS BLOB))<=2097152",
+            (&self.request, &self.id), |row| row.get(0),
+        )?;
+        let reply: Value = serde_json::from_str(&bytes)?;
+        ensure!(reply["id"] == self.id && reply["request"] == self.request
+            && reply["puzzle"]["id"] == self.id, Rejected::Conflict);
+        Ok(reply)
+    }
+}
+
 /// Read an accepted receipt by its opaque command address. This also lets a
 /// predecessor client recover a command larger than the current write limit.
-pub fn recover(connection: &Connection, dataset: &str, request: &str) -> Result<Option<Value>> {
+pub(crate) fn recover(connection: &Connection, dataset: &str, request: &str) -> Result<Option<Receipt>> {
     check_request(request)?;
     ensure!(db::dataset(connection)? == dataset, Rejected::Dataset);
-    let reply: Option<String> = connection
-        .query_row(
-            "SELECT reply FROM tactic_capture_receipts WHERE command=?1",
-            [request],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(reply
-        .map(|reply| serde_json::from_str(&reply))
-        .transpose()?)
+    Ok(connection.query_row(
+        "SELECT card_id FROM tactic_capture_receipts WHERE command=?1",
+        [request], |row| Ok(Receipt { request: request.to_owned(), id: row.get(0)? }),
+    ).optional()?)
 }
 
 /// An accepted Capture has an immutable versioned solution binding.
@@ -110,22 +124,22 @@ impl Key {
         &self.request
     }
 
-    pub(crate) fn receipt(&self, connection: &Connection) -> Result<Option<Value>> {
+    pub(crate) fn receipt(&self, connection: &Connection) -> Result<Option<Receipt>> {
         if db::dataset(connection)? != self.dataset {
             return Err(Rejected::Dataset.into());
         }
         let row: Option<(String, String)> = connection
             .query_row(
-                "SELECT fingerprint,reply FROM tactic_capture_receipts WHERE command=?1",
+                "SELECT fingerprint,card_id FROM tactic_capture_receipts WHERE command=?1",
                 [&self.request],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        row.map(|(fingerprint, reply)| {
+        row.map(|(fingerprint, id)| {
             if fingerprint != self.fingerprint {
                 return Err(Rejected::Conflict.into());
             }
-            Ok(serde_json::from_str(&reply)?)
+            Ok(Receipt { request: self.request.clone(), id })
         })
         .transpose()
     }
@@ -136,7 +150,7 @@ impl Key {
         database: &mut Connection,
         prepared: &tactic_import::Prepared,
     ) -> Result<Value> {
-        self.apply_with(database, prepared, |_, _| Ok(()))
+        Ok(serde_json::to_value(self.apply_with(database, prepared, |_, _| Ok(()))?)?)
     }
 
     pub(crate) fn apply_with(
@@ -144,7 +158,7 @@ impl Key {
         database: &mut Connection,
         prepared: &tactic_import::Prepared,
         on_accept: impl FnOnce(&rusqlite::Transaction<'_>, &str) -> Result<()>,
-    ) -> Result<Value> {
+    ) -> Result<Receipt> {
         let tx = database.transaction()?;
         if let Some(reply) = self.receipt(&tx)? {
             return Ok(reply);
@@ -167,7 +181,7 @@ impl Key {
         }
         on_accept(&tx, &puzzle.id)?;
         tx.commit()?;
-        Ok(reply)
+        Ok(Receipt { request: self.request.clone(), id: puzzle.id })
     }
 }
 
@@ -580,7 +594,7 @@ mod tests {
 
     fn guarded_capture(
         db: &mut Connection, key: &Key, prepared: &tactic_import::Prepared, new_card: bool, reviewed: Option<i64>,
-    ) -> Result<Value> {
+    ) -> Result<Receipt> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         // The SQLite update hook does not report WITHOUT ROWID tables.
         // Instrument just those two effect tables with TEMP triggers. Check
@@ -604,6 +618,9 @@ mod tests {
         }));
         db.flush_prepared_statement_cache();
         let mut inserting = false;
+        // Exactly one command authentication can read the addressed card.
+        // Its optional stored reply is forbidden on this connection.
+        let mut receipt_identity = true;
         // Exact child keys emitted by SQLite for the cards parent insert.
         let mut child_keys = [
             ("opening_route_miss", "card"),
@@ -649,6 +666,12 @@ mod tests {
                 child_keys.next();
                 return Authorization::Allow;
             }
+            if !inserting && ctx.database_name == Some("main") && ctx.accessor.is_none()
+                && (table_name, column_name) == ("tactic_capture_receipts", "card_id")
+                && std::mem::take(&mut receipt_identity)
+            {
+                return Authorization::Allow;
+            }
             let allowed = ctx.database_name == Some("main") && (matches!(
                 (ctx.accessor, table_name, column_name),
                 (None, "cards", "answers" | "capture_order" | "color" | "fen" | "id" | "kind" | "personal_editable" | "position_id" | "retired" | "source_game_id" | "source_ply" | "tactic_captured")
@@ -656,7 +679,7 @@ mod tests {
                 | (None, "lichess_cards", "card" | "puzzle" | "version")
                 | (None, "lichess_versions", "branches" | "fen" | "moves" | "puzzle" | "version")
                 | (None, "metadata", "dataset")
-                | (None, "tactic_capture_receipts", "command" | "fingerprint" | "reply")
+                | (None, "tactic_capture_receipts", "command" | "fingerprint")
                 | (None, "tactic_import_provenance", "card_id" | "decision_id")
                 | (None, "tactics", "game_id" | "game_ply" | "id" | "name" | "retired" | "route" | "source_url")
                 | (Some("capture_candidate_availability_update"), "capture_recall_candidate_input", "card_id" | "started_at_completion")
@@ -741,7 +764,7 @@ mod tests {
         }
         let reply = match reviewed {
             Some(now) => key.apply_with(db, prepared, |tx, id| crate::queue_store::prepend_capture(tx, id, now)),
-            None => key.apply(db, prepared),
+            None => key.apply_with(db, prepared, |_, _| Ok(())),
         };
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         if new_card { db.progress_handler(0, None::<fn() -> bool>); }
@@ -887,7 +910,7 @@ mod tests {
         db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
                     INSERT INTO attempts(card_id) SELECT ?1 FROM n", [&puzzle.id])?;
         let added = guarded_capture(&mut db, &new_key, &new_card, true, None)?;
-        assert_eq!(added["id"], new_card.card_id());
+        assert_eq!(added.id, new_card.card_id());
         let before_replay = db.total_changes();
         assert_eq!(guarded_capture(&mut db, &new_key, &new_card, false, None)?, added);
         assert_eq!(db.total_changes(), before_replay);
@@ -950,7 +973,8 @@ mod tests {
             serde_json::from_str(RESPONSE)?,
             key.request(),
         )?;
-        let reply = key.apply(&mut db, &prepared)?;
+        let receipt = key.apply_with(&mut db, &prepared, |_, _| Ok(()))?;
+        let reply = receipt.detail(&db)?;
         assert_eq!(
             reply["puzzle"]["source_url"],
             "https://lichess.org/training/PSjmf"
@@ -963,7 +987,7 @@ mod tests {
             reply["puzzle"]["route"]["moves"],
             json!(["g8g7", "d5e5", "f6e5"])
         );
-        assert_eq!(key.receipt(&db)?, Some(reply));
+        assert_eq!(key.receipt(&db)?, Some(receipt));
         let mismatch = LichessInput {
             id: "00008".into(),
             name: None,

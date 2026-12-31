@@ -162,7 +162,7 @@ async fn tactic_receipt_limits_encoded_json_in_the_projection() -> Result<()> {
     // after JSON escaping. Returning an unencoded value would bypass it.
     let reply = "\n".repeat(crate::optional_read::MAX_JSON / 2);
     let result = super::practice::authorize(
-        path.clone(), dataset.clone(), reply, |_, _, _| Ok(()),
+        path.clone(), dataset.clone(), move |_, _| Ok(reply),
     ).await;
     assert!(matches!(result, Err(error) if error.is::<crate::optional_read::Unavailable>()));
 
@@ -170,13 +170,13 @@ async fn tactic_receipt_limits_encoded_json_in_the_projection() -> Result<()> {
     let held = super::practice::deliver(
         path.clone(), dataset.clone(),
         super::practice::Address::Move { play: 17, step: 2 },
-        "x".repeat(crate::optional_read::MAX_JSON), |_, _, _| Ok(()),
+        |_, _| Ok("x".repeat(crate::optional_read::MAX_JSON)),
     ).await?;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&held)?,
         serde_json::json!({"accepted":true,"dataset":dataset,"play":17,"step":2,"code":"view_unavailable"})
     );
-    let shown = super::practice::authorize(path, dataset, "visible", |_, _, _| Ok(())).await?;
+    let shown = super::practice::authorize(path, dataset, |_, _| Ok("visible")).await?;
     assert_eq!(shown, br#""visible""#);
     Ok(())
 }
