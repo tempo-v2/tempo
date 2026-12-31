@@ -150,6 +150,69 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
   });
 });
 
+test("Drill automatically restarts only a clean line after 1.5 visible seconds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tick = ms => act(async () => t.mock.timers.tick(ms));
+  const game = new Chess();
+  game.move("e4");
+  for (const mode of ["clean", "corrected", "single", "interrupted"]) {
+    const opening = mode === "single" ? { color: "white", dataset: "A", repertoire: "book", line: "line" } : undefined;
+    let interrupted = mode === "interrupted";
+    await withDrill({
+      props: { opening }, repertoirePage: () => [],
+      boardGlobals: {
+        getComputedStyle: () => ({ getPropertyValue: () => "" }),
+        requestAnimationFrame: callback => setTimeout(callback, 1), cancelAnimationFrame: clearTimeout,
+        ResizeObserver: class { observe() {} disconnect() {} },
+      },
+      reply: (path, body) => {
+        const session = { session_id: body.session_id, incarnation: "issued", color: "white", legal_moves: [] };
+        if (path === "/api/drill/restart") {
+          if (interrupted) { interrupted = false; throw new Error("interrupted"); }
+          return Response.json({ ...session, revision: 8, status: "empty", fen: "" });
+        }
+        assert.ok(["/api/drill/start", "/api/drill/resume"].includes(path));
+        return Response.json({ ...session, revision: 7, status: "complete", fen: game.fen(),
+          had_miss_or_reveal: mode === "corrected" });
+      },
+    }, async ({ calls, click, button, document, render }) => {
+      if (!opening) await click(button("White"));
+      const restarts = () => calls.filter(c => c.path === "/api/drill/restart");
+      const resume = () => act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      if (mode === "clean" || mode === "interrupted") {
+        await tick(1000);
+        await render({ overlayOpen: true });
+        await tick(2000);
+        await render({ overlayOpen: false });
+        await click(button("Repertoires"));
+        await tick(2000);
+        await click(button("Close"));
+        await tick(1499);
+        assert.equal(restarts().length, 0);
+        assert.equal(button("Next line"), undefined);
+        await tick(1);
+        assert.equal(restarts().length, 1);
+        if (mode === "interrupted") {
+          await resume();
+          await tick(3000);
+          assert.equal(restarts().length, 1);
+          await click(button("Next line"));
+        }
+      } else {
+        await resume();
+        await tick(3000);
+        assert.equal(restarts().length, 0);
+        await click(button(opening ? "Practice again" : "Next line"));
+      }
+      await tick(3000);
+      assert.equal(restarts().length, mode === "interrupted" ? 2 : 1);
+      for (const { body } of restarts()) assert.deepEqual(body, {
+        session_id: calls[0].body.session_id, incarnation: "issued", revision: 7,
+      });
+    });
+  }
+});
+
 test("mounted Drill loads choices on open and only reopens the confirmed filter", async () => {
   const firstApply = Promise.withResolvers();
   await withDrill({

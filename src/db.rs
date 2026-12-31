@@ -1,5 +1,6 @@
 pub(crate) mod interactive;
 mod missed_only;
+pub(crate) mod random_index;
 mod trend_history;
 mod trend_upgrade;
 
@@ -65,7 +66,8 @@ const DEFAULTS_SCHEMA: i32 = 121;
 const IMPACT_SCHEMA: i32 = 122;
 const EXCHANGE_SCHEMA: i32 = 123;
 const MOTIF_SCHEMA: i32 = 124;
-pub(crate) const SCHEMA: i32 = 125;
+const PRACTICE_SCHEMA: i32 = 125;
+pub(crate) const SCHEMA: i32 = 126;
 // Only the stopped migration interprets the predecessor launcher encoding.
 // New issuance persists purpose independently of request and address.
 pub(crate) const PAIR_PURPOSE: &str = "
@@ -230,7 +232,7 @@ fn check_contrast_layout(db: &Connection) -> Result<()> {
     );
     db.prepare("SELECT id,rank,evidence FROM main.contrast_pair INDEXED BY contrast_order")?;
     db.prepare("SELECT generation,repertoire,rank,id,other FROM main.contrast_cross")?;
-    if Database::version(db)? < SCHEMA {
+    if Database::version(db)? < PRACTICE_SCHEMA {
         db.prepare("SELECT id,progress,issued FROM main.contrast_attempt INDEXED BY contrast_current WHERE request IS NULL AND closed=0")?;
     } else {
         check_practice_layout(db)?;
@@ -497,6 +499,7 @@ impl Database {
             check_exchange_layout(&db)?;
             check_drill_layout(&db)?;
             check_practice_layout(&db)?;
+            crate::db::random_index::check(&db)?;
             Self::require_mistake_layout(&db)?;
             Self::require_capture_expiry_layout(&db)?;
             missed_only::require_layout(&db)?;
@@ -690,6 +693,7 @@ impl Database {
 
     #[cfg(test)]
     fn remove_cutoff_fixture(db: &Connection) -> Result<()> {
+        crate::db::random_index::remove_fixture(db)?;
         // Rewind schema 123 before a disposable predecessor drops the
         // enrollment table and Queue columns referenced by the projection.
         db.execute_batch("DROP TABLE IF EXISTS drill_miss_receipt; DROP TABLE IF EXISTS game_puzzle_drills; DROP VIEW IF EXISTS queue_exchange_priority;
@@ -1311,7 +1315,8 @@ impl Database {
         if version >= IMPACT_SCHEMA { install_impact_layout(&db)?; }
         if version >= EXCHANGE_SCHEMA { install_exchange_layout(&db)?; }
         if version >= MOTIF_SCHEMA { db.execute_batch(DRILL_LAYOUT)?; }
-        if version >= SCHEMA { install_practice_layout(&db)?; }
+        if version >= PRACTICE_SCHEMA { install_practice_layout(&db)?; }
+        if version >= SCHEMA { crate::db::random_index::install(&db)?; }
         if version >= TREND_SCHEMA {
             db.execute_batch(crate::games::trends::INSTALL)?;
             db.execute_batch(crate::capture_publication::simplest::RECHECK_INSTALL)?;
@@ -1427,14 +1432,14 @@ impl Database {
             Self::migrate_through_capture_expiry(path, &mut db, version)?;
         }
         let version = Self::version(&db)?;
-        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | SCHEMA),
+        ensure!(matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE | MISSED_ONLY_SCHEMA | TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | SCHEMA),
                 "this Tempo database requires a different release");
         Self::require_mistake_layout(&db)?;
         Self::require_capture_expiry_layout(&db)?;
         ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
                 "earlier candidate layout is unsupported");
         // INCOMPLETE is an interruption marker (113000), not a newer layout.
-        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | SCHEMA) {
+        if matches!(version, TACTIC_STORAGE_SCHEMA | OPENING_EDGE_SCHEMA | CONTRAST_SCHEMA | CAPTURE_GRANT_SCHEMA | DAILY_ENCOUNTER_SCHEMA | TREND_SCHEMA | REVIEW_SCHEMA | DEFAULTS_SCHEMA | IMPACT_SCHEMA | EXCHANGE_SCHEMA | MOTIF_SCHEMA | PRACTICE_SCHEMA | SCHEMA) {
             tactic_storage::check_layout(&db)?;
         }
         if matches!(version, CAPTURE_EXPIRY_SCHEMA | missed_only::INCOMPLETE) {
@@ -4190,5 +4195,98 @@ fn practice_upgrade_preserves_pending_motif_and_ordinary_starts() -> Result<()> 
         assert_eq!(current.total_changes(), writes);
     }
     assert_eq!(current.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_,i64>(0))?, 0);
+    Ok(())
+}
+
+#[test]
+fn random_index_resumes_schema_125_and_tracks_shared_qualification() -> Result<()> {
+    use crate::db::random_index::{advance, ready};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("random-practice.db");
+    let prior = Database::create(&path, PRACTICE_SCHEMA)?;
+    let identity = dataset(&prior)?;
+    prior.execute_batch(
+        "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<130)
+         INSERT INTO lichess_versions(puzzle,version,fen,moves)
+         SELECT printf('p%03d',i),'v','not hydrated','[]' FROM seq;
+         INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
+         SELECT puzzle,1,puzzle,version,'2026-09-01','Pin',0,'King fork' FROM lichess_versions
+         WHERE puzzle GLOB 'p[0-9][0-9][0-9]';
+         INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+         VALUES('held','tactic','test','white','unused','test',json_array('e2e4'));
+         INSERT INTO game_puzzle_study(puzzle,card,owned,bound_puzzle,bound_version,publication_version,alias_puzzle,alias_version)
+         VALUES('p001','held',1,'p001','v','v','p002','v');
+         INSERT INTO exchange_check VALUES('held','p001','v','p001',1,'pending',0,'p001','v','p002','v');",
+    )?;
+    drop(prior);
+    Database::migrate_games(&path)?;
+    let mut db = Database::init(&path)?;
+    assert_eq!(identity, dataset(&db)?);
+    assert!(!ready(&db)?);
+    let members = |db: &Connection| db.query_row(
+        "SELECT count(*) FROM game_puzzle_random_members", [], |r| r.get::<_, i64>(0));
+    assert_eq!(members(&db)?, 0);
+    let tx = db.transaction()?;
+    assert!(!advance(&tx)?);
+    assert_eq!(members(&tx)?, 128);
+    tx.rollback()?;
+    assert_eq!(members(&db)?, 0);
+    let tx = db.transaction()?;
+    assert!(!advance(&tx)?);
+    tx.commit()?;
+    drop(db);
+    Database::migrate_games(&path)?;
+    let mut db = Database::init(&path)?;
+    assert!(!ready(&db)?);
+    assert_eq!(members(&db)?, 128);
+    let withdraw = |db: &mut Connection, game: &str| -> Result<()> {
+        let tx = db.transaction()?;
+        crate::game_puzzles::withdraw_material(&tx, game, 1)?;
+        tx.commit()?;
+        Ok(())
+    };
+    withdraw(&mut db, "p130")?;
+    db.execute_batch(
+        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
+         VALUES('before',1,'p003','v','2026-09-03','ignored',0,'Knight fork');
+         UPDATE game_puzzle_collection SET verified_motif='Pin' WHERE game='p129';",
+    )?;
+    let tx = db.transaction()?;
+    assert!(advance(&tx)?);
+    tx.commit()?;
+    assert!(ready(&db)?);
+    assert_eq!(members(&db)?, 130);
+    let fork_slots = |db: &Connection| db.query_row(
+        "SELECT count(*),max(slot) FROM game_puzzle_random_slots WHERE family='Fork'",
+        [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+    assert_eq!(fork_slots(&db)?, (126,126));
+    assert_eq!(db.query_row("SELECT puzzle FROM game_puzzle_random_slots WHERE family='Pin'",
+        [], |r| r.get::<_, String>(0))?, "p129");
+    // One shared version can be a verified fork in one game and a pin
+    // in another. Neither occurrence address decides the other's family.
+    db.execute(
+        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
+         VALUES('also-pin',1,'p003','v','2026-09-03','ignored',0,'Pin')",
+        [],
+    )?;
+    let shared = |db: &Connection| db.query_row(
+        "SELECT count(*) FROM game_puzzle_random_slots WHERE puzzle='p003'",
+        [], |r| r.get::<_, i64>(0));
+    assert_eq!(shared(&db)?, 2);
+    db.execute("UPDATE exchange_check SET status='verified'", [])?;
+    assert_eq!(fork_slots(&db)?, (128,128));
+    db.execute("UPDATE exchange_check SET status='rejected',alias_puzzle='p003'", [])?;
+    assert_eq!(fork_slots(&db)?, (126,126));
+    assert_eq!(shared(&db)?, 0);
+    db.execute("DELETE FROM exchange_check", [])?;
+    assert_eq!(shared(&db)?, 2);
+    withdraw(&mut db, "before")?;
+    assert_eq!(fork_slots(&db)?, (128,128));
+    withdraw(&mut db, "p003")?;
+    assert_eq!(fork_slots(&db)?, (127,127));
+    assert_eq!(shared(&db)?, 1);
+    db.execute("DROP TRIGGER random_close_gap", [])?;
+    drop(db);
+    assert!(Database::init(&path).is_err());
     Ok(())
 }

@@ -306,10 +306,51 @@ async fn optional_delivery_never_gates_answer_or_correction() -> Result<()> {
         get(routes.clone(), url("old")).await?.0,
         StatusCode::CONFLICT
     );
-    let (status, value) = get(routes, url(&dataset)).await?;
+    let (status, value) = get(routes.clone(), url(&dataset)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(value["lesson"]["pattern"]["kind"], "mate");
     assert_eq!(value["lesson"]["contrast"]["tried"], "a1a2");
     assert_eq!(value["lesson"]["moves"][0], "a1a8");
+
+    // A one-move correction still explains alternative replies. It must
+    // never grow the issued answer or depend on a readable puzzle title.
+    db.execute(
+        r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+        VALUES('fork','tactic',CAST(x'ff' AS TEXT),'white',
+        'rnbqkbnr/pppp2pp/8/4p3/8/2N1p3/PPPP1PPP/R1BQKBNR w KQkq - 0 1','fork','["d1h5"]')"#,
+        [],
+    )?;
+    study_store::issue(&db, Some(("fork", "tactic")))?;
+    let fork = study_store::state(&db)?.unwrap();
+    let path =
+        format!("/api/tactics/explanations/study-answer/{fork}?dataset={dataset}&miss_ply=0");
+    assert!(get(routes.clone(), path.clone()).await?.1.is_null());
+    review::answer(
+        &mut db,
+        AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt: fork,
+            action: AnswerAction::Play("d1e2".into()),
+        },
+    )?;
+    let (status, answer) = get(routes.clone(), path.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    let lesson = &answer["lesson"];
+    assert_eq!(lesson["pattern"]["kind"], "fork");
+    assert_eq!(lesson["moves"].as_array().unwrap().len(), 1);
+    let replies = lesson["frames"][1]["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 2);
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["reply"] == "g7g6" && r["extra_target"] == "h8")
+    );
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["reply"] == "e8e7" && r["forced"] == "e7f7")
+    );
+    assert_eq!(get(routes, path).await?.1, answer);
+    review::complete_test_correction(&mut db, &dataset, fork)?;
     Ok(())
 }

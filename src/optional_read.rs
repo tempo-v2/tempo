@@ -114,6 +114,7 @@ pub enum Reader {
     TacticalImpact,
     ImpactDispatch,
     TacticScanStatus,
+    RandomGamePuzzle,
     GamePuzzleCollection,
     GamePuzzleArchive,
     OpeningPatterns,

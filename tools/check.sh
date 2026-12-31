@@ -44,6 +44,8 @@ case "${1:-develop}" in
       printf '%s\n' 'Study cannot call its disclosure consumer or the annotation owner.' >&2
       exit 1
     fi
+    check_boundary db::random_index_resumes_schema_125_and_tracks_shared_qualification
+    check_boundary game_puzzles::tests::random_draw_uses_recent_misses_and_only_addressed_history
     check_boundary db::exchange_upgrade_preserves_impact_schema
     check_boundary exchange_verification::competing_cards_follow_daily_cutoff_and_pending_changes
     check_boundary exchange_verification::complete_search_requires_payoff_and_exact_answers
@@ -102,6 +104,9 @@ case "${1:-develop}" in
     check_boundary db::tactic_storage::contrast_upgrade::retained_full_line_never_inherits_capture_credit
     check_boundary db::tactic_storage::contrast_upgrade::comparison_install_requires_head_and_replay_requires_layout
     check_boundary db::tactic_storage::contrast_upgrade::schema_116_pending_answers_survive_capture_grants
+    check_boundary jobs::tests::local_upload_survives_provider_client_failure
+    check_boundary jobs::tests::provider_client_failure_retries_same_window
+    check_boundary jobs::tests::provider_fixture_reads_fragmented_headers
     check_boundary jobs::tests::empty_provider_window_advances_only_the_saved_cursor
     check_boundary tactic_capture::tests::promotion_preserves_confirmation_across_earlier_answers
     check_boundary jobs::tests::provider_inventory_limits_preserve_checkpoint

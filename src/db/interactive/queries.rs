@@ -411,6 +411,8 @@ query!(
     |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
 );
 
+query!(random_game_puzzle, crate::game_puzzles::random::Draw, crate::game_puzzles::random::Reply,
+       RandomGamePuzzle, crate::game_puzzles::random::draw);
 query!(game_puzzle_collection, crate::game_puzzles::Browse, crate::game_puzzles::Page,
        GamePuzzleCollection, crate::game_puzzles::browse);
 #[derive(serde::Deserialize)]

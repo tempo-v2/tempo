@@ -106,6 +106,11 @@ Open **http://127.0.0.1:41823**. Settings stores public player names. Games
 can import an entire provider archive, resume a failed import, or scan all
 stored games against the repertoire as it exists today. The service owns
 one background worker with bounded network calls and short SQLite writes.
+The worker accepts work after opening its reader and recovering jobs.
+Local PGN imports, scans and staged provider records need no HTTP client.
+The first remote request builds the client within its provider turn. A build
+failure leaves that job at its saved checkpoint. Retry can build the client
+again. Only successful construction is cached for the worker's lifetime.
 `serve DATABASE PORT --no-worker` runs the same browser and Study paths
 with no provider or scanner activity.
 

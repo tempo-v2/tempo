@@ -85,7 +85,7 @@ function italianCommands(title, miss, nudge, label) {
   return { initial, steps };
 }
 
-test("mounted Study delivers the same opening commands and effects for every title", { timeout: 60000 }, async t => {
+test("mounted Study delivers the same opening commands and effects for every title", { timeout: 90000 }, async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
@@ -202,9 +202,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
   let holdFocusRetry = false;
   let releaseFocusRetry;
   let completionTimers = 0;
+  let successTimers = 0;
   let attemptDeadline;
   const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
     if (delay === 700) completionTimers += 1;
+    if (delay === 1500) successTimers += 1;
     if (delay === 3000 || delay === 5000) {
       attemptDeadline = { delay, expire: () => callback(...args) };
     }
@@ -248,6 +250,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           feedback: null, assessment: null,
         } };
         const initial = retained || edited ? changed : prompt;
+        const priorTimers = successTimers;
         const leave = [{ kind: "leave" }, null];
         const steps = earlyLeave || retained || edited ? [leave] : interrupted
           ? [lineSteps[0], [{ kind: "advance" }, changed], leave] : lineSteps;
@@ -694,6 +697,16 @@ test("mounted Study delivers the same opening commands and effects for every tit
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
             assertNoActiveCount();
             await move("b2b4");
+            await until(() => successTimers > priorTimers && !document.querySelector(".learning-feedback"),
+              "a clean opening waits for the 1500 ms success timer after the cue fades");
+            assert.equal(button("Next card"), undefined);
+            assert.equal(trace.commands.at(-1).action.kind, "play");
+            assert.equal(successTimers, priorTimers + 1, "only terminal success starts the timer");
+          } else {
+            await until(() => button("Next card") && !button("Next card").disabled, "corrected line waits for Next");
+            assert.equal(successTimers, priorTimers, "a correction does not arm a success timer");
+            assert.equal(trace.commands.at(-1).action.kind, "play");
+            await act(async () => click("Next card"));
           }
           if (leaveReply) {
             await until(() => trace.commands.at(-1)?.action.kind === "leave", "final glide sends Leave");
@@ -1148,8 +1161,13 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
         playbackDelayMs: 0,
         sounds: { cancel() {}, play() {}, activation() {} },
       })));
+      await act(() => new Promise(resolve => setTimeout(resolve, 1600)));
+      assert.deepEqual(commands.map(command => command.kind), ["advance", "advance"]);
+      const next = [...document.querySelectorAll("button")].find(button => button.textContent === "Next card");
+      assert.ok(next && !next.disabled);
+      await act(async () => next.click());
       assert.deepEqual(commands.at(-1), { kind: "leave" },
-        "an accepted predecessor correction hands off without advancing its line");
+        "an accepted predecessor correction waits for Next and hands off without advancing its line");
     } finally {
       await act(async () => resumed.unmount());
     }

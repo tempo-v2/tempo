@@ -1886,3 +1886,125 @@ fn drill_miss_survives_restart_and_a_correct_drill() -> Result<()> {
     assert_eq!(state(&db)?, before);
     Ok(())
 }
+
+#[tokio::test]
+async fn random_draw_uses_recent_misses_and_only_addressed_history() -> Result<()> {
+    use chrono::{Days, Local};
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("random.sqlite3");
+    let mut db = crate::Database::init(&path)?;
+    let dataset = crate::db::dataset(&db)?;
+    let today = Local::now().date_naive();
+    for (age, motif, misses) in [
+        (0, "Fork", 2),
+        (29, "Fork", 1),
+        (30, "Pin", 100),
+        (0, "Pin", 1),
+        (0, "Mate", 70),
+    ] {
+        db.execute(
+            "INSERT INTO trend_daily VALUES(?,?,99,?,88)",
+            ((today - Days::new(age)).to_string(), motif, misses),
+        )?;
+    }
+    let fresh = || random::Draw {
+        dataset: dataset.clone(),
+        weights: None,
+        previous: None,
+    };
+    assert!(random::draw(&mut db, fresh())?.entry.is_none());
+    for (id, theme) in [("a", "Knight fork"), ("b", "Bishop fork"), ("c", "Pin")] {
+        db.execute(
+            "INSERT INTO lichess_versions(puzzle,version,fen,moves) VALUES(?,'1','unreadable','unreadable')",
+            [id],
+        )?;
+        db.execute("INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,motif,mate,verified_motif)
+            VALUES(?1,1,?1,'1','2020-01-01','irrelevant',0,?2)",(id,theme))?;
+    }
+    drop(db);
+    let mut db = Connection::open(&path)?;
+    // Negative control: a hidden solution lookup under the real aggregate must fail.
+    db.execute_batch("CREATE TEMP VIEW trend_daily AS SELECT * FROM main.trend_daily
+        WHERE EXISTS(SELECT 1 FROM lichess_versions)")?;
+    let guard = |ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name:
+                "metadata"
+                | "trend_daily"
+                | "trend_head"
+                | "trend_repair"
+                | "trend_pending"
+                | "game_puzzle_collection"
+                | "game_puzzle_random_slots"
+                | "game_puzzle_random_seed",
+            ..
+        }
+        | AuthAction::Select
+        | AuthAction::Function { .. }
+        | AuthAction::Transaction { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    };
+    db.authorizer(Some(guard));
+    let denied = random::draw(&mut db, fresh()).err().unwrap();
+    assert!(denied.to_string().contains("authorized") || denied.to_string().contains("prohibited"), "{denied}");
+    drop(db);
+    let mut db = Connection::open(&path)?;
+    db.authorizer(Some(guard));
+    for ticket in 0..4 {
+        let mut draws = [(4, ticket), (if ticket == 3 { 1 } else { 2 }, 0)].into_iter();
+        let result = random::select(&mut db, fresh(), |limit| {
+            let (expected, value) = draws.next().unwrap();
+            assert_eq!(limit, expected);
+            value
+        })?;
+        assert_eq!(
+            result.weights,
+            vec![("Fork".into(), 3), ("Mate".into(), 70), ("Pin".into(), 1)]
+        );
+        let address = result.entry.unwrap();
+        assert_eq!(address.played_day, "2020-01-01");
+        assert_eq!(address.puzzle, if ticket == 3 { "c" } else { "a" });
+    }
+    drop(db);
+    let mut db = Connection::open(&path)?;
+    db.execute("DELETE FROM trend_daily", [])?;
+    assert!(random::draw(&mut db, fresh())?.entry.is_none());
+    let resume = random::Draw {
+        weights: Some(json!([["Fork", 3]]).to_string()),
+        previous: Some("a".into()),
+        ..fresh()
+    };
+    assert_eq!(
+        random::draw(&mut db, resume)?.entry.unwrap().puzzle,
+        "b"
+    );
+    db.execute(
+        "INSERT INTO trend_daily VALUES(?,'Pin',0,1,0)",
+        [today.to_string()],
+    )?;
+    drop(db);
+    let writer = crate::writer::Writer::start(crate::Database::open(&path)?, None)?;
+    let routes = crate::router(
+        root.path(),
+        0,
+        Arc::new(crate::application::Runtime::new(path, writer.clone(), None)),
+    );
+    let reply = response(
+        routes,
+        Request::builder()
+            .uri(format!(
+                "/api/tactics/game-puzzles/random?dataset={dataset}"
+            ))
+            .header("host", "127.0.0.1:0")
+            .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 4096).await?)?;
+    assert_eq!(body["entry"]["dataset"], dataset);
+    assert_eq!(body["entry"]["puzzle"], "c");
+    assert_eq!(body["weights"], json!([["Pin", 1]]));
+    writer.close();
+    Ok(())
+}

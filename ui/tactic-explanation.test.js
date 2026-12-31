@@ -220,7 +220,7 @@ test("verify version, exact branch, legal replay and current position before com
   assert.ok(pinned.initial.some(s=>s.orig==="e1" && s.dest==="e6"));
 });
 
-test("material lessons identify the actual targets and withhold future attack rays",async()=>{
+test("material lessons preview guided attacks but withhold blocked discoveries",async()=>{
   const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
   for (const [start,root,pattern,recognition,text,ray] of [
     ["4q3/8/8/4k3/8/8/8/R6K w - - 0 1","a1e1",
@@ -262,7 +262,7 @@ test("material lessons identify the actual targets and withhold future attack ra
     if(ray){
       const showsRay=ply=>presentLessonFrame(decoded,ply,lesson.frames[ply].fen,false)
         .shapes.some(s=>s.orig===ray[0] && s.dest===ray[1]);
-      assert.equal(showsRay(0),false);
+      assert.equal(showsRay(0),pattern.kind==="fork" || pattern.kind==="skewer");
       assert.equal(showsRay(1),true);
     }
   }
@@ -395,6 +395,54 @@ test("the mating net includes the king's castling destination on the issued defe
   assert.match(presentLessonFrame(lesson,2,timeline[2].fen,false).progress,/O-O/);
 });
 
+test("solved full lines get one uninterrupted visible pause independent of enrichment", async t => {
+  const { root, button, window } = mount(t);
+  const { PuzzleBoard } = await loadExport("src/puzzle_play.jsx");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advances = [];
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    requests.push([path, options?.method]);
+    return Response.json(null, { status: 503 });
+  });
+  const solved = { dataset, play: 17, puzzle: "mate", mode: "study", color: "white",
+    fen: frames(fen, moves)[3].fen, step: 3, legal: [], last_move: moves[2],
+    result: { rating: "Good" }, solution: { fen, moves } };
+  const render = (play, props = {}) => act(async () => root.render(createElement(PuzzleBoard, {
+    view: { ...solved, play }, scope: "study", sounds, onSolved: () => advances.push(play), ...props,
+  })));
+  const wait = ms => act(async () => t.mock.timers.tick(ms));
+  function visible(show) {
+    document.hidden = !show;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  }
+  await render(17);
+  await wait(1499);
+  assert.deepEqual(advances, [], "a complete result must stay visible for 1.5 seconds");
+  await act(async () => button("Review solution").click());
+  await wait(2000);
+  await act(async () => button("Close review").click());
+  await wait(1400);
+  await act(async () => visible(false));
+  await wait(2000);
+  await act(async () => visible(true));
+  await wait(1499);
+  assert.deepEqual(advances, []);
+  await wait(1);
+  await render(17);
+  await wait(2000);
+  assert.deepEqual(advances, [17]);
+  await render(18);
+  await wait(1000);
+  await render(19, { holdContinuation: true });
+  await wait(2000);
+  assert.deepEqual(advances, [17], "changing the activity cancels the former timer");
+  await render(19);
+  await wait(1500);
+  assert.deepEqual(advances, [17, 19]);
+  assert.ok(requests.every(([, method]) => method !== "POST"));
+});
+
 test("pack repeat shows the accepted Study effect and first play keeps its learning feedback",async t=>{
   const {root}=mount(t);
   const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
@@ -412,4 +460,119 @@ test("pack repeat shows the accepted Study effect and first play keeps its learn
       correction:{step:0,fen,guide:moves[0]}},scope:"tactics",sounds})));
   assert.match(document.body.textContent,/Study scheduling is unavailable/);
   assert.doesNotMatch(document.body.textContent,/Queued for Study review/);
+});
+
+test("mate clues show one blue ray per guard direction up to the blocker", async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  const start="4rk2/p2p4/1p3B1P/2p2b2/2B5/8/PPP2PP1/2K1R2R w - - 0 1";
+  const line=["f6g7"], timeline=frames(start,line);
+  const net={king:"f8",flights:[],other_replies:0,blocked:["e8"],checkers:["g7"],
+    covered:[["e1","e7"],["c4","f7"],["h6","g7"],["c4","g8"]]};
+  timeline[1].net=net;
+  const reply={...evidence("study-play"),lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"mate",distance:1,net}}};
+  const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-play",17,0,start,line]));
+  for(const ply of [0,1]) for(const details of [false,true]){
+    const {shapes}=presentLessonFrame(lesson,ply,timeline[ply].fen,details);
+    assert.deepEqual(shapes.filter(s=>s.dest && s.brush==="blue").map(s=>s.orig+s.dest).sort(),
+      ["c4g8","e1e8","h6g7"]);
+    assert.ok(shapes.some(s=>s.orig==="f7" && !s.dest));
+    assert.equal(shapes.some(s=>s.orig==="g7" && s.dest==="f8"),ply===1);
+  }
+});
+
+test("mate guard ray continues through the king's vacated square after Re8#", async()=>{
+  const {decodeLesson,presentLessonFrame}=await loadExport("src/tactic_lesson.js");
+  const start="6k1/5ppp/8/8/8/8/8/K3R3 w - - 0 1";
+  const line=["e1e8"], timeline=frames(start,line);
+  const net={king:"g8",flights:[],other_replies:0,blocked:["f7","g7","h7"],checkers:["e8"],
+    covered:[["e8","f8"],["e8","h8"]]};
+  timeline[1].net=net;
+  const reply={...evidence("study-play"),lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"mate",distance:1,net}}};
+  const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-play",17,0,start,line]));
+  for(const ply of [0,1]){
+    const {shapes}=presentLessonFrame(lesson,ply,timeline[ply].fen,false);
+    assert.deepEqual(shapes.filter(s=>s.dest && s.brush==="blue").map(s=>s.orig+s.dest),
+      ply===1 ? ["e8h8"] : []);
+    assert.equal(shapes.some(s=>s.orig==="e8" && s.dest==="g8"),ply===1);
+  }
+});
+
+const queenStart = "rnbqkbnr/pppp2pp/8/4p3/8/2N1p3/PPPP1PPP/R1BQKBNR w KQkq - 0 1";
+function queenFork() {
+  const line = ["d1h5"], timeline = frames(queenStart,line);
+  timeline[1].replies = [
+    {reply:"e8e7",capture:"h5e5",forced:"e7f7"},
+    {reply:"g7g6",capture:"h5e5",extra_target:"h8"},
+  ];
+  return {...evidence("study-answer"), lesson:{moves:line,frames:timeline,
+    recognition:"find_double_attack",pattern:{kind:"fork",targets:["e5","e8"]}}};
+}
+
+test("disclosed Qh5+ previews both attacks and explains each defense without changing the guide", async t=>{
+  const {root,panel,board,button} = mount(t);
+  const {Study,Notifications,lessonReads} = await loadExport("src/study.jsx");
+  const move = "d1h5";
+  const current = {dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"white",
+    fen:queenStart,legal:[move,"d1e2"],result:{rating:"Again",display_move:move,
+      answers:[move],correction:{step:0,fen:queenStart,guide:move}}};
+  t.mock.method(globalThis,"fetch",async path=>Response.json(path==="/api/study" ? current :
+    path.startsWith("/api/tactics/explanations/") ? queenFork() : null));
+  await act(async()=>root.render(createElement(Notifications,null,createElement(Study,{sounds}))));
+  await until(panel);
+  assert.match(panel().textContent,/Ke7.*Qxe5\+.*forces Kf7/);
+  assert.match(panel().textContent,/g6.*Qxe5\+.*rook on h8/);
+  const arrows = () => board().querySelectorAll(".cg-shapes g path[filter]").length;
+  await until(()=>arrows()===3);
+  await act(async()=>button("Hide clues").click());
+  await until(()=>arrows()===1);
+  await act(async()=>button("Show clues").click());
+  await until(()=>arrows()===3);
+  assert.equal(board().dataset.fen,queenStart);
+  assert.equal(lessonReads.length,1);
+});
+
+test("fork preview uses the disclosed landing square, and never carries replies onto later frames", async()=>{
+  const {decodeLesson,presentLessonFrame} = await loadExport("src/tactic_lesson.js");
+  const reply = queenFork(), line = ["d1h5","e8e7","h5e5"];
+  const timeline = frames(queenStart,line);
+  timeline[1].replies = reply.lesson.frames[1].replies;
+  Object.assign(reply.lesson,{frames:timeline,moves:line});
+  const key = JSON.stringify([dataset,"study-answer",17,0,queenStart,line]);
+  const lesson = decodeLesson(reply,key);
+  for (const ply of [0,1,2,3]) {
+    const view = presentLessonFrame(lesson,ply,timeline[ply].fen,false);
+    assert.deepEqual(view.shapes.filter(s=>s.dest && s.brush==="blue").map(s=>s.orig+s.dest),
+      ply<2 ? ["h5e5","h5e8"] : []);
+    assert.equal(view.replies.length,ply<2 ? 2 : 0);
+  }
+  assert.equal(presentLessonFrame(lesson,0,timeline[1].fen,false),null);
+  timeline[1].replies[1] = timeline[1].replies[0];
+  assert.deepEqual(decodeLesson(reply,key).replies,[]);
+  timeline[1].replies.pop();
+  assert.deepEqual(decodeLesson(reply,key).replies,[]);
+  delete timeline[1].replies;
+  assert.deepEqual(decodeLesson(reply,key).initial,lesson.initial);
+});
+
+test("plain checking corrections show every king escape under details without requiring a fork",async t=>{
+  const {root,panel,button}=mount(t);
+  const {Study,Notifications}=await loadExport("src/study.jsx");
+  const start="4k3/p7/8/8/8/8/8/R6K w - - 0 1", line=["a1e1"];
+  const timeline=frames(start,line);
+  timeline[1].replies=["e8d7","e8d8","e8f7","e8f8"].map(reply=>({reply}));
+  const current={dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"white",
+    fen:start,legal:line,result:{rating:"Again",display_move:line[0],answers:line,
+      correction:{step:0,fen:start,guide:line[0]}}};
+  const reply={...evidence("study-answer"),lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"check"}}};
+  t.mock.method(globalThis,"fetch",async path=>Response.json(path==="/api/study" ? current :
+    path.startsWith("/api/tactics/explanations/") ? reply : null));
+  await act(async()=>root.render(createElement(Notifications,null,createElement(Study,{sounds}))));
+  await until(panel);
+  assert.match(panel().textContent,/4 legal replies/);
+  assert.doesNotMatch(panel().textContent,/Kf8/);
+  await act(async()=>button("Show details").click());
+  assert.match(panel().textContent,/Kd7.*Kd8.*Kf7.*Kf8/);
 });
