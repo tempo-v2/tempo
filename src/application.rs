@@ -2363,11 +2363,11 @@ async fn inspect_priority_gap(database: PathBuf, address: crate::coverage::prior
     crate::coverage::priority::inspect(database, address, crate::study_disclosure::withheld_opening_positions).await
 }
 
-operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
+operation_state!(PreviewGapEdit { database: PathBuf, shutdown: tokio::sync::watch::Sender<bool> });
 
 impl PreviewGapEdit {
     pub(super) async fn call(self, admission: crate::gap_edit::ReadAdmission, input: crate::gap_edit::Preview) -> ApiResult {
-        crate::gap_edit::preview(self.database, self.content_preparation, self.shutdown, admission, input,
+        crate::gap_edit::preview(self.database, self.shutdown, admission, input,
             crate::study_disclosure::withheld_opening_positions).await
     }
 }
@@ -2379,11 +2379,11 @@ impl ReplaceGap {
             crate::study_disclosure::withheld_opening_positions).await
     }
 }
-operation_state!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
+operation_state!(CorrectGap { database: PathBuf, shutdown: tokio::sync::watch::Sender<bool> });
 
 impl CorrectGap {
     pub(super) async fn call(self, admission: crate::gap_edit::ReadAdmission, input: crate::gap_edit::Correct) -> ApiResult {
-        crate::gap_edit::correct(self.database, self.content_preparation, self.shutdown, admission, input,
+        crate::gap_edit::correct(self.database, self.shutdown, admission, input,
             crate::study_disclosure::withheld_opening_positions).await
     }
 }

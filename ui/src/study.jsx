@@ -140,7 +140,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const [lastTactic, setLastTactic] = useState(null);
   const [lastTacticNote, setLastTacticNote] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
-  const hideOpenNote = card?.contrast && hidesTacticNote(card, noteAddress);
+  const hideOpenNote = hidesTacticNote(card, noteAddress);
   useLayoutEffect(() => {
     if (hideOpenNote) setNoteAddress(null);
   }, [hideOpenNote]);
@@ -157,7 +157,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   const staleBasis = useRef(null);
   const [staleDataset, setStaleDataset] = useState(null);
   const analysis = useCardAnalysis(card,recoveryDataset,staleDataset);
-  const studyCovered = overlayOpen || Boolean(analysis.opened || noteAddress && !hideOpenNote);
+  const studyObscured = overlayOpen || Boolean(analysis.opened);
+  const studyCovered = studyObscured || Boolean(noteAddress && !hideOpenNote);
   const recoveryCursors = useRef({});
   const [recoveryError, setRecoveryError] = useState(null);
   const recoveryPass = useRef(false);
@@ -1066,11 +1067,11 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   useEffect(() => {
     if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
   }, [staleDataset, pending, error, nextUnavailable]);
-  const visibility = useStudyVisibility(card, pending || studyCovered || staleDataset || queuedNext, (prior, next) => {
+  const visibility = useStudyVisibility(card, pending || studyObscured || staleDataset || queuedNext, (prior, next) => {
     if (shownCard.current !== prior || waiting.current || !hasCurrentDataset(prior.dataset)) return false;
     if (!sameStudyView(prior, next)) showCard(next);
     return true;
-  });
+  }, Boolean(noteAddress));
   const singleCorrection = card?.result?.correction;
   const correctingSingle = Boolean(singleCorrection?.guide);
   const correctiveMove = useCorrectionMove({ dataset: card?.dataset, activity: card?.attempt, correction: singleCorrection,
@@ -1270,23 +1271,30 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     return opening ? actions : <div className="controls study-card-controls" aria-label="Card actions">{actions}</div>;
   };
 
-  useEffect(() => {
-    if (!lastTactic) return;
-    // This optional lookup follows a settled result. It can outlive Next and
-    // never adds a wait to grading, progression, or the next prompt.
+  // The open editor may still point at an earlier result. Only refresh
+  // its address, never the private text or an unresolved Save.
+  const noteTarget = noteAddress ?? lastTactic;
+  const hideTarget = hidesTacticNote(card, noteTarget);
+  useLayoutEffect(() => {
+    if (!noteTarget || hideTarget) return;
+    const conceal = () => setLastTacticNote(null);
     return visibleRead(async signal => {
       try {
-        await checkStudyNoteAddress(lastTactic, signal);
-        if (!signal.aborted) setLastTacticNote(lastTactic);
-      } catch {
-        // An unavailable note or a tactic without a game has no Study effect.
+        await checkStudyNoteAddress(noteTarget, signal);
+        if (!signal.aborted) setLastTacticNote(noteTarget);
+      } catch (failure) {
+        if (signal.aborted) return;
+        conceal();
+        if (failure.code === "opening_answer_withheld" || failure.status === 404) {
+          setNoteAddress(open => open === noteTarget ? null : open);
+        }
       }
-    });
-  }, [lastTactic]);
+    }, 5000, { clearOnDisclosure: conceal });
+  }, [noteTarget, hideTarget]);
 
   const atResult = Boolean(card?.result || card?.puzzle?.result);
-  const hidesPreviousNote = hidesTacticNote(card, lastTacticNote);
-  const activeNote = lastTacticNote?.dataset === recoveryDataset && !staleDataset && !hidesPreviousNote && lastTacticNote;
+  const activeNote = lastTacticNote === lastTactic && lastTacticNote?.dataset === recoveryDataset &&
+    !staleDataset && !hideTarget && lastTacticNote;
   const showingTacticResult = atResult && activeNote && card.attempt === activeNote.attempt;
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
     onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
@@ -1316,6 +1324,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     {exercise}
   </FloatingActionMenu>{noteAddress && !hideOpenNote &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
+      concealed={visibility.withheld || lastTacticNote !== noteAddress || Boolean(staleDataset)}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}
   </MistakeSaveJournal></div></>;
   const savedCommandRecovery = <>

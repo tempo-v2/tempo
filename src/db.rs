@@ -418,6 +418,19 @@ fn upgrade_drill(db: &Connection) -> Result<()> {
 
 pub(crate) const READ_SETUP_STEPS: u32 = 32_768;
 
+/// Caller termination during setup, distinct from a broken database or
+/// a read that exhausted its own setup budget.
+#[derive(Debug)]
+pub(crate) struct ReadStopped;
+
+impl std::fmt::Display for ReadStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Read setup interrupted")
+    }
+}
+
+impl std::error::Error for ReadStopped {}
+
 pub(crate) struct ReadSetup {
     pub(crate) deadline: Instant,
     pub(crate) cancelled: Arc<AtomicBool>,
@@ -442,7 +455,7 @@ impl ReadSetup {
 
     fn resolve_until(&self, db: &Connection, stopped: impl Fn() -> bool + Clone + Send + 'static) -> Result<()> {
         self.check()?;
-        ensure!(!stopped(), "Read setup interrupted");
+        ensure!(!stopped(), ReadStopped);
         let stop = stopped.clone();
         let deadline = self.deadline;
         let cancelled = self.cancelled.clone();
@@ -458,7 +471,7 @@ impl ReadSetup {
         let result = Database::require_complete_schema(db);
         db.progress_handler(0, None::<fn() -> bool>);
         result?;
-        ensure!(!stopped(), "Read setup interrupted");
+        ensure!(!stopped(), ReadStopped);
         ensure!(self.steps.load(Ordering::Relaxed) < READ_SETUP_STEPS, "Read setup exceeded its VM budget");
         self.check()
     }
@@ -512,7 +525,7 @@ impl Database {
         stopped: impl Fn() -> bool + Clone + Send + 'static,
     ) -> Result<Connection> {
         setup.check()?;
-        ensure!(!stopped(), "Read setup interrupted");
+        ensure!(!stopped(), ReadStopped);
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout.min(setup.deadline.saturating_duration_since(Instant::now())))?;
         Self::configure_connection_policies(&db)?;

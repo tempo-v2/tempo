@@ -1375,6 +1375,38 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.notEqual(deliveries.at(-1).request, pending.saveRequest.request);
     assert.deepEqual(deliveries.at(-1).route.moves, ["a2a3"], "reload keeps the edited line for the next delivery");
 
+    // Older game drafts could originate from a tactical recommendation.
+    // Keep the Save retrievable even while the historical line is concealed.
+    const deliveryCount = deliveries.length;
+    for (const old of [true, false]) {
+      await act(async () => root.unmount());
+      const gameDraft = { ...pending, source: "game", continuationId: "game-draft",
+        ...(old ? {} : { analysisRef: null }) };
+      local.set(journalKey, JSON.stringify(gameDraft));
+      session.set(parkedA, JSON.stringify(gameDraft));
+      session.set(legacyKey + ":last", "A");
+      legacyAllowed = false;
+      await mount();
+      await click("Resume line draft");
+      const retained = () => document.querySelector('[aria-label="Retained library draft"]');
+      assert.equal(Boolean(retained()), old, "only an unbound predecessor game draft needs conservative authorization");
+      assert.ok(button("Retry save") && !button("Retry save").disabled, "retry the original game command");
+      assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, pending.saveRequest);
+      if (old) {
+        const sender = new BroadcastChannel("tempo-opening-disclosure");
+        try {
+          legacyAllowed = true;
+          await act(async () => sender.postMessage(null));
+          assert.ok(!retained(), "restore the legacy game draft when allowed");
+          legacyAllowed = false;
+          await act(async () => sender.postMessage(null));
+          assert.ok(retained(), "withdraw the retained game draft on a later peer transition");
+        } finally { sender.close(); }
+      }
+      assert.equal(deliveries.length, deliveryCount);
+    }
+    legacyAllowed = true;
+
     // The receipt may settle the journal before a tab writes new session state.
     const replaced = { ...aDraft, replacementSaved: true, replacementEntry: null };
     const replacementEntry = { command: { dataset: "A", request: "accepted-replacement" } };

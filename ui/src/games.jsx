@@ -285,7 +285,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   }
   function analyzeMove(target) {
     reviewPosition(target);
-    openAnalysis(target, game.route);
+    openAnalysis(target, null);
   }
   function showVariation(kind, ply, movement, continuation, report) {
     setReplayPosition({ ply: ply + 1, variation: { kind, ply, movement, continuation, report } });
@@ -456,11 +456,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     const board = position(game.route, example.ply);
     return example.continuation.map(movement => play(board, movement).san).join(" ");
   }, [example, game]);
-  function openAnalysis(at, route) {
+  function openAnalysis(at, hypothetical) {
+    // Library accepts an ordinary replay draft, never a recommendation
+    // stripped of the live report that authorized it.
+    const route = hypothetical ? reviewRoute : game.route;
     cancelReplay.current?.();
     importBeforeAnalysis.current = importDetails.current?.open ?? null;
     setAnalysisContext(null);
-    setWorkspace({ game, ply: at, line: {
+    setWorkspace({ game, ply: at, reportVariation: Boolean(hypothetical), line: {
       dataset: game.dataset, id: game.id, color: game.learner_color, route,
       repertoire_id: repertoire?.id,
     } });
@@ -476,10 +479,10 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       analysisContext.dataset === game.dataset);
     return <><AnalyzeLine authorized={authorized}
       line={workspace.line} playedRoute={workspace.game.route} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
-      onBack={() => setWorkspace(null)} onAuthor={route => {
+      onBack={() => setWorkspace(null)} onAuthor={workspace.reportVariation ? undefined : route => {
         if (!authorized || document.hidden) return;
         addOpening({ ...route, source: "game", dataset: game.dataset, color: game.learner_color, destination: repertoire });
-      }} onAuthorComparison={route => {
+      }} onAuthorComparison={workspace.reportVariation ? undefined : route => {
         if (!authorized || document.hidden || route.dataset !== game.dataset) return;
         addOpening({ ...route, source: "game" });
       }} />
@@ -519,7 +522,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             <button className="primary" type="button" onClick={() => analyzeMove(previousLearnerPly)}>
               Review my previous move
             </button>}
-          <button type="button" onClick={() => openAnalysis(ply, reviewRoute)}>Analyze position</button>
+          <button type="button" onClick={() => openAnalysis(ply, variation)}>Analyze position</button>
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">

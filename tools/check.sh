@@ -268,6 +268,7 @@ case "${1:-develop}" in
     check_boundary opening_engine::tests::explicit_priority_preempts_dispatched_and_undispatched_ipc
     check_boundary opening_engine::tests::automatic_admission_cannot_claim_the_explicit_reservation
     check_boundary threat_analysis::tests::explicit_threat_preempts_progressive_analysis_and_then_resumes
+    check_boundary preview_tests::coverage_reads_do_not_spend_command_preparation
     check_boundary preview_tests::preparation_slots_keep_preview_staging_and_commands_independent
     check_boundary preview_tests::shutdown_retains_database_lock_until_detached_gap_preparation_exits
     check_boundary preview_tests::shutdown_retains_database_lock_until_detached_coverage_child_is_reaped

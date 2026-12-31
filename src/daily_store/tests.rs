@@ -7818,8 +7818,22 @@
         db::FIRST_SETUP_STEP.set(Some(Box::new(move || {
             cancel.send_replace(true);
         })));
-        assert!(capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop)).is_err());
+        let interrupted = capture_before(&path, Instant::now() + READ_BUDGET, Some(&stop)).unwrap_err();
         assert!(*stop.borrow());
+        finish_stopping_lane(Lane::Day, interrupted)?;
+
+        // Shutdown can land after capture_before checks the signal but
+        // before SQLite runs its first VM instruction.
+        let setup = db::ReadSetup {
+            deadline: Instant::now() + READ_BUDGET,
+            cancelled: Arc::default(),
+            steps: Arc::default(),
+        };
+        let cancelled = Database::read_until(&path, Duration::ZERO, &setup, || true).unwrap_err();
+        assert_eq!(setup.steps.load(std::sync::atomic::Ordering::Relaxed), 0);
+        finish_stopping_lane(Lane::Day, cancelled)?;
+        let failed = Database::read_until(&path.with_extension("absent"), Duration::ZERO, &setup, || false).unwrap_err();
+        assert!(finish_stopping_lane(Lane::Day, failed).is_err(), "an actual open failure must survive shutdown");
         capture_before(&path, Instant::now() + READ_BUDGET, None)?;
         Ok(())
     }

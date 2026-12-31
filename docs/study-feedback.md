@@ -369,7 +369,11 @@ reads the private text. The note is shared with Games at the archived
 game and original ply. **Last tactic note** keeps the most recent eligible
 position available after automatic advance. **Open in Games** inside the
 note editor opens the recorded position. The note is optional presentation
-context and is absent from blind Study and progression commands.
+context. Both Study reads check current blind positions, including either
+ungraded comparison board. Hide an editor on a peer hint or visibility
+loss while verifying its address, close it on overlap and keep unrelated
+drafts. Grading never reopens a closed editor. Games retains direct access
+to the archived note. Progression commands never read notes.
 
 Both surfaces save the same note using its addressed revision and an exact
 32-character request identity. A note is up to 4,096 UTF-8 bytes. Exact replay

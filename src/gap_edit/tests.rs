@@ -213,7 +213,6 @@ async fn replacement_preview_and_confirmation_ignore_additive_checkpoints() -> R
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let view = preview(
         path.clone(),
-        slots.clone(),
         shutdown,
         ReadAdmission::preview()?,
         Preview { draft: draft.clone(), replacements: choices.clone() },
@@ -268,11 +267,9 @@ async fn replacement_preview_rejects_equal_revisions_from_a_different_dataset() 
     copied.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     drop(copied);
 
-    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let result = preview(
         path.clone(),
-        slots,
         shutdown,
         ReadAdmission::preview()?,
         Preview { draft, replacements: choices },

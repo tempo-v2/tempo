@@ -452,6 +452,34 @@ pub async fn preview(
     })))
 }
 
+// Wire output can extend past the proposed override. Authorize every
+// pre-move board that will actually be delivered, not the final position.
+fn comparison_positions(
+    fen: &str,
+    moves: &[String; 2],
+    result: &crate::tactic_worker_protocol::ReplyComparison,
+    addressed: &mut BTreeSet<String>,
+) -> Result<()> {
+    use crate::tactic_worker_protocol as wire;
+    let wire::ReplyComparison::Evaluated { lines, best, depth, .. } = result else {
+        return Ok(());
+    };
+    ensure!(*depth == wire::REPLY_COMPARISON_DEPTH && lines.len() == moves.len(), Unavailable);
+    let board = chess::position(fen)?;
+    chess::parse_move(&board, &best.first_move)?;
+    for movement in moves {
+        let line = lines.iter().find(|line| &line.first_move == movement).ok_or(Unavailable)?;
+        ensure!(line.variation.first() == Some(movement)
+            && line.variation.len() <= wire::REPLY_COMPARISON_PLIES, Unavailable);
+        let route = chess::Route { fen: fen.into(), moves: line.variation.clone() };
+        chess::visit_route(&route, |_, board, _| {
+            addressed.insert(chess::position_id(board));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub async fn compare(
     database: std::path::PathBuf,
     opening_engine: Option<crate::opening_engine::Endpoint>,
@@ -500,14 +528,16 @@ pub async fn compare(
         .map_err(ApiError)?;
     let result = crate::opening_engine::compare_replies(
         opening_engine.as_ref(),
-        fen,
-        moves,
+        fen.clone(),
+        moves.clone(),
         deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
     )
     .await;
     let Edit {
-        dataset, base, color, variant, basis: observed, command, addressed_positions, ..
+        dataset, base, color, variant, basis: observed, command, mut addressed_positions, ..
     } = edit;
+    comparison_positions(&fen, &moves, &result, &mut addressed_positions)
+        .map_err(|_| ApiError(Unavailable.into()))?;
     let returned_dataset = dataset.clone();
     // The second snapshot gets at most one read budget and can never
     // extend the original comparison lifetime, including HTTP intake.

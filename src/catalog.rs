@@ -1913,13 +1913,24 @@ fn tactic_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tactic> {
     })
 }
 
-/// The recorded occurrence supplied by the publisher of this catalog card.
-pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(String, usize)>> {
-    Ok(db.query_row(
-        "SELECT game_id,game_ply FROM tactics WHERE id=?1 AND game_id IS NOT NULL AND game_ply IS NOT NULL",
+/// The publisher's recorded occurrence and the decision it addresses.
+pub(crate) struct TacticOrigin {
+    pub game: String,
+    pub ply: usize,
+    pub position: String,
+}
+
+pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<TacticOrigin>> {
+    let row = db.query_row(
+        "SELECT t.game_id,t.game_ply,CASE WHEN octet_length(c.fen)<=512 THEN c.fen END
+         FROM tactics t JOIN cards c ON c.id=t.id
+         WHERE t.id=?1 AND t.game_id IS NOT NULL AND t.game_ply IS NOT NULL",
         [card],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?)
+        |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)),
+    ).optional()?;
+    row.map(|(game, ply, fen)| Ok(TacticOrigin {
+        game, ply, position: chess::position_id(&chess::position(&fen)?),
+    })).transpose()
 }
 
 pub(crate) struct GameMaterialRecipe {

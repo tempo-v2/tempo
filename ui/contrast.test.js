@@ -146,6 +146,81 @@ test("mounted Study and manual comparisons lock guesses, recover and correct on 
     http.mock.restore();
   }
 
+  // Another tab can advance while the note editor covers the old result.
+  for (const [trigger, match] of [["peer", 0], ["hide", 1], ["peer", null]]) {
+    const boards = newBoards();
+    const comparison = { dataset, activity_mode: "contrast",
+      contrast: { id: 91, practice: false, revision: 0, boards, phase: "prompt", color: "white" } };
+    const fen = match === null ? new Chess().fen() : boards[match].fen.replace(/\d+ \d+$/, "9 22");
+    const answer = answers[match ?? 0];
+    const earlier = { dataset, attempt: 92, kind: "tactic", activity_mode: "single_answer", color: "white", fen,
+      legal: [answer], result: { rating: "Again", display_move: answer, answers: [answer] } };
+    const button = label => [...document.querySelectorAll("button")].find(b => b.textContent === label);
+    const note = () => document.querySelector('dialog[aria-label="Position note"]');
+    const content = () => note()?.querySelector("textarea")?.defaultValue;
+    const release = Promise.withResolvers();
+    let changed = false, checks = 0, reads = 0;
+    const commands = [];
+    const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+      if (options.method === "POST") commands.push(path);
+      switch (new URL(path, "http://tempo.test").pathname) {
+        case "/api/context": return Response.json({ dataset });
+        case "/api/study":
+          if (!changed) return Response.json(earlier);
+          checks++;
+          await release.promise;
+          return Response.json(comparison);
+        case "/api/study/notes/92/address":
+          if (changed) {
+            await release.promise;
+            if (match !== null) return Response.json({ code: "opening_answer_withheld" }, { status: 409 });
+          }
+          return Response.json({ game: "g", ply: 6 });
+        case "/api/study/notes/92":
+          reads++;
+          return Response.json({ game: "g", ply: 6, revision: 0, text: answer });
+        default: return Response.json(null);
+      }
+    });
+    await act(async () => root.render(createElement(Notifications, null, createElement(Study,
+      { key: "peer-note-" + trigger + match, sounds: { play() {}, cancel() {} }, playbackDelayMs: 0 }))));
+    await until(() => button("Add note"), "address confirmed");
+    await act(async () => button("Add note").click());
+    await until(() => content() === answer, "saved text visible on original result");
+    changed = true;
+    if (trigger === "peer") {
+      const sender = new BroadcastChannel("tempo-opening-disclosure");
+      const receiver = new BroadcastChannel("tempo-opening-disclosure");
+      try {
+        await act(async () => {
+          const event = new Promise(resolve => { receiver.onmessage = resolve; });
+          sender.postMessage(null);
+          await event;
+        });
+      } finally { sender.close(); receiver.close(); }
+    } else {
+      document.hidden = true;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    }
+    assert.equal(content(), undefined, "conceal note before permission returns on " + trigger);
+    if (trigger === "hide") {
+      document.hidden = false;
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    }
+    await act(async () => release.resolve());
+    await until(() => checks > 0 && board(1), "peer comparison replaces old result");
+    if (match !== null) {
+      assert.ok(!note(), "matching note closes");
+      assert.ok(!button("Last tactic note"));
+    } else {
+      await until(() => content() === answer, "unrelated editor retained");
+    }
+    assert.equal(reads, 1, "no second read of private text");
+    assert.deepEqual(commands, []);
+    await act(async () => root.render(null));
+    http.mock.restore();
+  }
+
   for (const mask of [0, 1, 2, 3, 5, 7, 9]) {
     const surrender = mask === 9;
     const cross = mask >= 5;

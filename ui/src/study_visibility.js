@@ -6,13 +6,13 @@ import { decodeStudyReply } from "./study_reply.js";
 // A result, a played prefix or a guide is permission to show one issued
 // activity. Peer transitions retire that permission even during delivery.
 // GET Current has no authority to advance, grade, or settle a journal.
-export function useStudyVisibility(card, suspended, receive) {
+export function useStudyVisibility(card, suspended, receive, noteOpen = false) {
   const revision = useRef(0);
   const confirmed = useRef(0);
   const [change, setChange] = useState(0);
   const [message, setMessage] = useState("");
   const replace = useEffectEvent(receive);
-  const detailed = Boolean(card?.result || card?.puzzle?.result || card?.puzzle?.step ||
+  const detailed = Boolean((card && noteOpen) || card?.result || card?.puzzle?.result || card?.puzzle?.step ||
     card?.opening || card?.contrast);
   useLayoutEffect(() => {
     const retire = () => {

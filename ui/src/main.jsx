@@ -376,7 +376,7 @@ function App({ privateAccess }) {
     setLearnSide(side);
     setCreateOpening(true);
     setOpeningTab("Library");
-    setDraft(route?.source === "game" ? { ...route, continuationId: crypto.randomUUID() } : route);
+    setDraft(route?.source === "game" ? { analysisRef: null, ...route, continuationId: crypto.randomUUID() } : route);
     setPage("Openings");
   }
   function editCard(target) {

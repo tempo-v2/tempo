@@ -630,15 +630,21 @@ function DatasetGaps({
             return;
           }
           const observed = observedReport();
-          if (observed && (observed.id !== page.id || observed.basis !== page.disclosure_basis)) {
-            resetReportReads();
+          if (observed && observed.id === page.id && observed.basis === page.disclosure_basis) {
+            // Keep appended pages and the user's selection during an unchanged poll.
+            setReport(current => current ? keepReportFreshness(current, page) : current);
+            return;
           }
+          if (observed) resetReportReads();
           publishReport(page);
         });
       } catch (error) {
         if (ownsRead()) rejectReport(error.message);
       }
-    }, undefined, { refreshOnReturn: true });
+    }, 5000, { clearOnDisclosure: () => {
+      justLoaded = false;
+      concealReport();
+    } });
   }, [reload, requestedReport, variantSave.dataset]);
   const needsGapPage = Boolean(report && gapIndex >= report.gaps.length && gapIndex < report.total);
   useEffect(() => {

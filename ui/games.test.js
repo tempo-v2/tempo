@@ -758,6 +758,15 @@ test("mounted Games labels only the immutable played move when analyzing a misse
     assert.deepEqual(annotations(), ["Ra2"], "The original game move remains annotated at the shared prefix");
     await click("Next move");
     assert.deepEqual(annotations(), [], "Stepping back into the detector branch must not annotate its continuation");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1... Kf7 2. Rxe5";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /Rxe5/, "the report branch remains available for analysis");
+    assert.ok(!button("Add analysis line to repertoire"), "a report variation cannot become a raw game draft");
     await click("Back to game");
     await click("Played continuation · Ra2");
     await click("Analyze position");

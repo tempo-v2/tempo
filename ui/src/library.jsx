@@ -296,9 +296,10 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const studyDraft = continuation?.source === "study";
   const analysisRef = continuation?.analysisRef;
   const studyProof = useStudyDraftAuthorization(analysisRef, continuation?.dataset);
-  // Older targeted Study drafts shared the Browser envelope. Only new
-  // ordinary Browser drafts explicitly declare that no card was used.
-  const legacy = studyDraft && !analysisRef || continuation?.source === "browser" && analysisRef === undefined;
+  // Predecessor Browser and game drafts could carry protected content
+  // without an address. Current ordinary drafts explicitly carry null.
+  const legacy = studyDraft && !analysisRef ||
+    (gameDraft || continuation?.source === "browser") && analysisRef === undefined;
   const legacyAllowed = useLegacyDraftPermission(legacy ? continuation.dataset : null);
   const studyConcealed = legacy ? !legacyAllowed : Boolean(analysisRef && !studyProof.authorized);
   const libraryDraft = continuation?.source === "library" || studyDraft;

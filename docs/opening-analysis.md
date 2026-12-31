@@ -251,6 +251,13 @@ Masters. A player can choose and confirm any legal reply directly at any depth.
 
 Openings Browse, saved-line replay, game replay and the opening editor use the same board timeline and sources. The user can step through a published route, try moves in memory and return to the original route. Only the owning editor can stage or save a reply. Study supplies the authorized published card address and handles return after a save. Analysis receives an authorized route and never supplies a Study move, assessment or Queue input.
 
+Games keeps analysis of a suggested alternative with its report. That
+workspace cannot transfer its hypothetical moves into an ordinary Library
+draft. Recorded replay still supports repertoire authoring. Current ordinary
+game drafts explicitly carry a null analysisRef. Older game drafts without
+this declaration use the same conservative disclosure check as older
+unaddressed Browser drafts. Retain the original Save request during checks.
+
 Tempo UI owns board shortcuts. Left and Right seek one ply in the active
 viewer's disclosed timeline. Shift with either arrow seeks its beginning or
 end. Home and End do the same with board or move-control focus. F flips the
@@ -353,7 +360,10 @@ read snapshot before reading Catalog data. The saved replacement list discloses
 the route through each permitted alternate only.
 An engine comparison rechecks the profile, variant basis and addressed
 positions before returning notation or evaluation under one operation
-deadline. Fresh saves recheck the prepared protected-position addresses in
+deadline. Include every pre-move position in both engine lines. An overlap
+with blind Study withholds the comparison. A peer change or hide retires
+the preview, comparison and pending removal confirmation. Revalidate
+visible saved replacements and reports without rerunning Stockfish. Fresh saves recheck the prepared protected-position addresses in
 the short writer transaction. An exact accepted or discarded command
 recovers its receipt before this recheck. Removing an override first
 authorizes its saved lead-in and the affected continuation prefixes. The

@@ -7596,7 +7596,7 @@ mod preview_tests {
             "report":"shutdown-gap", "gap":0, "pgn":"1. e4 e5 2. Nf3",
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
-            database.clone(), app.test_content_slots(), shutdown.clone(), gap_edit::ReadAdmission::preview()?,
+            database.clone(), shutdown.clone(), gap_edit::ReadAdmission::preview()?,
             request, study_disclosure::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
@@ -7997,6 +7997,62 @@ mod preview_tests {
         assert_eq!(saved, (1, 1, receipt["id"].as_i64().unwrap(), 1));
         assert_eq!(std::fs::read(poison)?, b"obsolete staging path is unavailable");
         drop(full);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coverage_reads_do_not_spend_command_preparation() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("independent-gap-reads.sqlite3");
+        let db = Database::init(&database)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let routes = router(Path::new("."), port, app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build()?;
+        let post = |route: &str, body: Value| {
+            client.post(format!("http://127.0.0.1:{port}/api/{route}")).json(&body)
+        };
+        let draft = json!({"report":"absent","gap":0,"pgn":"1. e4 e5"});
+        let mut deliveries = Vec::new();
+        for (route, body) in [
+            ("coverage/preview", draft.clone()),
+            ("coverage/correct", json!({"draft":draft,"position":"before"})),
+        ] {
+            let (entered, running) = oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            gap_edit::hold_shutdown_preparation(database.clone(), move || {
+                let _ = entered.send(());
+                let _ = held.recv_timeout(Duration::from_secs(6));
+            });
+            let delivery = tokio::spawn(post(route, body).send());
+            tokio::time::timeout(Duration::from_secs(2), running).await??;
+            deliveries.push((release, delivery));
+            assert_eq!(post(route, json!({})).send().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let dataset = db::dataset(&Database::read(&database)?)?;
+        let opening = json!({"name":"Independent","color":"white","dataset":dataset,
+            "request":"c06e0123-3141-4849-b001-c001cafe0001",
+            "route":{"fen":chess::fen(&chess::position("")?),"moves":["e2e4"]}});
+        let accepted = post("openings", opening.clone()).send().await?;
+        assert!(accepted.status().is_success(),
+            "optional Coverage reads denied opening Save: {}", accepted.status());
+        let receipt = accepted.json::<Value>().await?;
+        let replay = post("openings", opening).send().await?.error_for_status()?.json::<Value>().await?;
+        assert_eq!(receipt, replay, "the original Save must remain recoverable");
+        assert_eq!(app.test_content_slots().available_permits(), 2);
+        for (release, request) in deliveries {
+            release.send(())?;
+            let refused = request.await??;
+            assert!(!refused.status().is_success());
+            assert_ne!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let count = Database::read(&database)?.query_row(
+            "SELECT count(*) FROM authored_openings WHERE name='Independent'", [], |row| row.get::<_, i64>(0),
+        )?;
+        assert_eq!(count, 1);
         server.abort();
         Ok(())
     }
