@@ -85,16 +85,22 @@ pub(super) async fn change_coverage_exclusion(
 
 pub(super) async fn start_coverage(
     State(app): State<application::StartCoverage>,
-    Json(scan): Json<crate::coverage::Scan>,
-) -> ApiResult {
-    app.call(scan).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = crate::coverage::ScanAdmission::reserve()
+        .map_err(|error| ApiError(error).into_response())?;
+    let scan = read_json_before(request, admission.receive_by().into()).await?;
+    Ok(app.call(admission, scan).await.into_response())
 }
 
 pub(super) async fn preview_gap_edit(
     State(app): State<application::PreviewGapEdit>,
-    Json(input): Json<crate::gap_edit::Preview>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = crate::gap_edit::ReadAdmission::preview()
+        .map_err(|error| ApiError(error).into_response())?;
+    let input = read_json_before(request, admission.receive_by().into()).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn replace_gap(
@@ -106,9 +112,12 @@ pub(super) async fn replace_gap(
 
 pub(super) async fn correct_gap(
     State(app): State<application::CorrectGap>,
-    Json(input): Json<crate::gap_edit::Correct>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let admission = crate::gap_edit::ReadAdmission::correction()
+        .map_err(|error| ApiError(error).into_response())?;
+    let input = read_json_before(request, admission.receive_by().into()).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn save_gap(
@@ -326,16 +335,21 @@ pub(super) async fn create_variant(
 
 pub(super) async fn preview_variant(
     State(app): State<application::PreviewVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Preview>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = crate::optional_read::Reader::VariantPreview;
+    let (admission, input) = admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(app.call(admission, input).await.into_response())
 }
 
 pub(super) async fn compare_variant(
     State(app): State<application::CompareVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Compare>,
-) -> ApiResult {
-    app.call(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let received = std::time::Instant::now();
+    let reader = crate::optional_read::Reader::VariantCompare;
+    let (admission, input) = admitted_read_input(request, reader, received + crate::optional_read::DEADLINE).await?;
+    Ok(app.call(admission, received, input).await.into_response())
 }
 
 pub(super) async fn save_variant(
@@ -465,21 +479,46 @@ pub(super) async fn opening_anchor(
 mod tests;
 
 #[cfg(test)]
+async fn send_test_request<S>(mut router: S, request: Request) -> anyhow::Result<Response>
+where S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible> {
+    Ok(router.call(request).await?)
+}
+
+#[cfg(test)]
+pub(super) async fn post_gap_preview(
+    app: &crate::App,
+    draft: &impl serde::Serialize,
+    replacements: &crate::opening_replacement::Choices,
+) -> anyhow::Result<serde_json::Value> {
+    use axum::{body::{Body, to_bytes}, http::header};
+    let directory = tempfile::tempdir()?;
+    let mut input = serde_json::to_value(draft)?;
+    if !replacements.is_empty() {
+        input["replacements"] = serde_json::to_value(replacements)?;
+    }
+    let request = Request::post("/api/coverage/preview")
+        .header(header::HOST, "127.0.0.1:0")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&input)?))?;
+    let reply = send_test_request(crate::router(directory.path(), 0, app.clone()), request).await?;
+    let status = reply.status();
+    let bytes = to_bytes(reply.into_body(), crate::optional_read::MAX_JSON).await?;
+    assert_eq!(status, axum::http::StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()> {
     use crate::optional_read::Reader;
     use axum::{body::Body, http::{StatusCode, header}};
-    async fn send<S>(mut router: S, request: Request) -> anyhow::Result<Response>
-    where S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible> {
-        Ok(router.call(request).await?)
-    }
     let root = tempfile::tempdir()?;
     let database = root.path().join("ingress.sqlite");
     let db = crate::db::Database::init(&database)?;
     let writer = crate::writer::Writer::start(db, None)?;
     let app = std::sync::Arc::new(crate::Runtime::new(database, writer.clone(), None));
     let router = crate::router(root.path(), 0, app);
-    let post = |path: &str, body| send(router.clone(), Request::post(format!("/api/{path}"))
+    let post = |path: &str, body| send_test_request(router.clone(), Request::post(format!("/api/{path}"))
         .header(header::HOST, "127.0.0.1:0")
         .header(header::CONTENT_TYPE, "application/json")
         .body(body).unwrap());
@@ -506,6 +545,27 @@ async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()
         assert_eq!(slot.available_permits(), 1);
         assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST);
         assert_eq!(slot.available_permits(), 1);
+    }
+    // Exercise the HTTP adapter, including routes that have no SQLite
+    // Reader. A malformed second body must be refused before extraction.
+    for path in [
+        "openings/edit/preview", "coverage/variants/preview", "coverage/variants/compare",
+        "coverage/preview", "coverage/correct", "coverage",
+    ] {
+        let mut pending = Box::pin(post(path, incomplete()));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending(), "{path}");
+        let busy = tokio::time::timeout(std::time::Duration::from_millis(100), post(path, Body::from("{"))).await??;
+        if busy.status() != StatusCode::SERVICE_UNAVAILABLE {
+            assert_eq!(busy.status(), StatusCode::BAD_REQUEST, "{path}");
+            unreserved.push(path);
+            continue;
+        }
+        drop(pending);
+        assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST, "{path}");
+        let expired = tokio::time::timeout(std::time::Duration::from_millis(2300), post(path, incomplete())).await??;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert_eq!(post(path, Body::from("{")).await?.status(), StatusCode::BAD_REQUEST, "{path}");
     }
     writer.close();
     assert!(unreserved.is_empty(), "held body outside admission: {unreserved:?}");

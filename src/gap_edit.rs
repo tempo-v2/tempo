@@ -555,8 +555,10 @@ async fn prepare_gap<T: Send + 'static>(
     .await
 }
 
+const PREPARATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn preparation_deadline() -> std::time::Instant {
-    std::time::Instant::now() + std::time::Duration::from_secs(10)
+    std::time::Instant::now() + PREPARATION_BUDGET
 }
 
 #[derive(Deserialize)]
@@ -567,15 +569,49 @@ pub struct Preview {
     replacements: opening_replacement::Choices,
 }
 
-pub async fn preview(
+// Reserve only this operation during upload. In particular a partial
+// request must not occupy shared command preparation or a database handle.
+pub(crate) struct ReadAdmission {
+    _permit: tokio::sync::SemaphorePermit<'static>,
+    received: std::time::Instant,
+}
+
+impl ReadAdmission {
+    pub(crate) fn preview() -> Result<Self> {
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        Self::reserve(&SLOT)
+    }
+
+    pub(crate) fn correction() -> Result<Self> {
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        Self::reserve(&SLOT)
+    }
+
+    fn reserve(slot: &'static tokio::sync::Semaphore) -> Result<Self> {
+        let received = std::time::Instant::now();
+        let permit = slot.try_acquire().map_err(|_| crate::optional_read::Unavailable)?;
+        Ok(Self { _permit: permit, received })
+    }
+
+    pub(crate) fn receive_by(&self) -> std::time::Instant {
+        self.received + std::time::Duration::from_secs(2)
+    }
+
+    fn deadline(&self) -> std::time::Instant {
+        self.received + PREPARATION_BUDGET
+    }
+}
+
+pub(crate) async fn preview(
     database: std::path::PathBuf,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    admission: ReadAdmission,
     input: Preview,
     withheld: coverage::WithheldPositions,
 ) -> ApiResult {
-    let deadline = preparation_deadline();
-    let (release, view) = prepare_gap(
+    let deadline = admission.deadline();
+    let (admission, release, view) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
@@ -624,12 +660,12 @@ pub async fn preview(
                 }
                 Some(line_revision)
             };
-            Ok((Release { dataset: edit.dataset, repertoire: edit.repertoire, revision: edit.revision,
+            Ok((admission, Release { dataset: edit.dataset, repertoire: edit.repertoire, revision: edit.revision,
                 line_revision, disclosure }, edit.preview))
         },
     )
     .await?;
-    check_fresh(database, &content_preparation, deadline, release, withheld, shutdown.subscribe()).await?;
+    check_fresh(database, &content_preparation, admission, release, withheld, shutdown.subscribe()).await?;
     Ok(Json(view))
 }
 
@@ -914,12 +950,13 @@ struct Release {
 async fn check_fresh(
     database: std::path::PathBuf,
     slots: &std::sync::Arc<tokio::sync::Semaphore>,
-    deadline: std::time::Instant,
+    admission: ReadAdmission,
     release: Release,
     withheld: coverage::WithheldPositions,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ApiError> {
-    prepare_gap(database, slots, deadline, Some(shutdown), move |snapshot, _| {
+    prepare_gap(database, slots, admission.deadline(), Some(shutdown), move |snapshot, _| {
+        let _physical = admission;
         crate::db::check_dataset(snapshot, &release.dataset)?;
         release.disclosure.recheck(&withheld(snapshot)?)?;
         ensure!(
@@ -944,16 +981,17 @@ pub struct Correct {
     movement: Option<String>,
 }
 
-pub async fn correct(
+pub(crate) async fn correct(
     database: std::path::PathBuf,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    admission: ReadAdmission,
     input: Correct,
     withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     use anyhow::Context;
-    let deadline = preparation_deadline();
-    let (release, result) = prepare_gap(
+    let deadline = admission.deadline();
+    let (admission, release, result) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
@@ -1002,7 +1040,7 @@ pub async fn correct(
                     &mut |position| disclosure.position(position),
                 )?
             };
-            Ok((Release { dataset: edit.dataset, repertoire: edit.repertoire, revision: edit.revision,
+            Ok((admission, Release { dataset: edit.dataset, repertoire: edit.repertoire, revision: edit.revision,
                 line_revision: None, disclosure }, json!(correction)))
         },
     )
@@ -1010,7 +1048,7 @@ pub async fn correct(
     check_fresh(
         database,
         &content_preparation,
-        deadline,
+        admission,
         release,
         withheld,
         shutdown.subscribe(),

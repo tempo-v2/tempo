@@ -178,7 +178,7 @@ async fn retired_priority_generation_rejects_fresh_use_and_replays_an_accepted_s
     let (stop, _) = tokio::sync::watch::channel(false);
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     fresh.push(
-        matches!(crate::gap_edit::preview(path.clone(), slots.clone(), stop,
+        matches!(crate::gap_edit::preview(path.clone(), slots.clone(), stop, crate::gap_edit::ReadAdmission::preview()?,
         serde_json::from_value(draft.clone())?, |_| Ok(vec![])).await,
         Err(error) if error.0.is::<catalog::Stale>()),
     );

@@ -24,7 +24,7 @@ import { useLearningFeedback, useCorrectionMove } from "./learning_feedback.jsx"
 import { moveShapes } from "./exercise_feedback.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
+import { deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
@@ -48,7 +48,6 @@ function retryableDelivery(error) {
     (!error.code && [502, 503, 504].includes(error.status));
 }
 const recoveryPage = 8;
-const tacticPayoffNoticeMs = 5000;
 const studyActionGroups = ["exercise", "card", "session"];
 
 function positionIdentity(fen) {
@@ -1435,13 +1434,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     onAcceptedWithoutView={onAcceptedWithoutView} onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}
     heading={heading} cardActions={cardActions}
-    onSolved={() => {
-      if (card.puzzle.payoff) {
-        const payoff = payoffDescription(card.puzzle.solution);
-        noticeId.current = notify(payoff.payoff ?? payoff.notation.split(" ").at(-1), tacticPayoffNoticeMs);
-      }
-      return next(card.attempt);
-    }}
+    canPresentFeedback={() => !visibility.retired()}
+    onSolved={() => next(card.attempt)}
     blocked={pending || Boolean(noteAddress || error || staleDataset)} holdContinuation={studyCovered}
     pauseContinuation={actionMenuOpen}
     continuation={<>{showingTacticResult && noteButton}

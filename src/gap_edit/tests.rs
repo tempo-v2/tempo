@@ -215,6 +215,7 @@ async fn replacement_preview_and_confirmation_ignore_additive_checkpoints() -> R
         path.clone(),
         slots.clone(),
         shutdown,
+        ReadAdmission::preview()?,
         Preview { draft: draft.clone(), replacements: choices.clone() },
         without_additive_checkpoints,
     )
@@ -273,6 +274,7 @@ async fn replacement_preview_rejects_equal_revisions_from_a_different_dataset() 
         path.clone(),
         slots,
         shutdown,
+        ReadAdmission::preview()?,
         Preview { draft, replacements: choices },
         switch_database,
     )
@@ -324,13 +326,7 @@ async fn oversized_replacement_is_rejected_before_any_write() -> Result<()> {
         writer.clone(),
         Some(crate::uploads::Staging::start(&path)?),
     ));
-    let view = crate::http_analysis::preview_gap_edit(
-        State(axum::extract::FromRef::from_ref(&app)),
-        Json(Preview { draft: draft.clone(), replacements: choices.clone() }),
-    )
-    .await
-    .map_err(|error| error.0)?
-    .0;
+    let view = crate::http_analysis::post_gap_preview(&app, &draft, &choices).await?;
     assert_eq!(view["replacement"]["over_budget"], true);
     assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 1);
     let request = confirmed_replacement(draft, choices, dataset, &view)?;
@@ -499,16 +495,7 @@ async fn preview_and_save_caro_kann_replacement_with_variations() -> Result<()> 
         writer::Writer::start(c, None)?,
         Some(crate::uploads::Staging::start(&database)?),
     ));
-    let view = crate::http_analysis::preview_gap_edit(
-        State(axum::extract::FromRef::from_ref(&app)),
-        Json(Preview {
-            draft: draft.clone(),
-            replacements: choices.clone(),
-        }),
-    )
-    .await
-    .map_err(|error| error.0)?
-    .0;
+    let view = crate::http_analysis::post_gap_preview(&app, &draft, &choices).await?;
     assert_eq!(view["new_replies"], 10);
     assert_eq!(view["conflicts"], json!([]));
     assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 1);
@@ -853,16 +840,7 @@ async fn preview_and_replace_transposed_reply_preserves_history_and_replays() ->
     )
     .await;
     assert!(old.err().unwrap().0.is::<Stale>());
-    let view = crate::http_analysis::preview_gap_edit(
-        State(axum::extract::FromRef::from_ref(&app)),
-        Json(Preview {
-            draft: draft.clone(),
-            replacements: choices.clone(),
-        }),
-    )
-    .await
-    .map_err(|e| e.0)?
-    .0;
+    let view = crate::http_analysis::post_gap_preview(&app, &draft, &choices).await?;
     assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 3);
     let confirmed = json!({"draft":draft,"dataset":dataset,"replacements":choices,"command":view["replacement"]["command"],"revision":view["replacement"]["revision"],"line_revision":view["replacement"]["line_revision"]});
     let sibling_route = main("1. e4 e5 2. Nf3 Nc6 3. Nc3 Nf6 4. Bb5 h6")?;

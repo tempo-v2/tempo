@@ -384,8 +384,8 @@ impl FromRef<App> for PreviewOpeningReplacement {
 }
 
 impl PreviewOpeningReplacement {
-    pub(super) async fn read(&self, input: crate::opening_reply_edit::ReplaceReply) -> ViewResult {
-        opening_reads::replacement(self.0.clone(), input).await.map(json_view).map_err(ApiError)
+    pub(super) async fn read(&self, admission: crate::optional_read::Admission, input: crate::opening_reply_edit::ReplaceReply) -> ViewResult {
+        opening_reads::replacement(self.0.clone(), admission, input).await.map(json_view).map_err(ApiError)
     }
 }
 
@@ -2184,8 +2184,8 @@ impl StudyPuzzleMove {
 owned_operation!(ListVariantReplacements { database: PathBuf }, crate::variant_authoring::list_replacements, (variant: String, query: crate::opening_variants::ListQuery) -> ViewResult);
 owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String, query: crate::opening_variants::ListQuery) -> ViewResult);
 owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening_variants::create, (input: crate::opening_variants::Create) -> ApiResult);
-owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Preview) -> ApiResult);
-owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
+owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (admission: crate::optional_read::Admission, input: crate::variant_authoring::Preview) -> ApiResult);
+owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (admission: crate::optional_read::Admission, received: std::time::Instant, input: crate::variant_authoring::Compare) -> ApiResult);
 owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::SaveDelivery) -> ApiResult);
 operation_state!(CoverageGaps { database: PathBuf });
 
@@ -2219,8 +2219,8 @@ impl FromRef<App> for StartCoverage {
 }
 
 impl StartCoverage {
-    pub(super) async fn call(self, scan: crate::coverage::Scan) -> ApiResult {
-        crate::coverage::start(self.database, self.writer, self.shutdown, scan).await
+    pub(super) async fn call(self, admission: crate::coverage::ScanAdmission, scan: crate::coverage::Scan) -> ApiResult {
+        crate::coverage::start(self.database, self.writer, self.shutdown, admission, scan).await
     }
 }
 
@@ -2366,8 +2366,8 @@ async fn inspect_priority_gap(database: PathBuf, address: crate::coverage::prior
 operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
 
 impl PreviewGapEdit {
-    pub(super) async fn call(self, input: crate::gap_edit::Preview) -> ApiResult {
-        crate::gap_edit::preview(self.database, self.content_preparation, self.shutdown, input,
+    pub(super) async fn call(self, admission: crate::gap_edit::ReadAdmission, input: crate::gap_edit::Preview) -> ApiResult {
+        crate::gap_edit::preview(self.database, self.content_preparation, self.shutdown, admission, input,
             crate::study_disclosure::withheld_opening_positions).await
     }
 }
@@ -2382,8 +2382,8 @@ impl ReplaceGap {
 operation_state!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
 
 impl CorrectGap {
-    pub(super) async fn call(self, input: crate::gap_edit::Correct) -> ApiResult {
-        crate::gap_edit::correct(self.database, self.content_preparation, self.shutdown, input,
+    pub(super) async fn call(self, admission: crate::gap_edit::ReadAdmission, input: crate::gap_edit::Correct) -> ApiResult {
+        crate::gap_edit::correct(self.database, self.content_preparation, self.shutdown, admission, input,
             crate::study_disclosure::withheld_opening_positions).await
     }
 }

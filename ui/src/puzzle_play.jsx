@@ -400,7 +400,7 @@ function PracticeStudyFeedback({ result }) {
 
 export function PuzzleBoard({
   tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onCorrected,
-  onStaleDataset, onAcceptedWithoutView, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
+  onStaleDataset, onAcceptedWithoutView, canPresentFeedback, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
   allowDemonstration = false, analysisControls,
 }) {
   const report = usePracticeReport(view, scope, onView);
@@ -469,6 +469,9 @@ export function PuzzleBoard({
         return scope === "study" ? onAcceptedWithoutView() : report.withhold();
       }
       if (next) {
+        // Study must settle this exact reply even if a peer retired the
+        // feedback while it was in flight. Its Current check owns display.
+        if (scope === "study" && !canPresentFeedback?.()) return onView(next);
         if (next.result?.rating === "Again") {
           const corrected = new Chess(next.fen);
           sounds.play(moveCue(play(corrected, next.solution.moves[next.step]), corrected));

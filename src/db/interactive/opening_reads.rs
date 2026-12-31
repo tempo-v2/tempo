@@ -2,10 +2,7 @@
 //! protected positions and publication lookup on the same read snapshot.
 use crate::{db, opening_reply_job, optional_read};
 use anyhow::Result;
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::path::PathBuf;
 
 pub(crate) use crate::study_disclosure::withheld_opening_positions as spar_protected_positions;
 
@@ -57,12 +54,11 @@ pub(crate) async fn removal(
 
 pub(crate) async fn replacement(
     database: PathBuf,
+    admission: optional_read::Admission,
     input: crate::opening_reply_edit::ReplaceReply,
 ) -> Result<Vec<u8>> {
-    optional_read::project_before(
-        optional_read::Reader::OpeningRemovalPreview,
+    admission.project(
         database,
-        Instant::now() + Duration::from_secs(2),
         8_000_000,
         move |db, stopped| {
             crate::study_card_actions::preview_opening_replacement(db, input, stopped)

@@ -428,34 +428,39 @@ for (const [kind, mode] of [["answer","reauthorize-expired-opening"],["answer","
   }
 });
 
+async function mountStudyFixture(t, puzzle) {
+  const fixture = indexedDbFixture(puzzle ? "puzzle" : "answer", false);
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true });
+  t.after(installBoardGeometry(window));
+  const saved = new Map();
+  const storage = { getItem: key => saved.get(key) ?? null, setItem: (key,value) => saved.set(key,value),
+    removeItem: key => saved.delete(key) };
+  const globals = { window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback,0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }), ResizeObserver: class { observe() {} disconnect() {} },
+    localStorage: storage, sessionStorage: storage, indexedDB: fixture.indexedDB, IDBKeyRange: fixture.IDBKeyRange };
+  for (const [key,value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
+    t.after(() => previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key]);
+  }
+  const { outputFiles: [bundle] } = await build({ stdin: {
+    contents: 'export { Study } from "./src/study.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
+    resolveDir: fileURLToPath(new URL(".", import.meta.url)) }, bundle: true, platform: "node", format: "cjs",
+    external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false });
+  const module = { exports: {} };
+  new Function("require","module","exports",bundle.text)(createRequire(import.meta.url),module,module.exports);
+  const { Study, Notifications, ToastOutlet } = module.exports;
+  const root = createRoot(document.querySelector("main"));
+  return { fixture, saved, document, window, root, Study, Notifications, ToastOutlet };
+}
+
 for (const endpoint of ["answer", "puzzle-move", "answer-correction", "puzzle-correction"]) {
   test(`mounted Study accepted ${endpoint} retries only Current after an addressed receipt`, async t => {
     const puzzle = endpoint.startsWith("puzzle");
     const correction = endpoint.endsWith("correction");
-    const fixture = indexedDbFixture(puzzle ? "puzzle" : "answer", false);
-    const { document, window } = parseHTML("<html><body><main></main></body></html>");
-    window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: true });
-    t.after(installBoardGeometry(window));
-    const saved = new Map();
-    const storage = { getItem: key => saved.get(key) ?? null, setItem: (key,value) => saved.set(key,value),
-      removeItem: key => saved.delete(key) };
-    const globals = { window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
-      requestAnimationFrame: callback => setTimeout(callback,0), cancelAnimationFrame: clearTimeout,
-      getComputedStyle: () => ({ getPropertyValue: () => "" }), ResizeObserver: class { observe() {} disconnect() {} },
-      localStorage: storage, sessionStorage: storage, indexedDB: fixture.indexedDB, IDBKeyRange: fixture.IDBKeyRange };
-    for (const [key,value] of Object.entries(globals)) {
-      const previous = Object.getOwnPropertyDescriptor(globalThis,key);
-      Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});
-      t.after(() => previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key]);
-    }
-    const { outputFiles: [bundle] } = await build({ stdin: {
-      contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";',
-      resolveDir: fileURLToPath(new URL(".", import.meta.url)) }, bundle: true, platform: "node", format: "cjs",
-      external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false });
-    const module = { exports: {} };
-    new Function("require","module","exports",bundle.text)(createRequire(import.meta.url),module,module.exports);
-    const { Study, Notifications } = module.exports;
-    const root = createRoot(document.querySelector("main"));
+    const { fixture, saved, document, window, root, Study, Notifications } = await mountStudyFixture(t, puzzle);
     const game = new Chess();
     const fen = game.fen(), dataset = "A", played = "e2e4", attempt = 19, play = 7;
     const address = correction ? {activity:puzzle ? play : attempt, step:0} : puzzle ? {play, step:0} : {attempt};
@@ -535,5 +540,101 @@ for (const endpoint of ["answer", "puzzle-move", "answer-correction", "puzzle-co
         assert.deepEqual(commands,[["/api/study/" + endpoint,{dataset,played:null,...puzzle ? {play:6,step:0} : {attempt:18}}]]);
       }
     } finally { await act(async () => root.unmount()); }
+  });
+}
+
+for (const scenario of ["payoff Next", "payoff peer", "reveal peer", "reveal hide", "reveal current"]) {
+  test("full-line Study feedback permission during " + scenario, async t => {
+    const { fixture, saved, document, window, root, Study, Notifications, ToastOutlet } = await mountStudyFixture(t, true);
+    const dataset = "A", fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+    const game = new Chess(fen);
+    const legal = game.moves({verbose:true}).map(move => move.lan);
+    const blind = { dataset, attempt:24, kind:"tactic", activity_mode:"single_answer",
+      color:"black", fen, legal, result:null };
+    const puzzle = { dataset, play:7, puzzle:"test", mode:"study", color:"black", fen, legal,
+      step:0, last_move:null, result:null, solution:null };
+    const solution = {fen,moves:["d8d4"]};
+    const solved = scenario.startsWith("payoff");
+    game.move("Qxd4");
+    const issued = { ...blind, attempt:23, activity_mode:"full_line", puzzle:solved ? {
+      ...puzzle, step:1, fen:game.fen(), last_move:"d8d4", legal:[], result:{rating:"Good"}, solution, payoff:true,
+    } : puzzle };
+    const revealed = {...puzzle, before_fen:fen, legal:[], result:{rating:"Again"}, solution, payoff:true};
+    const held = Promise.withResolvers(), current = Promise.withResolvers();
+    const cues = [], commands = [];
+    let reads = 0;
+    t.mock.method(globalThis,"fetch",async (path,options) => {
+      const url = new URL(path,"http://tempo.test");
+      if (url.pathname === "/api/context") return Response.json({dataset});
+      if (url.pathname === "/api/study") return ++reads === 1 ? Response.json(issued) : {ok:true,json:() => current.promise};
+      if (url.pathname === "/api/study/counts") return Response.json(null,{status:503});
+      if (url.pathname === "/api/study/opening-corrections") return Response.json({state:"unavailable"});
+      if (url.pathname === "/api/study/next" || url.pathname === "/api/study/puzzle-move") {
+        commands.push([url.pathname,JSON.parse(options.body)]);
+        return {ok:true,json:() => held.promise};
+      }
+      return Response.json(null);
+    });
+    const reveal = () => [...document.querySelectorAll("button")].find(button => button.textContent === "Reveal answer");
+    const tick = async () => { await act(async () => t.mock.timers.tick(10)); };
+    const until = async fn => {
+      for (let i=0; i<220 && !fn(); i++) await tick();
+      assert.ok(fn(), document.body.textContent);
+    };
+    const sounds = {play(cue){ cues.push(cue); },cancel(){}};
+    try {
+      t.mock.timers.enable({apis:["setTimeout"]});
+      await act(async () => root.render(createElement(Notifications,null,
+        createElement(Study,{sounds}),createElement(ToastOutlet,{surface:"page"}))));
+      if (solved) {
+        await until(() => document.body.textContent.includes("Qxd4 takes a knight."));
+      } else {
+        await until(() => reveal() && !reveal().disabled);
+        await act(async () => reveal().click());
+      }
+      await until(() => commands.length);
+      const expected = solved ? ["/api/study/next",{after:23,dataset}] :
+        ["/api/study/puzzle-move",{dataset,play:7,step:0,played:null}];
+      assert.deepEqual(commands,[expected]);
+      if (scenario.endsWith("peer")) {
+        const peer = new BroadcastChannel("tempo-opening-disclosure");
+        const received = new BroadcastChannel("tempo-opening-disclosure");
+        try {
+          await act(async () => new Promise(resolve => {
+            received.onmessage = resolve;
+            peer.postMessage(null);
+          }));
+        } finally { peer.close(); received.close(); }
+        assert.doesNotMatch(document.body.textContent,/Qxd4/);
+      } else if (scenario.endsWith("hide")) {
+        Object.defineProperty(document,"hidden",{value:true,configurable:true});
+        await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      }
+      await act(async () => held.resolve(solved ? blind : revealed));
+      for (let i=0; i<25; i++) await tick();
+      assert.equal(fixture.pending().length,0);
+      if (scenario === "reveal current") {
+        assert.deepEqual(cues,["capture"]);
+        assert.match(document.body.textContent,/Qxd4/);
+      } else {
+        assert.doesNotMatch(document.body.textContent,/Qxd4/);
+        assert.deepEqual(cues,[]);
+        if (!solved) {
+          if (document.hidden) {
+            Object.defineProperty(document,"hidden",{value:false,configurable:true});
+            await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          }
+          await until(() => reads > 1);
+          await act(async () => current.resolve(blind));
+        }
+        await until(() => reveal() && !reveal().disabled);
+        assert.doesNotMatch(document.body.textContent,/Qxd4/);
+      }
+      assert.deepEqual(commands,[expected]);
+    } finally {
+      held.resolve(null);
+      current.resolve(null);
+      await act(async () => root.unmount());
+    }
   });
 }

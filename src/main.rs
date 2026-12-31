@@ -719,9 +719,12 @@ async fn preview_opening_removal(
 
 async fn preview_opening_replacement(
     State(api): State<application::PreviewOpeningReplacement>,
-    Json(input): Json<opening_reply_edit::ReplaceReply>,
-) -> ViewResult {
-    api.read(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let reader = optional_read::Reader::OpeningRemovalPreview;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, deadline).await?;
+    Ok(api.read(admission, input).await.into_response())
 }
 
 async fn opening_edit_status(
@@ -7593,8 +7596,8 @@ mod preview_tests {
             "report":"shutdown-gap", "gap":0, "pgn":"1. e4 e5 2. Nf3",
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
-            database.clone(), app.test_content_slots(), shutdown.clone(), request,
-            study_disclosure::withheld_opening_positions,
+            database.clone(), app.test_content_slots(), shutdown.clone(), gap_edit::ReadAdmission::preview()?,
+            request, study_disclosure::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
         shutdown.send_replace(true);
@@ -7604,11 +7607,14 @@ mod preview_tests {
         });
         let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
         let still_locked = lock_database(&database).is_err();
+        assert!(gap_edit::ReadAdmission::preview().is_err());
+        drop(gap_edit::ReadAdmission::correction()?);
         release.send(())?;
         if retained {
             tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
         }
         assert!(retained && still_locked, "Writer shut down before physical Gap preparation exited");
+        drop(gap_edit::ReadAdmission::preview()?);
         let _next_owner = lock_database(&database)?;
         Ok(())
     }
@@ -7637,7 +7643,7 @@ mod preview_tests {
             "repertoire":repertoire, "color":"white", "through":1,
             "route":{"fen":"","moves":[]},
         }))?;
-        let delivery = tokio::spawn(coverage::start(database.clone(), writer.clone(), stop, scan));
+        let delivery = tokio::spawn(coverage::start(database.clone(), writer.clone(), stop, coverage::ScanAdmission::reserve()?, scan));
         let pid = tokio::time::timeout(Duration::from_secs(2), running).await??;
         assert!(pid > 0);
         delivery.abort();
@@ -7649,12 +7655,14 @@ mod preview_tests {
         });
         let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
         let still_locked = lock_database(&database).is_err();
+        assert!(coverage::ScanAdmission::reserve().is_err());
         release.send(()).expect("Coverage reaper remained active");
         tokio::time::timeout(Duration::from_secs(3), exited).await??;
         if retained {
             tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
         }
         assert!(retained && still_locked, "Writer shut down before the Coverage child was reaped");
+        drop(coverage::ScanAdmission::reserve()?);
         let _next_owner = lock_database(&database)?;
         assert_eq!(Database::read(&database)?.query_row(
             "SELECT count(*) FROM coverage_report", [], |row| row.get::<_, usize>(0),

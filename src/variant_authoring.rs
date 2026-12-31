@@ -399,22 +399,31 @@ fn prepare_edit(
     })
 }
 
-async fn prepare_preview(database: std::path::PathBuf, draft: Draft, expected_dataset: String) -> Result<Edit> {
-    crate::optional_read::read_value(Reader::VariantPreview, database, move |db, stopped| {
+async fn prepare_preview(
+    database: std::path::PathBuf,
+    admission: optional_read::Admission,
+    draft: Draft,
+    expected_dataset: String,
+) -> Result<Edit> {
+    admission.project(database, optional_read::VM_BUDGET, move |db, stopped| {
         let tx = db.transaction()?;
         let dataset = crate::db::dataset(&tx)?;
         ensure!(dataset == expected_dataset, DatasetChanged);
         draft.address.check_dataset(&dataset)?;
         prepare_edit(&tx, &draft, dataset, stopped)
-    })
+    }, |value, _, _| Ok(value))
     .await
 }
 
-pub async fn preview(database: std::path::PathBuf, input: Preview) -> crate::http_result::ApiResult {
+pub async fn preview(
+    database: std::path::PathBuf,
+    admission: optional_read::Admission,
+    input: Preview,
+) -> crate::http_result::ApiResult {
     let Preview { draft, dataset } = input;
     let draft_id = draft_identity(&draft).map_err(ApiError)?;
     let address = draft.address.clone();
-    let edit = prepare_preview(database, draft, dataset).await.map_err(ApiError)?;
+    let edit = prepare_preview(database, admission, draft, dataset).await.map_err(ApiError)?;
     let moves = edit
         .comparison
         .as_ref()
@@ -446,10 +455,12 @@ pub async fn preview(database: std::path::PathBuf, input: Preview) -> crate::htt
 pub async fn compare(
     database: std::path::PathBuf,
     opening_engine: Option<crate::opening_engine::Endpoint>,
+    admission: optional_read::Admission,
+    received: std::time::Instant,
     input: Compare,
 ) -> crate::http_result::ApiResult {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5500);
-    let edit = read_comparison(database.clone(), deadline, move |db, stopped| {
+    let deadline = tokio::time::Instant::from_std(received) + std::time::Duration::from_millis(5500);
+    let edit = admission.project(database.clone(), optional_read::VM_BUDGET, move |db, stopped| {
         let tx = db.transaction()?;
         let dataset = crate::db::dataset(&tx)?;
         ensure!(dataset == input.dataset, DatasetChanged);
@@ -468,7 +479,7 @@ pub async fn compare(
             catalog::Stale
         );
         prepare_edit(&tx, &input.draft, dataset, stopped)
-    })
+    }, |value, _, _| Ok(value))
     .await
     .map_err(ApiError)?;
     let (fen, moves) = edit
@@ -498,34 +509,27 @@ pub async fn compare(
         dataset, base, color, variant, basis: observed, command, addressed_positions, ..
     } = edit;
     let returned_dataset = dataset.clone();
-    read_comparison(database, deadline, move |db, _| {
-        let tx = db.transaction()?;
-        ensure!(crate::db::dataset(&tx)? == dataset, DatasetChanged);
-        check_disclosure(&tx, &addressed_positions)?;
-        ensure!(basis(&tx, &base, &color, &variant)? == observed, catalog::Stale);
-        Ok(())
-    })
+    // The second snapshot gets at most one read budget and can never
+    // extend the original comparison lifetime, including HTTP intake.
+    optional_read::project_before(
+        Reader::VariantCompare,
+        database,
+        deadline.into_std().min(Reader::VariantCompare.deadline()),
+        optional_read::VM_BUDGET,
+        move |db, _| {
+            let tx = db.transaction()?;
+            ensure!(crate::db::dataset(&tx)? == dataset, DatasetChanged);
+            check_disclosure(&tx, &addressed_positions)?;
+            ensure!(basis(&tx, &base, &color, &variant)? == observed, catalog::Stale);
+            Ok(())
+        },
+        |value, _, _| Ok(value),
+    )
     .await
     .map_err(ApiError)?;
     Ok(axum::Json(serde_json::json!({
         "evaluation":result,"notation":notation,"command":command,"dataset":returned_dataset
     })))
-}
-
-async fn read_comparison<T: Send + 'static>(
-    database: std::path::PathBuf,
-    deadline: tokio::time::Instant,
-    work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    optional_read::project_before(
-        Reader::VariantCompare,
-        database,
-        deadline.into_std().min(std::time::Instant::now() + optional_read::DEADLINE),
-        optional_read::VM_BUDGET,
-        work,
-        |value, _, _| Ok(value),
-    )
-    .await
 }
 
 enum PreparedSave {
