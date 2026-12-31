@@ -781,3 +781,24 @@ uses this policy for every newly accepted practice verdict.
 Again uses the existing atomic game miss path including same-day deduplication,
 new review obligations, capture confirmation and eligibility holds. Delivery
 retries reuse the saved command. No archive scan or Study selection is needed.
+
+### Continuous random practice
+
+The Tactics dashboard offers Random game puzzle independently of chart filters
+and saved sets. Games reads the current local day and preceding 29 days of
+first-opportunity misses from Trends, including verified partial coverage.
+The tab retains those counts until exit. Each draw weights available families
+by missed count, then samples uniformly across all current collection puzzles
+in that verified family, skipping the last puzzle when another is available.
+No ranked set, impact report, engine, Learning or answer is needed to draw.
+
+GET /api/tactics/game-puzzles/random takes dataset and, for continuation,
+the returned weights (JSON pairs, up to nine families and 1024 bytes) and
+previous puzzle ID. One disposable read lane, two deliveries, 250 ms and
+2M VM steps cover at most 270 daily totals, nine slot maxima, one previous
+address and one selected publication. Return dataset, weights and one
+versioned address or null for no eligible pool. Dataset mismatch, preparing
+projection and stale initial trends fail explicitly. Schema 126 maintains
+dense family slots with publication and verification changes. Only existing
+practice Start rechecks eligibility and issues a play. Retain its exact
+request across retries. Practice assessment and correction rules above apply.

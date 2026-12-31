@@ -59,6 +59,74 @@ function contrast(fen, trial) {
   }
 }
 
+// Keep only the longest visible arrow on each ray. A king's own blocker
+// immediately beyond a covered exit makes the end of the line explicit.
+function guardArrows(position, net, color) {
+  // Chess proves exit coverage with the defending king off its starting
+  // square. Keep every other blocker and leave the replay position intact.
+  const board = new Chess(position.fen());
+  const king = board.get(net.king);
+  check(king?.type === "k" && king.color !== color);
+  board.remove(net.king);
+  const rays = new Map();
+  for (const [orig, exit] of net.covered) {
+    if (!board.attackers(exit, color).includes(orig)) continue;
+    const type = board.get(orig).type;
+    if (!["b", "r", "q"].includes(type)) {
+      rays.set(orig + exit, { orig, dest: exit, brush: tacticalTarget });
+      continue;
+    }
+    const dx = exit.charCodeAt(0) - orig.charCodeAt(0);
+    const dy = exit[1] - orig[1];
+    const stepX = Math.sign(dx), stepY = Math.sign(dy);
+    const beyond = String.fromCharCode(exit.charCodeAt(0) + stepX) + (Number(exit[1]) + stepY);
+    const dest = net.blocked.includes(beyond) && board.attackers(beyond, color).includes(orig)
+      ? beyond : exit;
+    const key = [orig, stepX, stepY].join(",");
+    const previous = rays.get(key);
+    if (!previous || boardDistance(orig, dest) > boardDistance(orig, previous.dest))
+      rays.set(key, { orig, dest, brush: tacticalTarget });
+  }
+  return [...rays.values()];
+}
+
+function boardDistance(a, b) {
+  return Math.max(Math.abs(a.charCodeAt(0) - b.charCodeAt(0)), Math.abs(a[1] - b[1]));
+}
+
+// Replay optional examples on private boards. An incomplete delivery must
+// never turn a subset of defenses into an assertion that a move is forced.
+function checkReplies(after, facts) {
+  if (!facts || !after.inCheck()) return [];
+  try {
+    const moves = after.moves({verbose:true});
+    check(Array.isArray(facts) && facts.length === moves.length);
+    const remaining = new Map(moves.map(m => [m.lan, m]));
+    return facts.map(({reply, capture, forced, extra_target: target}) => {
+      const defense = remaining.get(reply);
+      check(defense && remaining.delete(reply));
+      const action = defense.piece === "k" ? "moves the king" :
+        defense.captured ? "captures the checker" : "blocks the check";
+      if (!capture) return defense.san + " " + action + ".";
+      const board = new Chess(defense.after);
+      const take = apply(board, capture);
+      check(take.captured);
+      let text = "After " + defense.san + ", " + take.san;
+      if (forced) {
+        check(board.inCheck() && board.moves().length === 1);
+        text += " forces " + apply(board, forced).san;
+      } else if (board.inCheck()) text += " gives check again";
+      else text += " takes the " + captureName(take);
+      if (target) {
+        const position = new Chess(take.after);
+        check(position.inCheck() && ["q","r"].includes(position.get(target)?.type));
+        text += ". Whatever the reply, you can take the " + piece(position, target);
+      }
+      return text + ".";
+    });
+  } catch { return []; }
+}
+
 function describe(pattern, before, after, move) {
   const shapes = [], extra = [], details = [];
   const ring = (orig, brush = tacticalTarget) => {
@@ -73,6 +141,11 @@ function describe(pattern, before, after, move) {
   const { san, to } = move;
   let title, text;
   switch (kind) {
+    case "check":
+      check(after.inCheck());
+      title = "Check";
+      text = san + " puts the king in check.";
+      break;
     case "mate": {
       const { king, flights, blocked, covered, other_replies: other, checkers } = pattern.net;
       check([1, 2].includes(pattern.distance) && after.get(king)?.type === "k" &&
@@ -86,7 +159,6 @@ function describe(pattern, before, after, move) {
         const group = guards.get(from) ?? [];
         group.push(dest);
         guards.set(from, group);
-        extra.push({ orig: from, dest, brush: teaching });
         if (!flights.length) ring(dest);
       }
       title = "Mate in " + pattern.distance;
@@ -110,7 +182,7 @@ function describe(pattern, before, after, move) {
       const attacker = piece(after, slider), victim = piece(after, front), behind = piece(after, rear);
       ring(front, teaching);
       ring(rear);
-      arrow(slider, front);
+      arrow(slider, front, tacticalTarget);
       extra.push({ orig: slider, dest: rear, brush: teaching });
       details.push("Follow the line from " + slider + " through " + front + " to " + rear + ".");
       if (kind === "skewer") {
@@ -149,7 +221,7 @@ function describe(pattern, before, after, move) {
       if (move.captured) text += " You also take the " + captureName(move) + ".";
       ring(pattern.through, teaching);
       ring(target);
-      arrow(slider, target);
+      arrow(slider, target, tacticalTarget);
       break;
     }
     case "fork": {
@@ -157,7 +229,8 @@ function describe(pattern, before, after, move) {
       title = "Fork";
       const targets = pattern.targets.map(at => {
         ring(at);
-        arrow(to, at);
+        check(after.attackers(at, move.color).includes(to));
+        arrow(to, at, tacticalTarget);
         return "the " + piece(after, at);
       });
       text = "From " + to + ", your " + pieces[after.get(to).type] + " attacks " + list(targets) + " at once.";
@@ -185,11 +258,16 @@ function describe(pattern, before, after, move) {
       break;
     default: throw new Error("Unknown motif");
   }
-  // Before the move show the actual pieces and squares. A ray from an
-  // unoccupied destination or through a blocker belongs to the next board.
+  // During correction the green guide supplies the landing square for
+  // blue attacks by that piece. Stationary sliders still need an open ray.
   const initial = shapes.filter(s => !s.dest ||
+    (s.orig === to && ["fork", "skewer", "pin"].includes(kind)) ||
     (before.get(s.orig) && before.get(s.orig)?.type === after.get(s.orig)?.type &&
       before.get(s.orig)?.color === after.get(s.orig)?.color && before.attackers(s.dest, move.color).includes(s.orig)));
+  if (kind === "mate") {
+    initial.push(...guardArrows(before, pattern.net, move.color));
+    shapes.push(...guardArrows(after, pattern.net, move.color));
+  }
   if (move.isEnPassant()) {
     const victim = captureSquare(move);
     if (!initial.some(s => !s.dest && s.orig === victim)) initial.push({ orig: victim, brush: teaching });
@@ -221,7 +299,7 @@ export function decodeLesson(reply, key) {
       lesson.pattern.kind === "mate" && line.length > 1
       ? describe({ kind: "mate", distance: 1, net: lesson.frames.at(-1).net },
         new Chess(finish.before), board, finish) : null;
-    return { ...idea, frames: lesson.frames, line, tip: tips[lesson.recognition], finalNet,
+    return { ...idea, replies: checkReplies(after, lesson.frames[1].replies), frames: lesson.frames, line, tip: tips[lesson.recognition], finalNet,
       contrast: contrast(fen, lesson.contrast), exchange: lesson.pattern.kind === "winning_exchange" };
   } catch { return null; }
 }
@@ -236,7 +314,7 @@ export function presentLessonFrame(lesson, ply, displayedFen, details) {
   if (details && ply === 1) cues.push(...extra);
   if (ply === line.length && lesson.finalNet) {
     const mate = lesson.finalNet;
-    return { shapes: details ? [...mate.shapes, ...mate.extra] : mate.shapes, text: mate.text,
+    return { replies: [], shapes: details ? [...mate.shapes, ...mate.extra] : mate.shapes, text: mate.text,
       details: mate.details, extra: mate.extra, progress: "Checkmate." };
   }
   const mark = (orig, brush) => {
@@ -260,6 +338,6 @@ export function presentLessonFrame(lesson, ply, displayedFen, details) {
     } else if (last.captured) progress += "The " + pieces[last.captured] + " comes off the board.";
   }
   if (lesson.exchange && ply) progress += " Material change so far " + signed(frame.balance) + ".";
-  return { shapes: cues, progress, text: lesson.text, details: ply <= 1 ? lesson.details : [],
+  return { shapes: cues, replies: ply <= 1 ? lesson.replies : [], progress, text: lesson.text, details: ply <= 1 ? lesson.details : [],
     extra: ply === 1 ? extra : [] };
 }

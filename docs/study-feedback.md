@@ -47,6 +47,39 @@ Study uses shared answer presentation helpers for single answers, contextual
 openings and tactical solutions. Contextual openings use the board for move
 cues and the Study actions menu for commands.
 
+## Moving on after an exercise
+
+On desktop and phone, show a confirmed correct result for **1.5 uninterrupted
+visible seconds**, then advance once. The check mark and fade run inside
+this interval. Start on the settled final board, after any staged reply.
+Intermediate moves keep their own playback timing. Titles, notes fetched in
+the background, annotations and explanations have no say in advancement.
+
+Use the shared success timer for every exercise with a successor. Supply
+the current dataset and attempt, play and step, run and revision, comparison
+mode and revision, or Drill session, incarnation and revision. Cancel on
+navigation or replacement. Hiding the tab, covering the exercise, opening its
+actions, reviewing the solution or editing a note suspends advancement.
+Start a full interval on return. Pending commands and failures keep their
+own recovery. Never resend an accepted answer to obtain a successor.
+
+- Study and opening lines use Next, following the Leave receipt for lines.
+  Correct two-board comparisons keep both verdicts visible before Finish.
+  Daily then requests Next. On-demand practice returns to the comparison.
+- Packs use their ordered membership. Game puzzles and motif drills follow
+  the current collection and cursor. A focused practice set records its
+  current result once and ends at the summary. Never guess a successor
+  from an unrelated list, silently change scope or repeat a standalone line.
+- Drill restarts after a clean line in a sequence. The session supplies
+  `had_miss_or_reveal` for the whole line, including on resume. Only an
+  explicit false allows an automatic restart. A new line clears the flag.
+- A miss or Reveal requires the issued correction. Keep the original result
+  and wait for an explicit Next, Continue or Finish after correction.
+  Continuous random game practice alone advances automatically after a
+  completed correction and the normal visible success pause. A blind
+  retry still in progress has no final result. An accepted alternative
+  requiring a guided return to the route retains its original verdict.
+
 ## Visible behavior
 
 - Learning boards display a green check or red X for 500 ms, then fade for
@@ -97,13 +130,11 @@ cues and the Study actions menu for commands.
   same opening run updates the available actions and keeps the menu open. A new
   exercise or dataset dismisses the menu. The trigger sits at the lower right
   on desktop and the lower left on narrow screens. Space activates the available Next action.
-- Opening progression continues after the last staged move settles. When the
-  opening completes or Study reports that the issued line can no longer
-  continue, the browser sends Leave and proceeds through its receipt to Next.
-  Visibility, overlay, pending-command and failure holds
-  apply to new and resumed results. Opening completion keeps the final board visible through the feedback interval.
-- Completed ordinary Study cards use **Next card** and show **Good** when
-  accepted. Ungraded opening context and automatic replay carry no assessment.
+- When Study reports that an issued line can no longer continue, use
+  the existing Leave receipt and Next handoff. Resumed exercises follow
+  the same completion rules as fresh ones.
+- Correct ordinary Study cards show **Good** when accepted. Ungraded
+  opening context and automatic replay carry no assessment.
   An accepted alternate prefix reply may require a guided return to the
   authored route.
 
@@ -173,9 +204,29 @@ one piece from recapturing even when another piece can legally take back. Withho
 unverified trial or an equally successful mating alternative. Do not infer
 intent or loss from a different move alone.
 
-Gold indicates teaching lines and blue marks targets. Red marks king escapes
-and opponent play. Explain the effect of the correction in the text before
-it is made. Draw newly opened attack rays only on the resulting position.
+Gold indicates teaching lines. Blue shows targets and the attacks on them.
+Red marks king escapes and opponent play. From the green correction's
+destination, preview both fork attacks or a pin or skewer's front target.
+Draw the same arrows on the resulting board. An attack from a stationary
+piece stays hidden behind its blocker until the line actually opens.
+
+For a disclosed checking root that is not mate, Chess enumerates all legal
+replies. If no more specific pattern applies, the lesson is Check. The first
+resulting frame may include `replies` with each legal `reply` in UCI. A fork,
+skewer or discovered check may include one `capture` per reply when the
+existing connected payoff proof settles at that capture. If it checks again,
+`forced` is the unique legal response, if any. An `extra_target` names a rook
+or queen the same piece can legally take after every defense to that second
+check. This describes availability only. It makes no claim about the final
+evaluation. All examples share the original proof budget and deadline. On
+incomplete proof omit the optional list. Never alter the issued moves or
+grade an illustrated variation.
+
+Show replies only before and immediately after the checking correction.
+Use the legal replay for SAN and reject incomplete or duplicate lists.
+Show up to three replies inline and the rest under Show details. Old
+lessons without reply evidence keep their normal clues. Hide clues hides
+all explanations and blue arrows while retaining the correction guide.
 Recompute the visible step from the issued replay, including the actual
 defense and final mating net. Comparison scores and move glyphs keep their
 separate read paths. Saved game markup no longer supplies board clues.

@@ -398,10 +398,12 @@ test("Study shows provisional counts without granting them queue or command auth
       await mount();
       mountNativeDialog();
       await click(main.querySelector(".floating-action-trigger"));
-      await act(async () => waitForTimer(900));
+      await act(async () => waitForTimer(1600));
       assert.deepEqual(commands, [], "a visible action menu holds automatic Next");
       await click(main.querySelector("button[aria-label='Close actions']"));
       await act(async () => waitForTimer(900));
+      assert.deepEqual(commands, [], "the phone shows the settled answer through the old deadline");
+      await act(async () => waitForTimer(700));
       assert.deepEqual(commands, [{
         path: "/api/study/next", body: { after: prompt.attempt, dataset },
       }], "dismissing the menu resumes the original continuation");

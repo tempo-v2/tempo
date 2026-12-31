@@ -13,6 +13,8 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+pub(crate) mod random;
+
 const PAGE_SIZE: usize = 25;
 const MAX_MOTIFS: usize = 32;
 const MAX_MOTIF_BYTES: usize = 80;
@@ -155,6 +157,7 @@ pub(crate) fn exclude_training(tx: &Transaction<'_>, game: &str, ply: usize) -> 
         params![game, ply], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((puzzle, version)) = removed else { return Ok(None) };
+    crate::db::random_index::withdraw(tx, game, ply)?;
     exclude_unlisted(tx, &puzzle, &version)
 }
 
@@ -202,6 +205,7 @@ pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) ->
         params![game, ply], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     if let Some((puzzle, version)) = removed {
+        crate::db::random_index::withdraw(tx, game, ply)?;
         refresh_study_publication(tx, &puzzle, &version)?;
         drop_unlisted_study_candidate(tx, &puzzle)?;
     }
@@ -827,7 +831,7 @@ fn enroll(
             return save_study_enrollment(tx, puzzle, &publication.version, card, false,
                 (&binding.puzzle, &binding.version), None);
         }
-        if let Some((key, version)) = full_line_store::game_study_binding_for_card(tx, &card)?
+        if let Some((key, version)) = full_line_store::published_binding_for_card(tx, &card)?
             && key != puzzle
             && exact_study_publication(tx, &key, &version)?.is_some()
         {

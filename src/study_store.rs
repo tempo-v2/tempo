@@ -378,15 +378,20 @@ pub fn begin_next(db: &Connection, input: &Next) -> Result<NextState> {
 pub fn issue(db: &Connection, card: Option<(&str, &str)>) -> Result<()> {
     if let Some((id, kind)) = card {
         ensure!(kind == "tactic", Conflict::Attempt);
-        let attempt: i64 = db
+        // Read the addressed answers in the issuing transaction. A single
+        // VALUES insert without RETURNING avoids preparing SQLite child-key
+        // probes into unrelated receipts (including Drill) for every attempt.
+        let answers: String = db
             .query_row(
-                "INSERT INTO attempts(card_id,issued_answers)
-                 SELECT id,answers FROM cards WHERE id=?1 AND kind='tactic' RETURNING id",
+                "SELECT answers FROM cards WHERE id=?1 AND kind='tactic'",
                 [id],
                 |row| row.get(0),
             )
             .optional()?
             .ok_or(Conflict::Attempt)?;
+        let attempt = db
+            .prepare("INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)")?
+            .insert(params![id, answers])?;
         crate::full_line_store::issue_review(db, id, attempt)?;
         db.execute("UPDATE study SET active=?1", [attempt])?;
     } else {

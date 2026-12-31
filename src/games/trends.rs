@@ -11,20 +11,9 @@ pub(crate) mod impact;
 pub(crate) const INSTALL: &str = include_str!("trends.sql");
 const HISTORY_PAGE_DAYS: u64 = 1095;
 
-pub(crate) fn family(label: &str) -> &'static str {
-    match label {
-        "Mate in 1" | "Mate in 2" | "Mate" => "Mate",
-        "Fork" | "Bishop fork" | "Knight fork" | "Rook fork" | "Queen fork" | "Pawn fork"
-        | "King fork" => "Fork",
-        "Pin" => "Pin",
-        "Skewer" => "Skewer",
-        "Discovered attack" => "Discovered attack",
-        "Discovered check" => "Discovered check",
-        "Winning exchange" => "Winning exchange",
-        "Hanging piece" => "Hanging piece",
-        _ => "Unclassified",
-    }
-}
+pub(crate) mod practice;
+
+pub(crate) use crate::tactic_family::family;
 
 pub(crate) fn date(db: &Connection, game: &str, day: Option<NaiveDate>) -> Result<()> {
     let day = day.map(|d| d.to_string()).unwrap_or_default();

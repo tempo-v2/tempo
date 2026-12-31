@@ -5,6 +5,7 @@ import { commandAttempt } from "./api.js";
 import { arrowBrush } from "./arrow_presentation.js";
 import { ChessBoard, moveSquares, play } from "./board.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
+import { useSuccessContinuation } from "./success_continuation.js";
 import { useLearningFeedback } from "./learning_feedback.jsx";
 
 const incomplete = "The comparison reply was incomplete. Retry.";
@@ -135,6 +136,9 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
   function submit(action) {
     if (!failure && !pending) void send({ dataset, id: pair.id, practice: pair.practice, revision: pair.revision, ...action });
   }
+  const passed = pair.phase === "complete" && pair.passed;
+  useSuccessContinuation(passed ? JSON.stringify([dataset, pair.practice, pair.id, pair.revision]) : null,
+    held || pending || Boolean(failure), () => submit({ finish: true }));
   const blind = pair.phase === "prompt";
   const highlights = blind ? [] : differences(pair.boards);
   if (failure?.error.code === "opening_answer_withheld") {
@@ -162,8 +166,7 @@ export function ContrastExercise({ analysisControls, view, held = false, onView,
       {[0, 1].map(side => <Position look={look} key={side} pair={pair} side={side} held={held}
         locked={pending || Boolean(failure)} submit={submit} highlights={highlights} />)}
     </div>
-    {/* Keep both boards visible after a pass or final correction until the learner continues. */}
-    {pair.phase === "complete" && <button disabled={held || pending || Boolean(failure)}
+    {pair.phase === "complete" && !pair.passed && <button disabled={held || pending || Boolean(failure)}
       onClick={() => submit({ finish: true })}>Continue</button>}
     {onLeave && <button disabled={pending || Boolean(failure && !failure.error.code)} onClick={onLeave}>Back to comparison</button>}
   </section>;
@@ -178,7 +181,7 @@ export function savedPractice(dataset) {
   } catch { return null; }
 }
 
-export function PracticePair({ start, onClose }) {
+export function PracticePair({ start, onClose, overlayOpen }) {
   const [view, setView] = useState(null);
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(0);
@@ -221,7 +224,7 @@ export function PracticePair({ start, onClose }) {
     {acceptedAgain(view, start.dataset) ? <section aria-label="Comparison paused">
       <p role="status">Miss recorded for this pair. Finish active Study to see the corrections.</p>
       <button onClick={refresh}>Refresh comparison</button>
-    </section> : view ? <ContrastExercise view={view} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
+    </section> : view ? <ContrastExercise view={view} held={overlayOpen} onView={setView} onFinish={leave} onLeave={leave} onRefresh={refresh} /> :
       error ? <p role="alert">{error.message} <button onClick={refresh}>Retry practice</button></p>
       : <p role="status">Opening comparison…</p>}
     {error && <button onClick={leave}>Back to comparison</button>}
