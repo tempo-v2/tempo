@@ -33,6 +33,13 @@ const requiredReadTimeoutMs = 2000;
 
 export class StudyReadUnavailable extends Error {}
 
+// Current verification and explicit recovery address the same physical read.
+export function studyRead(path, signal) {
+  return readWorkspaceView(path, signal, {
+    key: "study/required/" + path, timeoutMs: requiredReadTimeoutMs,
+  });
+}
+
 export async function readRequiredView(path, signal, availability, consume, reconnecting) {
   let retries = 0;
   let retryDelay;
@@ -54,9 +61,7 @@ export async function readRequiredView(path, signal, availability, consume, reco
         }
         let payload;
         try {
-          payload = await readWorkspaceView(path, visibleSignal, {
-            key: "study/required/" + path, timeoutMs: requiredReadTimeoutMs,
-          });
+          payload = await studyRead(path, visibleSignal);
         } catch (error) {
           const unavailable = error.status === 503 && error.code === "view_unavailable";
           const transportFailed = error.name === "TimeoutError" || error instanceof TypeError;

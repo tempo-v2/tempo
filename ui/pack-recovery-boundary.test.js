@@ -347,7 +347,10 @@ for (const staleCase of ["obsolete", "current"]) test(`mounted Pack handles ${st
   }
 });
 
-test("mounted Pack restores accepted Start by play even when the board is unavailable", {timeout:10000}, async t => {
+test("mounted Pack restores accepted Start by play even when the board is unavailable", {timeout:10000}, t => packStart(t));
+test("Pack Start keeps its physical slot across timeout and remount", {timeout:10000}, t => packStart(t, true));
+
+async function packStart(t, timeout = false) {
   const dir = fileURLToPath(new URL(".",import.meta.url));
   const {outputFiles:[bundle]} = await build({stdin:{contents:'export { TacticPacks } from "./src/tactic_packs.jsx"; export { Notifications } from "./src/notifications.jsx";',resolveDir:dir},bundle:true,platform:"node",format:"cjs",external:["react","react-dom"],loader:{".svg":"dataurl"},write:false});
   const {document,window} = parseHTML("<html><body><main></main></body></html>");
@@ -368,6 +371,7 @@ test("mounted Pack restores accepted Start by play even when the board is unavai
   const view={dataset:"A",mode:"first",play:7,puzzle:"p7",color:"white",fen:board.fen(),legal:board.moves({verbose:true}).map(move=>move.lan),step:0,result:null,solution:null,last_move:null};
   const starts = [];
   let withheld = true, reads = 0;
+  let held = timeout && Promise.withResolvers();
   t.mock.method(globalThis, "fetch", async (path, options) => {
     switch (new URL(path, "http://tempo.test").pathname) {
       case "/api/context": return Response.json({dataset:"A"});
@@ -377,6 +381,7 @@ test("mounted Pack restores accepted Start by play even when the board is unavai
       case "/api/tactics/plays":
         if (!options.body) return Response.json([]);
         starts.push(JSON.parse(options.body));
+        if (held) return { ok: true, json: () => held.promise };
         return Response.json({dataset:"A", play:7, request:starts.length === 1 ? crypto.randomUUID() : starts.at(-1).request, accepted:true, code:"view_unavailable"});
       case "/api/tactics/plays/7":
         reads++;
@@ -388,7 +393,26 @@ test("mounted Pack restores accepted Start by play even when the board is unavai
   const button = label => [...document.querySelectorAll("button")].find(el => el.textContent === label);
   try {
     await mount();
+    if (timeout) t.mock.timers.enable({ apis: ["setTimeout"] });
     await act(async () => button("Play next puzzle").click());
+    if (timeout) {
+      assert.equal(starts.length, 1);
+      await act(async () => t.mock.timers.tick(5001));
+      await act(async () => button("Retry").click());
+      await act(async () => root.render(null));
+      await mount();
+      const outstanding = starts.length;
+      await act(async () => held.resolve(view));
+      assert.equal(outstanding, 1, "one unresolved Start across retry and remount");
+      assert.equal(button("Reveal answer"), undefined);
+      held = null;
+      withheld = false;
+      await act(async () => root.render(null));
+      await mount();
+      assert.deepEqual(starts, [starts[0], starts[0]]);
+      assert.ok(button("Reveal answer"));
+      return;
+    }
     assert.equal(reads, 0, "a mismatched request never authorizes a play read");
     assert.equal(JSON.parse(storage.getItem("tempo.tactic-pack-session")).request, starts[0].request);
     await act(async () => button("Retry").click());
@@ -407,4 +431,4 @@ test("mounted Pack restores accepted Start by play even when the board is unavai
     await act(async () => root.unmount());
     for (const [key,descriptor] of Object.entries(original)) descriptor ? Object.defineProperty(globalThis,key,descriptor) : delete globalThis[key];
   }
-});
+}

@@ -1,9 +1,9 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { readViewWithRetry, visibleRead } from "./api.js";
+import { readViewWithRetry, reservedCommand, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
-import { readPracticePlay, useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
+import { readPracticePlay, usePracticeVisibility, useWithheldResume, decodePuzzle, deliverPuzzleCommand, PuzzleBoard, iteratePuzzleRecovery } from "./puzzle_play.jsx";
 
 const themeNames = {
   mix: "Healthy mix", mateIn5: "Mate in 5 or more", attackingF2F7: "Attacking f2 or f7",
@@ -105,7 +105,7 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
   while (!signal.aborted && authorized()) {
     const exact = packDeliveries.get(key);
     if (exact) {
-      observePackDelivery(exact, command, onAccepted, signal);
+      if (!exact.finished) observePackDelivery(exact, command, onAccepted, signal);
       return exact.delivery;
     }
     if (journalPending === false) {
@@ -114,7 +114,8 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
     }
     const busy = recoveryLanes[lane];
     if (busy) {
-      await busy.catch(() => {});
+      if (busy.finished) throw new DOMException("Previous delivery still in progress.", "TimeoutError");
+      await busy.delivery.catch(() => {});
       journalPending = undefined;
       continue;
     }
@@ -128,23 +129,27 @@ async function deliverPackRecovery(lane, command, onAccepted, signal, authorized
     const record = { command, reply: null, settled: false, listeners: new Map() };
     packDeliveryRevision += 1;
     observePackDelivery(record, command, onAccepted, signal);
+    const reservation = reservedCommand();
     const delivery = deliverPuzzleCommand("tactics", command, reply => {
       record.reply = reply;
       if (command.kind === "start") rememberAcceptedStart(reply, command);
       for (const accepted of record.listeners.keys()) accepted(reply, command);
-    }).then(reply => {
+    }, undefined, reservation.send).then(reply => {
       record.settled = true;
       parkedPackCommands.delete(key);
       if (command.kind === "move") notePackSettlement(packPlayKey(dataset, play), step);
       return reply;
     }).finally(() => {
+      record.finished = true;
       for (const detach of record.listeners.values()) detach();
-      packDeliveries.delete(key);
-      recoveryLanes[lane] = null;
+      reservation.release(() => {
+        packDeliveries.delete(key);
+        recoveryLanes[lane] = null;
+      });
     });
     record.delivery = delivery;
     packDeliveries.set(key, record);
-    recoveryLanes[lane] = delivery;
+    recoveryLanes[lane] = record;
     return delivery;
   }
 }
@@ -191,6 +196,7 @@ function restoredSelection(saved, catalog) {
 }
 
 export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
+  usePracticeVisibility();
   const [index, setIndex] = useState(null);
   const [indexIssue, setIndexIssue] = useState(null);
   const [theme, setTheme] = useState("hangingPiece");
@@ -829,7 +835,7 @@ export function TacticPacks({ onCapture, sounds, overlayOpen = false }) {
       }
       if (play) {
         for (const { command, delivery } of packMoveDeliveries(play.dataset, play.play)) {
-          if (delivery === recoveryLanes.selected) recoverAfterSettlement(command, delivery);
+          if (delivery === recoveryLanes.selected?.delivery) recoverAfterSettlement(command, delivery);
         }
       }
       if (rescan) rescanRecovery();

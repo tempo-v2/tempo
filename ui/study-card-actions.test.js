@@ -514,7 +514,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   let rejectNextAnswer = false;
   let interruptNext = false;
   let rejectStaleBury = false;
-  let current = () => buries.length ? null : card;
+  let accepted = card;
+  let current = () => buries.length ? null : accepted;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
     if (url.pathname.startsWith("/api/openings/")) openingReads.push(path);
@@ -568,7 +569,9 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
           rating:"Again", display_move:"e2e4",answers:["e2e4"],correction:{step:0,fen:card.fen,guide:"e2e4"}
         });
         const move = command.played || "e2e4";
-        return Response.json({ rating: "Again", display_move: move, answers: [move] });
+        const result = { rating: "Again", display_move: move, answers: [move] };
+        if (command.attempt === card.attempt) accepted = { ...card, result };
+        return Response.json(result);
       }
       case "/api/study/tactic-title":
         return new Promise(resolve => titles.push({ address: Object.fromEntries(url.searchParams), signal: options.signal, resolve }));

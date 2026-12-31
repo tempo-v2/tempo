@@ -111,11 +111,35 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
     position(solution, step).fen() === beforeFen;
 }
 
+// From request admission through presentation, a disclosure change retires
+// permission to render the reply. The journal still owns exact settlement.
+// The collections observe the entire lifetime, including first Start, reads
+// suspended on journal work and a delivery inherited from a departed mount.
+let permission = {};
+const received = new WeakMap();
+export function usePracticeVisibility() {
+  useLayoutEffect(() => {
+    const retire = () => { permission = {}; };
+    const stop = subscribeOpeningDisclosure(retire);
+    document.addEventListener("visibilitychange", retire);
+    return () => {
+      retire();
+      stop();
+      document.removeEventListener("visibilitychange", retire);
+    };
+  }, []);
+}
+
+function obsolete(view) {
+  return received.has(view) && received.get(view) !== permission;
+}
+
 export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset, send = commandAttempt) {
   let reply = null;
   try {
     const start = scope === "game-puzzles" ? "tactics/game-puzzles/start" : "tactics/plays";
     const url = command.kind === "start" ? start : endpoint[scope];
+    const basis = permission;
     const body = await send(url, command.intent);
     const { dataset, play, step } = command.intent;
     if (command.kind === "move" && body?.accepted === true) {
@@ -137,6 +161,7 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
         puzzle: command.intent.puzzle, practice: command.intent.practice };
     } else {
       reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
+      if (scope !== "study") received.set(reply, basis);
     }
   } catch (error) {
     if (error.code === "stale_dataset" && scope === "study") {
@@ -242,10 +267,13 @@ export async function* iteratePuzzleRecovery(scope, input) {
 // withheld response schedules its own retry, or navigation retires it.
 // An addressed play has one physical delivery slot across both collections,
 // including after a component remounts or switches to another play.
-export function readPracticePlay(id, signal, retry = true) {
+export async function readPracticePlay(id, signal, retry = true) {
+  const basis = permission;
   const key = "tactics/plays";
   const path = key + "/" + id;
-  return retry ? readViewWithRetry(path, signal, key) : readWorkspaceView(path, signal, { key });
+  const value = await (retry ? readViewWithRetry(path, signal, key) : readWorkspaceView(path, signal, { key }));
+  if (value && typeof value === "object") received.set(value, basis);
+  return value;
 }
 
 export function useWithheldResume(issue, retry) {
@@ -309,22 +337,26 @@ function usePracticeReport(view, scope, onView) {
   const waiting = accepted === view;
   useLayoutEffect(() => {
     // A nonzero step already displays an issued prefix and opponent arrow.
-    if (scope === "study" || !waiting && !view.result && view.step === 0) return;
-    let fresh = !waiting && !document.hidden;
+    if (scope === "study") return;
+    const delayed = obsolete(view);
+    if (!waiting && !delayed && !view.result && view.step === 0) return;
+    let fresh = !waiting && !delayed && !document.hidden;
     const clear = () => {
       fresh = false;
       setMessage("Checking puzzle…");
     };
-    if (document.hidden) clear();
+    if (delayed || document.hidden) clear();
     return visibleOpeningReport(async signal => {
       if (fresh) { fresh = false; return; }
       try {
         const next = decodePuzzle(await readPracticePlay(view.play, signal, false), scope,
           { dataset: view.dataset, play: view.play, puzzle: view.puzzle });
-        if (signal.aborted) return;
+        if (signal.aborted || obsolete(next)) return;
         if (waiting && (view.correction ? !(next.correction?.step > view.correction.step) :
             !next.result && next.step <= view.step)) throw new Error("Move still pending.");
-        if (waiting || next.correction?.step > (view.correction?.step ?? -1)) restore.current(next);
+        if (waiting || delayed || next.step !== view.step || next.result?.rating !== view.result?.rating ||
+            next.correction?.step > (view.correction?.step ?? -1)) restore.current(next);
+        else received.set(view, permission);
         setAccepted(null);
         setDenied(false);
         setMessage("");
@@ -336,8 +368,15 @@ function usePracticeReport(view, scope, onView) {
       }
     }, 5000, clear).stop;
   }, [scope, view, waiting]);
-  return { denied, message: waiting ? message || "Move saved. Checking puzzle…" : message,
-    withhold: () => setAccepted(view) };
+  const basis = permission;
+  const checking = scope !== "study" && (view.result || view.step > 0) && obsolete(view);
+  return { denied, message: message || (waiting ? "Move saved. Checking puzzle…" : checking ? "Checking puzzle…" : ""),
+    withhold: () => setAccepted(view),
+    corrected(correction) {
+      const next = { ...view, correction };
+      if (scope !== "study") received.set(next, basis);
+      onView(next);
+    } };
 }
 
 function PracticeStudyFeedback({ result }) {
@@ -426,7 +465,9 @@ export function PuzzleBoard({
       const next = deliver ? await deliver(saved) :
         await deliverPuzzleCommand(scope, saved, undefined, onStaleDataset);
       if (!isCurrent()) return;
-      if (next?.accepted === true) return scope === "study" ? onAcceptedWithoutView() : report.withhold();
+      if (next?.accepted === true || scope !== "study" && next && (document.hidden || obsolete(next))) {
+        return scope === "study" ? onAcceptedWithoutView() : report.withhold();
+      }
       if (next) {
         if (next.result?.rating === "Again") {
           const corrected = new Chess(next.fen);
@@ -457,7 +498,7 @@ export function PuzzleBoard({
   const correctionMove = useCorrectionMove({ dataset: view.dataset, activity: view.play, correction,
     onWithheld: scope === "study" ? onAcceptedWithoutView : report.withhold,
     endpoint: scope === "study" ? "study/puzzle-correction" : "tactics/plays/correction",
-    onView: next => onView({...view, correction: next}) });
+    onView: report.corrected });
   const outcome = correcting && correction.step === 0 ? "wrong"
     : correction && !correcting ? "corrected" : view.result?.rating === "Good" ? "correct" : null;
   const cue = useLearningFeedback(outcome ? `${view.dataset}/${view.play}/${view.step}/${correction?.step ?? ""}` : null,

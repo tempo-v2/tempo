@@ -110,7 +110,7 @@ function indexedDbFixture(kind, hold = true) {
     IDBKeyRange: { bound: (first,last,openFirst,openLast) => ({first,last,openFirst,openLast}) } };
 }
 
-for (const [kind, mode] of [["answer","delivery"],["answer","drag-cancel"],["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-stale"],["answer","current-stale"],["answer","late-transient"],["answer","park-cancel"],["answer","handoff"],["answer","handoff-aba"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode === "delivery" ? "holds physical background delivery during" : mode === "drag-cancel" ? "drag-cancel" : mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "park-cancel" ? "terminates interrupted parked reconciliation during" : mode === "late-transient" ? "retries an obsolete transient failure in a fresh" : mode === "current-stale" ? "parks a current stale response during" : mode === "late-stale" ? "ignores a stale response from an obsolete" : mode === "handoff-aba" ? "fences foreground handoff failure across A to B to A during" : mode === "handoff" ? "fences an obsolete handoff cleanup during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
+for (const [kind, mode] of [["answer","reauthorize"],["answer","reauthorize-return"],["answer","reauthorize-poll"],["answer","delivery"],["answer","drag-cancel"],["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-stale"],["answer","current-stale"],["answer","late-transient"],["answer","park-cancel"],["answer","handoff"],["answer","handoff-aba"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode.startsWith("reauthorize") ? "replaces an obsolete result on " + mode : mode === "delivery" ? "holds physical background delivery during" : mode === "drag-cancel" ? "drag-cancel" : mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "park-cancel" ? "terminates interrupted parked reconciliation during" : mode === "late-transient" ? "retries an obsolete transient failure in a fresh" : mode === "current-stale" ? "parks a current stale response during" : mode === "late-stale" ? "ignores a stale response from an obsolete" : mode === "handoff-aba" ? "fences foreground handoff failure across A to B to A during" : mode === "handoff" ? "fences an obsolete handoff cleanup during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({ stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: dir }, bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false,
     plugins: mode !== "handoff-aba" ? [] : [{ name: "mounted Study scope observation", setup(builder) {
@@ -126,7 +126,8 @@ for (const [kind, mode] of [["answer","delivery"],["answer","drag-cancel"],["ans
   window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   t.after(installBoardGeometry(window));
-  const fixture = indexedDbFixture(mode === "drag-cancel" ? "plain-answer" : mode === "read-fence" ? "read-answer" : mode === "park-cancel" ? "park-cancel" : (["delivery","late-stale","current-stale","late-transient"].includes(mode)) ? "plain-answer" : (mode === "handoff" || mode === "handoff-aba") ? "handoff" : mode === "late-open" ? "late-open-answer" : kind);
+  const retained = mode.startsWith("reauthorize");
+  const fixture = indexedDbFixture(retained || mode === "drag-cancel" ? "plain-answer" : mode === "read-fence" ? "read-answer" : mode === "park-cancel" ? "park-cancel" : (["delivery","late-stale","current-stale","late-transient"].includes(mode)) ? "plain-answer" : (mode === "handoff" || mode === "handoff-aba") ? "handoff" : mode === "late-open" ? "late-open-answer" : kind);
   if (mode === "handoff" || mode === "handoff-aba") fixture.seedMetadata(["opening-line-next-v1","A"], {dataset:"A",run:5,revision:1});
   if (mode === "park-cancel" || mode === "delivery") {
     for (const attempt of [17,18]) fixture.seed(["A",attempt,"d2d4"], {version:1,dataset:"A",attempt,action:{kind:"play",move:"d2d4"}});
@@ -135,7 +136,7 @@ for (const [kind, mode] of [["answer","delivery"],["answer","drag-cancel"],["ans
     if (kind === "answer") fixture.seed(["A",18,"d2d4"], {version:1,dataset:"A",attempt:18,action:{kind:"play",move:"d2d4"}});
     else fixture.seed(["study","A","move",7,0,"d2d4"], {kind:"move",intent:{dataset:"A",play:7,step:0,played:"d2d4"}});
   }
-  const local = new Map(mode !== "delivery" && mode !== "drag-cancel" && kind === "answer" && mode !== "read-fence" && mode !== "late-stale" && mode !== "current-stale" && mode !== "late-transient" && mode !== "park-cancel" && mode !== "handoff" && mode !== "handoff-aba" ? [["tempo.pending-answer.v2", JSON.stringify({ dataset: "A", attempt: 18, played: "e2e4" })]] : []);
+  const local = new Map(!retained && mode !== "delivery" && mode !== "drag-cancel" && kind === "answer" && mode !== "read-fence" && mode !== "late-stale" && mode !== "current-stale" && mode !== "late-transient" && mode !== "park-cancel" && mode !== "handoff" && mode !== "handoff-aba" ? [["tempo.pending-answer.v2", JSON.stringify({ dataset: "A", attempt: 18, played: "e2e4" })]] : []);
   const session = new Map(kind === "puzzle" ? [["tempo.lichess.v1.study", JSON.stringify({kind:"move", intent:{dataset:"A",play:7,step:0,played:"e2e4"}})]] : []);
   let legacyReads = 0;
   const storage = map => ({ getItem: key => {
@@ -153,7 +154,7 @@ for (const [kind, mode] of [["answer","delivery"],["answer","drag-cancel"],["ans
   const { Study, Notifications } = module.exports;
   const root = createRoot(document.querySelector("main"));
   const game = new Chess();
-  const card = { dataset:"A", attempt:19, kind:"tactic", activity_mode:"single_answer", color:"white", fen:game.fen(), legal:["e2e4"], result:mode === "note" ? {rating:"Again",display_move:"e2e4",answers:["e2e4"]} : null };
+  const card = { dataset:"A", attempt:19, kind:"tactic", activity_mode:"single_answer", color:"white", fen:game.fen(), legal:["e2e4"], result:retained || mode === "note" ? {rating:"Again",display_move:"e2e4",answers:["e2e4"]} : null };
   const commands=[];
   let studyReads = 0;
   const staleReply = Promise.withResolvers();
@@ -167,7 +168,9 @@ for (const [kind, mode] of [["answer","delivery"],["answer","drag-cancel"],["ans
   }
   t.mock.method(globalThis,"fetch",async (path,options) => {
     const url = new URL(path,"http://tempo.test");
-    if (url.pathname === "/api/study") { studyReads++; return Response.json(card); }
+    if (url.pathname === "/api/study") { studyReads++;
+      if (retained && studyReads > 1) return {ok:true, json: () => staleReply.promise};
+      return Response.json(card); }
     if (url.pathname === "/api/context") return Response.json({dataset:"A"});
     if (url.pathname === "/api/study/counts") return Response.json({code:"view_unavailable"},{status:503});
     if (url.pathname === "/api/study/opening-corrections") return Response.json({state:"unavailable"});
@@ -190,7 +193,38 @@ for (const [kind, mode] of [["answer","delivery"],["answer","drag-cancel"],["ans
   const render = overlayOpen => root.render(createElement(Notifications,null,createElement(Study,{sounds,overlayOpen})));
   const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
   try {
+    if (retained) t.mock.timers.enable({apis:["setTimeout"]});
     await act(async () => render(false));
+    if (retained) {
+      for (let i=0;i<20 && !document.body.textContent.includes("Answer: e4");i++) await act(async () => t.mock.timers.tick(10));
+      assert.match(document.body.textContent, /Answer: e4/);
+      const submitted = commands.length;
+      if (mode === "reauthorize-return") {
+        for (const hidden of [true,false]) {
+          Object.defineProperty(document,"hidden",{value:hidden,configurable:true});
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.doesNotMatch(document.body.textContent,/Answer: e4/);
+        }
+      } else if (mode === "reauthorize-poll") {
+        await act(async () => t.mock.timers.tick(5001));
+      } else {
+        const peer = new BroadcastChannel("tempo-opening-disclosure");
+        const received = new BroadcastChannel("tempo-opening-disclosure");
+        try {
+          await act(async () => new Promise(resolve => {
+            received.onmessage = resolve;
+            peer.postMessage(null);
+          }));
+        } finally { peer.close(); received.close(); }
+        assert.doesNotMatch(document.body.textContent,/Answer: e4|Analyze on Lichess/);
+      }
+      await act(async () => staleReply.resolve({...card,attempt:20,result:null}));
+      assert.doesNotMatch(document.body.textContent,/Answer: e4/);
+      assert.match(document.body.textContent,/Reveal answer/);
+      assert.equal(studyReads,2);
+      assert.equal(commands.length, submitted);
+      return;
+    }
     if (mode === "drag-cancel") {
       for (let poll = 0; poll < 30 && !document.querySelector('[aria-label="Interactive chessboard"][aria-disabled="false"] cg-board'); poll++) await act(async () => { await delay(20); });
       const board = document.querySelector('[aria-label="Interactive chessboard"][aria-disabled="false"] cg-board');

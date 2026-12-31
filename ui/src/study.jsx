@@ -15,6 +15,7 @@ import {
 import { StudyAddNew } from "./study_add_new.jsx";
 import { StudyTotals, useStudyCounts } from "./study_counts.jsx";
 import { readRequiredView, StudyReadUnavailable, watchStudyAvailability } from "./study_reads.js";
+import { useStudyVisibility } from "./study_visibility.js";
 import { decodeStudyReply, deliverAnswer } from "./study_reply.js";
 import { openingCorrectionLabel, useOpeningCorrectionCount } from "./study_opening_corrections.js";
 import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
@@ -1055,15 +1056,22 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   useEffect(() => {
     if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
   }, [staleDataset, pending, error, nextUnavailable]);
+  const visibility = useStudyVisibility(card, pending || studyCovered || staleDataset || queuedNext, (prior, next) => {
+    if (shownCard.current !== prior || waiting.current || !hasCurrentDataset(prior.dataset)) return false;
+    if (studyDecision(prior) !== studyDecision(next) || prior.attempt !== next?.attempt ||
+        prior.result?.correction?.step !== next?.result?.correction?.step ||
+        prior.puzzle?.correction?.step !== next?.puzzle?.correction?.step) showCard(next);
+    return true;
+  });
   const singleCorrection = card?.result?.correction;
   const correctingSingle = Boolean(singleCorrection?.guide);
   const correctiveMove = useCorrectionMove({ dataset: card?.dataset, activity: card?.attempt, correction: singleCorrection,
     onWithheld: onAcceptedWithoutView, endpoint: "study/answer-correction", onView: correction => showCard({...card, result: {...card.result, correction}}) });
   const singleOutcome = correctingSingle ? "wrong" : singleCorrection ? "corrected" : card?.result?.rating === "Good" ? "correct" : null;
   const singleCue = useLearningFeedback(singleOutcome ? `${attemptKey}/${singleCorrection?.step ?? ""}` : null,
-    singleOutcome, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset) || correctiveMove.pending);
+    singleOutcome, visibility.withheld || pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset) || correctiveMove.pending);
   const correctSingle = card?.result?.rating === "Good";
-  useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset),
+  useSuccessContinuation(correctSingle ? attemptKey : null, visibility.withheld || pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset),
     () => next(card.attempt));
 
   useEffect(() => {
@@ -1108,7 +1116,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
         return;
       }
       showCard({ ...card, result });
-      if (result.display_move && result.display_move !== played) {
+      if (!visibility.retired() && result.display_move && result.display_move !== played) {
         const board = new Chess(card.fen);
         const move = play(board, result.display_move);
         sounds.play(moveCue(move, board));
@@ -1229,17 +1237,17 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     card?.activity_mode === "single_answer" && card.result?.rating === "Again" && singleCorrection ? {
       kind: "study-answer", dataset: card.dataset, activity: card.attempt,
       missPly: 0, fen: card.fen, moves: [card.result.display_move],
-    } : null, !studyCovered && !staleDataset && !actionMenuOpen && !queuedNext && !error,
+    } : null, !visibility.withheld && !studyCovered && !staleDataset && !actionMenuOpen && !queuedNext && !error,
     singleCorrection?.step, singleCorrection?.fen);
   const tacticFeedback = useGameTacticFeedback(card, !studyCovered && !staleDataset);
   const moveGlyphs = useMoveGlyphs("study", card?.dataset, card?.attempt, 0,
-    card?.activity_mode === "single_answer" && Boolean(card.result) && !studyCovered && !staleDataset);
+    card?.activity_mode === "single_answer" && Boolean(card.result) && !visibility.withheld && !studyCovered && !staleDataset);
   const leaving = queuedNext?.leave;
   // The accepted Leave ends the run even when the menu holds Next and the
   // previous board still fills the Study viewport.
   const openingDeparted = opening && leaving?.dataset === card.dataset && leaving.run === opening.run;
   const openingBlocked = pending || openingDeparted || Boolean(staleDataset || error);
-  const cardFeedback = useCardFeedback(card, !overlayOpen && (!opening || actionMenuOpen && !studyCovered && !openingBlocked));
+  const cardFeedback = useCardFeedback(card, !visibility.withheld && !overlayOpen && (!opening || actionMenuOpen && !studyCovered && !openingBlocked));
   const annotations = cardFeedback && <CardAnnotations
     key={cardFeedback.target.version} annotation={cardFeedback} />;
   const cardActions = unavailable => {
@@ -1378,6 +1386,12 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
     : <div className="error" role="alert">{error.message}{" "}
       <button disabled={pending} onClick={() => run(retry.current)}>{error.studyNext ? "Retry next card" : "Retry"}</button>
     </div>);
+  if (visibility.withheld) return withNote(<>
+    <p role="status">{visibility.message}</p>
+    {opening ? <ActionMenuSlot group="session" keepOpen>{focusControls}</ActionMenuSlot> : focusControls}
+    {continuationError}
+    {savedCommandRecovery}
+  </>);
   if (returningToStudy) return withNote(<ExerciseLayout label="Study" top={heading}
     board={<div className="study-board-wait">
       {readStatus || continuationError || <p role="status">Returning to Study…</p>}

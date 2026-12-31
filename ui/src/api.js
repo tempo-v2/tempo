@@ -57,17 +57,34 @@ async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, pa
   } finally {
     if (data !== undefined && disclosureCommands.has(path.split("?")[0])) {
       // Even an uncertain delivery can have committed. Send no attempt data.
-      const channel = openingChannel();
+      const channel = studyChannel ?? openingChannel();
       try { channel?.postMessage(null); } catch { /* Visible reports also poll. */ }
-      channel?.close();
+      if (channel !== studyChannel) channel?.close();
     }
   }
 }
 
-export function commandAttempt(path, data, timeoutMs = COMMAND_ATTEMPT_MS, signal) {
+export function commandAttempt(path, data, timeoutMs = COMMAND_ATTEMPT_MS, signal, onDelivery) {
   // Command callers validate the addressed receipt. Treat malformed success as
   // missing so their confirmation error never exposes an untrusted body.
-  return attemptApi(path, data, timeoutMs, "The request timed out. Its outcome is unknown. Retry to confirm.", false, signal);
+  return attemptApi(path, data, timeoutMs, "The request timed out. Its outcome is unknown. Retry to confirm.", false, signal, onDelivery);
+}
+
+// One admitted command. The caller finishes its own bookkeeping at the
+// logical deadline, but must keep its reservation through physical settlement.
+export function reservedCommand() {
+  let physical;
+  return {
+    send: (path, data) => commandAttempt(path, data, undefined, undefined, work => {
+      physical = work;
+      const done = () => { physical = null; };
+      work.then(done, done);
+    }),
+    release(finish) {
+      if (physical) physical.then(finish, finish);
+      else finish();
+    },
+  };
 }
 
 // The caller rechecks scope before every automatic retry. A pending
@@ -159,6 +176,28 @@ export function visibleRead(load, refreshMs, { refreshOnReturn = false, clearOnD
 function openingChannel() {
   try { return new BroadcastChannel("tempo-opening-disclosure"); }
   catch { return null; }
+}
+
+// Study already owns its local transitions. Sending on its listening port
+// prevents a committed answer from retiring its own just-accepted view.
+// Other report ports still receive the empty hint in this tab and peers.
+let studyChannel;
+const studyListeners = new Set();
+export function subscribeStudyPeer(invalidate) {
+  studyListeners.add(invalidate);
+  if (!studyChannel) {
+    studyChannel = openingChannel();
+    if (studyChannel) studyChannel.onmessage = () => {
+      for (const listener of studyListeners) listener();
+    };
+  }
+  return () => {
+    studyListeners.delete(invalidate);
+    if (studyListeners.size === 0) {
+      studyChannel?.close();
+      studyChannel = null;
+    }
+  };
 }
 
 export function subscribeOpeningDisclosure(invalidate) {
