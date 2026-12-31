@@ -217,11 +217,13 @@ test("mounted puzzle shows checkmate on the disclosed board without waiting for 
     puzzle: "mate", fen, legal, last_move: null, result: null, solution: null,
   };
   try {
+    let protectedRoot = false;
     const { PuzzleBoard, payoffDescription } = await loadExport("src/puzzle_play.jsx");
     t.mock.method(globalThis, "fetch", async (path, { signal }) => {
       assert.equal(path, "/api/move-glyphs/puzzle/19?dataset=glyphs&step=0");
       requests.push(signal);
       if (requests.length === 1) await delayed.promise;
+      if (protectedRoot) return Response.json({code:"opening_answer_withheld"}, {status:409});
       return Response.json({ move: ["only_move"], played: ["white_better"] });
     });
     const sounds = { cancel() {}, play() {} };
@@ -261,6 +263,19 @@ test("mounted puzzle shows checkmate on the disclosed board without waiting for 
     assert.ok(document.querySelector('[alt="Only move"]'));
     assert.ok(document.querySelector('p.feedback [alt="White is better"]'));
     assert.equal(requests.length, 2);
+    const peer = new BroadcastChannel("tempo-opening-disclosure");
+    const received = new BroadcastChannel("tempo-opening-disclosure");
+    try {
+      for (protectedRoot of [true, false]) {
+        await act(async () => new Promise(resolve => {
+          received.onmessage = resolve;
+          peer.postMessage(null);
+        }));
+        assert.equal(Boolean(document.querySelector('[alt="Only move"]')), !protectedRoot);
+        assert.equal(Boolean(document.querySelector('p.feedback [alt="White is better"]')), !protectedRoot);
+      }
+      assert.equal(requests.length, 4);
+    } finally { peer.close(); received.close(); }
   } finally {
     delayed.resolve();
     await act(async () => root.unmount());

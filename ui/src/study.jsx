@@ -72,6 +72,17 @@ function studyDecision(card) {
   return [card.dataset, "answer", card.attempt, card.result?.rating].join("/");
 }
 
+// Current can retire an expired guide at the same command revision.
+// Leave still targets the original revision. Presentation follows the
+// newly issued phase, independently of the outstanding journal identity.
+function sameStudyView(prior, next) {
+  return studyDecision(prior) === studyDecision(next) && prior.attempt === next?.attempt &&
+    prior.opening?.phase === next?.opening?.phase && prior.opening?.role === next?.opening?.role &&
+    prior.contrast?.phase === next?.contrast?.phase &&
+    prior.result?.correction?.step === next?.result?.correction?.step &&
+    prior.puzzle?.correction?.step === next?.puzzle?.correction?.step;
+}
+
 function sameHandoff(left, right) {
   return left?.dataset === right.dataset && left.run === right.run && left.revision === right.revision;
 }
@@ -1058,9 +1069,7 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
   }, [staleDataset, pending, error, nextUnavailable]);
   const visibility = useStudyVisibility(card, pending || studyCovered || staleDataset || queuedNext, (prior, next) => {
     if (shownCard.current !== prior || waiting.current || !hasCurrentDataset(prior.dataset)) return false;
-    if (studyDecision(prior) !== studyDecision(next) || prior.attempt !== next?.attempt ||
-        prior.result?.correction?.step !== next?.result?.correction?.step ||
-        prior.puzzle?.correction?.step !== next?.puzzle?.correction?.step) showCard(next);
+    if (!sameStudyView(prior, next)) showCard(next);
     return true;
   });
   const singleCorrection = card?.result?.correction;

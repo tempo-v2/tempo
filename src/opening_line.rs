@@ -915,9 +915,7 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
         // A passive read cannot accept a command or release Queue work. Keep
         // the revision so Leave can close the saved exercise normally, but
         // never present an expired deep prompt as today's contextual recall.
-        run.state.phase = Phase::Changed;
-        run.state.role = None;
-        run.state.feedback = None;
+        run.state.expire_prompt();
         run.assessment = None;
     }
     // An accepted automatic Replay/Show can look like an ungraded Play.

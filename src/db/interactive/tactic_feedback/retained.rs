@@ -79,6 +79,23 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
     tx.commit()?;
     study_store::issue(&db, Some(("root", "tactic")))?;
     let first = study_store::state(&db)?.unwrap();
+    // The same historical root is reachable by three address formats. Only
+    // the retained opening receipt is needed, independent of its old run data.
+    db.execute(
+        "INSERT INTO move_glyph_evidence(fen,rules,engine,glyphs) VALUES (?1,1,'test',?2)",
+        (&fen, json!({"e2e4":["white_better"],"f2f3":["blunder"]}).to_string()),
+    )?;
+    db.execute(
+        "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,settled)
+         VALUES(1,'root',?1,'2026-01-01','{}','{}',1)",
+        [first],
+    )?;
+    let old_run = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO opening_session_receipt(run,revision,action,reply) VALUES(?1,0,?2,?3)",
+        (old_run, json!({"kind":"reveal"}).to_string(), json!({"view":{"opening":{
+            "phase":"accepted","feedback":{"before":fen,"moves":["e2e4"]}}}}).to_string()),
+    )?;
     // Neither command acceptance nor receipt replay may require disclosure
     // reads on the writer. The independently opened reader must still see
     // each matching exercise and its subsequent settlement.
@@ -131,6 +148,9 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
             json!({"dataset":dataset,"request":request,"puzzle":"abcde","revision":"v","practice":true}),
         ),
         (format!("study/tactic-feedback/{first}"), Value::Null),
+        (format!("move-glyphs/study/{first}?step=0"), Value::Null),
+        (format!("move-glyphs/puzzle/{play}?step=0"), Value::Null),
+        (format!("move-glyphs/opening/{old_run}?step=1"), Value::Null),
         (format!("tactics/plays/{play}"), Value::Null),
         (format!("tactics/demonstrations/{play}"), Value::Null),
     ];
@@ -139,6 +159,10 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
         let reply = call(path, body).await?;
         assert_eq!(reply.0, 200, "{path}: {reply:?}");
         assert!(!reply.1.is_null(), "{path}");
+        if path.starts_with("move-glyphs/") {
+            assert_eq!(reply.1["move"], json!(["white_better"]), "{path}");
+            assert_eq!(reply.1["played"], if path.contains("/study/") { json!(["blunder"]) } else { json!([]) });
+        }
         expected.push(reply);
     }
     let issue = async |card: &'static str| -> Result<i64> {
@@ -252,6 +276,7 @@ async fn retained_tactic_details_and_retries_wait_for_matching_study_settlement(
                 failures.push((path.clone(), status));
             }
         } else if status != 409
+            || reply.get("move").is_some() || reply.get("played").is_some()
             || reply["code"] != "opening_answer_withheld"
             || reply.to_string().contains("e2e4")
         {

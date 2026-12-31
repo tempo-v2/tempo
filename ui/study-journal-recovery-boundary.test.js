@@ -110,7 +110,7 @@ function indexedDbFixture(kind, hold = true) {
     IDBKeyRange: { bound: (first,last,openFirst,openLast) => ({first,last,openFirst,openLast}) } };
 }
 
-for (const [kind, mode] of [["answer","reauthorize"],["answer","reauthorize-return"],["answer","reauthorize-poll"],["answer","delivery"],["answer","drag-cancel"],["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-stale"],["answer","current-stale"],["answer","late-transient"],["answer","park-cancel"],["answer","handoff"],["answer","handoff-aba"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode.startsWith("reauthorize") ? "replaces an obsolete result on " + mode : mode === "delivery" ? "holds physical background delivery during" : mode === "drag-cancel" ? "drag-cancel" : mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "park-cancel" ? "terminates interrupted parked reconciliation during" : mode === "late-transient" ? "retries an obsolete transient failure in a fresh" : mode === "current-stale" ? "parks a current stale response during" : mode === "late-stale" ? "ignores a stale response from an obsolete" : mode === "handoff-aba" ? "fences foreground handoff failure across A to B to A during" : mode === "handoff" ? "fences an obsolete handoff cleanup during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
+for (const [kind, mode] of [["answer","reauthorize-expired-opening"],["answer","reauthorize"],["answer","reauthorize-return"],["answer","reauthorize-poll"],["answer","delivery"],["answer","drag-cancel"],["answer","cover"],["answer","peer"],["answer","storage"],["answer","read-fence"],["answer","late-stale"],["answer","current-stale"],["answer","late-transient"],["answer","park-cancel"],["answer","handoff"],["answer","handoff-aba"],["answer","late-open"],["answer","note"],["puzzle","cover"],["puzzle","peer"],["puzzle","storage"]]) test(`mounted Study ${mode.startsWith("reauthorize") ? "replaces an obsolete result on " + mode : mode === "delivery" ? "holds physical background delivery during" : mode === "drag-cancel" ? "drag-cancel" : mode === "cover" ? "cancels and resumes" : mode === "peer" ? "preserves a peer decision during" : mode === "read-fence" ? "fences an obsolete held read during" : mode === "note" ? "restarts after closing a note during" : mode === "park-cancel" ? "terminates interrupted parked reconciliation during" : mode === "late-transient" ? "retries an obsolete transient failure in a fresh" : mode === "current-stale" ? "parks a current stale response during" : mode === "late-stale" ? "ignores a stale response from an obsolete" : mode === "handoff-aba" ? "fences foreground handoff failure across A to B to A during" : mode === "handoff" ? "fences an obsolete handoff cleanup during" : mode === "late-open" ? "fences a late database open during" : "surfaces storage abort during"} ${kind} predecessor recovery`, { timeout: 10000 }, async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({ stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: dir }, bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".svg": "dataurl" }, write: false,
     plugins: mode !== "handoff-aba" ? [] : [{ name: "mounted Study scope observation", setup(builder) {
@@ -155,6 +155,13 @@ for (const [kind, mode] of [["answer","reauthorize"],["answer","reauthorize-retu
   const root = createRoot(document.querySelector("main"));
   const game = new Chess();
   const card = { dataset:"A", attempt:19, kind:"tactic", activity_mode:"single_answer", color:"white", fen:game.fen(), legal:["e2e4"], result:retained || mode === "note" ? {rating:"Again",display_move:"e2e4",answers:["e2e4"]} : null };
+  const expiry = mode === "reauthorize-expired-opening";
+  if (expiry) Object.assign(card, {
+    kind: "opening", activity_mode: "opening_line", result: null,
+    legal: game.moves({verbose:true}).map(move => move.lan),
+    opening: { run: 19, revision: 6, index: 3, prompts: 6, role: "teach", phase: "prompt",
+      assessment: null, feedback: null, guide: "e2e4" },
+  });
   const commands=[];
   let studyReads = 0;
   const staleReply = Promise.withResolvers();
@@ -195,6 +202,20 @@ for (const [kind, mode] of [["answer","reauthorize"],["answer","reauthorize-retu
   try {
     if (retained) t.mock.timers.enable({apis:["setTimeout"]});
     await act(async () => render(false));
+    if (expiry) {
+      for (let i=0;i<30 && !document.body.textContent.includes("Play e4");i++) await act(async () => t.mock.timers.tick(10));
+      assert.match(document.body.textContent, /Play e4 on the board/);
+      for (let i=0;i<20;i++) await act(async () => t.mock.timers.tick(10));
+      await act(async () => t.mock.timers.tick(5001));
+      assert.equal(studyReads, 2);
+      const { guide, ...line } = card.opening;
+      await act(async () => staleReply.resolve({ ...card, legal: [],
+        opening: { ...line, phase: "changed", role: null } }));
+      assert.doesNotMatch(document.body.textContent, /Play e4 on the board/);
+      assert.equal(document.querySelector('[aria-label="Interactive chessboard"][aria-disabled="false"]'), null);
+      assert.deepEqual(commands, [], "Current cannot grade the expired guide");
+      return;
+    }
     if (retained) {
       for (let i=0;i<20 && !document.body.textContent.includes("Answer: e4");i++) await act(async () => t.mock.timers.tick(10));
       assert.match(document.body.textContent, /Answer: e4/);

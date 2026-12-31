@@ -32,22 +32,32 @@ pub(crate) fn query(database: PathBuf) -> Query<Input, Option<move_glyphs::View>
     }
 }
 
-fn read(db: &mut Connection, (kind, id, address): Input) -> Result<Option<move_glyphs::View>> {
+fn read(db: &mut Connection, input: Input) -> Result<Option<move_glyphs::View>> {
     let tx = db.transaction()?;
-    study::check_dataset(Some(&address.dataset), &db::dataset(&tx)?)?;
-    let disclosed = match kind {
-        Kind::Study if address.step == 0 && full_line_store::for_review(&tx, id)?.is_none() => {
-            study_store::glyph_move(&tx, id)?
+    let Some(movement) = settled_move(&tx, input)? else {
+        return Ok(None);
+    };
+    // The receipt identifies the submitted ply. Only the current blind
+    // positions in this snapshot can authorize its historical judgments.
+    crate::study_disclosure::check_tactic_root(&tx, &movement.fen)?;
+    move_glyphs::read(&tx, movement).map(Some)
+}
+
+fn settled_move(
+    db: &Connection,
+    (kind, id, address): Input,
+) -> Result<Option<crate::chess::MoveContext>> {
+    study::check_dataset(Some(&address.dataset), &db::dataset(db)?)?;
+    match kind {
+        Kind::Study if address.step == 0 && full_line_store::for_review(db, id)?.is_none() => {
+            study_store::glyph_move(db, id)
         }
         Kind::Puzzle if address.step >= 0 => {
-            full_line_store::glyph_move(&tx, id, address.step as usize)?
+            full_line_store::glyph_move(db, id, address.step as usize)
         }
-        Kind::Opening => opening_line::glyph_move(&tx, id, address.step)?,
-        _ => None,
-    };
-    disclosed
-        .map(|movement| move_glyphs::read(&tx, movement))
-        .transpose()
+        Kind::Opening => opening_line::glyph_move(db, id, address.step),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -61,6 +71,32 @@ mod tests {
     };
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    // Compare the application read to the concatenation of the separately
+    // guarded owner reads, including their exact columns and order.
+    fn reads(db: &Connection) -> Arc<Mutex<Vec<(String, String)>>> {
+        let facts = Arc::new(Mutex::new(Vec::new()));
+        let observed = facts.clone();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name,
+                column_name,
+            } => {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((table_name.to_owned(), column_name.to_owned()));
+                Authorization::Allow
+            }
+            AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. } => {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        facts
+    }
 
     #[test]
     fn settled_address_discloses_evidence_and_answer_never_reads_it() -> Result<()> {
@@ -131,9 +167,43 @@ mod tests {
             serde_json::to_value(review::answer(&mut db, answer())?)?,
             receipt
         );
+        // Keep the original storage guard for both receipt and judgment
+        // lookups. The disclosure owner has a separate, column-level guard.
+        let movement = settled_move(&reader, key())?.expect("settled move");
+        let expected = json!({"move":["white_better"],"played":["blunder"]});
         assert_eq!(
-            serde_json::to_value(read(&mut reader, key())?)?,
-            json!({"move":["white_better"],"played":["blunder"]})
+            serde_json::to_value(move_glyphs::read(&reader, movement)?)?,
+            expected
+        );
+        let owners = Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
+        let permitted = reads(&owners);
+        let issued = settled_move(&owners, key())?.expect("issued receipt");
+        crate::study_disclosure::check_tactic_root(&owners, &issued.fen)?;
+        move_glyphs::read(&owners, issued)?;
+        let mut actual = Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
+        let observed = reads(&actual);
+        assert_eq!(serde_json::to_value(read(&mut actual, key())?)?, expected);
+        assert_eq!(*observed.lock().unwrap(), *permitted.lock().unwrap());
+        // No stale authorization may reach either evidence table. The
+        // refused request must still return the typed disclosure decision.
+        study_store::issue(&db, Some(("glyph", "tactic")))?;
+        let mut denied = Database::read_with_busy_timeout(&path, std::time::Duration::ZERO)?;
+        denied.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "move_glyph_evidence" | "move_glyph_batch" | "move_glyph_sacrifice",
+                ..
+            }
+            | AuthAction::Insert { .. }
+            | AuthAction::Update { .. }
+            | AuthAction::Delete { .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let error = read(&mut denied, key())
+            .err()
+            .expect("a new blind attempt must withhold");
+        assert!(
+            error.is::<crate::study_disclosure::OpeningAnswerWithheld>(),
+            "{error:#}"
         );
         Ok(())
     }

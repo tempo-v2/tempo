@@ -694,6 +694,16 @@ mod tests {
                 drop(db);
                 let mut db = db::Database::open(&path)?;
                 assert_eq!(issue(&mut db, now)?["opening"]["repertoire_nudge"], true);
+                let retained = db.total_changes();
+                let expired = serde_json::to_value(opening_line::current_at(&db, now + 86_400)?)?;
+                assert_eq!(expired["opening"]["phase"], "changed");
+                assert_eq!(expired["opening"]["revision"], after["opening"]["revision"]);
+                assert_eq!(expired["legal"], json!([]));
+                assert!(expired["opening"].get("repertoire_nudge").is_none(), "{expired}");
+                assert!(expired["opening"].get("guide").is_none());
+                assert_eq!(db.total_changes(), retained, "passive expiry cannot change the run");
+                let issued = serde_json::to_value(opening_line::current_at(&db, now)?)?;
+                assert_eq!(issued["opening"]["repertoire_nudge"], true);
                 let reads = deny_unissued_branch_reads(&db);
                 let writes = db.total_changes();
                 assert_eq!(
