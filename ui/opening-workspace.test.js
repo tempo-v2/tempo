@@ -255,6 +255,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.deepEqual(authoringHandoffs.at(-1), {
       fen: right.route.fen, moves: [...right.route.moves.slice(0, 15), "b4c3"],
       variations: [[...right.route.moves.slice(0, 15), "d7d5"]], start_at: 15, dataset, color: "black",
+      savedRef: { kind: "edit", dataset, ...similar, id: right.id, revision: right.revision },
       destination: { id: book, color: "black", example_line: right.name },
     });
     await act(async () => root.render(null));
@@ -340,6 +341,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await click("Add imported branches to repertoire");
     assert.deepEqual(authoringHandoffs, [{ fen: left.route.fen, moves: [...left.route.moves.slice(0, 15), "d7d5", ...extensionMoves],
       variations: [[...left.route.moves.slice(0, 15), "b4c3"]], start_at: 15, dataset, color: "black",
+      savedRef: { kind: "edit", dataset, ...current, id: left.id, revision: left.revision },
       destination: { id: book, color: "black", example_line: left.name } }]);
     assert.equal(saved.length, 0, "branch handoff is not a Study edit command");
     await click("Discard imported branches and return to line");

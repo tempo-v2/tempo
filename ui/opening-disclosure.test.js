@@ -327,20 +327,38 @@ test("Saved puzzle preview drops a captured answer and restores only the reautho
     close() { listeners.delete(this); }
   };
   t.after(() => { globalThis.BroadcastChannel = original; });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pages = [];
   let blind = true;
   const signal = () => act(async () => {
     for (const channel of [...listeners]) channel.onmessage?.({});
   });
   t.mock.method(globalThis, "fetch", async path => {
     assert.ok(path.startsWith("/api/tactics"));
-    const item = blind ? { id: puzzle.id, withheld: true } : puzzle;
-    return Response.json([item, { id: "safe", name: "Other puzzle" }]);
+    pages.push(path);
+    if (path.includes("after=")) return Response.json([]);
+    const rows = [blind ? { id: puzzle.id, withheld: true } : puzzle, { id: "safe", name: "Other puzzle" },
+      ...Array.from({ length: 98 }, (_, i) => ({ id: "extra" + i, name: "Extra " + i }))];
+    return Response.json(blind ? rows.map(row => ({ ...row, disclosure_basis: "protected" })) : rows);
   });
   await act(async () => root.render(createElement(Tactics, {
     sounds: { cancel() {}, play() {} }, captured: puzzle, libraryJump: { id: puzzle.id, tab: "library" }, onLibraryJump() {},
   })));
   assert.doesNotMatch(document.body.textContent, /Queen capture/);
   assert.match(document.body.textContent, /Other puzzle/);
+  const more = () => [...document.querySelectorAll("button")].find(item => item.textContent === "Load more");
+  await act(async () => more().click());
+  assert.ok(pages.at(-1).includes("after=extra97"));
+  assert.equal(more(), undefined);
+  assert.doesNotMatch(document.body.textContent, /Queen capture/);
+  blind = false;
+  await act(async () => { t.mock.timers.tick(5000); });
+  assert.equal(pages.at(-1), "/api/tactics");
+  assert.ok([...document.querySelectorAll("h2")].some(h => h.textContent === puzzle.name),
+    "ending a page at 100 must not lose the disclosure basis when a peer hint is missed");
+  blind = true;
+  await signal();
+  assert.doesNotMatch(document.body.textContent, /Queen capture/);
   blind = false;
   await signal();
   assert.match(document.body.textContent, /Queen capture/);

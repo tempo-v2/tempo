@@ -406,7 +406,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     </div></div></section>;
 }
 
-function editorAddress({ dataset, card, version }) {
+export function editorAddress({ dataset, card, version }) {
   return new URLSearchParams({ dataset, card, ...(version ? { version } : {}) }).toString();
 }
 
@@ -466,7 +466,13 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
   return <>
     {witness && <EditOpening key={witness.key} authorized={authorized} allowEndExercise={allowEndExercise} line={witness.line}
       initialPly={witness.line.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
-      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} onAuthor={onAuthor} analysisDraft={analysisDraft}
+      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison}
+      onAuthor={onAuthor && (draft => onAuthor({
+        ...draft,
+        ...(target.analysisRef ? { analysisRef: target.analysisRef } : {}),
+        savedRef: draft.savedRef ?? { kind: "edit", dataset, card: target.card, version: target.version,
+          id: witness.line.id, revision: witness.line.revision },
+      }))} analysisDraft={analysisDraft}
       draftRetention={draftRetention} witnessKey={witness.key} onExternal={onExternal} />}
     {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
       <p role={state ? "alert" : "status"}>{message}</p>

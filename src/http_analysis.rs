@@ -515,6 +515,17 @@ async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()
     let root = tempfile::tempdir()?;
     let database = root.path().join("ingress.sqlite");
     let db = crate::db::Database::init(&database)?;
+    let line = crate::catalog::OpeningInput {
+        name: "Sicilian".into(), color: "white".into(), start_at: 0,
+        route: crate::chess::Route { fen: String::new(), moves: vec!["e2e4".into(), "c7c5".into(), "g1f3".into()] },
+    };
+    let repertoire = crate::catalog::save_opening(&db, &line, None)?;
+    let fen = crate::chess::fen(&crate::chess::board_at(&line.route, 0)?);
+    let command = serde_json::json!({
+        "dataset": crate::db::dataset(&db)?, "repertoire": repertoire, "color": "white",
+        "request": "abcd".repeat(8), "notes": [{"fen":fen,"movement":"a2a3","expected":0,
+            "note":{"text":"Try e4","shapes":[]}}]
+    });
     let writer = crate::writer::Writer::start(db, None)?;
     let app = std::sync::Arc::new(crate::Runtime::new(database, writer.clone(), None));
     let router = crate::router(root.path(), 0, app);
@@ -523,8 +534,35 @@ async fn disposable_posts_reserve_before_receiving_a_body() -> anyhow::Result<()
         .header(header::CONTENT_TYPE, "application/json")
         .body(body).unwrap());
     let incomplete = || Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>());
+    // Preview must never occupy the durable import's receive permit.
+    let note_path = "openings/mistake-notes";
+    let mut preview = Box::pin(post("openings/mistake-notes/preview", incomplete()));
+    assert!(preview.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+    let mut receipt = None;
+    for _ in 0..2 {
+        let response = post(note_path, Body::from(command.to_string())).await?;
+        assert_eq!(response.status(), StatusCode::OK, "held preview denied import or replay");
+        let reply: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(reply["saved"], 1);
+        assert_eq!(reply["request"], command["request"]);
+        assert_eq!(receipt.get_or_insert(reply.clone()), &reply);
+    }
+    drop(preview);
+    let mut upload = Box::pin(post(note_path, incomplete()));
+    assert!(upload.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
+    assert_eq!(post(note_path, Body::from("{")).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let mut input = command.clone();
+    input.as_object_mut().unwrap().remove("request");
+    input["notes"] = serde_json::json!([{"fen":fen,"movement":"a2a3"}]);
+    let response = post("openings/mistake-notes/preview", Body::from(input.to_string())).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(reply["notes"][0]["revision"], 1);
+    assert_eq!(reply["notes"][0]["note"]["text"], "Try e4");
+    drop(upload);
     let mut unreserved = Vec::new();
     for (path, reader) in [
+        ("openings/mistake-notes/preview", Reader::StudyCardNotes),
         ("spar/report", Reader::SparReport), ("spar/evidence", Reader::SparReport),
         ("spar/review", Reader::SparReport), ("openings/misses/preview", Reader::OpeningMissPreview),
         ("openings/patterns", Reader::OpeningPatterns), ("coverage/priority", Reader::CoverageGaps),

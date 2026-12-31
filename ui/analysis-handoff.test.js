@@ -912,6 +912,47 @@ for (const observer of [true, false]) for (const decode of [false, true]) {
   });
 }
 
+test("Library rechecks a parked editor and its issued source before showing saved branches", async t => {
+  const { screen, dataset, sounds, draft } = await libraryScreen(t);
+  const analysisRef = { dataset, kind: "opening", id: 15, revision: 2 };
+  const savedRef = { dataset, kind: "edit", card: "saved", version: "v3", id: "line", revision: 3 };
+  const saveRequest = { dataset, request: "pending", name: "Nf3", color: draft.color, route: { fen, moves: draft.moves },
+    start_at: 0, destination: { kind: "new" } };
+  let revision = 4;
+  let withheld = false;
+  let writes = 0;
+  const addressed = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    if (init.body) writes++;
+    const { pathname, searchParams } = new URL(path, "https://tempo.test");
+    if (pathname === "/api/context") return reply({ dataset });
+    if (pathname === "/api/openings/repertoires") return reply([]);
+    if (pathname === "/api/openings/consistency/disclosure") return reply({ dataset, disclosure_basis: "unrelated", legacy_drafts_allowed: false });
+    if (pathname === "/api/study/card-analysis") return reply({ dataset, withheld, boards: [{ route: { fen, moves: draft.moves } }] });
+    if (pathname === "/api/openings/edit") {
+      addressed.push(Object.fromEntries(searchParams));
+      return reply({ kind: "editable", dataset, id: savedRef.id, revision });
+    }
+    return reply({ status: "unavailable" });
+  });
+  const open = () => screen.render("Library", { sounds, fromGame: { ...draft, savedRef, analysisRef, saveRequest } });
+  await open();
+  assert.deepEqual(addressed, [{ dataset, card: "saved", version: "v3" }]);
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.ok(screen.button("Retry save"));
+  await screen.clear();
+  revision = 3;
+  withheld = true;
+  await open();
+  assert.doesNotMatch(screen.document.body.textContent, /Nf3/);
+  assert.ok(screen.button("Retry save"));
+  withheld = false;
+  await screen.visibility(true);
+  await screen.visibility(false);
+  assert.match(screen.document.body.textContent, /Nf3/);
+  assert.equal(writes, 0);
+});
+
 test("Library protects addressed opening handoffs and legacy Study saves without gating ordinary authoring", async t => {
   const { screen, dataset, sounds, draft } = await libraryScreen(t);
   let unrestricted = false;

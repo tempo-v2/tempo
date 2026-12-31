@@ -748,7 +748,19 @@ and the request receipt in one transaction. A stale revision, illegal move,
 protected position or missing published answer rejects the batch. The command
 writes only notes and the receipt. Import admission allows one 1 MiB delivery
 with a ten-second deadline, using the existing foreground writer. Optional reads
-use the shared 250 ms and two-million-step read budget.
+use the shared 250 ms and two-million-step read budget. The HTTP adapter
+reserves the Study card notes reader before accepting up to 1 MiB of preview
+input. Body, snapshot, position checks and encoding share its deadline. This
+preview never takes import capacity. A second preview or an expired one
+receives 503. Invalid input cannot spend an import receipt.
+
+While a file preview is open, only the current file's addressed read supplies
+conflicts and saved annotations. Clear them on peer changes, hide or dismissal.
+Keep the uploaded input across visibility changes. Recheck on return and
+every five visible seconds. An explicit replacement download verifies the
+saved revisions and notes again before merging. A refresh cannot download,
+submit or retry. Pending imports retain their original request and remain
+recoverable independently of the preview.
 
 ## Contrast training
 

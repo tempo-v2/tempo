@@ -421,6 +421,18 @@ the affected replay and editing witnesses. A Branch Here draft resumes when
 its saved prefix is confirmed again. Exact save journals remain available for
 receipt recovery.
 
+Analysis of a saved line carries the original dataset, repertoire, side,
+line ID, revision and authorized page address into the Library draft. An
+addressed edit instead preserves its card, version and returned line identity.
+This includes imported variations and comparison edits. Edit from issued
+Study analysis retains the issued address as well. Conceal the tape, name
+and controls until every source authorizes the original version. A changed
+cursor basis cannot certify a later page. Check on restore, peer invalidation
+and return, with five-second visible disclosure checks for missed hints.
+Changing the draft or its destination cannot replace its authority.
+A pending Save is still retryable. A new board draft entered independently
+needs no saved-line check.
+
 Foreground Save preparation records the submitted route's legal position
 identities, including lead-in moves. The writer resolves an accepted exact
 receipt first. A fresh Save checks those identities against current Study

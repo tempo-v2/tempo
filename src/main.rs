@@ -2420,9 +2420,10 @@ fn browser_routes(app: &App) -> Router<App> {
         .merge(http_drill::routes().with_state(app.drill.clone()))
         .route("/api/openings/repertoires", get(repertoires))
         .route("/api/openings/mistake-notes", get(export_mistake_notes))
+        .route("/api/openings/mistake-notes/preview",
+            post(preview_mistake_notes).layer(DefaultBodyLimit::max(1024 * 1024)))
         .merge(Router::new()
             .route("/api/openings/mistake-notes", post(import_mistake_notes))
-            .route("/api/openings/mistake-notes/preview", post(preview_mistake_notes))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(app.note_receive(), receive_note_import)))
         .route(
@@ -8289,7 +8290,9 @@ async fn import_mistake_notes(
 
 async fn preview_mistake_notes(
     State(api): State<application::PreviewMistakeNotes>,
-    Json(input): Json<repertoire_notes::Preview>,
-) -> ViewResult {
-    api.read(input).await
+    request: Request,
+) -> Result<Response, Response> {
+    let reader = optional_read::Reader::StudyCardNotes;
+    let (admission, input) = http_analysis::admitted_read_input(request, reader, reader.deadline()).await?;
+    Ok(api.read(admission, input).await.into_response())
 }

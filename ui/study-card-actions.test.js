@@ -940,6 +940,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         legal:new Chess().moves({verbose:true}).map(move=>move.lan),opening:{run:31,revision:0,prompts:1,index:0,
           phase:"prompt",role:"teach",guide:"e2e4",feedback:null,assessment:null}},[boards[0]],{kind:"opening",id:"31",revision:"0"});
       await act(async()=>click("Edit"));
+      assert.deepEqual(edits.at(-1).analysisRef,{dataset,kind:"opening",id:31,revision:0},
+        "an edit opened from issued analysis keeps the original authority");
       assert.equal(edits.at(-1).card,"reply0");
       const contrast={id:32,revision:1,practice:false,color:"white",phase:"correction",passed:false,
         boards:boards.map(({route})=>({fen:route.fen,legal:route.moves,answer:route.moves[0],

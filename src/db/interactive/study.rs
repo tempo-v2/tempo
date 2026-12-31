@@ -592,8 +592,25 @@ pub(crate) fn import_mistake_notes(writer: Writer) -> Command<crate::repertoire_
     Command { writer, apply: crate::repertoire_notes::import }
 }
 
-pub(crate) fn preview_mistake_notes(database: PathBuf) -> Query<crate::repertoire_notes::Preview, Value> {
-    Query { database, slot: optional_read::Reader::StudyCardNotes, read: crate::repertoire_notes::preview }
+pub(crate) struct NotePreview(PathBuf);
+
+pub(crate) fn preview_mistake_notes(database: PathBuf) -> NotePreview {
+    NotePreview(database)
+}
+
+impl NotePreview {
+    pub(crate) async fn execute(
+        &self,
+        admission: optional_read::Admission,
+        input: crate::repertoire_notes::Preview,
+    ) -> anyhow::Result<Vec<u8>> {
+        admission.project(
+            self.0.clone(),
+            optional_read::VM_BUDGET,
+            move |db, stopped| crate::repertoire_notes::preview(db, input, stopped),
+            optional_read::encode,
+        ).await
+    }
 }
 
 pub(crate) fn card_analysis(

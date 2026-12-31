@@ -2663,6 +2663,31 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("View saved lines");
     await click("A saved line 0");
     await click("Analyze position");
+    await click("Add analysis line to repertoire");
+    const savedPeer = new BroadcastChannel("tempo-opening-disclosure");
+    try {
+      const priorName = nameField().value;
+      assert.ok(priorName.includes("Nf3"));
+      const before = deliveries.length;
+      legacyAllowed = false;
+      withheldSavedLinePage = true;
+      savedLineBasis = "protected saved line";
+      await act(async () => savedPeer.postMessage(null));
+      assert.equal(Boolean(button("Undo")), false, "server analysis cannot become an independent draft");
+      assert.equal(Boolean(button("Add line")), false);
+      assert.ok(session.has(parkedA), "draft is retained during concealment");
+      withheldSavedLinePage = false;
+      savedLineBasis = "unrelated blind exercise";
+      await act(async () => savedPeer.postMessage(null));
+      assert.equal(nameField().value, priorName, "a fresh addressed line is sufficient under unrelated protection");
+      assert.equal(deliveries.length, before);
+      legacyAllowed = true;
+    } finally { savedPeer.close(); }
+    await click("Back to analysis");
+    await openLibrary();
+    await click("View saved lines");
+    await click("A saved line 0");
+    await click("Analyze position");
     await click("Paste PGN");
     await act(async () => {
       const input = document.querySelector(".analysis-pgn textarea");

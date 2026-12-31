@@ -1,6 +1,6 @@
 import { issuedAnalysisPath, useCardDetail, useLegacyDraftPermission, useWorkspaceDisclosure } from "./analysis_source.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
-import { AnalyzeLine, EditOpening, renderComparisonEditor } from "./edit_opening.jsx";
+import { AnalyzeLine, EditOpening, editorAddress, renderComparisonEditor } from "./edit_opening.jsx";
 import { checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection, useLineEditStatus, usePendingLineEdit } from "./line_edit_journal.js";
 import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import { StockfishContinuation } from "./stockfish_continuation.jsx";
@@ -96,10 +96,17 @@ function useList(endpoint, dataset, onDisclosure) {
         if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
         }
+        // An empty puzzle tail has no disclosure facts. It ends pagination
+        // without changing the authority of the rows already on screen.
+        if (puzzles && appendPage && page.length === 0) {
+          tail = undefined;
+          update(() => ({ more: false, error: null }));
+          return;
+        }
         // Recheck the disclosure without replacing an unchanged paginated view.
         const nextBasis = puzzles ? (page[0]?.disclosure_basis ?? "clear") : reply.disclosure_basis;
         if (polling && nextBasis === basis && (basis || !tail)) return;
-        if (puzzles && appendPage && page.length && nextBasis !== basis) {
+        if (puzzles && appendPage && nextBasis !== basis) {
           tail = basis = undefined;
           update(() => emptyList);
           refresh = true;
@@ -241,6 +248,39 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
+// A saved page or editor supplied the original moves. The draft can change
+// its destination, branch or name without changing that read authority.
+function useSavedDraftAuthorization(ref, dataset) {
+  const disclosure = useWorkspaceDisclosure(Boolean(ref));
+  const [proof, setProof] = useState(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!ref || disclosure === null || !dataset || ref.dataset !== dataset) return;
+    return visibleRead(async signal => {
+      let allowed = false;
+      const matches = line => line?.dataset === dataset && line.id === ref.id && line.revision === ref.revision;
+      try {
+        if (ref.kind === "edit") {
+          const line = await readViewWithRetry("openings/edit?" + editorAddress(ref), signal, "openings/edit");
+          allowed = line?.kind === "editable" && matches(line);
+        } else if (ref.kind === "line") {
+          const query = new URLSearchParams({ disclosure_basis: ref.after ? ref.basis : "" });
+          if (ref.after) query.set("after", ref.after);
+          const endpoint = repertoireLinesPath({ id: ref.repertoire, color: ref.color }, dataset);
+          const page = await readListPage(endpoint, query, signal);
+          allowed = page?.kind === "page" && Boolean(page.disclosure_basis) &&
+            (!ref.after || page.disclosure_basis === ref.basis) && Array.isArray(page.rows) &&
+            page.rows.some(row => matches(row) && row.repertoire_id === ref.repertoire && row.color === ref.color);
+        }
+      } catch { /* An unavailable source cannot authorize the retained moves. */ }
+      if (!signal.aborted && !document.hidden) setProof({ ref, disclosure, allowed });
+    });
+  }, [ref, dataset, disclosure, retry]);
+  const current = ref && ref.dataset === dataset && disclosure !== null && proof?.ref === ref && proof.disclosure === disclosure;
+  return { authorized: !ref || Boolean(current && proof.allowed && !document.hidden),
+    retry: current && !proof.allowed ? () => setRetry(n => n + 1) : null };
+}
+
 // The issued decision authorizes the handoff. Local edits can change the
 // moves, so a draft cannot reconstruct that decision from its current route.
 function useStudyDraftAuthorization(ref, dataset) {
@@ -290,18 +330,20 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   const [draftBranch, setDraftBranch] = useState(fromGame?.source === "library" ? fromGame.draftBranch ?? null : null);
   const [continuation, setContinuation] = useState(() => isContinuationDraft(fromGame) ? {
     source: fromGame.source, dataset: fromGame.dataset, id: fromGame.continuationId,
-    uncoveredReply: fromGame.uncoveredReply, analysisRef: fromGame.analysisRef,
+    uncoveredReply: fromGame.uncoveredReply, analysisRef: fromGame.analysisRef, savedRef: fromGame.savedRef,
   } : null);
   const gameDraft = continuation?.source === "game";
   const studyDraft = continuation?.source === "study";
   const analysisRef = continuation?.analysisRef;
   const studyProof = useStudyDraftAuthorization(analysisRef, continuation?.dataset);
+  const savedRef = continuation?.savedRef;
+  const savedProof = useSavedDraftAuthorization(savedRef, continuation?.dataset);
   // Predecessor Browser and game drafts could carry protected content
   // without an address. Current ordinary drafts explicitly carry null.
   const legacy = studyDraft && !analysisRef ||
-    (gameDraft || continuation?.source === "browser") && analysisRef === undefined;
+    (gameDraft || continuation?.source === "browser") && !savedRef && analysisRef === undefined;
   const legacyAllowed = useLegacyDraftPermission(legacy ? continuation.dataset : null);
-  const studyConcealed = legacy ? !legacyAllowed : Boolean(analysisRef && !studyProof.authorized);
+  const studyConcealed = !savedProof.authorized || (legacy ? !legacyAllowed : Boolean(analysisRef && !studyProof.authorized));
   const libraryDraft = continuation?.source === "library" || studyDraft;
   const uncoveredReply = continuation?.uncoveredReply;
   const continuationDataset = continuation?.dataset;
@@ -625,7 +667,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
   }
   function continuationDraft(overrides = {}) {
     return { ...draft, name, color, destination, source: continuation?.source, dataset: continuationDataset,
-      ...(analysisRef !== undefined ? { analysisRef } : {}), ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
+      ...(savedRef ? { savedRef } : {}), ...(analysisRef !== undefined ? { analysisRef } : {}), ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
       continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
       possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
@@ -1033,8 +1075,16 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       <button onClick={() => { setEditing(null); setOpening(null); setAnalysisPly(null); }}>Back to saved lines</button>
     </section>;
   }
+  function authorSavedLine(route) {
+    if (document.hidden || !savedAnalysisAuthorized) return;
+    if (route.savedRef) return onAuthor(route);
+    if (!retainedAnalysis) throw new Error("Reopen the saved line to add these branches.");
+    const { line, after, basis } = savedAnalysisProof;
+    onAuthor({ ...route, savedRef: { kind: "line", dataset: line.dataset,
+      repertoire: line.repertoire_id, color: line.color, id: line.id, revision: line.revision, after, basis } });
+  }
   if (opening && analysisPly !== null) return <><AnalyzeLine key={opening.id} authorized={savedAnalysisAuthorized}
-    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored onAuthor={onAuthor}
+    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored onAuthor={onAuthor && authorSavedLine}
     onBack={() => {
       setAnalysisPly(null);
       if (analysisLineChanged) setOpening(null);
@@ -1045,7 +1095,7 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       setSavedRevision(value => value + 1);
     }} />{savedAnalysisStatus()}</>;
   const replacementConcealed = editing?.initialMovement && studyConcealed;
-  if (editing) return <><EditOpening authorized={savedAnalysisAuthorized && !replacementConcealed} line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
+  if (editing) return <><EditOpening authorized={savedAnalysisAuthorized && !replacementConcealed} line={editing} sounds={sounds} onAuthor={onAuthor && authorSavedLine} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
     onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
@@ -1339,9 +1389,11 @@ export function Openings({ learnSide, fromGame, beginCreate, onSaved, sounds, on
       <p>Saved {lastSave.name}. <button type="button" className="primary" onClick={() => onStudyOpening(lastSave)}>Study saved line</button></p>}
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
     {((libraryDraft && !savedBranchVisible) || studyConcealed) && canUseDraftProfile && <section aria-label="Retained library draft">
-      <p role="status">{studyConcealed ? analysisRef ? "Study must authorize this draft before it can be displayed."
+      <p role="status">{!savedProof.authorized ? "The saved line must be available before displaying this draft."
+        : studyConcealed ? analysisRef ? "Study must authorize this draft before it can be displayed."
         : "This older draft needs a fresh check with no blind Study exercise active."
         : "The saved starting position must be available before displaying this draft."}</p>
+      {savedProof.retry && <button onClick={savedProof.retry}>Retry saved line</button>}
       {studyConcealed && studyProof.retry && <button onClick={studyProof.retry}>Retry Study authorization</button>}
       {saveRequest ? <button type="button" disabled={busy || saveSuperseded} onClick={save}>Retry save</button>
         : !browserDataset && <button type="button" disabled={busy} onClick={async () => {

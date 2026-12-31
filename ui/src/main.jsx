@@ -322,7 +322,7 @@ function App({ privateAccess }) {
   }
   function authorSavedAnalysis(route) {
     if (readParkedDraft(route.dataset) || readContinuation(route.dataset)) throw new Error("Resume or discard the existing repertoire draft before adding these branches.");
-    openContinuation({ ...route, analysisRef: route.analysisRef ?? null, source: route.source === "study" ? "study" : "browser", continuationId: crypto.randomUUID() });
+    openContinuation({ ...route, source: route.source === "study" ? "study" : "browser", continuationId: crypto.randomUUID() });
     setLibraryMount(value => value + 1);
     setOpeningEdit(null);
     setPage("Openings");

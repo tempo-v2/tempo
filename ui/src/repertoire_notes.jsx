@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, subscribeOpeningDisclosure, visibleOpeningReport } from "./api.js";
 import { annotateMistakes, mistakeKey, pgnPositions, readMistakes, repertoirePgn } from "./mistake_pgn.js";
 import { mistakeSan, validNote, validRevision } from "./mistake_values.js";
 
@@ -35,85 +35,160 @@ function pendingImport(storage, journal, scope) {
   return undefined;
 }
 
+// The browser owns the user's PGN. Only a current server snapshot can
+// supply saved annotations, conflict text and the import revisions.
+function projectNotes({ incoming, annotate }, rows, color) {
+  if (!Array.isArray(rows) || !rows.every(row =>
+    validNote(row?.note) && validRevision(row.revision) && mistakeSan(row, color))) {
+    throw new Error("Mistake note preview unavailable.");
+  }
+  if (annotate) {
+    const previous = new Map(incoming.map(row => [mistakeKey(row), row.note]));
+    const conflicts = [];
+    for (const row of rows) {
+      const note = previous.get(mistakeKey(row));
+      if (note && !sameNote(note, row.note)) conflicts.push({ ...row, previous: note });
+    }
+    return { rows, conflicts };
+  }
+  const saved = new Map(rows.map(row => [mistakeKey(row), row]));
+  const changes = [];
+  for (const row of incoming) {
+    const prior = saved.get(mistakeKey(row));
+    if (!sameNote(prior?.note, row.note)) {
+      changes.push({ ...row, expected: prior?.revision ?? 0, previous: prior?.note });
+    }
+  }
+  return { changes };
+}
+
+function downloadNotes({ source, incoming }, rows) {
+  const merged = new Map(incoming.map(row => [mistakeKey(row), row]));
+  for (const row of rows) merged.set(mistakeKey(row), row);
+  download(annotateMistakes(source, [...merged.values()]), "annotated.pgn");
+}
+
+async function lookup(input, signal) {
+  const snapshot = await disposableAttempt(endpoint + "/preview", input.query, signal, AUTHORING_ATTEMPT_MS);
+  signal.throwIfAborted();
+  return projectNotes(input, snapshot?.notes, input.query.color);
+}
+
 function Transfer({ journal, scope, active }) {
   const [storage] = useState(() => {
     try { return sessionStorage; } catch { return null; }
   });
   const [pending, setPending] = useState(() => pendingImport(storage, journal, scope));
-  const [preview, setPreview] = useState([]);
-  const [replacement, setReplacement] = useState(null);
+  const [input, setInput] = useState(null);
+  const [view, setView] = useState(null);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState("");
   const request = useRef(null);
+  const annotationRequest = useRef(null);
+  const visible = active && !document.hidden && view?.input === input;
+  const preview = visible ? view.changes ?? [] : [];
+  const replacement = visible && view.conflicts ? view : null;
+
+  function clearFile() {
+    annotationRequest.current = null;
+    setInput(null);
+    setView(null);
+  }
   useEffect(() => {
-    const cancel = () => { if (document.hidden) request.current?.abort(); };
-    if (!active) request.current?.abort();
-    document.addEventListener("visibilitychange", cancel);
+    const cancel = () => {
+      request.current?.abort();
+      annotationRequest.current = null;
+      setView(null);
+    };
+    const visibility = () => { if (document.hidden) cancel(); };
+    if (!active) cancel();
+    const stop = subscribeOpeningDisclosure(cancel);
+    document.addEventListener("visibilitychange", visibility);
     return () => {
-      document.removeEventListener("visibilitychange", cancel);
+      stop();
+      document.removeEventListener("visibilitychange", visibility);
       request.current?.abort();
     };
   }, [active]);
 
-  async function prepare(file, annotate = false) {
+  // Keep local input on invalidation. A refresh can restore a preview, but
+  // cannot initiate a download, confirm an import or retry a saved command.
+  useEffect(() => {
+    if (!active || !input) return;
+    return visibleOpeningReport(async signal => {
+      const explicitAnnotation = input === annotationRequest.current;
+      annotationRequest.current = null;
+      try {
+        const next = await lookup(input, signal);
+        if (signal.aborted || document.hidden) return;
+        if (explicitAnnotation && !next.conflicts.length) {
+          downloadNotes(input, next.rows);
+          clearFile();
+          setStatus("Added saved notes for " + next.rows.length + " mistakes.");
+        } else if (next.changes?.length === 0) {
+          clearFile();
+          setStatus("All imported notes already match.");
+        } else {
+          setView({ ...next, input });
+          setStatus("");
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          setView(null);
+          setStatus(error.message);
+        }
+      }
+    }, 5000, () => setView(null)).stop;
+  }, [active, input]);
+
+  async function prepare(file, annotate = false, confirm = null) {
     if (!active || document.hidden || request.current || (file && !annotate && pending !== null)) return;
     const controller = new AbortController();
+    const { signal } = controller;
     request.current = controller;
     setBusy(true);
     setStatus("");
-    if (file && !annotate) setPreview([]);
-    setReplacement(null);
     try {
-      if (file?.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
+      if (confirm) {
+        const next = await lookup(confirm.input, signal);
+        if (signal.aborted || document.hidden) return;
+        const same = next.rows.length === confirm.rows.length && next.rows.every((row, i) => {
+          const prior = confirm.rows[i];
+          return mistakeKey(row) === mistakeKey(prior) && row.revision === prior.revision && sameNote(row.note, prior.note);
+        });
+        if (!same) {
+          setView({ ...next, input: confirm.input });
+          setStatus("Saved notes changed. Review them before downloading.");
+          return;
+        }
+        downloadNotes(confirm.input, next.rows);
+        clearFile();
+        return;
+      }
       if (!file) {
-        const snapshot = await readView(endpoint + "?" + new URLSearchParams(scope), controller.signal, AUTHORING_ATTEMPT_MS);
+        const snapshot = await readView(endpoint + "?" + new URLSearchParams(scope), signal, AUTHORING_ATTEMPT_MS);
+        if (signal.aborted || document.hidden) return;
         download(repertoirePgn(snapshot.lines, snapshot.notes.filter(row => live(row.note))), "repertoire.pgn");
         if (snapshot.omitted) setStatus(snapshot.omitted + " notes are outside the current repertoire.");
         return;
       }
+      clearFile();
+      if (file.size > 2 * 1024 * 1024) throw new Error("Choose a PGN up to 2 MiB.");
       const source = await file.text();
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       const incoming = readMistakes(source);
       if (!annotate && !incoming.length) throw new Error("No mistake notes found.");
       const notes = annotate ? pgnPositions(source) : incoming.map(({ fen, movement }) => ({ fen, movement }));
       if (!notes.length) throw new Error("No moves found.");
-      const snapshot = await disposableAttempt(endpoint + "/preview", { ...scope, notes }, controller.signal, AUTHORING_ATTEMPT_MS);
-      if (!Array.isArray(snapshot?.notes) || !snapshot.notes.every(row =>
-        validNote(row?.note) && validRevision(row.revision) && mistakeSan(row, scope.color))) {
-        throw new Error("Mistake note preview unavailable.");
-      }
-      if (annotate) {
-        const merged = new Map(incoming.map(row => [mistakeKey(row), row]));
-        const conflicts = [];
-        for (const row of snapshot.notes) {
-          const key = mistakeKey(row);
-          const previous = merged.get(key)?.note;
-          if (previous && !sameNote(previous, row.note)) {
-            conflicts.push({ ...row, previous });
-          }
-          merged.set(key, row);
-        }
-        const pgn = annotateMistakes(source, [...merged.values()]);
-        if (conflicts.length) {
-          setReplacement({ pgn, conflicts });
-        } else {
-          download(pgn, "annotated.pgn");
-          setStatus("Added saved notes for " + snapshot.notes.length + " mistakes.");
-        }
-        return;
-      }
-      const saved = new Map(snapshot.notes.map(row => [mistakeKey(row), row]));
-      const changes = [];
-      for (const row of incoming) {
-        const prior = saved.get(mistakeKey(row));
-        if (sameNote(prior?.note, row.note)) continue;
-        changes.push({ ...row, expected: prior?.revision ?? 0, previous: prior?.note });
-      }
-      setPreview(changes);
-      if (!changes.length) setStatus("All imported notes already match.");
+      const selection = { source, incoming, annotate, query: { ...scope, notes } };
+      if (annotate) annotationRequest.current = selection;
+      setInput(selection);
     } catch (error) {
-      if (!controller.signal.aborted) setStatus(error.message);
+      if (!signal.aborted) {
+        if (confirm) setView(null);
+        setStatus(error.message);
+      }
     } finally {
       request.current = null;
       setBusy(false);
@@ -121,7 +196,7 @@ function Transfer({ journal, scope, active }) {
   }
 
   async function save() {
-    if (saving || pending === undefined) return;
+    if (saving || pending === undefined || (!pending && (!preview.length || document.hidden))) return;
     const command = pending ?? {
       ...scope,
       request: crypto.randomUUID().replaceAll("-", ""),
@@ -145,7 +220,7 @@ function Transfer({ journal, scope, active }) {
       return;
     }
     request.current?.abort();
-    setReplacement(null);
+    clearFile();
     setPending(command);
     setSaving(true);
     try {
@@ -154,16 +229,14 @@ function Transfer({ journal, scope, active }) {
         throw new Error("Import confirmation missing.");
       }
       request.current?.abort();
-      setReplacement(null);
+      clearFile();
       if (storage.getItem(journal) === payload) storage.removeItem(journal);
       setPending(null);
-      setPreview([]);
       setStatus("Imported " + receipt.saved + " notes.");
     } catch (error) {
       if (error.code === "mistake_import_rejected") {
         if (storage.getItem(journal) === payload) storage.removeItem(journal);
         setPending(null);
-        setPreview([]);
         setStatus(error.serverMessage);
       } else {
         setStatus("Import unconfirmed. Retry the same request.");
@@ -174,7 +247,7 @@ function Transfer({ journal, scope, active }) {
   }
 
   const conflicts = preview.filter(row => live(row.previous));
-  return <details onToggle={event => { if (!event.currentTarget.open) request.current?.abort(); }}>
+  return <details onToggle={event => { if (!event.currentTarget.open) { request.current?.abort(); clearFile(); } }}>
     <summary>Repertoire PGN and mistake notes</summary>
     {pending === undefined && <p>Import recovery is unavailable. Check browser storage.</p>}
     {pending && <button type="button" disabled={saving} onClick={save}>Retry note import</button>}
@@ -186,17 +259,16 @@ function Transfer({ journal, scope, active }) {
         if (file) prepare(file, true);
       }} /></label>
       {replacement && <>
-        <p>These notes differ from the saved notes. Replace them in the downloaded PGN?</p>
+        <p>{replacement.conflicts.length ? "These notes differ from the saved notes. Replace them in the downloaded PGN?"
+          : "The saved notes are available again. Download the updated PGN?"}</p>
         <ul>{replacement.conflicts.map(row => <li key={mistakeKey(row)}>
           <strong>{row.movement}</strong> {row.fen}
           <p>PGN {describe(row.previous)}</p>
           <p>Saved {describe(row.note)}</p>
         </li>)}</ul>
-        <button type="button" onClick={() => {
-          download(replacement.pgn, "annotated.pgn");
-          setReplacement(null);
-        }}>Replace notes and download</button>
-        <button type="button" onClick={() => setReplacement(null)}>Cancel</button>
+        <button type="button" onClick={() => prepare(null, true, replacement)}>
+          {replacement.conflicts.length ? "Replace notes and download" : "Download annotated PGN"}</button>
+        <button type="button" onClick={clearFile}>Cancel</button>
       </>}
       {pending === null && <>
         <label>Preview notes from PGN<input type="file" accept=".pgn,text/plain" onChange={event => {
@@ -212,7 +284,7 @@ function Transfer({ journal, scope, active }) {
             <p>Import {describe(row.note)}</p>
           </li>)}</ul>
           <button type="button" onClick={save}>{conflicts.length ? "Replace conflicting notes and import" : "Import notes"}</button>
-          <button type="button" onClick={() => setPreview([])}>Cancel</button>
+          <button type="button" onClick={clearFile}>Cancel</button>
         </>}
       </>}
     </fieldset>

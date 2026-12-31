@@ -274,7 +274,7 @@ function IssuedAnalysis({ opened, close, sounds, onEditCard, onAuthor, onRemoved
             ))}
           {showLichess && <LichessAnalysis route={board.route} color={board.color} />}
           {editor?.editable && (
-            <button onClick={() => onEditCard({ ...editor, dataset, fromAnalysis: true })}>Edit</button>
+            <button onClick={() => onEditCard({ ...editor, dataset, fromAnalysis: true, analysisRef: opened.ref })}>Edit</button>
           )}
           {editor && (
             <button
