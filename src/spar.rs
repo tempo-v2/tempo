@@ -1248,7 +1248,15 @@ mod tests {
                 assert_eq!(game(&db, "game-start")?.revision, index as i64 + 1);
                 if index==3 { assert_eq!(accepted["result"],"black wins by checkmate"); }
             }
-            drop(unavailable);
+            // A busy report reader refuses disposable work without changing the game.
+            let evidence_request = || client.post(format!("{endpoint}/spar/evidence"))
+                .json(&json!({"dataset":dataset,"game":"game-start","ply":0})).send();
+            let reader = crate::optional_read::Reader::SparReport.slot().acquire().await?;
+            let refused = evidence_request().await?;
+            assert_eq!(refused.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(refused.json::<Value>().await?["code"], "view_unavailable");
+            assert_eq!(game(&db::Database::read(&path)?, "game-start")?.revision, 4);
+            drop((reader, unavailable));
             // Restoring optional admission cannot change the receipt either.
             let replay = move_body("move-3", "opponent", 3, Some("d8h4"));
             let restored: Value = post(replay).await?.error_for_status()?.json().await?;
@@ -1256,12 +1264,14 @@ mod tests {
                 "SELECT response FROM spar_receipts WHERE request='move-3'", [], |row| row.get(0),
             )?;
             assert_eq!(restored, serde_json::from_str::<Value>(&saved)?);
-            let evidence: Value = client.post(format!("{endpoint}/spar/evidence")).json(&json!({"dataset":dataset,"game":"game-start","ply":0})).send().await?.error_for_status()?.json().await?;
+            // Replay can start a review that shares the report reader and optional writer.
+            // Acquire its physical slot before testing publication with capacity available.
+            let analysis_busy = review::hold_slot().await;
+            let evidence: Value = evidence_request().await?.error_for_status()?.json().await?;
             assert_eq!(evidence["kind"],"complete");
             let report: Value = client.post(format!("{endpoint}/spar/report")).json(&json!({"dataset":dataset,"game":"game-start"})).send().await?.error_for_status()?.json().await?;
             assert_eq!(report["tactics"]["status"],"complete");
             let busy = crate::opening_maia::test_hold().await;
-            let analysis_busy = review::hold_slot().await;
             let busy_review: Value = client.post(format!("{endpoint}/spar/review")).json(&json!({"dataset":dataset,"game":"game-start"})).send().await?.error_for_status()?.json().await?;
             assert_eq!(busy_review["status"],"busy");
             let other = post(json!({"dataset":dataset,"request":"free-game","kind":"start","line":"line","color":"white","line_revision":1})).await?.error_for_status()?.json::<Value>().await?;
