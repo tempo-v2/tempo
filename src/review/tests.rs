@@ -439,11 +439,8 @@
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
-                    // SQLite checks these foreign keys when preparing the issued
-                    // attempt and the optional full-line play inserts.
-                    "study_answer_archive" => column_name == "attempt",
-                    "opening_miss_receipts" | "opening_route_miss" => column_name == "assessment",
-                    "lichess_starts" | "lichess_moves" => column_name == "play",
+                    // Ordinary issue needs neither assessment receipt children
+                    // nor full-line play child keys.
                     "metadata"
                     | "study"
                     | "attempts"
@@ -464,7 +461,7 @@
                 },
                 Insert { table_name } => matches!(
                     table_name,
-                    "attempts" | "lichess_plays" | "study_work" | "queue_issued"
+                    "attempts" | "study_work" | "queue_issued"
                 ),
                 Delete { table_name } => {
                     matches!(table_name, "daily_due" | "queue_pending" | "queue_issued")
@@ -491,6 +488,7 @@
         for query in [
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
+            "SELECT max(id) FROM main.drill_miss_receipt",
             "SELECT max(after_completion) FROM main.opening_route_miss",
             "SELECT max(after_completion) FROM main.capture_recall",
             "SELECT card_id FROM main.capture_grant_eligible LIMIT 1",
@@ -1249,6 +1247,146 @@
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    fn issued_due_tactic(path: &std::path::Path) -> Result<(Connection, Review)> {
+        let mut db = db::Database::init(path)?;
+        let now = Utc::now().timestamp();
+        for id in ["a", "b"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))",
+                (id, chess::fen(&chess::position("")?)),
+            )?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (id, now - 86_400))?;
+        }
+        test_day(&mut db)?;
+        let first = next_at(&mut db, Next { after: None, dataset: None }, now)?.context("first due")?;
+        assert_eq!(study_store::test_attempt_card(&db, first.attempt)?, "a");
+        assert_eq!(daily_store::order::head(&db, &daily_store::day_at(now)?)?.context("second due")?.card, "b");
+        Ok((db, first))
+    }
+
+    #[test]
+    fn tactic_answer_without_successor_reads() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        for stale in [false, true] {
+            for good in [true, false] {
+                let files = tempfile::tempdir()?;
+                let (mut db, first) = issued_due_tactic(&files.path().join("answer.sqlite3"))?;
+                if stale {
+                    db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+                }
+                db.flush_prepared_statement_cache();
+                db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                    // Order invalidation may advance the singleton revision only.
+                    AuthAction::Update { table_name: "study_order_state", column_name: "revision" } => Authorization::Allow,
+                    AuthAction::Read { table_name: "study_order_entry", .. }
+                    | AuthAction::Insert { table_name: "study_order_state" | "study_order_entry" }
+                    | AuthAction::Delete { table_name: "study_order_state" | "study_order_entry" }
+                    | AuthAction::Update { table_name: "study_order_state" | "study_order_entry", .. } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                assert!(db.prepare("SELECT card FROM study_order_entry").is_err());
+                let command = || AnswerIntentV1 {
+                    dataset: first.dataset.clone(), attempt: first.attempt,
+                    action: if good { AnswerAction::Play("e2e4".into()) } else { AnswerAction::Reveal },
+                };
+                let receipt = serde_json::to_value(answer(&mut db, command())?)?;
+                assert_eq!(receipt["rating"], if good { "Good" } else { "Again" });
+                let changes = db.total_changes();
+                assert_eq!(serde_json::to_value(answer(&mut db, command())?)?, receipt);
+                assert_eq!(db.total_changes(), changes);
+                assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |r| r.get::<_, u8>(0))?, u8::from(!good));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tactic_answer_without_successor_rewrite_http() -> Result<()> {
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use serde_json::{Value, json};
+
+        async fn post<S>(mut routes: S, command: &Value) -> Result<Value>
+        where S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible> {
+            let request = Request::post("/api/study/answer")
+                .header("host", "127.0.0.1:0").header("content-type", "application/json")
+                .body(Body::from(command.to_string()))?;
+            let reply = routes.call(request).await?;
+            let status = reply.status();
+            let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+            assert_eq!(status, StatusCode::OK, "{bytes:?}");
+            Ok(serde_json::from_slice(&bytes)?)
+        }
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("answer.sqlite3");
+        let (db, first) = issued_due_tactic(&path)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER veto_retention BEFORE UPDATE OF size,complete,basis ON study_order_state
+             WHEN new.size=new.cursor+1 AND new.complete=0 AND new.basis=new.revision
+             BEGIN SELECT RAISE(ABORT,'successor retention forbidden'); END;",
+        )?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = std::sync::Arc::new(crate::application::Runtime::new(path.clone(), writer.clone(), None));
+        let routes = crate::router(files.path(), 0, app);
+        let command = json!({"dataset":first.dataset,"attempt":first.attempt,"played":null});
+        let receipt = post(routes.clone(), &command).await?;
+        assert_eq!(receipt["rating"], "Again");
+        let changes = writer.foreground(|db| Ok(db.total_changes())).await?;
+        assert_eq!(post(routes, &command).await?, receipt);
+        assert_eq!(writer.foreground(|db| Ok(db.total_changes())).await?, changes);
+        writer.close();
+        let db = db::Database::read(&path)?;
+        let (obligation, draw): (i64, u8) = db.query_row(
+            "SELECT obligation,available_after-selected FROM queue_pending CROSS JOIN queue_state WHERE card_id='a'",
+            [], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(obligation, first.attempt);
+        assert!((5..=20).contains(&draw));
+        Ok(())
+    }
+
+    #[test]
+    fn tactic_answer_requires_invalidation_and_recovers_after_restart() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("answer.sqlite3");
+        let (mut db, first) = issued_due_tactic(&path)?;
+        let command = || AnswerIntentV1 {
+            dataset: first.dataset.clone(), attempt: first.attempt, action: AnswerAction::Reveal,
+        };
+        db.execute_batch(
+            "CREATE TEMP TRIGGER veto_invalidation BEFORE UPDATE OF revision ON study_order_state
+             WHEN new.revision<>old.revision
+             BEGIN SELECT RAISE(ABORT,'dirty marker failed'); END;",
+        )?;
+        let failure = answer(&mut db, command()).err().context("expected rollback")?;
+        assert!(format!("{failure:#}").contains("dirty marker failed"));
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        assert!(db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM attempts WHERE result IS NOT NULL)
+                AND NOT EXISTS(SELECT 1 FROM queue_pending)
+                AND NOT EXISTS(SELECT 1 FROM tactic_correction)
+                AND EXISTS(SELECT 1 FROM queue_issued WHERE card_id='a')
+                AND (SELECT count(*) FROM learning WHERE last_at=due_at)=2",
+            [], |row| row.get::<_, bool>(0),
+        )?);
+        let receipt = serde_json::to_value(answer(&mut db, command())?)?;
+        assert_eq!(receipt["rating"], "Again");
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        let changes = db.total_changes();
+        assert_eq!(serde_json::to_value(answer(&mut db, command())?)?, receipt);
+        assert_eq!(db.total_changes(), changes);
+        complete_test_correction(&mut db, &first.dataset, first.attempt)?;
+        let continuation = || Next { after: Some(first.attempt), dataset: Some(first.dataset.clone()) };
+        assert!(matches!(next(&mut db, continuation()), Err(error) if error.is::<Preparing>()));
+        daily_store::order::prepare_test(&mut db, Utc::now().timestamp())?;
+        let second = next(&mut db, continuation())?.context("rebuilt successor")?;
+        assert_eq!(study_store::test_attempt_card(&db, second.attempt)?, "b");
         Ok(())
     }
 

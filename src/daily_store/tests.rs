@@ -6029,21 +6029,43 @@
         withdraw(&mut db, "shared-latest")?;
         let publication = crate::full_line_store::card_publication(&db, &learned)?.unwrap();
         let dataset = crate::db::dataset(&db)?;
-        let game_play = crate::game_puzzles::start(&mut db, serde_json::from_value(json!({
-            "dataset": dataset, "puzzle": publication.puzzle, "revision": publication.version,
-            "request": "00000000-0000-4000-8000-000000000005", "practice": true,
-        }))?)?;
-        for (step, played) in [(0, "f2f4"), (2, "f4f5")] {
-            let result = review::move_full_line_at(&mut db, crate::full_line::Move {
-                dataset: dataset.clone(), play: game_play.play, step, played: Some(played.to_owned()),
+        let practice = |db: &mut Connection, request| {
+            crate::game_puzzles::start(db, serde_json::from_value(json!({
+                "dataset": dataset, "puzzle": publication.puzzle, "revision": publication.version,
+                "request": request, "practice": true,
+            }))?)
+        };
+        let play = |db: &mut Connection, play, step, played| {
+            review::move_full_line_at(db, crate::full_line::Move {
+                dataset: dataset.clone(), play, step, played,
             }, review::FullLineSurface::Tactics {
                 first_card: crate::lichess_play::first_card,
-            }, now)?;
-            if step == 2 {
-                assert!(matches!(result.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::ReviewQueued)));
-            }
+            }, now)
+        };
+        // Solving the linked game in practice leaves the capture untouched.
+        let solved = practice(&mut db, "00000000-0000-4000-8000-000000000005")?;
+        assert!(play(&mut db, solved.play, 0, Some("f2f4".into()))?.view.result.is_none());
+        let good = play(&mut db, solved.play, 2, Some("f4f5".into()))?.view.result.unwrap();
+        assert!(matches!(good.rating, crate::learning::Rating::Good));
+        assert!(good.game_study.is_none());
+        assert!(crate::db::prior_review(&db, &learned)?.is_none());
+        assert!(!crate::capture_recall::waiting(&db, &learned)?);
+        assert_eq!(state(&db)?, before_capture);
+
+        // A separate Reveal starts confirmation even after the guided correction.
+        let revealed = practice(&mut db, "00000000-0000-4000-8000-000000000006")?;
+        let view = play(&mut db, revealed.play, 0, None)?.view;
+        let again = view.result.unwrap();
+        assert!(matches!(again.rating, crate::learning::Rating::Again));
+        assert!(matches!(again.game_study, Some(crate::study::GamePuzzleStudyEffect::ReviewQueued)));
+        let mut correction = view.correction.expect("Reveal requires correction");
+        for played in ["f2f4", "f4f5"] {
+            assert_eq!(correction.guide.as_deref(), Some(played));
+            correction = review::correct_tactic(&mut db, crate::tactic_correction::Command {
+                dataset: dataset.clone(), activity: revealed.play, step: correction.step, played: played.into(),
+            }, "puzzle", false)?;
         }
-        // A capture solved through a linked game still requires confirmation.
+        assert!(correction.guide.is_none());
         // Its three-other-card spacing is independent of the daily allowance.
         assert!(crate::db::prior_review(&db, &learned)?.is_none());
         assert!(crate::capture_recall::waiting(&db, &learned)?);
@@ -6980,7 +7002,7 @@
     }
 
     #[test]
-    fn first_game_tactic_answer_keeps_its_prepared_successor() -> Result<()> {
+    fn first_game_tactic_answer_preserves_good_order_and_rebuilds_after_again() -> Result<()> {
         for action in [AnswerAction::Play("e2e4".into()), AnswerAction::Reveal] {
             check_game_tactic_successor(action)?;
         }
@@ -7014,8 +7036,12 @@
         assert_eq!(serde_json::to_value(review::answer(&mut db, command())?)?, serde_json::to_value(accepted)?);
         assert_eq!(db.total_changes(), before);
         review::complete_test_correction(&mut db, &first.dataset, first.attempt)?;
+        if action == AnswerAction::Reveal {
+            assert!(order::head(&db, &day).unwrap_err().is::<Preparing>());
+            order::prepare_test(&mut db, now)?;
+        }
         let second = review::next_at(&mut db, Next { after: Some(first.attempt), dataset: Some(first.dataset) }, now)?
-            .context("Accepted answer must leave the successor ready")?;
+            .context("Second independent game tactic must issue before the spaced repeat")?;
         assert_eq!(crate::study_store::test_attempt_card(&db, second.attempt)?, "game-second");
         if action == AnswerAction::Reveal {
             assert!(db.query_row(
@@ -7023,7 +7049,6 @@
                 [],
                 |row| row.get::<_, bool>(0),
             )?);
-            assert!(order::head(&db, &day).unwrap_err().is::<Preparing>());
         }
         Ok(())
     }

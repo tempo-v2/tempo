@@ -74,7 +74,8 @@ No route discovery or compilation occurs during continuation.
 Correct incidental recall changes only Study coverage. An eligible repertoire
 mix-up gets a reminder and leaves the same blind prompt open. Other blind
 misses and Reveal create Again for that contextual decision and end the line
-after the correction plays. Daily Study then opens the next card automatically.
+after the correction plays. Daily Study waits for **Next card** before Leave.
+A correct completed line advances after the shared 1.5-second visible pause.
 A shown unknown prefix is explicitly ungraded and creates neither Learning nor
 recall coverage. The selected target receives its normal assessment. Accepted alternatives retain their grade; if an incidental
 alternative leaves the saved route, the route move is shown before continuing.
@@ -231,9 +232,12 @@ flowchart TD
 
 On narrow screens Study puts the board first, followed by the Study summary and
 repertoire heading. Teach and correction use board cues. Reveal, correction
-and recovery belong to Study actions. When the final move settles, Study sends
-Leave and follows the accepted receipt to Next. The menu, visibility and
-overlay hold the automatic handoff.
+and recovery belong to Study actions. After a correct line, Study keeps the
+settled final board visible for 1.5 uninterrupted seconds before sending Leave.
+An open menu, a hidden tab or an overlay pauses the handoff. The full interval
+restarts on return. After correcting a miss or Reveal, the learner presses
+**Next card** to send Leave. In both cases Study waits for the accepted Leave
+receipt before requesting Next.
 
 When content changes or the day expires before Advance, the accepted Changed
 receipt retains the current index and returns the original prefix position.

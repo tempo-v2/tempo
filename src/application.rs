@@ -1115,6 +1115,13 @@ impl PackStart {
     }
 }
 
+store_capability!(RandomGamePuzzle, Query<crate::game_puzzles::random::Draw, crate::game_puzzles::random::Reply>, queries::random_game_puzzle, database);
+impl RandomGamePuzzle {
+    pub(super) async fn read(&self, input: crate::game_puzzles::random::Draw) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(GamePuzzleCollection, Query<crate::game_puzzles::Browse, crate::game_puzzles::Page>, queries::game_puzzle_collection, database);
 impl GamePuzzleCollection {
     pub(super) async fn read(&self, input: crate::game_puzzles::Browse) -> ViewResult {

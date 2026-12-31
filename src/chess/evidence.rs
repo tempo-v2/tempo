@@ -13,6 +13,7 @@ use serde::Serialize;
 #[derive(Serialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Pattern {
+    Check,
     Mate {
         distance: u8,
         net: KingNet,
@@ -96,6 +97,8 @@ pub(crate) struct Frame {
     balance: i16,
     #[serde(skip_serializing_if = "Option::is_none")]
     net: Option<KingNet>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    replies: Vec<CheckReply>,
 }
 
 pub(crate) struct Evidence {
@@ -103,6 +106,113 @@ pub(crate) struct Evidence {
     pub contrast: Option<Contrast>,
     pub frames: Vec<Frame>,
     pub moves: Vec<String>,
+}
+
+#[derive(Serialize, Debug)]
+struct CheckReply {
+    reply: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forced: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra_target: Option<String>,
+}
+
+// After a capture with check, a further target is common only if the same
+// piece can take it after every evasion. This says nothing about later play.
+fn common_target(
+    checked: &Chess,
+    from: Square,
+    defenses: &[Move],
+    limit: &ProofBudget<'_>,
+) -> Result<Option<String>> {
+    for target in checked.board().attacks_from(from) & checked.board().by_color(checked.turn()) {
+        if !matches!(
+            checked.board().role_at(target),
+            Some(Role::Queen | Role::Rook)
+        ) {
+            continue;
+        }
+        let mut common = true;
+        for &defense in defenses {
+            ensure!(limit.visit());
+            let next = checked.clone().play(defense)?;
+            if defense.from() == Some(target)
+                || !next
+                    .legal_moves()
+                    .iter()
+                    .any(|m| m.from() == Some(from) && m.to() == target && m.is_capture())
+            {
+                common = false;
+                break;
+            }
+        }
+        if common {
+            return Ok(Some(target.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn check_replies(
+    after: &Chess,
+    root: Move,
+    pattern: &Pattern,
+    limit: &ProofBudget<'_>,
+) -> Result<Vec<CheckReply>> {
+    let mut replies = vec![];
+    for reply in after.legal_moves() {
+        ensure!(limit.visit());
+        let mut fact = CheckReply {
+            reply: uci(reply),
+            capture: None,
+            forced: None,
+            extra_target: None,
+        };
+        // Only illustrate captures connected to the proved motif. Never
+        // substitute this explanation for the issued line or rank defenses.
+        if matches!(
+            pattern,
+            Pattern::Fork { .. } | Pattern::Skewer { .. } | Pattern::DiscoveredCheck { .. }
+        ) {
+            let wins = forks::connected_payoffs(
+                after,
+                root,
+                reply,
+                forks::material_gain(root),
+                |m| match pattern {
+                    Pattern::Fork { targets } => {
+                        m.from() == Some(root.to()) && targets.contains(&m.to().to_string())
+                    }
+                    Pattern::Skewer { rear, slider, .. } => {
+                        *rear == m.to().to_string()
+                            && m.from().is_some_and(|s| s.to_string() == *slider)
+                    }
+                    Pattern::DiscoveredCheck { material, .. } => {
+                        material.contains(&m.to().to_string())
+                    }
+                    _ => false,
+                },
+                limit,
+            )?;
+            if let Some((capture, _)) = wins.into_iter().find(|(_, p)| p.movements.len() == 3) {
+                fact.capture = Some(uci(capture));
+                let taken = after.clone().play(reply)?.play(capture)?;
+                if taken.is_check() {
+                    let defenses = taken.legal_moves();
+                    if let [only] = defenses.as_slice() {
+                        fact.forced = Some(uci(*only));
+                    }
+                    if !defenses.is_empty() {
+                        fact.extra_target = common_target(&taken, capture.to(), &defenses, limit)?;
+                    }
+                }
+            }
+        }
+        replies.push(fact);
+    }
+    Ok(replies)
 }
 
 fn net(board: &Chess) -> Result<KingNet> {
@@ -387,8 +497,11 @@ pub(crate) fn verify(
         remaining: exchanges::MAX_NODES,
         deadline: limit,
     };
-    let Some(pattern) = identify(&board, &after, root, limit, &mut exchange)? else {
-        return Ok(None);
+    let pattern = match identify(&board, &after, root, limit, &mut exchange)? {
+        Some(pattern) => pattern,
+        // A legal check alone does not prove a fork or a material win.
+        None if after.is_check() && !after.is_game_over() => Pattern::Check,
+        None => return Ok(None),
     };
     let learner = board.turn();
     let baseline = exchanges::balance(&board, learner);
@@ -405,6 +518,7 @@ pub(crate) fn verify(
         let show_net = matches!(pattern, Pattern::Mate { .. }) && current.turn() != learner;
         frames.push(Frame {
             relative_ply,
+            replies: vec![],
             fen: fen(&current),
             balance: exchanges::balance(&current, learner) - baseline,
             net: if show_net { Some(net(&current)?) } else { None },
@@ -420,6 +534,11 @@ pub(crate) fn verify(
             .ok()
             .flatten()
     });
+    // Preserve the issued replay and any trial contrast even if the
+    // remaining proof budget cannot finish the optional examples.
+    if after.is_check() && !after.is_checkmate() {
+        frames[1].replies = check_replies(&after, root, &pattern, limit).unwrap_or_default();
+    }
     Ok(Some(Evidence {
         pattern,
         contrast,

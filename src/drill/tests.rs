@@ -84,6 +84,7 @@ async fn position_ingress_does_not_block_recall() -> Result<()> {
     assert_eq!(send("resume", &cursor).await?, session);
     let completed = send("move", &cursor).await?;
     assert_eq!(completed["status"], "complete");
+    assert_eq!(completed["had_miss_or_reveal"], false);
     assert_eq!(send("move", &cursor).await?, completed);
     assert_eq!(send("resume", &cursor).await?, completed);
     assert_eq!(position.available_permits(), 0, "position request is still receiving");
@@ -642,8 +643,10 @@ async fn color_drill_rotates_and_replays_filters_at_the_introduction_boundary() 
                 (answer, complete)
             };
             assert_eq!(complete["status"], "complete");
+            assert_eq!(complete["had_miss_or_reveal"], true);
             sampled.push(last);
             view = wait(post("restart", cursor(&complete)).await?.error_for_status()?.json().await?).await?;
+            assert_eq!(view["had_miss_or_reveal"], false);
         }
         assert_eq!(sampled[0], sampled[3]);
         assert_eq!(sampled[..3].iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>(),
@@ -768,6 +771,7 @@ fn replay_preserves_branch_and_consumes_zero_learning_or_queue_work() -> Result<
     assert_eq!(s.view.status, "playing");
     s.execute(&read, 1, Action::Move("d2d4".into()))?;
     assert_eq!(s.view.status, "wrong");
+    assert!(s.view.had_miss_or_reveal);
     assert!(s.view.playback.is_none());
     s.execute(&read, 2, Action::Reveal)?;
     assert_eq!(s.view.revealed_uci.as_deref(), Some("e2e4"));
@@ -799,6 +803,8 @@ fn replay_preserves_branch_and_consumes_zero_learning_or_queue_work() -> Result<
     assert!(s.execute(&read, 3, Action::Restart).is_err());
     s.execute(&read, 4, Action::Move("g1f3".into()))?;
     assert_eq!(s.view.status, "complete");
+    assert!(s.view.had_miss_or_reveal);
+    assert!(s.view.revealed_uci.is_none());
     let restart = || {
         Session::new(
             &read,

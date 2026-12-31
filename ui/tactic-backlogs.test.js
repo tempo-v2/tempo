@@ -7,7 +7,7 @@ import { parseHTML } from "linkedom";
 import { act, createElement, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Chess } from "chess.js";
-import { installBoardGeometry } from "./board-fixture.js";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 function puzzleJournal() {
   const entries = new Map();
@@ -93,7 +93,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
   const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value),
     removeItem: key => data.delete(key) };
   const globals = {
-    window, document, sessionStorage: storage, localStorage: storage, ...puzzleJournal(),
+    window, document, HTMLElement: window.HTMLElement, getComputedStyle: window.getComputedStyle,
+    ResizeObserver: class { observe() {} disconnect() {} }, sessionStorage: storage, localStorage: storage, ...puzzleJournal(),
     IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: clearTimeout,
@@ -120,6 +121,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const gameView = { dataset, mode: "practice", play: 73, puzzle: firstPuzzle.puzzle, color: "white",
       fen: board.fen(), legal: board.moves({ verbose: true }).map(move => move.lan),
       step: 0, result: null, solution: null, last_move: null };
+    const mate = new Chess(gameView.fen);
+    mate.move("f7g7");
+    const solved = { ...gameView, fen: mate.fen(), step: 1, legal: [], result: { rating: "Good" },
+      solution: { fen: gameView.fen, moves: ["f7g7"] }, last_move: "f7g7", before_fen: gameView.fen };
+    let restoreSolved = false;
+    let restoreCorrected = false;
     const exchangeBoard = new Chess("6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1");
     const exchangeView = { ...gameView, puzzle: following.puzzle, play: 74, fen: exchangeBoard.fen(),
       legal: exchangeBoard.moves({ verbose: true }).map(move => move.lan) };
@@ -153,12 +160,23 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const reportDate = "2026-12-29";
     const trendsURL = "/api/games/tactical-trends?dataset=" + dataset + "&range=90";
     const impactURL = "/api/games/tactical-impact?dataset=" + dataset + "&revision=1&end=" + reportDate;
+    const randomPath = "/api/tactics/game-puzzles/random?dataset=" + dataset;
+    const weights = [["Mate", 4], ["Hanging piece", 1]];
+    let randomEntry = null;
+    const draws = () => requests.filter(request => request.path.startsWith(randomPath));
     let candidates = [];
     let stalePuzzle = false;
+    let failMotifList = false;
+    let holdCursor = false;
+    let loseCursorStart = false;
+    let releaseCursor;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
       requests.push(body ? { method, path, body } : { method, path });
+      if (path.startsWith(randomPath)) {
+        return Response.json({ dataset, weights, entry: randomEntry && { dataset, ...randomEntry } });
+      }
       if (path.startsWith("/api/games/tactical-opportunities?")) {
         return Response.json({ dataset, revision: 1, next: null, items: [
           {game: firstPuzzle.game, day: reportDate, white: "White", black: "Black", ply: firstPuzzle.ply,
@@ -179,6 +197,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           (!params.has("through") || entry.played_day <= params.get("through")));
         const next = params.get("motif") === "Hanging piece" && !params.has("after") ? "older" : null;
         if (params.get("motif") === "Mate in 1") {
+          if (failMotifList) return Response.json({ code: "view_unavailable", error: "List unavailable" }, { status: 503 });
+          if (params.has("after") && holdCursor) await new Promise(resolve => { releaseCursor = resolve; });
           return Response.json(params.has("after")
             ? { dataset, rows: [{ ...firstPuzzle, game: "another-game" }], motifs, next: null }
             : { dataset, rows, motifs, next: "older-mate" });
@@ -204,6 +224,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
         case "/api/tactics/game-puzzles/start":
           assert.equal(body.practice, true);
           if (stalePuzzle) return Response.json({ code: "puzzle_changed" }, { status: 409 });
+          if (loseCursorStart) {
+            loseCursorStart = false;
+            return Response.json({ error: "Lost page Start" }, { status: 503 });
+          }
           if (body.request === holdSavedStart) {
             return new Promise(resolve => { releaseSavedStart = () => resolve(Response.json(
               body.puzzle === following.puzzle ? exchangeView : gameView)); });
@@ -222,7 +246,11 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
           return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
             : { gain: 4, moves: ["d1d5", "e6d5"] });
+        case "/api/tactics/plays/74": return Response.json(exchangeView);
         case "/api/tactics/plays/73":
+          if (restoreSolved) return Response.json(solved);
+          if (restoreCorrected) return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
+            solution: solved.solution, correction: { step: 1, fen: solved.fen, guide: null, last_move: "f7g7" } });
           if (restoreFailures > 0) {
             restoreFailures--;
             return Response.json({ error: "Saved play temporarily unavailable", code: "view_unavailable" }, { status: 503 });
@@ -230,7 +258,12 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json(pendingGameCorrection ? { ...gameView, legal: [], result: { rating: "Again" },
             solution: { fen: gameView.fen, moves: ["f7g7"] },
             correction: { step: 0, fen: gameView.fen, guide: "f7g7", last_move: null } } : gameView);
+        case "/api/tactics/plays/correction":
+          pendingGameCorrection = false;
+          return Response.json({ step: 1, guide: null, last_move: "f7g7", fen: solved.fen,
+            playback: { before: gameView.fen, moves: ["f7g7"] } });
         case "/api/tactics/plays/move":
+          if (body.play === 73 && body.played === "f7g7") return Response.json(solved);
           if (body.play === 999) {
             if (holdUnrelated) return new Promise(resolve => { releaseUnrelated = () => resolve(
               Response.json({ error: "Unrelated recovery failed" }, { status: 503 })); });
@@ -443,7 +476,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.ok(button("View source game"));
     assert.match(document.body.textContent, /Again · Queued for Study review/);
     await click("Next puzzle");
-    assert.ok(!button("Next puzzle").disabled, "An unresolved next-puzzle start can be retried exactly or superseded by a fresh selection");
+    assert.ok(button("Retry"));
+    assert.ok(!button("Next puzzle"), "an unresolved Start leaves only the exact Retry action");
     await click("Retry");
     const successors = requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
       request.body.puzzle === following.puzzle);
@@ -794,7 +828,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     pendingGameCorrection = false;
     alternativeFinish = false;
     requests.splice(0);
-    const dashboard = () => act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+    const dashboard = (overlayOpen = false) => act(async () => root.render(createElement(Notifications, null, createElement(Tactics, {
+      overlayOpen,
       sounds, openGame: (...args) => opened.push(args), openOpportunity: value => opportunities.push(value),
     }))));
     candidates = [firstPuzzle, following].map(entry =>
@@ -839,6 +874,100 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("View game · " + reportDate);
     assert.deepEqual(opened.at(-1), [firstPuzzle.game, firstPuzzle.ply, dataset]);
     await click("Back to dashboard");
+    await act(async () => root.render(null));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await dashboard();
+    async function tick(ms) {
+      await act(async () => t.mock.timers.tick(ms));
+      await flush();
+    }
+    async function solve() {
+      await tick(10);
+      const board = document.querySelector('[aria-label="Interactive chessboard"]');
+      assert.equal(board.getAttribute("aria-disabled"), "false");
+      await act(async () => playBoardMove(window, board, "f7g7"));
+      await tick(10);
+      await flush();
+      assert.ok(button("View source game"));
+      assert.equal(button("Next puzzle"), undefined);
+    }
+    const randomAt = requests.length;
+    const savedSet = storage.getItem("tempo.tactical-practice." + dataset);
+    const beforeRandom = starts().length;
+    await click("Random game puzzle");
+    assert.match(document.body.textContent, /No game puzzles match/);
+    assert.equal(starts().length, beforeRandom);
+    randomEntry = firstPuzzle;
+    await click("Retry");
+    assert.deepEqual(draws(), reads(randomPath, randomPath));
+    assert.equal(starts().length, beforeRandom + 1);
+    assert.doesNotMatch(document.body.textContent, /Mate|Hanging piece/);
+    await solve();
+    await tick(1499);
+    assert.equal(draws().length, 2);
+    randomEntry = following;
+    lostNext = true;
+    await tick(1);
+    assert.deepEqual(draws().slice(2), reads(randomPath + "&" + new URLSearchParams({
+      weights: JSON.stringify(weights), previous: firstPuzzle.puzzle,
+    })));
+    const interrupted = starts().at(-1);
+    assert.equal(interrupted.body.puzzle, following.puzzle);
+    assert.ok(button("Retry"));
+    await act(async () => root.render(null));
+    await dashboard();
+    await click("Random game puzzle");
+    assert.deepEqual(starts().slice(beforeRandom + 1), [interrupted, interrupted]);
+    assert.equal(draws().length, 3);
+    await click("Back to dashboard");
+    randomEntry = firstPuzzle;
+    await click("Random game puzzle");
+    pendingGameCorrection = true;
+    await click("Reveal answer");
+    await tick(3000);
+    assert.match(document.body.textContent, /Correct the move/);
+    assert.equal(draws().length, 4);
+    await act(async () => playBoardMove(window, document.querySelector('[aria-label="Interactive chessboard"]'), "f7g7"));
+    await tick(10);
+    await tick(800);
+    await tick(700);
+    assert.ok(button("View source game"));
+    assert.equal(button("Next puzzle"), undefined);
+    assert.equal(draws().length, 4);
+    await dashboard(true);
+    await tick(3000);
+    assert.equal(draws().length, 4, "covering feedback holds continuation");
+    await dashboard();
+    await tick(1499);
+    assert.equal(draws().length, 4);
+    await tick(1);
+    assert.equal(draws().length, 5);
+    await solve();
+    await click("Back to dashboard");
+    await tick(3000);
+    assert.equal(draws().length, 5, "navigation cancels the successor");
+    assert.equal(storage.getItem("tempo.tactical-practice." + dataset), savedSet);
+    assert.ok(button("View last set"));
+    const randomRequests = requests.slice(randomAt);
+    assert.equal(randomRequests.filter(request => request.path === "/api/tactics/plays/move").length, 3);
+    assert.equal(randomRequests.filter(request => request.path === "/api/tactics/plays/correction").length, 1);
+    const fixed = t.mock.method(Math, "random", () => 0.95);
+    await click("Practise recommended set");
+    fixed.mock.restore();
+    const setStarts = starts().length;
+    await solve();
+    await tick(1499);
+    assert.equal(starts().length, setStarts);
+    alternativeFinish = true;
+    await tick(1);
+    assert.match(document.body.textContent, /Practice · 2 of 2/);
+    assert.equal(starts().length, setStarts + 1);
+    assert.equal(button("Finish set"), undefined);
+    await tick(1500);
+    assert.match(document.body.textContent, /2 solved · 0 missed · 0 skipped/);
+    assert.equal(starts().length, setStarts + 1, "the last success ends the set");
+    alternativeFinish = false;
+    await click("Back to dashboard");
     stalePuzzle = true;
     await click("Practise recommended set");
     assert.match(document.body.textContent, /no longer available/);
@@ -855,10 +984,167 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.match(document.body.textContent, /Correct the move: Qg7/);
     assert.equal(button("Next puzzle"), undefined);
     assert.equal(starts().length, acceptedStarts, "an earlier correction must finish before the first set Start");
-    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/move").length, 2);
+    assert.equal(requests.filter(request => request.path === "/api/tactics/plays/move" && !randomRequests.includes(request)).length, 3);
     assert.ok(!requests.some(({path}) => path.startsWith("/api/study") ||
       path.startsWith("/api/tactics/game-puzzles?") || path.includes("/archive") || path.includes("/analysis")),
       "focused practice uses addressed plays only, independent of Study and archive scanning");
+
+    await act(async () => root.render(null));
+    const playKey = "tempo.game-puzzle-play." + dataset;
+    storage.removeItem(playKey);
+    pendingGameCorrection = false;
+    await dashboard();
+    await click("From your games");
+    await click("Game puzzleMove 42022-01-01Practice →");
+    await solve();
+    const beforeSolve = starts().length;
+    const retainedPredecessor = storage.getItem(playKey);
+    await tick(1300);
+    await dashboard(true);
+    await tick(2000);
+    assert.equal(starts().length, beforeSolve, "Capture holds automatic continuation");
+    await dashboard();
+    await click("Review solution");
+    await tick(2000);
+    assert.equal(starts().length, beforeSolve, "solution review holds automatic continuation");
+    await click("Close review");
+    await tick(1499);
+    assert.equal(starts().length, beforeSolve);
+    lostNext = true;
+    await tick(1);
+    assert.equal(starts().length, beforeSolve + 1);
+    assert.equal(starts().at(-1).body.puzzle, following.puzzle);
+    assert.ok(button("Retry"));
+    await tick(2000);
+    assert.equal(starts().length, beforeSolve + 1, "an uncertain Start has no second timer");
+    await act(async () => root.render(null));
+    // Simulate interruption between the successor journal write and clearing
+    // the previous tab pointer. Both records survive together.
+    storage.setItem(playKey, retainedPredecessor);
+    restoreSolved = true;
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.deepEqual(starts().slice(beforeSolve), [starts()[beforeSolve], starts()[beforeSolve]],
+      "reload redelivers the same Start and never schedules a new one from the completed play");
+    assert.equal(JSON.parse(storage.getItem(playKey)).entry.puzzle, following.puzzle);
+    assert.ok(button("Reveal answer"));
+    restoreSolved = false;
+    await click("Back to game puzzles");
+    await click("Choose a motif to drill");
+    await chooseTheme("Mate in 1");
+    await click("Drill Mate in 1");
+    await solve();
+    const beforePage = starts().length;
+    const retainedMotif = storage.getItem(playKey);
+    await tick(700);
+    await act(async () => root.render(null));
+    restoreSolved = true;
+    failMotifList = true;
+    await dashboard();
+    await click("From your games");
+    await tick(300);
+    await tick(2000);
+    assert.equal(starts().length, beforePage);
+    assert.ok(button("View source game"), "list failure leaves the saved result visible");
+    failMotifList = false;
+    const retryAt = requests.length;
+    await click("Retry puzzle list");
+    const motifPath = "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Mate+in+1";
+    assert.deepEqual(requests.slice(retryAt), reads(motifPath), "retry reloads just the originating list");
+    await tick(1499);
+    assert.equal(starts().length, beforePage);
+    failMotifList = true;
+    await tick(1);
+    await tick(300);
+    assert.match(document.body.textContent, /List unavailable/);
+    assert.equal(starts().length, beforePage);
+    failMotifList = false;
+    holdCursor = true;
+    await click("Retry");
+    assert.equal(requests.at(-1).path, motifPath + "&after=older-mate");
+    assert.equal(typeof releaseCursor, "function");
+    await dashboard(true);
+    async function visibility(hidden) {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+      await flush();
+    }
+    try {
+      await visibility(true);
+      holdCursor = false;
+      await act(async () => releaseCursor());
+      await flush();
+      assert.equal(starts().length, beforePage, "a late cursor read cannot advance while hidden");
+      await visibility(false);
+      assert.equal(starts().length, beforePage, "Capture holds the recovered next page");
+    } finally {
+      delete document.hidden;
+    }
+    loseCursorStart = true;
+    await dashboard();
+    await flush();
+    assert.equal(starts().length, beforePage + 1, "a restored solved motif follows the issued page cursor once");
+    assert.ok(!("misses_only" in starts().at(-1).body), "new motif Starts use the common practice policy");
+    assert.match(document.body.textContent, /Lost page Start/);
+    await act(async () => root.render(null));
+    storage.setItem(playKey, retainedMotif);
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.deepEqual(starts().slice(beforePage), [starts()[beforePage], starts()[beforePage]],
+      "a paged successor resumes through the original Start even with a stale tab pointer");
+    assert.equal(JSON.parse(storage.getItem(playKey)).entry.game, "another-game");
+    restoreSolved = false;
+    await click("Reveal answer");
+    await tick(2000);
+    assert.equal(starts().length, beforePage + 2);
+    await click("Back to game puzzles");
+    await chooseTheme("");
+    await click("Mate in 1 · QueenMove 42022-01-01Practice →");
+    await click("Reveal answer");
+    const afterMiss = starts().length;
+    await tick(2000);
+    assert.equal(starts().length, afterMiss);
+    assert.ok(button("Next puzzle"), "misses stay manual even with a successor");
+
+    await act(async () => root.render(null));
+    restoreCorrected = true;
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.equal(starts().length, afterMiss, "a completed correction stays manual on resume");
+    const retainedCorrection = storage.getItem(playKey);
+    lostNext = true;
+    await click("Next puzzle");
+    const manual = starts().at(-1);
+    assert.equal(manual.body.puzzle, following.puzzle);
+    assert.ok(button("Retry"));
+    assert.equal(button("Next puzzle"), undefined);
+    await tick(2000);
+    assert.equal(starts().length, afterMiss + 1);
+    await act(async () => root.render(null));
+    storage.setItem(playKey, retainedCorrection);
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.deepEqual(starts().slice(afterMiss), [manual, manual], "only the manual Start is redelivered");
+    assert.equal(JSON.parse(storage.getItem(playKey)).entry.puzzle, following.puzzle,
+      "the original Start receipt supersedes the corrected predecessor");
+    assert.ok(button("Reveal answer"));
+    restoreCorrected = false;
+
+    await act(async () => root.render(null));
+    restoreSolved = true;
+    storage.setItem(playKey, JSON.stringify({ play: 73, entry: { ...firstPuzzle,
+      collection: "dataset=" + dataset, revision: "replaced" } }));
+    await dashboard();
+    await click("From your games");
+    await tick(2000);
+    assert.ok(button("View source game"));
+    assert.equal(starts().length, afterMiss + 2, "no guessed successor after the list replaces the accepted version");
+    await act(async () => root.render(null));
+    t.mock.timers.reset();
 
   } finally {
     await act(async () => { root.unmount(); });
