@@ -1995,10 +1995,13 @@ pub(crate) fn personal_preview(db: &Connection, id: &str) -> Result<Vec<Tactic>>
 /// Keyset page for optional background lesson analysis, never a Study read.
 pub(crate) fn lesson_routes(db: &Connection, after: &str, full_line: bool) -> Result<Vec<(String, Option<Route>)>> {
     let mut query = db.prepare(if full_line {
-        "SELECT b.puzzle, CASE WHEN octet_length(v.fen)<=128 AND octet_length(v.moves)<=16384
+        "SELECT CAST(v.rowid AS TEXT), CASE WHEN octet_length(v.fen)<=128 AND octet_length(v.moves)<=16384
+         AND ((b.version=v.version AND COALESCE(t.retired,0)=0)
+              OR EXISTS(SELECT 1 FROM lichess_members m WHERE m.puzzle=v.puzzle AND m.version=v.version))
          THEN json_object('fen',v.fen,'moves',json(CASE WHEN json_valid(v.moves) THEN v.moves END)) END
-         FROM lichess_cards b JOIN lichess_versions v USING(puzzle,version)
-         WHERE b.puzzle>? ORDER BY b.puzzle LIMIT 8"
+         FROM lichess_versions v LEFT JOIN lichess_cards b ON b.puzzle=v.puzzle
+         LEFT JOIN tactics t ON t.id=b.card
+         WHERE v.rowid>CAST(? AS INTEGER) ORDER BY v.rowid LIMIT 8"
     } else {
         "SELECT t.id, CASE WHEN t.retired=0 AND octet_length(t.route)<=16384 AND b.card IS NULL
          THEN t.route END FROM tactics t LEFT JOIN lichess_cards b ON b.card=t.id

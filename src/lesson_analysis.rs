@@ -100,25 +100,31 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory()?;
         db.execute_batch(r#"
           CREATE TABLE tactics(id TEXT PRIMARY KEY, retired INTEGER, route TEXT);
+          CREATE TABLE lichess_members(puzzle TEXT,version TEXT);
+          CREATE INDEX lichess_members_puzzle ON lichess_members(puzzle,version);
+          INSERT INTO lichess_members VALUES ('pack','v');
           CREATE TABLE lichess_cards(puzzle TEXT PRIMARY KEY,version TEXT,card TEXT UNIQUE);
           CREATE TABLE lichess_versions(puzzle TEXT,version TEXT,fen TEXT,moves TEXT,PRIMARY KEY(puzzle,version));
           INSERT INTO tactics VALUES ('a',1,'{"fen":"old","moves":[]}'),('b',0,'{"fen":"obsolete","moves":[]}');
-          INSERT INTO lichess_cards VALUES ('p','new','b');
-          INSERT INTO lichess_versions VALUES ('p','old','obsolete','[]'),
+          INSERT INTO lichess_cards VALUES ('p','new','b'),('retired','v','a');
+          INSERT INTO lichess_versions VALUES ('p','old','obsolete','[]'),('retired','v','obsolete','[]'),('pack','v','pack-start','[]'),
           ('p','new','4kb1r/ppp2ppp/8/3r3b/3n4/3N3P/PPP1BPP1/R1BKR3 b - - 0 1','["h5e2","e1e2","d4e2"]');
           PRAGMA query_only=ON;"#)?;
         let page = crate::catalog::lesson_routes(&db, "", false)?;
         assert_eq!(page.len(), 2);
         assert!(page.iter().all(|(_, route)| route.is_none()));
         let mut current = crate::catalog::lesson_routes(&db, "", true)?;
-        assert_eq!(current.len(), 1);
+        assert_eq!(current.len(), 4);
+        assert!(current[0].1.is_none() && current[1].1.is_none());
+        assert_eq!(current[2].1.as_ref().unwrap().fen,"pack-start");
+        let cursor = current.last().unwrap().0.clone();
         let targets = positions(current.pop().unwrap().1.unwrap())?;
         assert_eq!(targets.len(), 2);
         assert_eq!(
             targets[0],
             "4kb1r/ppp2ppp/8/3r4/3n4/3N3P/PPP1bPP1/R1BKR3 w - - 0 2"
         );
-        assert!(crate::catalog::lesson_routes(&db, "p", true)?.is_empty());
+        assert!(crate::catalog::lesson_routes(&db, &cursor, true)?.is_empty());
         Ok(())
     }
 }
