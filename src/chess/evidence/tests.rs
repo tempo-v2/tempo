@@ -251,6 +251,16 @@ fn principal_variations_stop_at_the_exchange_or_mate() -> Result<()> {
     assert_eq!(examples[1].moves.len(), 6);
     let board = strict_position(fen)?;
     assert!(witness(&board, &route(fen, "h5e2 e1e2 d4e2").moves, true, &limit).is_err());
+    // The first +1 at ply 2 drops to -4 before the bishop recovers the rook.
+    let recovery = route(
+        "r7/p6k/1B6/8/8/8/7P/RK6 w - - 0 1",
+        "a1a7 h7h8 b1c1 h8g8 c1d1 a8a7 b6a7 g8h8 d1e1",
+    );
+    let position = strict_position(&recovery.fen)?;
+    assert!(witness(&position, &recovery.moves[..8], true, &limit).is_err());
+    let settled = witness(&position, &recovery.moves, true, &limit)?;
+    assert_eq!(settled.moves, recovery.moves[..7]);
+    assert_eq!(settled.gain, 1);
     let mate_fen = "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1";
     // The same legal finish at ply 15 must be omitted, never shortened.
     let late = route(

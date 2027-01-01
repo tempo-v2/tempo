@@ -589,31 +589,35 @@ fn witness(
     let mut current = board.clone();
     let mut end = 0;
     let mut pause = None;
+    let baseline = exchanges::balance(board, board.turn());
+    let mut delta = 0;
     for (index, token) in moves.iter().enumerate() {
         ensure!(limit.visit() && !current.is_game_over());
         let m = parse_move(&current, token)?;
         ensure!(uci(m) == *token);
         let evasion = current.is_check();
         current.play_unchecked(m);
-        if evasion || m.is_capture() || m.promotion().is_some() || current.is_check() {
-            end = index + 1;
-        } else if engine && end >= 2 && index + 1 >= end + 2 && pause.is_none() {
-            let delta = exchanges::balance(&current, board.turn())
-                - exchanges::balance(board, board.turn());
-            if delta > 0 {
-                pause = Some((end, delta));
+        let material_changed = m.is_capture() || m.promotion().is_some();
+        if material_changed {
+            delta = exchanges::balance(&current, board.turn()) - baseline;
+            // A later recovery needs its own two quiet plies.
+            if pause.is_some_and(|(_, gain)| delta < gain) {
+                pause = None;
             }
+        }
+        if evasion || material_changed || current.is_check() {
+            end = index + 1;
+        } else if engine && end >= 2 && index + 1 >= end + 2 && pause.is_none() && delta > 0 {
+            pause = Some((end, delta));
         }
     }
     let mate = current.is_checkmate() && current.turn() != board.turn();
-    let final_gain =
-        exchanges::balance(&current, board.turn()) - exchanges::balance(board, board.turn());
+    let final_gain = delta;
     let gain = if mate {
         final_gain
     } else {
         ensure!(!current.is_game_over() && !current.is_check() && final_gain > 0);
         if engine {
-            // Require two quiet plies and no reversal of the gain by the PV end.
             let (stop, delta) = pause.context("No settled exchange")?;
             ensure!(final_gain >= delta);
             end = stop;
