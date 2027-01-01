@@ -130,8 +130,29 @@ impl Read {
                 let limit = ProofBudget::new(deadline, &cancelled);
                 let evidence = match miss {
                     Some(input) => {
-                        chess::evidence::verify(&input.route, input.attempted.as_deref(), &limit)
-                            .map_err(|_| Unavailable)?
+                        let lines =
+                            chess::strict_position(&input.route.fen)
+                                .ok()
+                                .and_then(|mut board| {
+                                    let m = chess::parse_move(&board, input.route.moves.first()?)
+                                        .ok()?;
+                                    pgn_reader::shakmaty::Position::play_unchecked(&mut board, m);
+                                    crate::lesson_analysis::lookup(&chess::fen(&board))
+                                });
+                        match lines {
+                            Some(lines) => chess::evidence::explain(
+                                &input.route,
+                                input.attempted.as_deref(),
+                                &limit,
+                                &lines,
+                            ),
+                            None => chess::evidence::verify(
+                                &input.route,
+                                input.attempted.as_deref(),
+                                &limit,
+                            ),
+                        }
+                        .map_err(|_| Unavailable)?
                     }
                     None => None,
                 };

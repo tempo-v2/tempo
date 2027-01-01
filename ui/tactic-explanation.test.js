@@ -652,3 +652,142 @@ test("plain checking corrections show every king escape under details without re
   await act(async()=>button("Show details").click());
   assert.match(panel().textContent,/Kd7.*Kd8.*Kf7.*Kf8/);
 });
+
+test("countercheck previews remain private and the verified material ledger survives bad enrichment", async t=>{
+  const {root,panel,board,button}=mount(t);
+  const {Study,Notifications,lessonReads}=await loadExport("src/study.jsx");
+  const start="4kb1r/ppp2ppp/8/3r3b/3n4/3N3P/PPP1BPP1/R1BKR3 b - - 0 1", line=["h5e2"];
+  const timeline=frames(start,line);
+  const moves=["h5e2","e1e2","d4e2","d1e2"];
+  timeline[0].outcomes=[{moves,gain:99,engine:true,mate:false},{moves,gain:2,engine:false,mate:false}];
+  timeline[1].replies=[{reply:"e1e2"},{reply:"d1d2"}];
+  const current={dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"black",
+    fen:start,legal:line,result:{rating:"Again",display_move:line[0],answers:line,
+      correction:{step:0,fen:start,guide:line[0]}}};
+  const reply={...evidence("study-answer"),lesson:{moves:line,frames:timeline,
+    recognition:"count_trades",pattern:{kind:"check"}}};
+  t.mock.method(globalThis,"fetch",async path=>Response.json(path==="/api/study" ? current :
+    path.startsWith("/api/tactics/explanations/") ? reply : null));
+  await act(async()=>root.render(createElement(Notifications,null,createElement(Study,{sounds}))));
+  await until(panel);
+  assert.match(panel().textContent,/Rxe2\+ · Rook for knight \(\+2\).*knight on d4 guards e2.*answers the check/);
+  assert.doesNotMatch(panel().textContent,/99|Stockfish/);
+  await act(async()=>button("Show details").click());
+  assert.match(panel().textContent,/Check · Bxe2.*2 legal replies.*Rxe2.*Kd2/);
+  await act(async()=>button("Objective only").click());
+  assert.equal(button("Kxe2"),undefined);
+  for(const text of ["Show idea","Show moves","Kxe2"]) await act(async()=>button(text).click());
+  assert.equal(board().dataset.fen,start);
+  const boards=()=>document.querySelectorAll('[aria-label="Interactive chessboard"]');
+  await until(()=>boards().length===2);
+  assert.equal(boards()[1].dataset.fen,frames(start,moves).at(-1).fen);
+  await act(async()=>button("Close preview").click());
+  assert.equal(boards().length,1);
+  assert.equal(lessonReads.length,1);
+});
+
+test("a hint follows its disclosed decision across correction and refreshed defenses, previews do not", async t=>{
+  const {root,panel,button,window}=mount(t);
+  const {PuzzleBoard,lessonReads}=await loadExport("src/puzzle_play.jsx");
+  const proof=evidence("tactics-play");
+  const timeline=proof.lesson.frames.slice(0,2);
+  Object.assign(proof.lesson,{frames:timeline,moves:moves.slice(0,1)});
+  const alternate=["c5d5","d8c8","d5a8"];
+  timeline[0].outcomes=[{moves,gain:0,engine:false,mate:true}];
+  const view={dataset,play:17,puzzle:"hint",mode:"practice",color:"white",fen,step:0,
+    legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves:proof.lesson.moves},correction:{step:0,fen,guide:moves[0]}};
+  const writes=[];
+  t.mock.method(globalThis,"fetch",async(path,options)=>{
+    if(options?.body) writes.push(path);
+    return Response.json(path.startsWith("/api/tactics/explanations/") ? proof :
+      path==="/api/tactics/plays/17" ? view : null);
+  });
+  const show=()=>act(async()=>root.render(createElement(PuzzleBoard,{scope:"tactics",view:{...view},sounds,onView(){}})));
+  const click=text=>act(async()=>button(text).click());
+  const refresh=async()=>{
+    const n=lessonReads.length;
+    await act(async()=>document.dispatchEvent(new window.Event("visibilitychange")));
+    await until(()=>lessonReads.length>n && panel());
+  };
+  await show();
+  await until(panel);
+  await click("Show details");
+  assert.match(panel().textContent,/only to c8 and e8/);
+  await click("Qg8#");
+  assert.ok(button("Close preview"));
+  await click("Objective only");
+  const objective=()=>{
+    assert.ok(button("Show idea"));
+    assert.equal(document.querySelectorAll('[aria-label="Interactive chessboard"]').length,1);
+    assert.doesNotMatch(panel().textContent,/Ke8|Kc8|Qg8|Qa8|Qd5|Qa5|legal replies|Example line/);
+  };
+  objective();
+  view.correction={step:1,fen:timeline[1].fen,guide:null,last_move:moves[0]};
+  await show();
+  await until(panel);
+  objective();
+  await click("Show idea");
+  timeline[0].outcomes=[{moves:alternate,gain:0,engine:true,mate:true}];
+  await refresh();
+  assert.doesNotMatch(panel().textContent,/Kc8|Qa8/);
+  await click("Show moves");
+  await click("Qa8#");
+  assert.ok(button("Close preview"));
+  timeline[0].outcomes=[{moves,gain:0,engine:false,mate:true}];
+  await refresh();
+  assert.ok(button("Count trades"));
+  assert.ok(button("Qg8#"));
+  assert.equal(button("Close preview"),undefined);
+  assert.deepEqual(writes,[]);
+});
+
+test("an otherwise legal example exceeding twelve plies is omitted",async()=>{
+  const {decodeLesson}=await loadExport("src/tactic_lesson.js");
+  const start="4k3/8/8/8/8/8/4p3/K3R3 w - - 0 1",line=["e1e2"];
+  const long=[...line,"e8d7","a1b1","d7c6","b1c1","c6b5","c1d1","b5a4","d1e1","a4b4","e1f1","b4c4","f1g1"];
+  const timeline=frames(start,line);
+  frames(start,long);
+  timeline[0].outcomes=[12,13].map(n=>({moves:long.slice(0,n),gain:1,engine:true,mate:false}));
+  const reply={...evidence("study-answer"),lesson:{moves:line,frames:timeline,
+    recognition:"count_escapes",pattern:{kind:"check"}}};
+  const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-answer",17,0,start,line]));
+  assert.deepEqual(lesson.outcomes.map(x=>x.steps.length),[12]);
+});
+
+for (const level of ["Objective only", "Show idea"]) {
+  test(level + " survives a played correction and automatic reply", async t=>{
+    const {root,window,board,panel,button}=mount(t);
+    const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+    const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
+    timeline[0].outcomes=[{moves,gain:0,engine:false,mate:true}];
+    let view={dataset,play:17,puzzle:"hint",mode:"practice",color:"white",fen,step:0,
+      legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
+    const commands=[];
+    t.mock.method(globalThis,"fetch",async(path,options)=>{
+      if(path.startsWith("/api/tactics/explanations/")) return Response.json(proof);
+      if(path==="/api/tactics/plays/17") return Response.json(view);
+      if(!options.body) return Response.json(null);
+      commands.push([path,JSON.parse(options.body)]);
+      return Response.json({step:2,fen:timeline[2].fen,guide:moves[2],last_move:moves[1],
+        playback:{before:fen,moves:moves.slice(0,2)}});
+    });
+    const render=()=>root.render(createElement(PuzzleBoard,{view,scope:"tactics",sounds,onView:next=>{view=next;render();}}));
+    const click=text=>act(async()=>button(text).click());
+    await act(async()=>render());
+    await until(()=>panel() && board()?.getAttribute("aria-disabled")==="false");
+    await click("Objective only");
+    if(level==="Show idea") await click("Show idea");
+    await act(async()=>playBoardMove(window,board(),moves[0]));
+    await until(()=>view.correction.step===2 && panel());
+    assert.doesNotMatch(panel().textContent,/Qd5|Ke8|Qg8|Example line|preview/);
+    if(level==="Objective only") await click("Show idea");
+    assert.match(panel().textContent,/Count the king’s exits/);
+    await click("Show moves");
+    assert.match(panel().textContent,/Ke8.*Qg8# delivers mate/);
+    assert.doesNotMatch(panel().textContent,/After Qd5|only to c8 and e8|Example line|preview|Count trades|Count the king’s exits/);
+    assert.equal(document.querySelectorAll('[aria-label="Interactive chessboard"]').length,1);
+    await click("Objective only");
+    assert.doesNotMatch(panel().textContent,/Qd5|Ke8|Qg8/);
+    assert.deepEqual(commands,[["/api/tactics/plays/correction",{dataset,activity:17,step:0,played:moves[0]}]]);
+  });
+}

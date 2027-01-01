@@ -590,3 +590,124 @@ async fn alternative_check_replies_respect_blind_study() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn backfill_enriches_only_disclosed_corrections() -> Result<()> {
+    use crate::{lesson_analysis, tactic_worker_protocol as wire};
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::{net::UnixListener, sync::watch, time::timeout};
+
+    const FEN: &str = "4kb1r/ppp2ppp/8/3r3b/3n4/3N3P/PPP1BPP1/R1BKR3 b - - 0 71";
+    const AFTER: &str = "4kb1r/ppp2ppp/8/3r4/3n4/3N3P/PPP1bPP1/R1BKR3 w - - 0 72";
+    let _slot = optional_read::optional_read_fixture().await?;
+    let mut baseline = None;
+    for warm in [false, true] {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let path = dir.path().join("db");
+        let mut db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let route = serde_json::json!({"fen": FEN, "moves": ["h5e2"]});
+        db.execute(
+            "INSERT INTO tactics(id,name,route) VALUES('t','',?)",
+            [route.to_string()],
+        )?;
+        db.execute(
+            r#"INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                   VALUES('t','tactic','','black',?,'t','["h5e2"]')"#,
+            [FEN],
+        )?;
+        study_store::issue(&db, Some(("t", "tactic")))?;
+        let attempt = study_store::state(&db)?.unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.with_extension("tq"))?;
+        assert!(lesson_analysis::lookup(AFTER).is_none());
+        if warm {
+            let peer = UnixListener::bind(wire::lesson_path(&path))?;
+            let (stop, signal) = watch::channel(false);
+            let worker = tokio::spawn(lesson_analysis::backfill(path.clone(), signal));
+            timeout(Duration::from_secs(7), async {
+                let (mut stream, _) = peer.accept().await?;
+                let request = wire::read_test_engine_request(&mut stream).await?;
+                assert_eq!(request.fen, AFTER);
+                assert!(matches!(
+                    request.mode,
+                    wire::EngineMode::LessonLines {
+                        remaining_ms: 1..=5000
+                    }
+                ));
+                let lines = [["e1e2", "d4e2", "d1e2", "f8e7", "c1e3"]];
+                wire::send(&mut stream, &lines).await?;
+                while lesson_analysis::lookup(AFTER).is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stop.send(true)?;
+                worker.await?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+        } else {
+            assert!(
+                crate::opening_engine::lesson_lines(&path, AFTER.into())
+                    .await
+                    .is_none()
+            );
+        }
+        // No companion remains. A cached position grants no disclosure.
+        let read = || {
+            query(path.clone()).execute(
+                Kind::StudyAnswer,
+                attempt,
+                Address {
+                    dataset: dataset.clone(),
+                    miss_ply: 0,
+                },
+            )
+        };
+        assert_eq!(read().await?, b"null");
+        let answer = || AnswerIntentV1 {
+            dataset: dataset.clone(),
+            attempt,
+            action: AnswerAction::Reveal,
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, answer())?)?;
+        assert_eq!(accepted["rating"], "Again");
+        let result: Value = serde_json::from_slice(&read().await?)?;
+        let examples = &result["lesson"]["frames"][0]["outcomes"];
+        if warm {
+            assert_eq!(examples[0]["engine"], true);
+            assert_eq!(
+                examples[0]["moves"],
+                serde_json::json!(["h5e2", "e1e2", "d4e2", "d1e2"])
+            );
+            assert_eq!(examples[0]["gain"], 2);
+        } else {
+            assert!(
+                !examples
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|line| line["engine"] == true)
+            );
+        }
+        let correction = || tactic_correction::Command {
+            dataset: dataset.clone(),
+            activity: attempt,
+            step: 0,
+            played: "h5e2".into(),
+        };
+        let fixed = review::correct_tactic(&mut db, correction(), "answer", true)?;
+        assert!(fixed.guide.is_none());
+        let writes = db.total_changes();
+        let replay = review::correct_tactic(&mut db, correction(), "answer", true)?;
+        assert_eq!(db.total_changes(), writes);
+        let effects = (accepted["rating"].clone(), fixed.step, fixed.fen, writes);
+        assert_eq!(replay.fen, effects.2);
+        if warm {
+            assert_eq!(baseline.as_ref(), Some(&effects));
+        } else {
+            baseline = Some(effects);
+        }
+    }
+    Ok(())
+}

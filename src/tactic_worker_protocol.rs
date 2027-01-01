@@ -244,6 +244,10 @@ pub fn impact_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("impact")
 }
 
+pub fn lesson_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("lesson")
+}
+
 pub fn verification_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("verify")
 }
@@ -284,6 +288,7 @@ pub enum EngineMode {
     ScoredRoots,
     LineReviewRoots,
     MoveAnalysisRoots,
+    LessonLines { remaining_ms: u16 },
     CompareReplies {
         moves: [String; 2],
         remaining_ms: u16,

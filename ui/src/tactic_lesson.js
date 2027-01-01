@@ -141,6 +141,10 @@ function describe(pattern, before, after, move) {
   const { san, to } = move;
   let title, text;
   switch (kind) {
+    case "continuation":
+      title = "Calculate the continuation";
+      text = "Follow " + san + " through the last trade.";
+      break;
     case "check":
       check(after.inCheck());
       title = "Check";
@@ -276,6 +280,52 @@ function describe(pattern, before, after, move) {
   return { title, text, shapes, initial, extra, details, king: pattern.net?.king };
 }
 
+// Replay on private boards. A malformed optional example cannot invalidate
+// the issued correction or provide moves to its controller.
+function outcomes(fen, root, examples) {
+  if (!Array.isArray(examples) || examples.length > 4) return [];
+  const result = [];
+  for (const example of examples) {
+    try {
+      const { moves, engine, mate, gain } = example;
+      check(Array.isArray(moves) && moves.length >= 2 && moves.length <= 12 && moves[0] === root);
+      check(typeof engine === "boolean" && typeof mate === "boolean");
+      const board = new Chess(fen), side = board.turn();
+      const won = [], lost = [];
+      const values = { p:1, n:3, b:3, r:5, q:9 };
+      let balance = 0, promoted = false;
+      const steps = moves.map(token => {
+        check(!board.isGameOver());
+        const move = apply(board, token);
+        const own = move.color === side;
+        if (move.captured) (own ? won : lost).push(move.captured);
+        promoted ||= Boolean(move.promotion);
+        balance += (own ? 1 : -1) * ((values[move.captured] || 0) + (move.promotion ? values[move.promotion] - 1 : 0));
+        return { move, balance, game: new Chess(board.fen()), lastMove: [move.from, move.to] };
+      });
+      check(balance === gain && (mate ? board.isCheckmate() && board.turn() !== side :
+        gain > 0 && !board.inCheck() && !board.isGameOver()));
+      const surplus = [...won], cost = [...lost];
+      for (const role of won) {
+        const i = cost.indexOf(role);
+        if (i >= 0) { cost.splice(i, 1); surplus.splice(surplus.indexOf(role), 1); }
+      }
+      const exchange = !promoted && surplus.join("") === "r" && cost.length === 1 && ["b","n"].includes(cost[0]);
+      const title = mate ? "Checkmate" : exchange ? "Rook for " + pieces[cost[0]] : promoted ? "Promotion" : "Material gain";
+      const summary = title + (mate ? "" : " (" + signed(gain) + ")");
+      const ledger = (won.length ? "You take " + list(won.map(r => "a " + pieces[r])) + ". " : "") +
+        (lost.length ? "You give up " + list(lost.map(r => "a " + pieces[r])) + "." : "");
+      const [first, reply, take] = steps.map(s => s.move);
+      const clue = reply.captured && take?.captured && take.to === reply.to && reply.to === first.to
+        ? "The " + pieces[take.piece] + " on " + take.from + " guards " + take.to +
+          ". " + take.san + (reply.san.endsWith("+") ? " answers the check and" : "") + " takes the " + pieces[reply.piece] + "."
+        : mate ? "Follow the checks to the mating position." : tips.count_trades;
+      result.push({ summary, ledger, steps, clue, engine, mate, exchange });
+    } catch { /* omit an invalid optional line */ }
+  }
+  return result;
+}
+
 export function decodeLesson(reply, key) {
   try {
     const [dataset, kind, activity, missPly, fen, moves] = JSON.parse(key);
@@ -299,7 +349,7 @@ export function decodeLesson(reply, key) {
       lesson.pattern.kind === "mate" && line.length > 1
       ? describe({ kind: "mate", distance: 1, net: lesson.frames.at(-1).net },
         new Chess(finish.before), board, finish) : null;
-    return { ...idea, replies: checkReplies(after, lesson.frames[1].replies), frames: lesson.frames, line, tip: tips[lesson.recognition], finalNet,
+    return { ...idea, outcomes: outcomes(fen, moves[0], lesson.frames[0].outcomes), replies: checkReplies(after, lesson.frames[1].replies), frames: lesson.frames, line, tip: tips[lesson.recognition], finalNet,
       contrast: contrast(fen, lesson.contrast), exchange: lesson.pattern.kind === "winning_exchange" };
   } catch { return null; }
 }
@@ -338,6 +388,7 @@ export function presentLessonFrame(lesson, ply, displayedFen, details) {
     } else if (last.captured) progress += "The " + pieces[last.captured] + " comes off the board.";
   }
   if (lesson.exchange && ply) progress += " Material change so far " + signed(frame.balance) + ".";
-  return { shapes: cues, replies: ply <= 1 ? lesson.replies : [], progress, text: lesson.text, details: ply <= 1 ? lesson.details : [],
+  return { shapes: cues, replies: ply <= 1 ? lesson.replies : [], progress,
+    text: ply <= 1 ? lesson.text : null, details: ply <= 1 ? lesson.details : [],
     extra: ply === 1 ? extra : [] };
 }
