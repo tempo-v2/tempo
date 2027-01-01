@@ -107,6 +107,7 @@ pub enum Reader {
     OpeningRemovalPreview,
     OpeningBranchPreview,
     TacticExplanation,
+    LessonBackfill,
     TacticFeedback,
     TacticDemonstration,
     TacticForEdit,

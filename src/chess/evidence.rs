@@ -14,6 +14,7 @@ use serde::Serialize;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Pattern {
     Check,
+    Continuation,
     Mate {
         distance: u8,
         net: KingNet,
@@ -93,6 +94,8 @@ pub(crate) enum Contrast {
 #[derive(Serialize, Debug)]
 pub(crate) struct Frame {
     pub relative_ply: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<Outcome>,
     fen: String,
     balance: i16,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,7 +240,10 @@ impl Evidence {
                     .cloned()
                     .collect();
                 if route_crosses_positions(
-                    &super::Route { fen: frame.fen.clone(), moves },
+                    &super::Route {
+                        fen: frame.fen.clone(),
+                        moves,
+                    },
                     positions,
                     &|| {
                         ensure!(limit.visit());
@@ -272,6 +278,11 @@ impl Evidence {
                 },
             )
         };
+        for outcome in &self.frames[0].outcomes {
+            if crosses(outcome.moves.clone())? {
+                return Ok(true);
+            }
+        }
         if let Pattern::WinningExchange { sequence, .. } = &self.pattern
             && crosses(sequence.clone())?
         {
@@ -558,10 +569,81 @@ fn difference(
 
 /// Inspect only the prescribed root and the optional trial. Never substitute
 /// the proof's own preferred line for an issued defense or accepted branch.
+// A witness describes just this variation. Never certify a forced material
+// gain from a restricted capture tree or a principal variation.
+#[derive(Serialize, Debug)]
+pub(crate) struct Outcome {
+    moves: Vec<String>,
+    gain: i16,
+    engine: bool,
+    mate: bool,
+}
+
+fn witness(
+    board: &Chess,
+    moves: &[String],
+    engine: bool,
+    limit: &ProofBudget<'_>,
+) -> Result<Outcome> {
+    ensure!((2..=16).contains(&moves.len()));
+    let mut current = board.clone();
+    let mut end = 0;
+    let mut pause = None;
+    for (index, token) in moves.iter().enumerate() {
+        ensure!(limit.visit() && !current.is_game_over());
+        let m = parse_move(&current, token)?;
+        ensure!(uci(m) == *token);
+        let evasion = current.is_check();
+        current.play_unchecked(m);
+        if evasion || m.is_capture() || m.promotion().is_some() || current.is_check() {
+            end = index + 1;
+        } else if engine && end >= 2 && index + 1 >= end + 2 && pause.is_none() {
+            let delta = exchanges::balance(&current, board.turn())
+                - exchanges::balance(board, board.turn());
+            if delta > 0 {
+                pause = Some((end, delta));
+            }
+        }
+    }
+    let mate = current.is_checkmate() && current.turn() != board.turn();
+    let final_gain =
+        exchanges::balance(&current, board.turn()) - exchanges::balance(board, board.turn());
+    let gain = if mate {
+        final_gain
+    } else {
+        ensure!(!current.is_game_over() && !current.is_check() && final_gain > 0);
+        if engine {
+            // Require two quiet plies and no reversal of the gain by the PV end.
+            let (stop, delta) = pause.context("No settled exchange")?;
+            ensure!(final_gain >= delta);
+            end = stop;
+            delta
+        } else {
+            ensure!(end >= 2);
+            final_gain
+        }
+    };
+    Ok(Outcome {
+        moves: moves[..end].to_vec(),
+        gain,
+        engine,
+        mate,
+    })
+}
+
 pub(crate) fn verify(
     route: &super::Route,
     attempted: Option<&str>,
     limit: &ProofBudget<'_>,
+) -> Result<Option<Evidence>> {
+    explain(route, attempted, limit, &[])
+}
+
+pub(crate) fn explain(
+    route: &super::Route,
+    attempted: Option<&str>,
+    limit: &ProofBudget<'_>,
+    lines: &[Vec<String>],
 ) -> Result<Option<Evidence>> {
     ensure!(limit.visit() && !route.moves.is_empty() && route.moves.len() <= super::MAX_PLIES);
     let board = strict_position(&route.fen)?;
@@ -576,6 +658,7 @@ pub(crate) fn verify(
         Some(pattern) => pattern,
         // A legal check alone does not prove a fork or a material win.
         None if after.is_check() && !after.is_game_over() => Pattern::Check,
+        None if !lines.is_empty() || route.moves.len() > 1 => Pattern::Continuation,
         None => return Ok(None),
     };
     let learner = board.turn();
@@ -593,6 +676,7 @@ pub(crate) fn verify(
         let show_net = matches!(pattern, Pattern::Mate { .. }) && current.turn() != learner;
         frames.push(Frame {
             relative_ply,
+            outcomes: vec![],
             replies: vec![],
             fen: fen(&current),
             balance: exchanges::balance(&current, learner) - baseline,
@@ -604,7 +688,7 @@ pub(crate) fn verify(
             current.play_unchecked(movement);
         }
     }
-    let contrast = attempted.and_then(|trial| {
+    let mut contrast = attempted.and_then(|trial| {
         difference(&board, trial, root, &pattern, limit, &mut exchange)
             .ok()
             .flatten()
@@ -613,6 +697,78 @@ pub(crate) fn verify(
     // remaining proof budget cannot finish the optional examples.
     if after.is_check() && !after.is_checkmate() {
         frames[1].replies = check_replies(&after, root, &pattern, limit).unwrap_or_default();
+    }
+    let outcomes = &mut frames[0].outcomes;
+    for pv in lines.iter().take(2) {
+        let mut path = vec![uci(root)];
+        path.extend(pv.iter().take(15).cloned());
+        if let Ok(example) = witness(&board, &path, true, limit) {
+            outcomes.push(example);
+        }
+    }
+    if let Ok(example) = witness(&board, &moves, false, limit)
+        && !outcomes.iter().any(|o| o.moves[1] == example.moves[1])
+        && (example.mate || !current.legal_moves().iter().any(|m| m.is_capture()))
+    {
+        outcomes.push(example);
+    }
+    // Split at the defense before asking the existing single-square
+    // evaluator. A king flight elsewhere need not invalidate a recapture.
+    if root.is_capture() && !after.is_game_over() {
+        for reply in after.legal_moves() {
+            if outcomes.len() >= 4 || !limit.visit() {
+                break;
+            }
+            if !reply.is_capture()
+                || reply.to() != root.to()
+                || outcomes.iter().any(|o| o.moves[1] == uci(reply))
+            {
+                continue;
+            }
+            let defended = after.clone().play(reply)?;
+            let mut best = None;
+            for take in defended.legal_moves() {
+                if take.is_capture()
+                    && take.to() == reply.to()
+                    && let exchanges::Result::Settled { moves: tail, .. } =
+                        exchanges::evaluate(&defended, take, &mut exchange)
+                {
+                    let mut path = vec![uci(root), uci(reply)];
+                    path.extend(tail);
+                    if let Ok(example) = witness(&board, &path, false, limit)
+                        && best
+                            .as_ref()
+                            .is_none_or(|old: &Outcome| example.gain > old.gain)
+                    {
+                        best = Some(example);
+                    }
+                }
+            }
+            if let Some(example) = best {
+                outcomes.push(example);
+            }
+        }
+    }
+    if contrast.is_none()
+        && let Some(tried) = attempted
+        && let Some(example) = outcomes.first()
+        && !example.mate
+        && tried != route.moves[0]
+        && let Ok(trial) = parse_move(&board, tried)
+        && trial.is_capture()
+        && trial.to() == root.to()
+        && let exchanges::Result::Settled { gain, moves } =
+            exchanges::evaluate(&board, trial, &mut exchange)
+        && gain < example.gain
+    {
+        contrast = Some(Contrast::CheaperExchange {
+            tried: tried.to_owned(),
+            sequence: moves,
+            gain,
+        });
+    }
+    if matches!(pattern, Pattern::Continuation) && outcomes.is_empty() {
+        return Ok(None);
     }
     Ok(Some(Evidence {
         pattern,

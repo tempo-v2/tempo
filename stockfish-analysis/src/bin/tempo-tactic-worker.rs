@@ -430,9 +430,9 @@ impl EngineService {
     fn accepts(self, mode: &wire::EngineMode) -> bool {
         use wire::EngineMode::{HistoryRoots, QuickRootPair, QuickRoots};
         match self {
-            Self::Analysis => !matches!(mode, QuickRootPair { .. } | HistoryRoots { .. }),
+            Self::Analysis => !matches!(mode, wire::EngineMode::LessonLines { .. } | QuickRootPair { .. } | HistoryRoots { .. }),
             Self::Review => matches!(mode, HistoryRoots { depth:12 | 20, .. }),
-            Self::Impact => matches!(mode, HistoryRoots { depth: 12 | 16 | 18, .. }),
+            Self::Impact => matches!(mode, wire::EngineMode::LessonLines { .. } | HistoryRoots { depth: 12 | 16 | 18, .. }),
             Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
         }
     }
@@ -471,6 +471,24 @@ async fn serve_engine(
         EngineMode::MoveAnalysisRoots => {
             drop(reader);
             return progressive_roots(stream, engine, admission, request.fen, accepted_at).await;
+        }
+        EngineMode::LessonLines { remaining_ms } => {
+            let deadline = accepted_at + Duration::from_millis(u64::from((*remaining_ms).min(5000)));
+            ensure!(deadline.saturating_duration_since(Instant::now()) > ENGINE_CLEANUP_MARGIN);
+            let Ok(_permit) = try_engine_admission(admission) else { return Ok(()) };
+            let result = engine.analyze_before(Request {
+                fen: request.fen,
+                options: Options { coverage: Coverage::Top { count: 2 }, depth: 14 },
+            }, (deadline - ENGINE_CLEANUP_MARGIN).into_std(), async {
+                let _ = reader.read_u8().await;
+            }).await;
+            drop(reader);
+            if let Ok(Analysis::Evaluated { lines, depth: 14, .. }) = result {
+                let paths: Vec<Vec<String>> = lines.into_iter()
+                    .map(|line| line.variation.into_iter().take(15).collect()).collect();
+                timeout_at(deadline, wire::send(&mut stream, &paths)).await??;
+            }
+            return Ok(());
         }
         EngineMode::CompareReplies { moves, remaining_ms } => {
             let budget = Duration::from_millis(u64::from((*remaining_ms).min(wire::REPLY_COMPARISON_MAX_MILLIS)));
@@ -1580,6 +1598,29 @@ done
             assert_eq!(handled?, Turn::Idle);
         }
         fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lesson_lines_only_use_background_capacity() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let (_scratch, executable) = watch_fixture("lesson-lines")?;
+        let engine = Stockfish::new(executable);
+        let admission = Semaphore::new(1);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let request = wire::EngineRequest {
+            fen: "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1".into(),
+            mode: wire::EngineMode::LessonLines { remaining_ms: 3000 },
+        };
+        assert!(!EngineService::Analysis.accepts(&request.mode));
+        assert!(!EngineService::Verification.accepts(&request.mode));
+        assert!(!EngineService::Review.accepts(&request.mode));
+        client.write_all(&serde_json::to_vec(&request)?).await?;
+        client.write_all(b"\n").await?;
+        serve_engine(server, &engine, &admission, EngineService::Impact, Instant::now()).await?;
+        let lines: Vec<Vec<String>> = wire::read(&mut client).await?;
+        assert_eq!(lines, [["d8g5"], ["g7f6"]]);
+        assert_eq!(admission.available_permits(), 1);
         Ok(())
     }
 

@@ -24,6 +24,7 @@ mod full_line;
 mod full_line_store;
 mod tactic_correction;
 mod tactic_family;
+mod lesson_analysis;
 mod tactic_lesson;
 mod game_departure;
 mod game_feedback;
@@ -1999,6 +2000,8 @@ async fn serve_on(
     let encounters = tokio::spawn(daily_store::encounters::run(
         db.clone(), writer.clone(), shutdown.subscribe(),
     ));
+    let lessons = (!without_worker).then(|| tokio::spawn(
+        lesson_analysis::backfill(db.clone(), shutdown.subscribe())));
     let nightly_gaps = tokio::spawn(application::nightly_priority_gaps(
         db.clone(), writer.clone(), shutdown.subscribe(),
     ));
@@ -2186,6 +2189,7 @@ async fn serve_on(
     if let Err(error) = encounters.await {
         eprintln!("Daily encounter worker exited: {error}");
     }
+    if let Some(worker) = lessons { let _ = worker.await; }
     if let Err(error) = nightly_gaps.await {
         eprintln!("Nightly Priority Gaps worker exited: {error}");
     }

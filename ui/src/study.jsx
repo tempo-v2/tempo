@@ -1531,6 +1531,8 @@ export function Study({ sounds, onAuthor, playbackDelayMs, overlayOpen = false, 
           onClick={() => answer(null)}>Reveal answer</ActionMenuButton>
       </div>}
       {lesson.panel}
+      {lesson.preview && <ChessBoard locked look={look} identity="lesson-preview" shortcutsBlocked
+        game={lesson.preview.game} lastMove={lesson.preview.lastMove} orientation={card.color} maxBoardSize={300} />}
       {submittedGlyphs.length > 0 &&
         <p className="feedback">Played in Study <MoveGlyphs glyphs={submittedGlyphs} /></p>}
       <GameTacticComparison feedback={tacticFeedback} multipleAnswers={card.result?.answers.length > 1} />

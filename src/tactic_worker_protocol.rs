@@ -284,6 +284,7 @@ pub enum EngineMode {
     ScoredRoots,
     LineReviewRoots,
     MoveAnalysisRoots,
+    LessonLines { remaining_ms: u16 },
     CompareReplies {
         moves: [String; 2],
         remaining_ms: u16,

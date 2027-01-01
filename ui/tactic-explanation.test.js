@@ -652,3 +652,34 @@ test("plain checking corrections show every king escape under details without re
   await act(async()=>button("Show details").click());
   assert.match(panel().textContent,/Kd7.*Kd8.*Kf7.*Kf8/);
 });
+
+test("countercheck previews remain private and the verified material ledger survives bad enrichment", async t=>{
+  const {root,panel,board,button}=mount(t);
+  const {Study,Notifications,lessonReads}=await loadExport("src/study.jsx");
+  const start="4kb1r/ppp2ppp/8/3r3b/3n4/3N3P/PPP1BPP1/R1BKR3 b - - 0 1", line=["h5e2"];
+  const timeline=frames(start,line);
+  const moves=["h5e2","e1e2","d4e2","d1e2"];
+  timeline[0].outcomes=[{moves,gain:99,engine:true,mate:false},{moves,gain:2,engine:false,mate:false}];
+  timeline[1].replies=[{reply:"e1e2"},{reply:"d1d2"}];
+  const current={dataset,kind:"tactic",attempt:17,activity_mode:"single_answer",color:"black",
+    fen:start,legal:line,result:{rating:"Again",display_move:line[0],answers:line,
+      correction:{step:0,fen:start,guide:line[0]}}};
+  const reply={...evidence("study-answer"),lesson:{moves:line,frames:timeline,
+    recognition:"count_trades",pattern:{kind:"check"}}};
+  t.mock.method(globalThis,"fetch",async path=>Response.json(path==="/api/study" ? current :
+    path.startsWith("/api/tactics/explanations/") ? reply : null));
+  await act(async()=>root.render(createElement(Notifications,null,createElement(Study,{sounds}))));
+  await until(panel);
+  assert.match(panel().textContent,/Rxe2\+ · Rook for knight \(\+2\).*knight on d4 guards e2.*answers the check/);
+  assert.doesNotMatch(panel().textContent,/99|Stockfish/);
+  await act(async()=>button("Objective only").click());
+  assert.equal(button("Kxe2"),undefined);
+  for(const text of ["Show idea","Show moves","Kxe2"]) await act(async()=>button(text).click());
+  assert.equal(board().dataset.fen,start);
+  const boards=()=>document.querySelectorAll('[aria-label="Interactive chessboard"]');
+  await until(()=>boards().length===2);
+  assert.equal(boards()[1].dataset.fen,frames(start,moves).at(-1).fen);
+  await act(async()=>button("Close preview").click());
+  assert.equal(boards().length,1);
+  assert.equal(lessonReads.length,1);
+});

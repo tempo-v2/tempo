@@ -37,7 +37,7 @@ pub(crate) fn compose(evidence: Evidence) -> Lesson {
         Pattern::DiscoveredCheck { .. } | Pattern::DiscoveredAttack { .. } => {
             Principle::UncoverLine
         }
-        Pattern::WinningExchange { .. } => Principle::CountTrades,
+        Pattern::Continuation | Pattern::WinningExchange { .. } => Principle::CountTrades,
     };
     Lesson {
         pattern,

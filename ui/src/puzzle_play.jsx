@@ -11,7 +11,7 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { readWorkspaceView, readViewWithRetry, commandAttempt, visibleOpeningReport, subscribeOpeningDisclosure } from "./api.js";
-import { MoveSteps, AnalysisBoard, play, position, useBoardPlayback } from "./board.jsx";
+import { ChessBoard, MoveSteps, AnalysisBoard, play, position, useBoardPlayback } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savedPuzzleStart, savePuzzleCommand } from "./puzzle-journal.js";
@@ -592,6 +592,8 @@ export function PuzzleBoard({
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
     {lesson.panel}
+      {lesson.preview && <ChessBoard locked look={look} identity="lesson-preview" shortcutsBlocked
+        game={lesson.preview.game} lastMove={lesson.preview.lastMove} orientation={view.color} maxBoardSize={300} />}
     {submittedGlyphs.length > 0 &&
       <p className="feedback">Played in puzzle <MoveGlyphs glyphs={submittedGlyphs} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />

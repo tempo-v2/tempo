@@ -196,3 +196,62 @@ fn legal_witnesses_and_issued_defenses() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn countercheck_exchange_is_a_variation_not_a_forced_reply() -> Result<()> {
+    let fen = "4kb1r/ppp2ppp/8/3r3b/3n4/3N3P/PPP1BPP1/R1BKR3 b - - 0 1";
+    let facts = proof(fen, "h5e2", None)?;
+    let examples = &facts.frames[0].outcomes;
+    assert_eq!(examples.len(), 1);
+    assert_eq!(examples[0].moves, ["h5e2", "e1e2", "d4e2", "d1e2"]);
+    assert_eq!(examples[0].gain, 2);
+    assert_eq!(facts.frames[1].replies.len(), 2);
+    let stop = AtomicBool::new(false);
+    let limit = ProofBudget::new(Instant::now() + Duration::from_secs(2), &stop);
+    let paths = [
+        route(fen, "d1d2 f8e7 e1e2 d4e2 d2e2 e8d8 c1e3").moves,
+        vec!["a1a8".into()],
+    ];
+    let enriched = explain(&route(fen, "h5e2"), None, &limit, &paths)?.unwrap();
+    assert_eq!(enriched.moves, ["h5e2"]);
+    let examples = &enriched.frames[0].outcomes;
+    assert_eq!(examples.len(), 2);
+    assert!(examples[0].engine);
+    assert_eq!(examples[0].gain, 2);
+    let mut board = strict_position(fen)?;
+    for m in &examples[0].moves[..4] {
+        board.play_unchecked(parse_move(&board, m)?);
+    }
+    assert!(enriched.shows_move_from(&[position_id(&board)], &limit)?);
+    Ok(())
+}
+
+#[test]
+fn principal_variations_stop_at_the_exchange_or_mate() -> Result<()> {
+    let fen = "4kb1r/ppp2ppp/8/3r3b/3n4/3N3P/PPP1BPP1/R1BKR3 b - - 0 1";
+    let stop = AtomicBool::new(false);
+    let limit = ProofBudget::new(Instant::now() + Duration::from_secs(2), &stop);
+    let paths = [
+        route(
+            fen,
+            "e1e2 d4e2 d1e2 f8e7 c1e3 b7b6 a2a4 e8d7 c2c4 d5d6 d3e5 d7e8 e5d3 d6c6",
+        )
+        .moves,
+        route(
+            fen,
+            "d1d2 e8d8 e1e2 d4e2 d2e2 f8e7 c1e3 d8c8 a1e1 e7g5 e2f1 g5e3 d3b4 d5a5",
+        )
+        .moves,
+    ];
+    let enriched = explain(&route(fen, "h5e2"), Some("d4e2"), &limit, &paths)?.unwrap();
+    let examples = &enriched.frames[0].outcomes;
+    assert_eq!(examples.len(), 2);
+    assert!(examples.iter().all(|line| line.engine && line.gain == 2));
+    assert_eq!(examples[0].moves.len(), 4);
+    assert_eq!(examples[1].moves.len(), 6);
+    let board = strict_position(fen)?;
+    assert!(witness(&board, &route(fen, "h5e2 e1e2 d4e2").moves, true, &limit).is_err());
+    let mate = proof("3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1", "c5d5 d8c8 d5a8", None)?;
+    assert!(mate.frames[0].outcomes[0].mate);
+    Ok(())
+}
