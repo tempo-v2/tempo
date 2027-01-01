@@ -753,3 +753,41 @@ test("an otherwise legal example exceeding twelve plies is omitted",async()=>{
   const lesson=decodeLesson(reply,JSON.stringify([dataset,"study-answer",17,0,start,line]));
   assert.deepEqual(lesson.outcomes.map(x=>x.steps.length),[12]);
 });
+
+for (const level of ["Objective only", "Show idea"]) {
+  test(level + " survives a played correction and automatic reply", async t=>{
+    const {root,window,board,panel,button}=mount(t);
+    const {PuzzleBoard}=await loadExport("src/puzzle_play.jsx");
+    const proof=evidence("tactics-play"), timeline=proof.lesson.frames;
+    timeline[0].outcomes=[{moves,gain:0,engine:false,mate:true}];
+    let view={dataset,play:17,puzzle:"hint",mode:"practice",color:"white",fen,step:0,
+      legal:[],last_move:null,result:{rating:"Again"},solution:{fen,moves},correction:{step:0,fen,guide:moves[0]}};
+    const commands=[];
+    t.mock.method(globalThis,"fetch",async(path,options)=>{
+      if(path.startsWith("/api/tactics/explanations/")) return Response.json(proof);
+      if(path==="/api/tactics/plays/17") return Response.json(view);
+      if(!options.body) return Response.json(null);
+      commands.push([path,JSON.parse(options.body)]);
+      return Response.json({step:2,fen:timeline[2].fen,guide:moves[2],last_move:moves[1],
+        playback:{before:fen,moves:moves.slice(0,2)}});
+    });
+    const render=()=>root.render(createElement(PuzzleBoard,{view,scope:"tactics",sounds,onView:next=>{view=next;render();}}));
+    const click=text=>act(async()=>button(text).click());
+    await act(async()=>render());
+    await until(()=>panel() && board()?.getAttribute("aria-disabled")==="false");
+    await click("Objective only");
+    if(level==="Show idea") await click("Show idea");
+    await act(async()=>playBoardMove(window,board(),moves[0]));
+    await until(()=>view.correction.step===2 && panel());
+    assert.doesNotMatch(panel().textContent,/Qd5|Ke8|Qg8|Example line|preview/);
+    if(level==="Objective only") await click("Show idea");
+    assert.match(panel().textContent,/Count the king’s exits/);
+    await click("Show moves");
+    assert.match(panel().textContent,/Ke8.*Qg8# delivers mate/);
+    assert.doesNotMatch(panel().textContent,/Example line|preview|Count trades/);
+    assert.equal(document.querySelectorAll('[aria-label="Interactive chessboard"]').length,1);
+    await click("Objective only");
+    assert.doesNotMatch(panel().textContent,/Qd5|Ke8|Qg8/);
+    assert.deepEqual(commands,[["/api/tactics/plays/correction",{dataset,activity:17,step:0,played:moves[0]}]]);
+  });
+}

@@ -53,9 +53,11 @@ export function useTacticExplanation(address, visible, displayedPly, displayedFe
   const selected = selection?.branchKey === branchKey && selection?.key === key && selection.ply === displayedPly ? selection : null;
   const example = examples[selected?.index ?? 0];
   const preview = example?.steps[selected?.step];
-  const showMoves = displayedPly > 1 || stage >= 2;
+  const showMoves = stage >= 2;
+  const showShapes = showMoves || (stage === 1 && displayedPly <= 1);
+  const nextStage = stage === 2 && !example ? 0 : (stage + 1) % 4;
   const update = changes => select({ key, branchKey, ply: displayedPly, ...selected, ...changes });
-  return { shapes: stage === 0 && !showMoves ? [] : frame.shapes, preview, panel: <section className="tactic-lesson" aria-label="Tactical explanation">
+  return { shapes: showShapes ? frame.shapes : [], preview, panel: <section className="tactic-lesson" aria-label="Tactical explanation">
     <div className="controls"><strong>{example?.exchange ? "Winning the exchange" : example?.mate ? "Checkmate in this line" : lesson.title}</strong>{toggle}</div>
     {(example || !showMoves) ? <>
       {showMoves && details && <p>{lesson.title} · {frame.text} {lesson.tip}</p>}
@@ -74,12 +76,13 @@ export function useTacticExplanation(address, visible, displayedPly, displayedFe
           onClick={() => update({ step: undefined })}>Close preview</button></p>}
       </>}
       {stage >= 3 && example.ledger && <p>{example.ledger}</p>}
+    </> : <p>{frame.text}</p>}
+    {(lesson.outcomes.length > 0 || !showMoves) &&
       <button type="button" onClick={() => {
-        setOptions({ key, stage: (stage + 1) % 4 });
+        setOptions({ key, stage: nextStage });
         update({ step: undefined });
       }}>
-        {["Show idea", "Show moves", "Count trades", "Objective only"][stage]}</button>
-    </> : <p>{frame.text}</p>}
+        {["Objective only", "Show idea", "Show moves", "Count trades"][nextStage]}</button>}
     {showMoves && <>
       {(!example || details) && frame.replies.length > 0 && <div className="check-replies">
         <strong>{frame.replies.length === 1 ? "Only reply" : frame.replies.length + " legal replies"}</strong>

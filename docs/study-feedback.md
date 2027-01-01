@@ -263,7 +263,10 @@ Show details includes the original pattern and all verified legal replies.
 Objective only hides moves, contrast, details and preview. Show idea adds a
 recognition tip, Show moves opens the conditional lines and Count trades
 restores the ledger. Keep this choice for the mounted decision across the
-first move and refreshed defenses. A new decision defaults to full detail.
+entire correction, including automatic replies, review and refreshed defenses.
+Beyond the first ply, Show moves reveals issued progress only. Keep the
+hint controls but omit example lines, previews and their trade ledgers.
+A new decision defaults to full detail.
 A changed ply or set of branches clears the selected preview. Selecting a
 move opens a separate locked board and running balance without seeking,
 grading, writing or changing the correction guide.
