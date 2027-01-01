@@ -1604,10 +1604,10 @@ done
     #[tokio::test]
     async fn lesson_lines_only_use_background_capacity() -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        let (_scratch, executable) = watch_fixture("lesson-lines")?;
-        let engine = Stockfish::new(executable);
+        let (scratch, executable) = watch_fixture("ll")?;
+        let database = watch_database(&scratch)?;
+        let cache = UnixListener::bind(wire::stockfish_cache_path(&database))?;
         let admission = Semaphore::new(1);
-        let (mut client, server) = tokio::io::duplex(4096);
         let request = wire::EngineRequest {
             fen: "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1".into(),
             mode: wire::EngineMode::LessonLines { remaining_ms: 3000 },
@@ -1615,12 +1615,50 @@ done
         assert!(!EngineService::Analysis.accepts(&request.mode));
         assert!(!EngineService::Verification.accepts(&request.mode));
         assert!(!EngineService::Review.accepts(&request.mode));
-        client.write_all(&serde_json::to_vec(&request)?).await?;
-        client.write_all(b"\n").await?;
-        serve_engine(server, &engine, &admission, EngineService::Impact, Instant::now()).await?;
-        let lines: Vec<Vec<String>> = wire::read(&mut client).await?;
-        assert_eq!(lines, [["d8g5"], ["g7f6"]]);
-        assert_eq!(admission.available_permits(), 1);
+        let run = async {
+            for _ in 0..2 {
+                // Recreate the engine so its in-memory recent results cannot satisfy the retry.
+                let engine = managed_engine(executable.clone(), &database);
+                let (mut client, server) = tokio::io::duplex(4096);
+                client.write_all(&serde_json::to_vec(&request)?).await?;
+                client.write_all(b"\n").await?;
+                serve_engine(server, &engine, &admission, EngineService::Impact, Instant::now()).await?;
+                let lines: Vec<Vec<String>> = wire::read(&mut client).await?;
+                assert_eq!(lines, [["d8g5"], ["g7f6"]]);
+                assert_eq!(admission.available_permits(), 1);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve_cache = async {
+            let entry = scratch.0.join("entry");
+            let mut address = None;
+            for step in 0..3 {
+                let (mut stream, _) = cache.accept().await?;
+                let reply = match (step, wire::read::<Message>(&mut stream).await?) {
+                    (0, Message::CacheGet { key, .. }) => {
+                        address = Some(key);
+                        Value::Null
+                    }
+                    (1, Message::CachePut { key, frame, .. }) => {
+                        assert_eq!(Some(key), address);
+                        assert_eq!(frame["depth"], 14);
+                        assert_eq!(frame["lines"].as_array().unwrap().len(), 2);
+                        fs::write(&entry, serde_json::to_vec(&frame)?)?;
+                        Value::Null
+                    }
+                    (2, Message::CacheGet { key, .. }) => {
+                        assert_eq!(Some(key), address);
+                        let frame: Value = serde_json::from_slice(&fs::read(&entry)?)?;
+                        serde_json::json!({"frame": frame, "stored_at": null})
+                    }
+                    other => anyhow::bail!("Unexpected lesson cache request {other:?}"),
+                };
+                wire::send(&mut stream, &reply).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(7), async { tokio::try_join!(run, serve_cache) }).await??;
+        assert_eq!(fs::read(scratch.0.join("search-count"))?, b"x");
         Ok(())
     }
 
@@ -1902,6 +1940,7 @@ while IFS= read -r line; do
                 : > "${0%/*}/search-started"
                 exec /bin/sleep 30
             fi
+            printf x >> "${0%/*}/search-count"
             set -- $line
             depths="$3"
             if [ "$3" = 20 ]; then depths="8 10 12 14 16 18 20"; fi

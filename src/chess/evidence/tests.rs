@@ -251,7 +251,19 @@ fn principal_variations_stop_at_the_exchange_or_mate() -> Result<()> {
     assert_eq!(examples[1].moves.len(), 6);
     let board = strict_position(fen)?;
     assert!(witness(&board, &route(fen, "h5e2 e1e2 d4e2").moves, true, &limit).is_err());
-    let mate = proof("3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1", "c5d5 d8c8 d5a8", None)?;
+    let mate_fen = "3k4/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+    // The same legal finish at ply 15 must be omitted, never shortened.
+    let late = route(
+        mate_fen,
+        "c5b5 d8c8 b5c5 c8d8 c5b5 d8c8 b5c5 c8d8 c5b5 d8c8 b5c5 c8d8 c5d5 d8c8 d5a8",
+    );
+    let mut position = strict_position(mate_fen)?;
+    for token in &late.moves {
+        position.play_unchecked(parse_move(&position, token)?);
+    }
+    assert!(position.is_checkmate());
+    assert!(witness(&strict_position(mate_fen)?, &late.moves, true, &limit).is_err());
+    let mate = proof(mate_fen, "c5d5 d8c8 d5a8", None)?;
     assert!(mate.frames[0].outcomes[0].mate);
     Ok(())
 }

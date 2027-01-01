@@ -623,6 +623,8 @@ fn witness(
             final_gain
         }
     };
+    // Verify the entire PV, but never present a truncated payoff.
+    ensure!(end <= exchanges::MAX_PLIES);
     Ok(Outcome {
         moves: moves[..end].to_vec(),
         gain,
